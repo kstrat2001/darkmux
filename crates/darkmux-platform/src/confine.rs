@@ -1,62 +1,15 @@
-//! (#3112) Confining a process on this host with the kernel's own pieces:
-//! user, mount, pid and (for no network) network namespaces, and Landlock.
-//! Nothing to install and no daemon. darkmux-sandbox's Landlock backend is
-//! built on it; that crate says what a sandbox may see, this one does it.
-//!
-//! [`enter`] turns the calling process into a confined one, in three
-//! processes:
-//! - **The caller** unshares the namespaces, maps its own user and group to
-//!   themselves, and waits for the init below, exiting as it exits. It
-//!   outlives the group's SIGTERM, so a stop's grace is the sandbox's, but
-//!   not its own parent: when that ends, killed outright included, so does
-//!   it, and the init with it.
-//! - **An init** (pid 1 of the new pid namespace) builds the sandbox's root:
-//!   a read-only tmpfs holding only the granted paths, each bound at its own
-//!   path (read-only ones made read-only, recursively), the granted device
-//!   files, and a `/proc` of the new pid namespace, then pivots into it. It
-//!   reaps orphans, passes a SIGTERM, SIGINT or SIGHUP on to the program's
-//!   process group, and when the program exits it exits with its status,
-//!   which ends every process left in the namespace, `setsid` or not.
-//! - **The program** starts a session of its own (no controlling terminal,
-//!   so a sandbox started from a terminal cannot type into it), sets
-//!   no-new-privileges, restricts itself with Landlock and a syscall filter,
-//!   resets every signal to its default, unblocked, and execs.
-//!
-//! The namespaces carry the filesystem view and the no-network case; Landlock
-//! carries what they cannot: no signal or abstract unix socket reaches past
-//! the sandbox, no outside process can be traced, a pathname unix socket
-//! resolves only inside a granted tree (ABI 9), TCP binds only the granted
-//! ports when any are named, and no path outside the granted ones is reachable. Inside the
-//! granted ones it is the mounts that hold a read-only path, since Landlock's
-//! rules add up: a read-only path nested in a writable one is writable to
-//! Landlock and read-only as a mount.
-//!
-//! The syscall filter refuses what a sandbox never needs and Docker's default
-//! seccomp profile refuses too: a namespace of its own (`unshare`, `setns`,
-//! `clone` with a namespace flag; a new user namespace would hand it every
-//! capability there, and with a network namespace the kernel's packet
-//! filtering), the kernel's key store (`keyctl`, `add_key`, `request_key`),
-//! `bpf`, `perf_event_open` and `userfaultfd`, each with EPERM. `clone3`
-//! answers ENOSYS, so a C library falls back to `clone`. A call made under
-//! another architecture's numbers ends the process: a 32-bit program (arm32
-//! on aarch64, i386 on x86_64) cannot run in a sandbox, where Docker's
-//! profile allows it; x86_64's x32 calls answer EPERM.
-//!
-//! [`support`] says whether this host can do it. Only Linux can; elsewhere
-//! [`enter`] fails as unsupported.
+//! Confines a process with user, mount, pid and network namespaces, Landlock and a syscall filter: #3112.
+//! Three processes: the caller waits, an init (pid 1) builds the root and reaps, the program execs. Why: #3556.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// The Landlock ABI [`enter`] needs: 6 (Linux 6.12), the first that scopes
-/// signals and abstract unix sockets to the sandbox. Below it a sandbox on
-/// the host's network could reach the desktop's abstract sockets, so the
-/// backend is refused rather than run weaker.
+/// The first ABI that scopes signals and abstract unix sockets (Linux 6.12).
+/// An older kernel is refused, never confined more weakly: #3556.
 pub const LANDLOCK_ABI_NEEDED: u32 = 6;
 
-/// The Landlock ABI from which a pathname unix socket outside the granted
-/// trees cannot even be resolved. Below it the mount view still hides every
-/// socket outside them; this is the second line.
+/// From this ABI a pathname unix socket outside the granted trees cannot be resolved; below it only
+/// the mounts hide one.
 pub const LANDLOCK_ABI_RESOLVE_UNIX: u32 = 9;
 
 /// One host path the confined process sees, at the same path.
@@ -66,55 +19,37 @@ pub struct Bind {
     pub writable: bool,
 }
 
-/// What a confined process sees and may do. Nothing outside it is granted.
+/// Nothing outside it is granted.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Confinement {
-    /// An empty directory the process's root is built on. It is mounted over
-    /// only inside the process's own mount namespace; the host sees it empty.
+    /// An empty directory, mounted over only inside the process's own mount namespace.
     pub root: PathBuf,
-    /// In order: a later bind at a path nested in an earlier one is layered
-    /// over it (a read-only `.git` over a writable tree).
+    /// In order: a later bind nested in an earlier one is layered over it (a read-only `.git`).
     pub binds: Vec<Bind>,
-    /// Symbolic links at the top of the root (`/bin` to `usr/bin`), as path
-    /// and target.
+    /// At the top of the root, as path and target (`/bin` to `usr/bin`).
     pub links: Vec<(PathBuf, PathBuf)>,
-    /// Device files it may read and write (`/dev/null`).
     pub devices: Vec<PathBuf>,
-    /// Whether it shares this host's network. Otherwise it has a network of
-    /// its own with only a loopback: nothing of the host's, its loopback
-    /// services included, is reachable.
+    /// `false`: a network of its own with only a loopback, and none of this host's services.
     pub host_network: bool,
-    /// TCP ports it may bind on the host's network, at any address, when
-    /// any are named (a preview's); with none named (a dispatch's), it may
-    /// bind any port, as under Seatbelt (#3567): Landlock grants a bind by
-    /// port, never by address, so holding binds to no port refuses a
-    /// loopback server too, while a `listen` with no bind still reaches
-    /// every address.
+    /// On the host's network. Empty means any port: Landlock grants a bind by port, never by address: #3567.
     pub bind_ports: Vec<u16>,
-    /// Its working directory.
     pub workdir: Option<PathBuf>,
 }
 
-/// What this host offers [`enter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConfineSupport {
-    /// Whether the kernel is Linux, the only one with Landlock.
     pub linux: bool,
-    /// The kernel's Landlock ABI; `None` when Landlock is off or absent.
+    /// `None` when Landlock is off or absent.
     pub landlock_abi: Option<u32>,
-    /// Whether an unprivileged process may make user namespaces and mount
-    /// in them (some distributions forbid it).
+    /// For an unprivileged process, with mounts inside them; some distributions forbid it.
     pub user_namespaces: bool,
-    /// Whether, in them, it can build a sandbox's root: a tmpfs, a `/proc`
-    /// of its own pid namespace, `mount_setattr` and `pivot_root`. An
-    /// unprivileged container (LXC, Incus) forbids the `/proc` mount.
+    /// Whether a root can be built in them; an unprivileged container (LXC, Incus) forbids the `/proc` mount.
     pub sandbox_root: bool,
-    /// Whether darkmux has a syscall filter for this CPU architecture.
+    /// Whether darkmux has one for this CPU architecture.
     pub syscall_filter: bool,
 }
 
 impl ConfineSupport {
-    /// Why [`enter`] cannot run here, or `None` when it can.
     pub fn refusal(&self) -> Option<String> {
         if !self.linux {
             return Some("Landlock is part of the Linux kernel, and this host is not running Linux".to_string());
@@ -143,29 +78,19 @@ impl ConfineSupport {
     }
 }
 
-/// What this host offers [`enter`]. On Linux it reads the Landlock ABI and
-/// tries what [`enter`] does in two short-lived children (the namespaces,
-/// then a throwaway root built as pid 1 of the new pid namespace), about a
-/// millisecond in all (median 0.9 ms on an M2).
+/// Tries what [`enter`] does in two short-lived children, about 1 ms in all: #3556.
 pub fn support() -> ConfineSupport {
-    // Probed once per process: the kernel's answer does not change, and the
-    // default sandbox asks it whenever the setting is resolved.
+    // Once per process: the kernel's answer does not change.
     static SUPPORT: std::sync::OnceLock<ConfineSupport> = std::sync::OnceLock::new();
     *SUPPORT.get_or_init(imp::support)
 }
 
-/// Confine this process as `c` says and exec `argv` (the program, then its
-/// arguments; the program found on `PATH` when it has no slash). Returns
-/// only when it could not start; once the program runs, this process exits
-/// with its status (128 plus the signal that ended it). Call it from a
-/// single-threaded process: it forks.
+/// Execs `argv` confined. Returns only when it could not start; else exits with the program's status.
+/// Call it from a single-threaded process: it forks.
 pub fn enter(c: &Confinement, argv: &[OsString]) -> std::io::Error {
     imp::enter(c, argv)
 }
 
-/// This process's arguments as the C runtime hands them to a function run
-/// before `main` (see [`before_main`](crate::confine_before_main)).
-///
 /// # Safety
 /// `argv` holds `argc` NUL-terminated strings, as the C runtime passes them.
 #[cfg(unix)]
@@ -179,11 +104,8 @@ pub unsafe fn args_from(argc: i32, argv: *const *const std::ffi::c_char) -> Vec<
         .collect()
 }
 
-/// (#3112) Run `$entry` with this process's arguments before `main` (and
-/// before any thread starts), where [`enter`] runs: a test binary that
-/// starts Landlock sandboxes is its own helper, since a sandbox's helper is
-/// the executable that planned it. `$entry` returns when the arguments do
-/// not ask for the helper. Nothing is run where there is no Landlock.
+/// Runs `$entry` before `main` and before any thread. A test binary that starts Landlock sandboxes is its
+/// own helper, since the helper is the executable that planned the sandbox: #3112.
 #[macro_export]
 macro_rules! confine_before_main {
     ($entry:path) => {
@@ -200,7 +122,7 @@ macro_rules! confine_before_main {
     };
 }
 
-/// An exit status as a shell reports it: the code, or 128 plus the signal.
+/// As a shell reports it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn exit_code(exited: Option<i32>, signaled: Option<i32>) -> i32 {
     exited.or(signaled.map(|s| 128 + s)).unwrap_or(1)
@@ -240,7 +162,7 @@ mod imp {
     const NET_BIND_TCP: u64 = 1 << 0;
     const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
     const SCOPE_SIGNAL: u64 = 1 << 1;
-    /// The rights a rule on a file (not a directory) may carry.
+    /// What a rule on a file, not a directory, may carry.
     const FILE_RIGHTS: u64 = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV;
     const READ: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
 
@@ -271,7 +193,7 @@ mod imp {
         userns_fd: u64,
     }
 
-    /// Every filesystem right this ABI knows: each ABI adds one or two.
+    /// Each ABI adds one or two; the kernel refuses a ruleset naming a right it does not know.
     fn fs_rights(abi: u32) -> u64 {
         let mut rights = (1 << 13) - 1;
         for (since, bit) in [(2, 13), (3, 14), (5, 15), (super::LANDLOCK_ABI_RESOLVE_UNIX, 16)] {
@@ -304,8 +226,6 @@ mod imp {
         std::fs::write(path, text).map_err(|e| Error::new(e.kind(), format!("writing {path}: {e}")))
     }
 
-    /// The namespaces a sandbox gets: user, mount and pid, and a network
-    /// of its own unless it shares the host's.
     fn namespace_flags(host_network: bool) -> libc::c_int {
         let flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
         if host_network {
@@ -315,14 +235,10 @@ mod imp {
         }
     }
 
-    /// `uid_map`'s and `gid_map`'s text mapping this user and group to
-    /// themselves.
     fn self_maps(uid: libc::uid_t, gid: libc::gid_t) -> (String, String) {
         (format!("{uid} {uid} 1"), format!("{gid} {gid} 1"))
     }
 
-    /// Make the user, mount and pid namespaces (and the network one, unless
-    /// shared) and map this user and group to themselves in them.
     fn unshare(host_network: bool) -> Result<(), Error> {
         // SAFETY: plain syscalls on this process.
         let (uid_map, gid_map) = unsafe { self_maps(libc::getuid(), libc::getgid()) };
@@ -335,8 +251,7 @@ mod imp {
     pub fn support() -> ConfineSupport {
         // SAFETY: getuid and getgid take nothing.
         let (uid_map, gid_map) = unsafe { self_maps(libc::getuid(), libc::getgid()) };
-        // Everything the probe writes is made before it forks: after the
-        // fork only async-signal-safe calls run.
+        // Made before the fork: after it only async-signal-safe calls run.
         let uid_map = CString::new(uid_map).unwrap();
         let gid_map = CString::new(gid_map).unwrap();
         // SAFETY: the probe's children call only async-signal-safe functions.
@@ -350,15 +265,10 @@ mod imp {
         }
     }
 
-    /// The probe's exit when it cannot make the namespaces, and when it can
-    /// but cannot build a root in them.
     const PROBE_NO_NAMESPACES: i32 = 1;
     const PROBE_NO_ROOT: i32 = 2;
 
-    /// Fork, the child running `child` and exiting with what it returns:
-    /// the child's pid, or a negative value when the fork failed. Nothing
-    /// here allocates, so `child` may be a forked child's async-signal-safe
-    /// code.
+    /// Async-signal-safe: nothing here allocates. Negative when the fork failed.
     unsafe fn forked(child: impl FnOnce() -> i32) -> libc::pid_t {
         let pid = libc::fork();
         if pid == 0 {
@@ -367,20 +277,16 @@ mod imp {
         pid
     }
 
-    /// [`forked`], a failed fork an error.
     unsafe fn fork_checked(child: impl FnOnce() -> i32) -> Result<libc::pid_t, Error> {
         let pid = forked(child);
         check(pid as libc::c_long, "fork").map(|()| pid)
     }
 
-    /// Try what [`enter`] needs in a short-lived child: the namespaces, then,
-    /// as pid 1 of the new pid namespace, what `build_root` does. Returns 0
-    /// when all of it worked.
+    /// 0 when everything `enter` needs worked, else a `PROBE_NO_*` exit.
     unsafe fn probe(uid_map: &std::ffi::CStr, gid_map: &std::ffi::CStr) -> i32 {
         exit_of(forked(|| probe_namespaces(uid_map, gid_map))).unwrap_or(PROBE_NO_NAMESPACES)
     }
 
-    /// A child's exit code, when it exited.
     unsafe fn exit_of(child: libc::pid_t) -> Option<i32> {
         let mut status = 0;
         (child > 0 && libc::waitpid(child, &mut status, 0) == child && libc::WIFEXITED(status)).then(|| libc::WEXITSTATUS(status))
@@ -390,9 +296,7 @@ mod imp {
         probe_status(make_namespaces(uid_map, gid_map), || exit_of(forked(|| probe_root_status())))
     }
 
-    /// The probe's exit: [`PROBE_NO_NAMESPACES`] when the namespaces were
-    /// not made, else 0 when `root` (a child building a root in them, asked
-    /// only then) exited 0, else [`PROBE_NO_ROOT`].
+    /// `root` is asked only when the namespaces were made.
     fn probe_status(namespaces: bool, root: impl FnOnce() -> Option<i32>) -> i32 {
         if !namespaces {
             PROBE_NO_NAMESPACES
@@ -411,14 +315,12 @@ mod imp {
         }
     }
 
-    /// Whether every step succeeded, run in order and stopping at the first
-    /// that fails (each one async-signal-safe, as the probe's are).
+    /// Async-signal-safe when every step is.
     fn in_order(steps: &[&dyn Fn() -> bool]) -> bool {
         steps.iter().all(|step| step())
     }
 
-    /// What [`unshare`] does, in async-signal-safe calls: the namespaces,
-    /// this user mapped to itself, and mounts private to them.
+    /// [`unshare`] in async-signal-safe calls.
     unsafe fn make_namespaces(uid_map: &std::ffi::CStr, gid_map: &std::ffi::CStr) -> bool {
         in_order(&[
             &|| libc::unshare(namespace_flags(false)) == 0,
@@ -433,22 +335,20 @@ mod imp {
     const UID_MAP: &std::ffi::CStr = c"/proc/self/uid_map";
     const GID_MAP: &std::ffi::CStr = c"/proc/self/gid_map";
 
-    /// This user and group mapped to themselves in the new user namespace.
     unsafe fn map_to_self(uid_map: &std::ffi::CStr, gid_map: &std::ffi::CStr) -> bool {
         [(SETGROUPS, DENY), (UID_MAP, uid_map), (GID_MAP, gid_map)]
             .iter()
             .all(|(path, text)| write_text(path, text))
     }
 
-    /// `text` written to the file at `path`, in async-signal-safe calls.
+    /// Async-signal-safe.
     unsafe fn write_text(path: &std::ffi::CStr, text: &std::ffi::CStr) -> bool {
         let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
         fd >= 0 && libc::write(fd, text.as_ptr().cast(), text.to_bytes().len()) >= 0
     }
 
-    /// What `build_root` needs, on a tmpfs over `/tmp` that only this mount
-    /// namespace sees: a tmpfs, a `/proc` of this pid namespace,
-    /// `mount_setattr` and `pivot_root`.
+    /// Tries what `build_root` needs, in async-signal-safe calls. Only this mount namespace sees the tmpfs
+    /// on `/tmp`.
     unsafe fn probe_root() -> bool {
         let read_only = MountAttr { attr_set: libc::MOUNT_ATTR_RDONLY, attr_clr: 0, propagation: 0, userns_fd: 0 };
         in_order(&[
@@ -463,8 +363,7 @@ mod imp {
 
     extern "C" fn ignore(_: libc::c_int) {}
 
-    /// Reap children until `pid` exits, and the status to exit with as it
-    /// did. Any other child reaped on the way (as pid 1 must) is dropped.
+    /// Reaps every child, as pid 1 must, until `pid` exits.
     fn wait_code(pid: libc::pid_t) -> i32 {
         reaped_code(pid, |status| {
             // SAFETY: waiting on our own children.
@@ -473,9 +372,7 @@ mod imp {
         })
     }
 
-    /// [`wait_code`] with its reaping given: `reap` fills a wait status and
-    /// returns the child it reaped, or the errno it failed with. A failure
-    /// other than EINTR ends the wait with status 1.
+    /// A reap that fails other than by EINTR ends the wait with status 1.
     fn reaped_code(pid: libc::pid_t, mut reap: impl FnMut(&mut i32) -> Result<libc::pid_t, Option<i32>>) -> i32 {
         let mut status = 0;
         loop {
@@ -500,9 +397,6 @@ mod imp {
         ends_with_its_parent().and_then(|()| unshare(c.host_network)).and_then(|()| become_init(c, abi, &argv))
     }
 
-    /// The Landlock ABI to confine with and the program's argv as C strings,
-    /// or why it cannot start: an ABI older than needed, an argument that
-    /// holds a NUL, or no program at all.
     fn ready(abi: Option<u32>, argv: &[OsString]) -> Result<(u32, Vec<CString>), Error> {
         let abi = abi.filter(|a| *a >= super::LANDLOCK_ABI_NEEDED).ok_or_else(|| Error::other("Landlock ABI 6 or later is needed"))?;
         let argv: Vec<CString> = argv.iter().map(|a| CString::new(a.as_bytes())).collect::<Result<_, _>>().map_err(|_| Error::other("an argument holds a NUL"))?;
@@ -512,8 +406,7 @@ mod imp {
         Ok((abi, argv))
     }
 
-    /// Start the sandbox's init, pid 1 of the new pid namespace, and exit as
-    /// it does. The stop signals are ignored here: the init passes them on.
+    /// The stop signals are ignored here: the init passes them on.
     fn become_init(c: &Confinement, abi: u32, argv: &[CString]) -> Result<std::convert::Infallible, Error> {
         // SAFETY: this process is single-threaded (the caller's contract), so
         // the child may allocate; it exits through _exit.
@@ -529,24 +422,20 @@ mod imp {
         .map(|init| std::process::exit(wait_code(init)))
     }
 
-    /// `handler` for each of `signals`.
     unsafe fn set_handlers(signals: &[libc::c_int], handler: libc::sighandler_t) {
         for sig in signals {
             libc::signal(*sig, handler);
         }
     }
 
-    /// Ends this process when its parent (the launcher that records the
-    /// sandbox) ends, killed outright included, so a sandbox whose launcher
-    /// is gone, and which `remove` can no longer find by its pid, does not
-    /// run on. A parent already gone before the request ends it now.
+    /// `remove` cannot find a sandbox whose launcher was killed, so it must not outlive its launcher: #3556.
     fn ends_with_its_parent() -> Result<(), Error> {
         // SAFETY: getppid and prctl take no pointers.
         let parent = unsafe { libc::getppid() };
         check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } as libc::c_long, "prctl").map(|()| exit_if_orphaned(parent))
     }
 
-    /// Exit 137 now when this process's parent is no longer `parent`.
+    /// A parent gone before the death signal was requested sends none.
     fn exit_if_orphaned(parent: libc::pid_t) {
         // SAFETY: getppid takes nothing.
         if unsafe { libc::getppid() } != parent {
@@ -554,15 +443,11 @@ mod imp {
         }
     }
 
-    /// What a step of starting the sandbox that failed prints, and the
-    /// status the sandbox exits with for it.
     fn failed(e: Error) -> i32 {
         eprintln!("landlock: {e}");
         125
     }
 
-    /// Pid 1 of the sandbox: build its root, start the program, reap until
-    /// the program exits, and exit as it did.
     fn as_init(c: &Confinement, abi: u32, argv: &[CString]) -> i32 {
         build_root(c)
             .map_err(|e| Error::new(e.kind(), format!("building the sandbox's root: {e}")))
@@ -572,8 +457,6 @@ mod imp {
             .unwrap_or_else(failed)
     }
 
-    /// A network of the sandbox's own has its loopback brought up; the
-    /// host's is left as it is.
     fn own_loopback_up(c: &Confinement) -> Result<(), Error> {
         if c.host_network {
             Ok(())
@@ -582,9 +465,8 @@ mod imp {
         }
     }
 
-    /// Fork the program and wait for it, as the init. The stop signals are
-    /// blocked across the fork, so one that arrives before the program's pid
-    /// is known is passed on once it is.
+    /// The stop signals are blocked across the fork, so one that arrives before the program's pid is known
+    /// is passed on once it is.
     unsafe fn start_program(c: &Confinement, abi: u32, argv: &[CString]) -> Result<i32, Error> {
         let before = block(&STOP_SIGNALS);
         fork_checked(|| as_program(c, abi, argv)).map(|program| {
@@ -595,7 +477,7 @@ mod imp {
         })
     }
 
-    /// Block `signals`, returning the mask before.
+    /// Returns the mask before.
     unsafe fn block(signals: &[libc::c_int]) -> libc::sigset_t {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -607,16 +489,11 @@ mod imp {
         before
     }
 
-    /// The signals a stop sends the sandbox's process group, which the init
-    /// passes on to the program's own.
     const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
-    /// The program's pid, for [`pass_on`].
     static PROGRAM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-    /// The init's stop-signal handler: the program leads a session of its
-    /// own, so a stop's signal to the sandbox's group reaches it only
-    /// through here; to the program alone while its session is not made yet.
+    /// The program leads a session of its own, so a stop's signal to the sandbox's group reaches it only here.
     extern "C" fn pass_on(sig: libc::c_int) {
         let program = PROGRAM.load(std::sync::atomic::Ordering::SeqCst);
         if program > 0 {
@@ -624,8 +501,7 @@ mod imp {
         }
     }
 
-    /// `sig` to the process group `pid` leads, or to `pid` alone when it
-    /// leads none (yet). Async-signal-safe.
+    /// `pid` alone when it leads no group yet. Async-signal-safe.
     fn signal_group_or_process(pid: libc::pid_t, sig: libc::c_int) {
         // SAFETY: kill is async-signal-safe.
         if unsafe { libc::kill(-pid, sig) } != 0 {
@@ -633,10 +509,8 @@ mod imp {
         }
     }
 
-    /// The program: a session of its own, its working directory, no new
-    /// privileges, Landlock, the syscall filter, every signal at its default
-    /// and unblocked, then exec. Returns only the status to exit with when
-    /// it cannot.
+    /// Without a controlling terminal, so a sandbox started from a terminal cannot type into it: #3556.
+    /// Returns only when it cannot exec, with the status to exit with.
     fn as_program(c: &Confinement, abi: u32, argv: &[CString]) -> i32 {
         // SAFETY: setsid takes nothing.
         check(unsafe { libc::setsid() } as libc::c_long, "a session of its own")
@@ -652,14 +526,13 @@ mod imp {
             .unwrap_or_else(failed)
     }
 
-    /// Into the sandbox's working directory, when it has one.
     fn into_workdir(c: &Confinement) -> Result<(), Error> {
         c.workdir.as_ref().map_or(Ok(()), |dir| {
             std::env::set_current_dir(dir).map_err(|e| Error::new(e.kind(), format!("working directory {}: {e}", dir.display())))
         })
     }
 
-    /// Exec `argv`; returns only the status to exit with when it cannot.
+    /// Returns only when it cannot, with the status to exit with.
     fn exec(argv: &[CString]) -> i32 {
         let mut ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
         ptrs.push(std::ptr::null());
@@ -670,8 +543,7 @@ mod imp {
         exec_failed(e.raw_os_error())
     }
 
-    /// The status for an exec that failed, as a shell's: 127 when the
-    /// program was not found, else 126.
+    /// As a shell's.
     fn exec_failed(errno: Option<i32>) -> i32 {
         if errno == Some(libc::ENOENT) {
             127
@@ -680,9 +552,8 @@ mod imp {
         }
     }
 
-    /// Every signal at its default and none blocked, as a program expects
-    /// to start: an ignored one survives exec, and this process's runtime
-    /// ignores SIGPIPE (`cmd | head` would print "Broken pipe" and fail).
+    /// An ignored signal survives exec, and this process's runtime ignores SIGPIPE, which breaks
+    /// `cmd | head`: #3556.
     fn signals_at_default() {
         // SAFETY: dispositions and the mask of this process, which execs next.
         unsafe {
@@ -705,9 +576,7 @@ mod imp {
     const BPF_JGE_K: u16 = 0x05 | 0x30;
     const BPF_JSET_K: u16 = 0x05 | 0x40;
     const BPF_RET_K: u16 = 0x06;
-    /// `seccomp_data`'s offsets: the call's number, its architecture, and
-    /// the low half of its first argument (both architectures are
-    /// little-endian).
+    /// `seccomp_data`'s offsets. The first argument's low half comes first: both architectures are little-endian.
     const DATA_NR: u32 = 0;
     const DATA_ARCH: u32 = 4;
     const DATA_ARG0_LOW: u32 = 16;
@@ -718,7 +587,7 @@ mod imp {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     const AUDIT_ARCH: Option<u32> = None;
 
-    /// The calls refused with EPERM (the module doc says why).
+    /// Docker's default seccomp profile refuses these too. Why: #3556.
     const REFUSED: [libc::c_long; 8] = [
         libc::SYS_unshare,
         libc::SYS_setns,
@@ -730,7 +599,6 @@ mod imp {
         libc::SYS_userfaultfd,
     ];
 
-    /// The `clone` flags that make a namespace.
     const NAMESPACE_FLAGS: libc::c_int = libc::CLONE_NEWNS
         | libc::CLONE_NEWCGROUP
         | libc::CLONE_NEWUTS
@@ -739,10 +607,8 @@ mod imp {
         | libc::CLONE_NEWPID
         | libc::CLONE_NEWNET;
 
-    /// The filter: another architecture's calls end the process (no call
-    /// reaches the kernel under a number this filter does not mean), the
-    /// refused calls answer EPERM, `clone3` ENOSYS, `clone` with a namespace
-    /// flag EPERM; everything else is allowed.
+    /// Another architecture's call ends the process: its number would mean a different call here.
+    /// `clone3` answers ENOSYS so a C library falls back to `clone`: #3556.
     fn syscall_filter(arch: u32) -> Vec<libc::sock_filter> {
         let stmt = |code, k| libc::sock_filter { code, jt: 0, jf: 0, k };
         let jump = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
@@ -766,8 +632,7 @@ mod imp {
         f
     }
 
-    /// Install [`syscall_filter`] on this process and what it starts. Needs
-    /// no-new-privileges, set first.
+    /// Needs no-new-privileges, set first.
     fn filter_syscalls() -> Result<(), Error> {
         let arch = AUDIT_ARCH.ok_or_else(|| Error::other("no syscall filter for this CPU architecture"))?;
         let filter = syscall_filter(arch);
@@ -776,12 +641,10 @@ mod imp {
         check(unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) } as libc::c_long, "installing the syscall filter")
     }
 
-    /// `path` inside `root`.
     fn under(root: &Path, path: &Path) -> PathBuf {
         root.join(path.components().filter(|c| matches!(c, Component::Normal(_))).collect::<PathBuf>())
     }
 
-    /// mount(2)'s strings, each NUL-terminated, or absent.
     struct MountArgs {
         source: Option<CString>,
         target: CString,
@@ -807,7 +670,6 @@ mod imp {
         })
     }
 
-    /// `mount_setattr`'s flags: every mount beneath too, with `recursive`.
     fn attr_flags(recursive: bool) -> libc::c_uint {
         if recursive {
             libc::AT_RECURSIVE as libc::c_uint
@@ -816,8 +678,6 @@ mod imp {
         }
     }
 
-    /// Set `attrs` on the mount at `target` and, with `recursive`, every
-    /// mount beneath it.
     fn set_attrs(target: &Path, attrs: u64, recursive: bool) -> Result<(), Error> {
         let attr = MountAttr { attr_set: attrs, attr_clr: 0, propagation: 0, userns_fd: 0 };
         cstr(target).and_then(|target_c| {
@@ -827,8 +687,7 @@ mod imp {
         })
     }
 
-    /// An empty directory or file at `target` to bind `source` over, of the
-    /// same kind; existing ones are kept.
+    /// Of `source`'s kind; an existing one is kept.
     fn mount_point(source: &Path, target: &Path) -> Result<(), Error> {
         let is_dir = std::fs::metadata(source).map_err(|e| Error::new(e.kind(), format!("{}: {e}", source.display())))?.is_dir();
         if let Some(parent) = target.parent() {
@@ -849,8 +708,6 @@ mod imp {
             .and_then(|()| set_attrs(target, attrs, true))
     }
 
-    /// The sandbox's root: a tmpfs holding the granted paths, devices and a
-    /// fresh `/proc`, read-only, pivoted into.
     fn build_root(c: &Confinement) -> Result<(), Error> {
         let root = &c.root;
         mount(None, Path::new("/"), None, libc::MS_REC | libc::MS_PRIVATE, None)
@@ -861,9 +718,7 @@ mod imp {
             .and_then(|()| pivot_into(root))
     }
 
-    /// Each granted path and device, where it is bound in the root, and the
-    /// mount attributes it gets there: the paths in order (read-only unless
-    /// writable), then the devices.
+    /// The paths in order, then the devices.
     fn root_binds(c: &Confinement) -> Vec<(&Path, PathBuf, u64)> {
         let paths = c.binds.iter().map(|Bind { path, writable }| {
             let ro = if *writable { 0 } else { libc::MOUNT_ATTR_RDONLY };
@@ -873,7 +728,6 @@ mod imp {
         paths.chain(devices).collect()
     }
 
-    /// The granted links, paths and devices, each at its own path in the root.
     fn grant_paths(c: &Confinement) -> Result<(), Error> {
         c.links
             .iter()
@@ -881,10 +735,8 @@ mod imp {
             .and_then(|()| root_binds(c).into_iter().try_for_each(|(source, target, attrs)| bind(source, &target, attrs)))
     }
 
-    /// `/dev`'s standard links, as name and target.
     const DEV_LINKS: [(&str, &str); 4] = [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")];
 
-    /// `/dev`'s standard links, an empty `/tmp` and a fresh `/proc`.
     fn kernel_trees(root: &Path) -> Result<(), Error> {
         let (dev, proc) = (root.join("dev"), root.join("proc"));
         std::fs::create_dir_all(&dev)
@@ -894,7 +746,6 @@ mod imp {
             .and_then(|()| mount(Some(Path::new("proc")), &proc, Some("proc"), libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC, None))
     }
 
-    /// Make `root` this process's `/`, the old root detached.
     fn pivot_into(root: &Path) -> Result<(), Error> {
         let dot = c".";
         // SAFETY: pivot_root(".", ".") stacks the old root over the new one,
@@ -905,7 +756,6 @@ mod imp {
             .and_then(|()| std::env::set_current_dir("/"))
     }
 
-    /// An `ifreq` naming the interface `name`.
     fn ifreq_named(name: &[u8]) -> libc::ifreq {
         // SAFETY: an all-zero ifreq is a valid one.
         let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
@@ -915,7 +765,7 @@ mod imp {
         req
     }
 
-    /// Bring the new network namespace's loopback up, as a container's is.
+    /// A new network namespace's loopback starts down.
     fn loopback_up() -> Result<(), Error> {
         // SAFETY: a socket this function owns, closed below.
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
@@ -926,7 +776,6 @@ mod imp {
         result
     }
 
-    /// The UP flag set on the interface `req` names, through the socket `fd`.
     fn interface_up(fd: libc::c_int, mut req: libc::ifreq) -> Result<(), Error> {
         // SAFETY: ioctls on a live socket with a live ifreq, its flags the
         // union member SIOCGIFFLAGS filled.
@@ -936,27 +785,18 @@ mod imp {
         })
     }
 
-    /// What [`restrict`] asks of Landlock: the rights it handles, and each
-    /// path's and port's grant.
     struct Ruleset {
         attr: RulesetAttr,
         paths: Vec<(PathBuf, u64)>,
         ports: Vec<u16>,
     }
 
-    /// The network rights the ruleset handles: TCP binds, on the host's
-    /// network with ports named; none otherwise (a network of its own has
-    /// nothing of the host's to bind, and with no ports named any bind is
-    /// allowed, #3567).
+    /// TCP binds are held only to ports named on the host's network: #3567.
     fn handled_net(c: &Confinement) -> u64 {
         if c.host_network && !c.bind_ports.is_empty() { NET_BIND_TCP } else { 0 }
     }
 
-    /// Every right this ABI handles is denied but on the granted paths (the
-    /// root's listing and `/proc` read, a writable bind's every right, a
-    /// read-only one's read and execute, a device's read and write), TCP
-    /// binds (on the host's network, with ports named) but on the granted
-    /// ports, and signals and abstract unix sockets stay inside the sandbox.
+    /// Landlock's rules add up: a read-only path nested in a writable one is held read-only by its mount alone.
     fn ruleset(c: &Confinement, abi: u32) -> Ruleset {
         let handled = fs_rights(abi);
         let paths = [(PathBuf::from("/"), FS_READ_DIR), (PathBuf::from("/proc"), FS_READ_FILE | FS_READ_DIR)]
@@ -973,7 +813,6 @@ mod imp {
         }
     }
 
-    /// Restrict this process with Landlock as [`ruleset`] says.
     fn restrict(c: &Confinement, abi: u32) -> Result<(), Error> {
         let rules = ruleset(c, abi);
         // SAFETY: a live attr of its declared size.
@@ -985,8 +824,6 @@ mod imp {
         result
     }
 
-    /// `rules`' grants added to the ruleset `fd`, then this process
-    /// restricted by it.
     fn apply(fd: libc::c_int, rules: &Ruleset) -> Result<(), Error> {
         rules
             .paths
@@ -1012,7 +849,6 @@ mod imp {
         check(rc, &format!("granting {}", path.display()))
     }
 
-    /// `path` opened `O_PATH`, for a rule beneath it.
     fn open_path(path: &Path) -> Result<libc::c_int, Error> {
         let path_c = cstr(path)?;
         // SAFETY: an O_PATH open of a NUL-terminated path.
@@ -1020,8 +856,7 @@ mod imp {
         check(fd as libc::c_long, &format!("opening {}", path.display())).map(|()| fd)
     }
 
-    /// The rights a rule beneath `path` carries: all of `rights` on a
-    /// directory, only those a file can have on anything else.
+    /// The kernel refuses a rule that gives a file a right only a directory has.
     fn rule_rights(path: &Path, rights: u64) -> u64 {
         if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
             rights
@@ -1032,12 +867,8 @@ mod imp {
 
     #[cfg(test)]
     mod tests {
-        /// A host that lets a process make a user namespace but not mount a
-        /// `/proc` in it (an unprivileged container, whose `/proc` has a
-        /// locked mount over part of it) cannot confine one: every sandbox
-        /// would fail building its root. util-linux `unshare` makes such a
-        /// host here; the probe runs in it as this test, asked by
-        /// `CONFINE_PROBE_CHILD`.
+        /// util-linux `unshare` makes a host where `/proc` cannot be mounted, as in an unprivileged container.
+        /// The probe runs in it as this test, asked by `CONFINE_PROBE_CHILD`.
         #[test]
         fn a_host_that_refuses_a_proc_mount_cannot_confine() {
             if std::env::var_os("CONFINE_PROBE_CHILD").is_some() {
@@ -1059,8 +890,6 @@ mod imp {
             assert!(said.contains("refusal: Some(") && said.contains("cannot build a sandbox's root"), "{said}{}", String::from_utf8_lossy(&out.stderr));
         }
 
-        /// Each ABI handles the rights it knows and none it does not: a
-        /// ruleset naming an unknown right is refused by the kernel.
         #[test]
         fn the_rights_handled_follow_the_abi() {
             assert_eq!(super::fs_rights(1), (1 << 13) - 1);
@@ -1071,10 +900,7 @@ mod imp {
         use super::*;
         use std::path::{Path, PathBuf};
 
-        /// (#3567) Binds are held only on the host's network with ports
-        /// named (a preview's), to those ports; with none named (a
-        /// dispatch's) any bind is allowed, a loopback server included; a
-        /// network of its own has no host port to hold.
+        /// Why: #3567.
         #[test]
         fn binds_are_held_only_to_named_ports_on_the_hosts_network() {
             let c = |host_network, bind_ports: &[u16]| Confinement { host_network, bind_ports: bind_ports.to_vec(), ..Default::default() };
@@ -1085,8 +911,6 @@ mod imp {
             assert_eq!(ruleset(&c(true, &[]), 6).attr.handled_access_net, 0, "a dispatch's ruleset holds no bind");
         }
 
-        /// A sandbox has a network of its own unless it shares the host's;
-        /// the user, mount and pid namespaces it always has.
         #[test]
         fn the_namespaces_follow_the_network() {
             let always = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
@@ -1099,8 +923,6 @@ mod imp {
             assert_eq!(self_maps(1000, 100), ("1000 1000 1".to_string(), "100 100 1".to_string()));
         }
 
-        /// The probe's exit: no namespaces (the root never tried), a root
-        /// that built, and one that did not or whose child never exited.
         #[test]
         fn the_probe_says_what_failed_first() {
             assert_eq!(probe_status(false, || panic!("no root is tried without namespaces")), PROBE_NO_NAMESPACES);
@@ -1109,9 +931,6 @@ mod imp {
             assert_eq!(probe_status(true, || None), PROBE_NO_ROOT);
         }
 
-        /// Reaping waits through other children and EINTR for the program,
-        /// then exits as it did: its code, or 128 plus its signal; any other
-        /// failure to reap is status 1.
         #[test]
         fn the_init_exits_as_its_program_did() {
             let reaping = |steps: Vec<(Result<libc::pid_t, Option<i32>>, i32)>| {
@@ -1128,15 +947,12 @@ mod imp {
             assert_eq!(reaping(vec![(Err(None), 0)]), 1);
         }
 
-        /// Nothing starts without the ABI it needs, an argv of C strings
-        /// and a program; what was wrong is said.
         #[test]
         fn a_sandbox_starts_only_with_its_abi_and_a_program() {
             let os = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
             let refused = |abi, args: &[&str]| ready(abi, &os(args)).unwrap_err().to_string();
             assert!(refused(None, &["true"]).contains("ABI 6 or later"));
             assert!(refused(Some(super::super::LANDLOCK_ABI_NEEDED - 1), &["true"]).contains("ABI 6 or later"));
-            // (#3575 review) The floor itself is enough.
             assert!(ready(Some(super::super::LANDLOCK_ABI_NEEDED), &os(&["true"])).is_ok());
             assert!(refused(Some(9), &[]).contains("no program to run"));
             assert!(refused(Some(9), &["tr\0ue"]).contains("holds a NUL"));
@@ -1145,8 +961,7 @@ mod imp {
             assert_eq!(argv, vec![c"sh".to_owned(), c"-c".to_owned(), c"true".to_owned()]);
         }
 
-        /// `enter` with nothing to run returns why, here, before it forks or
-        /// makes a namespace: this test goes on running.
+        /// Returning at all is the point: `enter` must not fork or make a namespace first.
         #[test]
         fn entering_with_no_program_returns_why_without_starting_anything() {
             let e = enter(&Confinement::default(), &[]).to_string();
@@ -1160,15 +975,13 @@ mod imp {
             assert_eq!(exec_failed(None), 126);
         }
 
-        /// The filter's shape: another architecture's call ends the
-        /// process; each refused call, `clone3` and a namespace-making
-        /// `clone` answer an errno; anything else is allowed.
+        /// Why: #3556.
         #[test]
         fn the_syscall_filter_refuses_what_it_says() {
             let arch = 0xc000_00b7;
             let f = syscall_filter(arch);
             let at = |i: usize| (f[i].code, f[i].k);
-            // (#3575 review) Where each test jumps is what the program does.
+            // Where each test jumps is what the filter does.
             let jumps = |i: usize| (f[i].jt, f[i].jf);
             assert_eq!(at(0), (BPF_LD_W_ABS, DATA_ARCH));
             assert_eq!(at(1), (BPF_JEQ_K, arch));
@@ -1193,8 +1006,6 @@ mod imp {
             assert_eq!(at(clone + 3), (BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32));
         }
 
-        /// mount(2)'s strings: a path holding a NUL is refused, absent ones
-        /// stay absent.
         #[test]
         fn the_mount_strings_are_what_was_asked() {
             assert!(mount_args(None, Path::new("/a\0b"), None, None).is_err());
@@ -1211,8 +1022,6 @@ mod imp {
             assert_eq!(attr_flags(false), 0);
         }
 
-        /// A bind's mount point is of its source's kind, its parents made;
-        /// an existing file is kept; a missing source is named.
         #[test]
         fn a_mount_point_is_made_like_its_source() {
             let t = tempfile::TempDir::new().unwrap();
@@ -1232,9 +1041,6 @@ mod imp {
             assert!(!root.join("c").exists());
         }
 
-        /// Each granted path is bound at its own path in the root, in order,
-        /// read-only unless writable, then each device; none setuid or a
-        /// device node but the devices.
         #[test]
         fn the_root_binds_each_grant_at_its_own_path() {
             let c = Confinement {
@@ -1261,12 +1067,6 @@ mod imp {
             assert!(req.ifr_name[3..].iter().all(|b| *b == 0));
         }
 
-        /// What Landlock is asked: every right the ABI knows handled; the
-        /// root listed, `/proc` read, a writable bind's every right, a
-        /// read-only one's read and execute, a device's read, write and
-        /// ioctl, each cut to the ABI; TCP binds held to the granted ports on
-        /// the host's network, and nothing of the network handled on a
-        /// network of its own; signals and abstract sockets scoped.
         #[test]
         fn the_ruleset_grants_what_the_confinement_says() {
             let mut c = Confinement {
@@ -1297,8 +1097,6 @@ mod imp {
             assert_eq!((r.attr.handled_access_net, r.ports), (0, Vec::new()));
         }
 
-        /// A rule beneath a directory carries every right asked; beneath
-        /// anything else, only a file's.
         #[test]
         fn a_rule_beneath_a_file_carries_only_a_files_rights() {
             let t = tempfile::TempDir::new().unwrap();
@@ -1311,8 +1109,7 @@ mod imp {
             assert_ne!(all & FILE_RIGHTS, all, "a directory's rights reach past a file's");
         }
 
-        /// Whether `pid` ends (signaled, reaped) within five seconds; it is
-        /// killed and reaped either way.
+        /// Killed and reaped when it does not.
         fn ends_within(pid: libc::pid_t) -> Option<i32> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut status = 0;
@@ -1332,8 +1129,6 @@ mod imp {
             None
         }
 
-        /// A stop's signal reaches a program that leads no group yet (its
-        /// session not made), and the whole group of one that does.
         #[test]
         fn a_stop_reaches_the_program_and_its_group() {
             // SAFETY: the children call only async-signal-safe functions.
@@ -1351,8 +1146,7 @@ mod imp {
                 let leader = forked(|| {
                     libc::close(pipe[0]);
                     libc::setsid();
-                    // Its child holds the pipe too: it reads EOF only once
-                    // both are gone.
+                    // Its child holds the pipe too: EOF comes only once both are gone.
                     forked(|| {
                         libc::pause();
                         0
@@ -1378,7 +1172,6 @@ mod imp {
 mod tests {
     use super::*;
 
-    /// Each missing piece is named; a host with all of them runs.
     #[test]
     fn a_refusal_names_what_is_missing() {
         let ok = ConfineSupport { linux: true, landlock_abi: Some(LANDLOCK_ABI_NEEDED), user_namespaces: true, sandbox_root: true, syscall_filter: true };
@@ -1395,8 +1188,6 @@ mod tests {
         assert!(unfiltered.refusal().unwrap().contains("no syscall filter for this CPU"), "{:?}", unfiltered.refusal());
     }
 
-    /// Off Linux the answer is that Landlock is Linux's, not that the
-    /// kernel is old.
     #[test]
     fn off_linux_the_refusal_says_landlock_needs_linux() {
         let why = ConfineSupport::default().refusal().unwrap();

@@ -1,4 +1,3 @@
-//! A platform whose every answer is set by the test using it.
 
 use crate::{ContainerHostAccess, ContainerUser, DefaultSandbox, Platform};
 
@@ -9,10 +8,9 @@ pub struct FakePlatform {
     pub machine_uid: Option<String>,
     pub reclaimable_memory_bytes: Option<u64>,
     pub memory_pressure: Option<crate::MemoryPressure>,
-    /// `(pid, stamp)` pairs [`Platform::process_start_stamp`] answers; any
-    /// other pid reads as `None`.
+    /// `(pid, stamp)`.
     pub process_start_stamps: Vec<(u32, u64)>,
-    /// `(pid, bytes)` pairs [`Platform::process_footprint`] answers.
+    /// `(pid, bytes)`.
     pub process_footprints: Vec<(u32, u64)>,
     pub pid_namespace: Option<String>,
     pub confine_support: crate::confine::ConfineSupport,
@@ -21,55 +19,40 @@ pub struct FakePlatform {
     pub machine_config: crate::MachineConfig,
     pub identifying_strings: Vec<String>,
     pub xdg_data_home: Option<std::path::PathBuf>,
-    /// `(port, pids)` [`Platform::tcp_listeners`] answers; any other port
-    /// has no listener.
+    /// `(port, pids)`.
     pub tcp_listeners: Vec<(u16, Vec<u32>)>,
     /// `true`: [`Platform::tcp_listeners`] cannot say (`None`) for any port.
     pub tcp_listeners_unreadable: bool,
-    /// How many [`Platform::tcp_listeners`] reads cannot say (`None`) before
-    /// the reads answer; each read counts one down.
+    /// How many reads answer `None` before the rest answer.
     pub tcp_listeners_unreadable_reads: std::sync::atomic::AtomicU32,
-    /// How many times [`Platform::tcp_ends_held_by`] was asked.
     pub tcp_ends_reads: std::sync::atomic::AtomicU32,
-    /// The `(peer, pid)` pairs [`Platform::tcp_peers_of`] answers, whatever
-    /// the listener.
+    /// `(peer, pid)`, whatever the listener.
     pub tcp_peers: Vec<(std::net::SocketAddr, u32)>,
-    /// `(port, listeners)` [`Platform::tcp_port_listeners`] answers; any
-    /// other port has none.
+    /// `(port, listeners)`.
     pub port_listeners: Vec<(u16, Vec<crate::PortListener>)>,
-    /// How many [`Platform::tcp_port_listeners`] reads cannot say (`None`)
-    /// before the reads answer; each read counts one down.
+    /// How many reads answer `None` before the rest answer.
     pub port_listeners_unreadable_reads: std::sync::atomic::AtomicU32,
-    /// `(leader, listeners)` [`Platform::tcp_listeners_held_by`] answers;
-    /// any other leader's sandbox holds none.
+    /// `(leader, listeners)`.
     pub held_listeners: Vec<(u32, Vec<(u16, crate::PortListener)>)>,
-    /// The next [`Platform::tcp_listeners_held_by`] reads, in order: `false`
-    /// cannot say (`None`), `true` answers. Each read takes one; once it is
-    /// empty every read answers.
+    /// The next [`Platform::tcp_listeners_held_by`] reads, in order: `false` answers `None`. Once empty,
+    /// every read answers.
     pub held_listeners_reads: std::sync::Mutex<std::collections::VecDeque<bool>>,
-    /// `(pid, group)` pairs [`Platform::process_group`] answers.
+    /// `(pid, group)`.
     pub process_groups: Vec<(u32, u32)>,
-    /// The `(pid, ppid, pgid, sid)` table [`Platform::in_sandbox_of`] reads;
-    /// `None`: it cannot be read.
+    /// `(pid, ppid, pgid, sid)`; `None`: it cannot be read.
     pub process_table: Option<Vec<(u32, u32, u32, u32)>>,
-    /// `(pid, name)` pairs [`Platform::process_name`] answers.
+    /// `(pid, name)`.
     pub process_names: Vec<(u32, String)>,
-    /// `(pid, app)` pairs [`Platform::signed_app`] names; any other pid is unsigned.
+    /// `(pid, app)`; any other pid is unsigned.
     pub signed_apps: Vec<(u32, crate::SignedApp)>,
-    /// What [`Platform::ask_allow`] answers.
     pub allow_answer: crate::AllowAnswer,
-    /// What [`Platform::node_release_platform`] answers.
     pub node_release_platform: Option<&'static str>,
-    /// What [`Platform::c_library`] answers.
     pub c_library: Option<crate::CLibrary>,
     pub exec_env_limits: crate::ExecEnvLimits,
-    /// What [`Platform::overlay_tool_locations`] answers.
     pub overlay_tool_locations: Vec<String>,
 }
 
-/// Every answer at its "nothing to report" value, so a test sets only the
-/// answers it is about (`FakePlatform { machine_uid: .., ..Default::default() }`)
-/// and a new question does not break every literal.
+/// "Nothing to report" for every answer, so a new question breaks no test's literal.
 impl Default for FakePlatform {
     fn default() -> Self {
         FakePlatform {
@@ -131,7 +114,6 @@ impl Platform for FakePlatform {
         self.machine_uid.clone()
     }
 
-    /// Fakes report no CPU; a test needing one asserts the strategies directly.
     fn cpu_brand(&self) -> Option<String> {
         None
     }
@@ -233,14 +215,12 @@ impl Platform for FakePlatform {
         Some(self.tcp_peers.clone())
     }
 
-    /// The peers [`Self::tcp_peers`] pairs with `pid`, whatever the
-    /// listener; each call is counted in [`Self::tcp_ends_reads`].
+    /// Whatever the listener; counted in [`Self::tcp_ends_reads`].
     fn tcp_ends_held_by(&self, pid: u32, _local: std::net::SocketAddr) -> Option<Vec<std::net::SocketAddr>> {
         self.tcp_ends_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(self.tcp_peers.iter().filter(|(_, p)| *p == pid).map(|(peer, _)| *peer).collect())
     }
 
-    /// The ports [`Self::port_listeners`] names.
     fn tcp_listening_ports(&self) -> Option<Vec<u16>> {
         let mut ports: Vec<u16> = self.port_listeners.iter().map(|(p, _)| *p).collect();
         ports.sort_unstable();

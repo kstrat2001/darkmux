@@ -1,16 +1,5 @@
-//! Orchestration: diff -> per-hunk `Bundle`s, in both modes the frozen
-//! `--bundler` contract has to support: a real worktree checkout, or
-//! diff-only (darkmux's own self-review CI — `--github`/`--head-sha`,
-//! no checkout at all — is the diff-only path, so it is the one that
-//! has to work well, not the degraded fallback).
-//!
-//! Always emits ONE bundle per hunk that touches a `.rs` file's new-side
-//! lines, regardless of whether the differential fact family found
-//! anything — the bundle's CODE is the primary payload a probe reviews;
-//! zero facts is a legitimate, honest outcome for a clean hunk, not a
-//! reason to withhold the code from review. This also keeps a normal
-//! Rust PR (most hunks carry no dropped-call signal) from collapsing to
-//! zero bundles -> degenerate on ordinary changes.
+//! One bundle per hunk that touches a `.rs` file, with or without facts, so a clean hunk is still reviewed.
+//! A worktree is optional: without one, a bundle holds only the diff's own lines. Why: #1319.
 
 use crate::contract::{Bundle, BundleRef, BundleSet};
 use crate::diff::{parse_diff, Hunk};
@@ -24,17 +13,11 @@ fn is_rust_file(path: &str) -> bool {
     path.ends_with(".rs") && !path.starts_with("target/")
 }
 
-/// The new-file line number for each position in `hunk.new_block` —
-/// `new_lines` is a `BTreeSet<u32>` built in strictly increasing order
-/// during parsing (see `diff.rs`), so it aligns index-for-index with
-/// `new_block`.
+/// `new_lines` holds strictly increasing numbers, so it aligns index for index with `new_block`.
 fn new_line_numbers(hunk: &Hunk) -> Vec<u32> {
     hunk.new_lines.iter().copied().collect()
 }
 
-/// The file-wide pool of calls appearing in ANY hunk's post-image for
-/// this file — "was this call re-added ANYWHERE in the diff," not just
-/// within the one hunk it might have moved to.
 fn added_call_pool(hunks: &[Hunk]) -> HashSet<String> {
     let mut pool = HashSet::new();
     for h in hunks {
@@ -43,24 +26,10 @@ fn added_call_pool(hunks: &[Hunk]) -> HashSet<String> {
     pool
 }
 
-/// Diff-only bundling: the hunk's own visible window (context lines
-/// included) is all the scanner ever sees. A `fn` signature within that
-/// window resolves a NAMED bundle (marked `truncated` only if the window
-/// never showed the closing brace); no signature in the window at all
-/// falls back to an honest, unnamed hunk-level bundle rather than
-/// guessing at an enclosing function it can't see.
+/// A `fn` line in the hunk's window names the bundle; with none, it stays unnamed rather than guess.
 fn bundle_file_diff_only(path: &str, hunks: &[Hunk]) -> Vec<Bundle> {
     let pool = added_call_pool(hunks);
-    // id -> index into `bundles`. Two SEPARATE hunks resolving to the
-    // same function name is rare in diff-only mode (git coalesces nearby
-    // edits into one hunk; this needs a short function with two edits
-    // each independently within the OTHER hunk's narrow context window)
-    // but not impossible — dedup rather than emit two bundles the
-    // downstream review pipeline would have to reconcile itself. Each hunk's own
-    // window may capture a different slice, so the merge takes the
-    // UNION of both spans (an honest superset, not a guess at which is
-    // "more complete") and merges facts, same principle as the worktree
-    // path.
+    // Two hunks can resolve to one function: they merge into one bundle over the union of their spans.
     let mut seen_ids: HashMap<String, usize> = HashMap::new();
     let mut bundles: Vec<Bundle> = Vec::with_capacity(hunks.len());
     for h in hunks {
@@ -70,12 +39,7 @@ fn bundle_file_diff_only(path: &str, hunks: &[Hunk]) -> Vec<Bundle> {
         }
         let diff_facts = facts::build_differential_facts(&h.old_block.join("\n"), &pool);
 
-        // A hunk can legitimately contain MULTIPLE complete functions —
-        // most commonly a brand-new file, where unified diff has no
-        // old-side content to anchor per-function boundaries against, so
-        // the whole file lands in one hunk. Try that first; every
-        // resolved function gets its own bundle, sharing this hunk's
-        // differential facts (a v1 simplification — see the module doc).
+        // A new file lands in one hunk, so a hunk can hold several whole functions.
         let all_spans = scan::find_all_fns_in_lines(&h.new_block);
         if !all_spans.is_empty() {
             for s in &all_spans {
@@ -108,10 +72,6 @@ fn bundle_file_diff_only(path: &str, hunks: &[Hunk]) -> Vec<Bundle> {
             continue;
         }
 
-        // No signature anywhere in the hunk's window — an edit deep
-        // inside a function body whose `fn` line sits outside the diff's
-        // context. Never guess; fall back to an honest, unnamed
-        // hunk-level bundle spanning exactly what's visible.
         bundles.push(Bundle {
             id: format!("hunk-L{}@{path}", h.new_start),
             code: vec![BundleRef {
@@ -132,10 +92,7 @@ fn bundle_file_diff_only(path: &str, hunks: &[Hunk]) -> Vec<Bundle> {
     bundles
 }
 
-/// Resolve a diff-supplied path to a file inside `worktree`, or fail (#3074).
-/// The path is the diff author's input: reject absolute paths and any `..`
-/// component lexically, then canonicalize and prefix-check so a symlink
-/// inside the checkout cannot point back out of it.
+/// The path is the diff author's input: no absolute path, `..` or symlink may leave the checkout. Why: #3074.
 fn resolve_inside_worktree(worktree: &Path, path: &str) -> Result<PathBuf> {
     let escapes = || anyhow::anyhow!("diff path `{path}` resolves outside the worktree");
     let rel = Path::new(path);
@@ -156,22 +113,13 @@ fn resolve_inside_worktree(worktree: &Path, path: &str) -> Result<PathBuf> {
     }
 }
 
-/// Worktree-available bundling: full-file context, so `find_enclosing_fn`
-/// resolves reliably and rarely truncates. Multiple hunks resolving to
-/// the SAME function dedup to ONE bundle (its code span was already
-/// resolved from the first hunk that found it, so re-resolving costs
-/// nothing new) — but each hunk's OWN differential facts are still
-/// merged in, not discarded. A call dropped only in a later hunk's
-/// pre-image is a real finding; silently keeping just the first hunk's
-/// facts would lose it.
+/// Hunks in one function share one bundle, and each hunk's own facts are merged into it.
 fn bundle_file_with_worktree(worktree: &Path, path: &str, hunks: &[Hunk]) -> Result<Vec<Bundle>> {
     let full_path = resolve_inside_worktree(worktree, path)?;
     let content = std::fs::read_to_string(&full_path)
         .with_context(|| format!("reading {} from the worktree", full_path.display()))?;
     let file_lines: Vec<String> = content.lines().map(str::to_string).collect();
     let pool = added_call_pool(hunks);
-    // id -> index into `bundles`, so a dedup hit can merge facts into the
-    // EXISTING bundle rather than just discarding the new hunk's findings.
     let mut seen_ids: HashMap<String, usize> = HashMap::new();
     let mut bundles: Vec<Bundle> = Vec::with_capacity(hunks.len());
     for h in hunks {
@@ -226,9 +174,6 @@ fn bundle_file_with_worktree(worktree: &Path, path: &str, hunks: &[Hunk]) -> Res
     Ok(bundles)
 }
 
-/// Build every bundle for `diff_text`, restricted to changed `.rs`
-/// files. `worktree.is_some()` picks the full-file-context path; `None`
-/// is the diff-only path darkmux's own self-review CI actually runs.
 pub fn build_bundles(worktree: Option<&Path>, diff_text: &str) -> Result<BundleSet> {
     let files = parse_diff(diff_text);
     let mut bundles = Vec::new();
@@ -249,11 +194,7 @@ pub fn build_bundles(worktree: Option<&Path>, diff_text: &str) -> Result<BundleS
 mod tests {
     use super::*;
 
-    // An explicit line array + join, NEVER a `\`-continued string literal
-    // (see `diff.rs`'s vendored source: line continuation strips ALL
-    // leading whitespace off the next line, silently eating the
-    // significant leading space that marks a unified-diff context line
-    // — the exact bug this helper exists to avoid re-introducing).
+    // Joined lines, not a `\`-continued literal: continuation strips the leading space a context line needs.
     fn diff(lines: &[&str]) -> String {
         let mut s = lines.join("\n");
         s.push('\n');
@@ -289,8 +230,6 @@ mod tests {
 
     #[test]
     fn diff_only_falls_back_to_hunk_bundle_when_no_signature_in_window() {
-        // A change deep inside a function body, with the `fn` line outside
-        // the hunk's visible context.
         let d = diff(&[
             "+++ b/src/lib.rs",
             "@@ -50,3 +50,3 @@",
@@ -309,11 +248,7 @@ mod tests {
 
     #[test]
     fn diff_only_mode_dedupes_two_hunks_resolving_the_same_function() {
-        // Two separate hunks, each independently capturing the SAME
-        // `fn shared()` signature in its own context window (hand-built —
-        // real git diffs coalesce nearby edits, but this exercises the
-        // dedup+union path directly rather than depending on git's own
-        // hunk-splitting heuristics).
+        // Hand-built: a real diff would coalesce two hunks this close.
         let d = diff(&[
             "+++ b/src/lib.rs",
             "@@ -1,6 +1,6 @@",
@@ -363,8 +298,7 @@ mod tests {
         assert_eq!(set.bundles[0].code[0].end, 5);
     }
 
-    /// A `+++ b/` path is attacker-shaped input (the diff's author). It
-    /// must never read outside the worktree (#3074).
+    /// Why: #3074.
     fn escape_attempt(dir: &std::path::Path, path: &str) -> String {
         let d = diff(&[&format!("+++ b/{path}"), "@@ -1,1 +1,1 @@", "-a", "+b"]);
         build_bundles(Some(dir), &d).unwrap_err().to_string()

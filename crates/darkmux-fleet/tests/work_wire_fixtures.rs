@@ -1,12 +1,4 @@
-//! The work wire at its frozen version: committed fixtures written by this
-//! release's writer, and a shape hash tied to `WORK_JOB_SCHEMA_VERSION`.
-//! (#3505) 8.2 adds only the reply's `code`, so the 8.1 fixtures are still
-//! this writer's output beside the one 8.2 fixture.
-//!
-//! From this release the wire grows only by a minor bump (a receiver takes
-//! the same major with a minor at or below its own), so a later build must
-//! keep reading what this one wrote, and a change to the shape without a
-//! version change must fail here. Regenerate deliberately with
+//! The work wire at its frozen version: every later build must read what this one wrote. Regenerate with
 //! `DARKMUX_REGENERATE_FIXTURES=1 cargo nextest run -p darkmux-fleet -E 'binary(work_wire_fixtures)'`.
 
 use darkmux_fleet::{
@@ -25,7 +17,6 @@ fn regenerating() -> bool {
     std::env::var_os("DARKMUX_REGENERATE_FIXTURES").is_some()
 }
 
-/// A job carrying every field this version has.
 fn full_job() -> WorkJob {
     WorkJob {
         target_machine: "studio".into(),
@@ -71,7 +62,6 @@ fn base_reply(status: ReplyStatus) -> SubmissionReply {
     }
 }
 
-/// Every wire value this version writes, by fixture name.
 fn writers() -> Vec<(&'static str, serde_json::Value)> {
     fn v(x: &impl Serialize) -> serde_json::Value {
         serde_json::to_value(x).unwrap()
@@ -110,9 +100,7 @@ fn writers() -> Vec<(&'static str, serde_json::Value)> {
             "reply-queued-8.1.json",
             v(&SubmissionReply { reason: Some("studio is busy; the job is queued".into()), ..base_reply(ReplyStatus::Queued) }),
         ),
-        // (#3505) 8.2: an `error` reply carries the refused dispatch's code.
-        // Every 8.1 fixture above is still written byte for byte: the job is
-        // unchanged and a reply with no code writes none.
+        // 8.2 adds only an `error` reply's code, so the 8.1 fixtures stay as written: #3505.
         (
             "reply-error-8.2.json",
             v(&SubmissionReply {
@@ -130,8 +118,7 @@ fn committed(name: &str) -> serde_json::Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// The promise: this build's writer still produces the committed fixtures. A
-/// change to what the wire says is a change to `WORK_JOB_SCHEMA_VERSION`.
+/// A change to what the wire says is a change to `WORK_JOB_SCHEMA_VERSION`.
 #[test]
 fn the_writer_produces_the_committed_8_1_and_8_2_fixtures() {
     for (name, written) in writers() {
@@ -150,9 +137,6 @@ fn the_writer_produces_the_committed_8_1_and_8_2_fixtures() {
     }
 }
 
-/// Every later build reads what this one wrote: the submissions through the
-/// receiver's own parse (version, shape, validation), the replies through the
-/// sender's reader.
 #[test]
 fn the_committed_8_1_and_8_2_fixtures_still_parse() {
     for name in ["submission-run-8.1.json", "submission-check-8.1.json"] {
@@ -171,10 +155,7 @@ fn the_committed_8_1_and_8_2_fixtures_still_parse() {
     assert_eq!((error.status, error.code.as_deref()), (ReplyStatus::Error, Some("busy")));
 }
 
-/// (#3028) The 8.0 fixtures are frozen, written by the 8.0 release's writer
-/// and never regenerated: an 8.1 receiver still takes what an 8.0 sender
-/// posted (a job with no `target_machine_uid`), and still reads the 8.0
-/// replies.
+/// Written by the 8.0 release and never regenerated. Why: #3028.
 #[test]
 fn the_frozen_8_0_fixtures_are_still_accepted_by_an_8_1_receiver() {
     for name in ["submission-run-8.0.json", "submission-check-8.0.json"] {
@@ -191,7 +172,7 @@ fn the_frozen_8_0_fixtures_are_still_accepted_by_an_8_1_receiver() {
     }
 }
 
-/// The hash of the JSON Schemas of the submission and the reply, keys sorted.
+/// Covers the wire types' `///` text too: schemars writes it as `description`.
 fn shape_hash() -> String {
     fn canonical(v: &mut serde_json::Value) {
         match v {
@@ -215,9 +196,7 @@ fn shape_hash() -> String {
     blake3::hash(schema.to_string().as_bytes()).to_hex().to_string()
 }
 
-/// The promise: the wire's shape and `WORK_JOB_SCHEMA_VERSION` move together.
-/// `tests/fixtures/work-shape.golden` holds one `<version> <hash>` line per
-/// released version; the line for the current version must match the shape.
+/// `work-shape.golden` holds one `<version> <hash>` line per released version.
 #[test]
 fn the_work_wire_shape_is_tied_to_its_schema_version() {
     let path = fixtures_dir().join("work-shape.golden");

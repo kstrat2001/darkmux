@@ -1,23 +1,5 @@
-//! The ONE place the fleet token is attached to an outgoing request
-//! (#2916 re-review MUST 3).
-//!
-//! Every token-bearing request to another machine (work submission,
-//! `machine status`/`resources <id>`, `machine list`, the daemon's
-//! peer mission-graph proxy) goes through [`peer_target`] + [`fleet_get`] /
-//! [`fleet_post_json`], which take only a [`SettledTarget`]: one whose first-contact
-//! pin is already saved in the roster. A target is either this machine's own daemon (a
-//! loopback address: the token is already on this machine) or a roster
-//! entry VERIFIED by the identity provider ([`crate::verify_target`]): its
-//! address resolves to an overlay node, and that node is the one pinned for
-//! the entry. The request then dials the verified IP (the name is kept for
-//! the Host header, but DNS is not asked again), so a changed DNS answer
-//! or a LAN impostor never receives the token. Redirects are never followed.
-//!
-//! `peer_token_conformance` (this crate's tests) fails if anything else in
-//! the workspace reads the fleet token to send it.
-//!
-//! The functions return `ureq::Error` unboxed on purpose (callers match on
-//! its status), hence the `result_large_err` allowance.
+//! The one place the fleet token is attached to a request: only to a verified node whose pin is saved,
+//! dialed at the verified address. `peer_token_conformance` trips on any other. Why: #3016.
 #![allow(clippy::result_large_err)]
 
 use crate::identity::IdentityProvider;
@@ -26,55 +8,36 @@ use anyhow::{anyhow, Context, Result};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-/// Where a token-bearing request may go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerTarget {
     pub(crate) scheme: String,
-    /// The host name used in the URL and the Host header.
+    /// In the URL and the Host header; not resolved again when `pinned_ip` is set.
     pub(crate) host: String,
     pub(crate) port: u16,
-    /// The verified address every connection is made to. `None` only for a
-    /// loopback target (this machine), and a target without one NEVER gets
-    /// the fleet token (#2916 round 3 C1): a port squatter on 127.0.0.1 (a
-    /// process of another user, a sandboxed app, the far end of an ssh
-    /// tunnel) must not collect it, and this machine's own daemon exempts
-    /// loopback callers anyway. Reaching a peer through a loopback tunnel
-    /// with the token would need an explicit opt-in; there is none.
+    /// `None` only for loopback, which never gets the token: a port squatter on 127.0.0.1 must not collect it,
+    /// and this machine's own daemon exempts loopback callers anyway. Why: #3952.
     pub(crate) pinned_ip: Option<IpAddr>,
-    /// The node id pinned by THIS lookup (first contact), for the caller to
-    /// persist; `None` when the entry was already pinned or is loopback.
+    /// Pinned by this lookup (first contact), for the caller to save.
     pub(crate) newly_pinned: Option<String>,
-    /// The node the identity provider named at `pinned_ip` and that passed
-    /// the roster's pin; `None` for a target no node was verified behind (a
-    /// loopback one). A reader that asks "is this machine's own node behind
-    /// this target" compares it to the provider's own node.
+    /// The node verified at `pinned_ip`; `None` for a loopback target.
     pub(crate) node_id: Option<String>,
 }
 
-/// Why a roster entry is not a target this machine may send to. Typed so a
-/// reader can name the remedy for each: a DNS failure, a network tool that is
-/// down and an address that is not a node call for different fixes.
+/// Typed, so a reader can name the remedy for each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetError {
     /// The address names no host, or has a bad port.
     BadAddress { detail: String },
-    /// The address did not resolve to any IP.
     DoesNotResolve { target: String, address: String },
-    /// The identity provider could not answer for the address.
     IdentityUnavailable { target: String, provider: String, detail: String },
-    /// The address is not a node on the provider's network.
     NotOnOverlay { target: String, address: String, provider: String },
     /// The node at the address is not the one the roster pinned.
     PinMismatch { target: String, node_name: String },
-    /// This machine's own daemon address is neither loopback nor one of its
-    /// own overlay addresses.
+    /// Neither loopback nor one of this machine's own overlay addresses.
     OwnAddress { address: String },
 }
 
-/// Which way a roster address failed, without the names. The ONE place each
-/// fault's remedy is worded ([`TargetFault::remedy`]): a sender's error
-/// ([`TargetError`]'s text) and a reader of the fleet view (which has only the
-/// typed reason) both print it.
+/// [`TargetFault::remedy`] is the one wording, for a sender's error and for a fleet view reader: #3009.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetFault {
     BadAddress,
@@ -82,13 +45,12 @@ pub enum TargetFault {
     IdentityUnavailable,
     NotOnOverlay,
     PinMismatch,
-    /// The peer verified, but its node could not be written into the roster.
+    /// Verified, but its node could not be written into the roster.
     PinNotSaved,
     OwnAddress,
 }
 
 impl TargetFault {
-    /// What to do about this fault, for the roster entry `target`.
     pub fn remedy(self, target: &str) -> String {
         match self {
             TargetFault::BadAddress => format!(
@@ -128,7 +90,6 @@ impl TargetError {
         }
     }
 
-    /// The roster entry the error is about, when it names one.
     fn target(&self) -> &str {
         match self {
             TargetError::DoesNotResolve { target, .. }
@@ -172,18 +133,8 @@ impl std::fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
-/// A target the fleet token may go to: this machine's own daemon, a
-/// loopback entry (which never gets the token), or a verified node whose pin
-/// is already persisted in the roster. It exists only after
-/// [`pin_on_first_contact`](crate::pin_on_first_contact) succeeded or
-/// [`PeerTarget::already_settled`] found no roster entry behind it, so
-/// [`fleet_get`] and [`fleet_post_json`] cannot be handed a target whose
-/// first-contact pin is unsaved. The field is private and no constructor
-/// takes a bare [`PeerTarget`] with a pending pin.
-///
-/// The positive twin: the same call with a settled target compiles, so a
-/// rename of `fleet_get`, `PeerTarget` or `SettledTarget` breaks THIS test
-/// loudly instead of quietly making the failing ones below vacuous.
+/// The only target the fleet token may go to: its first-contact pin is already saved. Why: #3016.
+/// The first doctest compiles, so a rename breaks it instead of making the failing ones vacuous.
 ///
 /// ```
 /// use darkmux_fleet::{fleet_get, PeerTarget, SettledTarget};
@@ -195,8 +146,6 @@ impl std::error::Error for TargetError {}
 /// }
 /// ```
 ///
-/// A merely-verified target cannot be sent to (type mismatch):
-///
 /// ```compile_fail,E0308
 /// use darkmux_fleet::{fleet_get, PeerTarget};
 /// fn unsafe_send(verified_but_unpinned: &PeerTarget) {
@@ -204,16 +153,12 @@ impl std::error::Error for TargetError {}
 /// }
 /// ```
 ///
-/// Nor can one be built from outside this crate (private constructor):
-///
 /// ```compile_fail
 /// use darkmux_fleet::{PeerTarget, SettledTarget};
 /// fn forge(t: PeerTarget) -> SettledTarget {
 ///     SettledTarget::new(t)
 /// }
 /// ```
-///
-/// Nor with the tuple constructor (private field):
 ///
 /// ```compile_fail
 /// use darkmux_fleet::{PeerTarget, SettledTarget};
@@ -225,24 +170,21 @@ impl std::error::Error for TargetError {}
 pub struct SettledTarget(PeerTarget);
 
 impl SettledTarget {
-    /// Only the pin settlers build one ([`crate::pin_on_first_contact`] and the
-    /// sender's own read-only variant).
+    /// Only the pin settlers build one.
     pub(crate) fn new(target: PeerTarget) -> Self {
         SettledTarget(target)
     }
 
-    /// The base URL (`scheme://host:port`).
     pub fn base(&self) -> String {
         self.0.base()
     }
 
-    /// The node the identity provider named behind this target, when one was
-    /// verified (see [`PeerTarget::node_id`]).
+    /// `None` when no node was verified behind it.
     pub fn node_id(&self) -> Option<&str> {
         self.0.node_id.as_deref()
     }
 
-    /// Tests only: name the node behind a fixture target.
+    /// Tests only.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_node_id_for_test(mut self, node: &str) -> Self {
         self.0.node_id = Some(node.to_string());
@@ -251,21 +193,16 @@ impl SettledTarget {
 }
 
 impl PeerTarget {
-    /// The node id behind this target; see the field's own doc.
     pub fn node_id(&self) -> Option<&str> {
         self.node_id.as_deref()
     }
 
-    /// The verified address every connection is made to; see the field's doc.
     pub fn pinned_ip(&self) -> Option<IpAddr> {
         self.pinned_ip
     }
 
-    /// This target as one the token may go to, for a target no roster entry
-    /// stands behind: a loopback one or this machine's own daemon. `Err` hands
-    /// the target back when a node was verified for a roster entry (pinned or
-    /// not): [`crate::pin_on_first_contact`] settles it against the SAVED
-    /// entry, so a stale snapshot cannot vouch for it.
+    /// Only for a target no roster entry stands behind. On `Err`, [`crate::pin_on_first_contact`] must settle it
+    /// against the saved entry, so a stale snapshot cannot vouch for it. Why: #3016.
     pub fn already_settled(self) -> std::result::Result<SettledTarget, PeerTarget> {
         if self.newly_pinned.is_some() || self.node_id.is_some() {
             return Err(self);
@@ -273,24 +210,17 @@ impl PeerTarget {
         Ok(SettledTarget(self))
     }
 
-    /// The same verified node, dialed at its fleet listener: `port` is the
-    /// listener's, and the scheme is plain `http` whatever the roster
-    /// address wrote (the address names the viewer daemon, which may sit
-    /// behind `tailscale serve` on https; the listener speaks plain http on
-    /// the overlay address).
+    /// Plain `http` whatever the roster address wrote: that scheme belongs to the viewer daemon.
     pub fn at_listener(&self, port: u16) -> PeerTarget {
         PeerTarget { scheme: "http".to_string(), port, ..self.clone() }
     }
 
-    /// The base URL (`scheme://host:port`).
     pub fn base(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         format!("{}://{host}:{}", self.scheme, self.port)
     }
 }
 
-/// Split a roster/daemon address into (scheme, host, port), with
-/// `default_port` when none is written.
 pub fn split_address(address: &str, default_port: u16) -> Result<(String, String, u16)> {
     let trimmed = address.trim().trim_end_matches('/');
     let (scheme, rest) = match trimmed.split_once("://") {
@@ -318,10 +248,7 @@ fn split_bad(address: &str, default_port: u16) -> std::result::Result<(String, S
     split_address(address, default_port).map_err(|e| TargetError::BadAddress { detail: format!("{e:#}") })
 }
 
-/// Where THIS machine's own daemon is: a loopback address needs no
-/// verification (and gets no token); a non-loopback one (a daemon bound to
-/// its tailnet address) must be one of this node's own overlay addresses as
-/// the provider reports them, and is pinned to it.
+/// A non-loopback address must be one of this node's own overlay addresses, as the provider reports them.
 pub fn local_daemon_target(
     addr: &str,
     default_port: u16,
@@ -339,20 +266,8 @@ pub fn local_daemon_target(
     }
 }
 
-/// Resolve where a token-bearing request for roster entry `name` may go.
-///
-/// - `local_addr: Some(addr)`: the entry is THIS machine; dial its own
-///   daemon at `addr`. A loopback address needs no verification (and gets
-///   no token); a non-loopback one (a daemon bound to its tailnet address)
-///   must be one of THIS node's own overlay addresses as the provider
-///   reports them, and is pinned to it.
-/// - An entry whose address is loopback (a same-host test fleet): dialed as
-///   written, since it can only reach this machine, when `loopback_ok`.
-///   Work submission passes `false`: it verifies every address.
-/// - Anything else must pass [`crate::verify_target`] with `provider`, and
-///   is dialed at the verified IP. The port is the address's own, else
-///   `default_port`; [`PeerTarget::at_listener`] re-aims the same verified
-///   node at the fleet listener.
+/// `local_addr: Some` means the entry is this machine, so its own daemon is dialed. `loopback_ok` lets a
+/// same-host entry through unverified; work submission passes `false`.
 pub fn peer_target(
     name: &str,
     entry: &MachineEntry,
@@ -379,11 +294,8 @@ pub fn peer_target(
     })
 }
 
-/// What the saved roster must still say for `target`'s verified node to be the
-/// one `snapshot` (the entry the caller verified against) means: the entry
-/// exists under its own id, still has the address that was verified, and pins
-/// no other node. With `require_pinned` the pin must also be present and equal
-/// (a target verified against an already-pinned entry).
+/// The entry must keep its id and the verified address and pin no other node; `require_pinned` also needs
+/// this node pinned already. Why: #3016.
 fn check_saved_entry(
     saved: Option<&MachineEntry>,
     snapshot: &MachineEntry,
@@ -409,10 +321,7 @@ fn check_saved_entry(
     }
 }
 
-/// Persist a first-contact pin for the roster entry `snapshot` was read from,
-/// compare-and-set under the roster lock: the saved entry must still be the
-/// one that was verified (see [`check_saved_entry`]). Returns the node id the
-/// saved entry now pins.
+/// Compare-and-set under the roster lock ([`check_saved_entry`]); returns the pinned node id: #3016.
 pub(crate) fn persist_pin(snapshot: &MachineEntry, target: &PeerTarget) -> Result<String> {
     let Some(node_id) = target.newly_pinned.clone() else { return confirm_pin(snapshot, target) };
     crate::mutate_roster(|r| {
@@ -425,17 +334,8 @@ pub(crate) fn persist_pin(snapshot: &MachineEntry, target: &PeerTarget) -> Resul
     })
 }
 
-/// (#3028) The entry as it stands once a card's `uid` and `name` are taken
-/// in, or `None` when the card is not confirmed to be the entry's machine or
-/// adds nothing. Confirmed means: an entry that holds a uid needs the card to
-/// state the same one (so a rename is learned, and a different machine is
-/// not); an entry with no uid needs the card's name to be the entry's id or
-/// its learned name (a card under another name teaches nothing, so a
-/// mis-pointed first contact is not adopted). A uid or name that is not well
-/// formed on the wire is ignored, and a name another entry (`others`, the
-/// other entries' ids and learned names) already carries is not taken as this entry's
-/// current name, so a peer's self-chosen name cannot make another entry's
-/// address ambiguous.
+/// A known uid must be restated; with none, the card's name must be the entry's. A name another entry
+/// carries is not taken, or a peer could make that entry's address ambiguous. Why: #3028, #3065.
 fn taught_by_card(e: &MachineEntry, uid: Option<&str>, name: Option<&str>, others: &[&str]) -> Option<MachineEntry> {
     let uid = uid.filter(|u| crate::job::validate_machine_uid(u).is_ok());
     let name = name.filter(|n| darkmux_types::profile_address::machine_name_problem(n).is_none());
@@ -458,15 +358,8 @@ fn taught_by_card(e: &MachineEntry, uid: Option<&str>, name: Option<&str>, other
     (next != *e).then_some(next)
 }
 
-/// (#3028) Write what the peer's own card said about itself (its hardware
-/// uid and the `machine_id` it goes by now) onto the roster entry `snapshot`
-/// was read from, and return the entry as it then stands. Written only when
-/// `target` carries a verified node, the same node the pin names: the card
-/// is the pinned node's, and only when the card is confirmed to be the
-/// entry's machine ([`taught_by_card`]). Like the pin,
-/// compare-and-set under the roster lock ([`check_saved_entry`]); an entry
-/// the card adds nothing to is not rewritten. The entry's id, the key the
-/// operator wrote, is never touched.
+/// Only from the pinned node's own card, and compare-and-set like the pin. The entry's id, the key the
+/// operator wrote, is never touched. Why: #3028.
 pub fn learn_identity(
     snapshot: &MachineEntry,
     target: &SettledTarget,
@@ -478,7 +371,7 @@ pub fn learn_identity(
         return Ok(snapshot.clone());
     }
     crate::mutate_roster(|r| {
-        // Every name another entry answers to: its key and its learned name.
+        // Each other entry's key and learned name.
         let others: Vec<String> = r
             .machines
             .iter()
@@ -497,8 +390,7 @@ pub fn learn_identity(
     })
 }
 
-/// Re-read the saved roster and confirm `target`'s verified node is still the
-/// one `snapshot`'s entry pins (no write). Returns the pinned node id.
+/// Writes nothing; returns the pinned node id.
 pub(crate) fn confirm_pin(snapshot: &MachineEntry, target: &PeerTarget) -> Result<String> {
     let node = target.node_id.clone().ok_or_else(|| anyhow!("no verified node to confirm for {}", snapshot.id))?;
     let roster = crate::load_roster().context("re-reading the fleet roster")?;
@@ -506,10 +398,7 @@ pub(crate) fn confirm_pin(snapshot: &MachineEntry, target: &PeerTarget) -> Resul
     Ok(node)
 }
 
-/// The ONE agent builder for token-bearing requests (#2916 round 3 C3):
-/// redirects never followed, and a pinned target's every connection goes to
-/// its verified address whatever DNS says now. The caller sets the time
-/// bounds.
+/// Never follows a redirect, and dials only the verified address whatever DNS says now. Why: #2916.
 fn base_agent(target: &PeerTarget) -> ureq::AgentBuilder {
     let mut b = ureq::AgentBuilder::new().redirects(0);
     if let Some(ip) = target.pinned_ip {
@@ -521,9 +410,7 @@ fn base_agent(target: &PeerTarget) -> ureq::AgentBuilder {
     b
 }
 
-/// The fleet token, attached HERE and nowhere else, and only to a settled
-/// target (see [`SettledTarget`]) pinned to a verified address (see
-/// [`PeerTarget::pinned_ip`]).
+/// Only a settled target pinned to a verified address: see [`PeerTarget::pinned_ip`].
 fn with_fleet_token(req: ureq::Request, target: &SettledTarget, token: Option<&str>) -> ureq::Request {
     match (token, target.0.pinned_ip) {
         (Some(t), Some(_)) => req.set("Authorization", &format!("Bearer {t}")),
@@ -531,13 +418,8 @@ fn with_fleet_token(req: ureq::Request, target: &SettledTarget, token: Option<&s
     }
 }
 
-/// GET `path` from a verified target with the fleet token (when this
-/// machine has one) and `headers`. `timeout` is ONE bound on the whole
-/// request (connect, sending and reading the answer), not a per-read wait.
-/// The connect is bounded by it explicitly (#3220): ureq's agent-level
-/// connect timeout (30 s unless set) takes precedence over a request's
-/// `timeout`, so a peer that drops the handshake (a sleeping or dual-booted
-/// machine) would otherwise hold the caller 30 s whatever `timeout` says.
+/// `timeout` bounds the whole request. The connect is bounded by it too, because ureq's own 30 s connect
+/// bound would otherwise win. Why: #3220.
 pub fn fleet_get(
     target: &SettledTarget,
     path: &str,
@@ -553,7 +435,6 @@ pub fn fleet_get(
     with_fleet_token(req, target, token.as_ref().map(|t| t.expose_for_compare())).call()
 }
 
-/// POST a JSON body to a verified target with the fleet token.
 pub fn fleet_post_json(
     target: &SettledTarget,
     path: &str,
@@ -582,7 +463,7 @@ fn post_json_with(
     with_fleet_token(req, target, token).send_string(body)
 }
 
-/// Tests only: POST with an explicit token to an unverified target.
+/// Tests only: an explicit token, an unverified target.
 #[cfg(any(test, feature = "test-support"))]
 pub fn post_json_with_token_for_test(
     target: &SettledTarget,
@@ -594,16 +475,11 @@ pub fn post_json_with_token_for_test(
     post_json_with(target, path, body, read_timeout, Some(token))
 }
 
-/// Tests only: an address whose TCP connect is dropped, never refused (a
-/// TEST-NET-1 address, RFC 5737): what a dual-booted or sleeping roster peer
-/// looks like on the tailnet (#3220). On a network that answers it with an
-/// immediate "unreachable" instead, a test using it still passes, only faster.
+/// Tests only: TEST-NET-1 (RFC 5737), where a connect is dropped, never refused. Why: #3220.
 #[cfg(any(test, feature = "test-support"))]
 pub const BLACKHOLE_ADDR_FOR_TEST: &str = "http://192.0.2.1:8766";
 
-/// Tests only: a target at `base` (`http://host:port`), not verified by
-/// any provider, pinned to its host when that is an IP literal (so a test
-/// talking to its own fixture listener still exercises the pinned path).
+/// Tests only: unverified, and pinned to its host when that is an IP literal.
 #[cfg(any(test, feature = "test-support"))]
 pub fn unverified_target_for_test(url_base: &str) -> SettledTarget {
     let (scheme, host, port) = split_address(url_base, 80).unwrap();
@@ -613,8 +489,6 @@ pub fn unverified_target_for_test(url_base: &str) -> SettledTarget {
 
 #[cfg(test)]
 mod tests {
-    /// A sender's error and a reader of the fleet view print the SAME remedy:
-    /// the error's text carries exactly what `TargetFault::remedy` words.
     #[test]
     fn a_target_error_prints_its_faults_remedy() {
         let errors = [
@@ -662,8 +536,6 @@ mod tests {
         assert_eq!(split_address("[fd7a::2]:81", 8765).unwrap(), ("http".into(), "fd7a::2".into(), 81));
     }
 
-    /// A non-loopback target must be a verified overlay node; loopback and
-    /// this machine's own daemon need no verification.
     #[test]
     fn only_verified_or_loopback_targets_get_the_token() {
         let p = provider();
@@ -678,16 +550,13 @@ mod tests {
         let me = peer_target("studio", &entry("100.64.0.2", None), Some("127.0.0.1:8765"), 8765, true, &p).unwrap();
         assert_eq!(me.base(), "http://127.0.0.1:8765");
         assert_eq!(me.pinned_ip, None, "loopback: no pin, so no token");
-        // (#2916 round 3 C2) A daemon bound to this node's own tailnet
-        // address is this machine, pinned to that address.
+        // A daemon bound to this node's own tailnet address is this machine.
         let me_ts = peer_target("laptop", &entry("x", None), Some("100.64.0.7:8765"), 8765, true, &p).unwrap();
         assert_eq!(me_ts.pinned_ip, Some("100.64.0.7".parse().unwrap()));
         assert!(peer_target("studio", &entry("x", None), Some("100.64.0.9:8765"), 8765, true, &p).is_err());
     }
 
-    /// The promise: a target whose first-contact pin is unsaved cannot become
-    /// a token-bearing one. `already_settled` refuses it; a pinned entry, a
-    /// loopback one and this machine's own daemon pass.
+    /// Why: #3016.
     #[test]
     fn a_first_contact_target_is_not_settled_until_its_pin_is_saved() {
         let p = provider();
@@ -703,7 +572,6 @@ mod tests {
         assert!(own.already_settled().is_ok());
     }
 
-    /// Run `f` against a roster file at `path`, restoring the environment.
     fn with_roster_file<T>(path: &std::path::Path, f: impl FnOnce() -> T) -> T {
         let prev = std::env::var("DARKMUX_FLEET_FILE").ok();
         unsafe { std::env::set_var("DARKMUX_FLEET_FILE", path) };
@@ -717,8 +585,7 @@ mod tests {
         out
     }
 
-    /// Pinning settles a first-contact target only when the roster write
-    /// succeeded; an unwritable roster yields no settled target at all.
+    /// Why: #3016.
     #[test]
     #[serial_test::serial]
     fn pin_on_first_contact_settles_only_when_the_roster_is_written() {
@@ -742,9 +609,7 @@ mod tests {
         assert!(refused.is_err(), "an unwritable roster never yields a settled target");
     }
 
-    /// The roster as saved when `pin_on_first_contact` runs, against the
-    /// snapshot `entry("100.64.0.2", None)` a caller verified: returns the
-    /// outcome and the node the saved `key` entry pins afterward.
+    /// Returns the outcome and the node the saved `key` entry pins afterward.
     fn pin_against_saved(
         saved: Option<(&str, MachineEntry)>,
         snapshot: MachineEntry,
@@ -770,8 +635,7 @@ mod tests {
         peer_target("studio", &entry("100.64.0.2", None), None, 8765, true, p).unwrap()
     }
 
-    /// The pin write is compare-and-set: an entry that is not there, or is not
-    /// the one that was verified, yields no settled target and writes nothing.
+    /// Why: #3016.
     #[test]
     #[serial_test::serial]
     fn a_pin_is_saved_only_against_the_entry_that_was_verified() {
@@ -800,8 +664,7 @@ mod tests {
         assert!(same.is_ok(), "the same node pinned concurrently is fine");
     }
 
-    /// A peer verified against an already-pinned entry is re-checked against
-    /// the saved roster: a pin cleared or changed since the snapshot refuses.
+    /// Why: #3016.
     #[test]
     #[serial_test::serial]
     fn an_already_pinned_peer_is_reconfirmed_against_the_saved_entry() {
@@ -815,7 +678,6 @@ mod tests {
         assert!(readdressed.is_err());
     }
 
-    /// A one-shot HTTP fixture that records the request it received.
     fn recording_fixture() -> (u16, std::sync::mpsc::Receiver<String>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
@@ -823,7 +685,6 @@ mod tests {
         std::thread::spawn(move || {
             use std::io::{Read, Write};
             if let Ok((mut s, _)) = l.accept() {
-                // Read the whole request (headers + Content-Length body).
                 let mut got = Vec::new();
                 let mut b = [0u8; 4096];
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -851,8 +712,7 @@ mod tests {
         (port, rx)
     }
 
-    /// (#2916 round 3 C1) The token rides only to a PINNED target; a
-    /// loopback target (whoever squats the port) gets nothing.
+    /// Why: #3952.
     #[test]
     #[serial_test::serial]
     fn the_token_goes_only_to_a_pinned_target() {
@@ -884,7 +744,6 @@ mod tests {
         assert!(!loopback.contains("authorization"), "{loopback}");
     }
 
-    /// (#2916 round 3 C3) The POST path dials the pinned address too.
     #[test]
     fn a_verified_post_is_dialed_at_its_pinned_address_not_by_dns() {
         let (port, rx) = recording_fixture();
@@ -902,9 +761,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap().starts_with("POST /fleet/work"));
     }
 
-    /// (#2916 re-review C1) The request dials the VERIFIED address, never a
-    /// fresh DNS answer: a host name that does not resolve at all still
-    /// reaches the pinned IP.
+    /// Why: #2916.
     #[test]
     fn a_verified_target_is_dialed_at_its_pinned_address_not_by_dns() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -930,9 +787,7 @@ mod tests {
         assert_eq!(body, "ok");
     }
 
-    /// `learn_identity` against a roster that holds `saved` under `studio`,
-    /// for a target pinned to `nSTUDIO`: the entry it returns and the entry
-    /// as saved afterward.
+    /// Returns the learned entry and the entry as saved afterward.
     fn learn_against_saved(
         saved: MachineEntry,
         snapshot: MachineEntry,
@@ -957,10 +812,7 @@ mod tests {
         entry("100.64.0.2", Some("nSTUDIO"))
     }
 
-    /// (#3035) A top-level roster field this binary does not know (a newer
-    /// binary's, or a hand-added note) survives every path that rewrites the
-    /// roster: `machine add`, a first-contact pin, an identity learned from a
-    /// card, and `machine remove`.
+    /// Why: #3035.
     #[test]
     #[serial_test::serial]
     fn an_unknown_top_level_roster_field_survives_every_rewrite_path() {
@@ -990,8 +842,7 @@ mod tests {
         });
     }
 
-    /// (#3028) The pinned peer's card teaches the entry its uid and its
-    /// current name; the key the operator wrote is not touched.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_pinned_peers_card_under_the_entrys_name_teaches_its_uid() {
@@ -1004,9 +855,7 @@ mod tests {
         }
     }
 
-    /// (#3028) A card stating a DIFFERENT uid than the one the entry holds is
-    /// never written over it, and its name is not taken either: the entry
-    /// keeps what it knew and the view's mismatch handling says so.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_different_uid_is_never_written_over_a_known_one() {
@@ -1016,8 +865,6 @@ mod tests {
         assert_eq!(saved, known, "nothing was written");
     }
 
-    /// (#3028) The same uid under a new name updates the name alone, and the
-    /// uid compares case-insensitively.
     #[test]
     #[serial_test::serial]
     fn the_same_uid_under_a_new_name_updates_the_name() {
@@ -1027,9 +874,7 @@ mod tests {
         assert_eq!((saved.machine_uid.as_deref(), saved.current_name.as_deref()), (Some("uid-s"), Some("studio-2")));
     }
 
-    /// (#3028) Compare-and-set, like the pin: an entry edited since the card
-    /// was fetched is not written, and a target with no verified node (a
-    /// loopback entry) teaches nothing.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn learning_is_saved_only_against_the_entry_that_was_verified() {
@@ -1053,9 +898,7 @@ mod tests {
         assert_eq!((unverified.machine_uid, unverified.current_name), (None, None));
     }
 
-    /// (#3028) A first contact (no uid known) whose card is under another
-    /// name is not adopted: the entry may be pointed at the wrong machine, and
-    /// nothing is written.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_first_contact_card_under_another_name_teaches_nothing() {
@@ -1064,7 +907,6 @@ mod tests {
         assert_eq!(saved, pinned_entry(), "nothing was written");
     }
 
-    /// (#3028) A name that is not a valid machine name confirms nothing.
     #[test]
     #[serial_test::serial]
     fn a_card_name_that_is_not_a_machine_name_teaches_nothing() {
@@ -1073,8 +915,7 @@ mod tests {
         assert_eq!(saved, pinned_entry());
     }
 
-    /// (#3028) A known uid needs the card to state it: a card with no uid
-    /// cannot rename an entry.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_card_with_no_uid_cannot_rename_an_entry_that_holds_one() {
@@ -1083,9 +924,7 @@ mod tests {
         assert_eq!(saved, known);
     }
 
-    /// (#3028) A name another entry already carries is not taken as this
-    /// entry's current name (it would make that entry's address ambiguous);
-    /// the rest of the card is still learned.
+    /// Why: #3028.
     #[test]
     #[serial_test::serial]
     fn a_name_another_entry_carries_is_not_learned() {
@@ -1107,8 +946,7 @@ mod tests {
         assert_eq!(saved.1.current_name, None, "nothing was written");
     }
 
-    /// (5.0) A name another entry already holds as its LEARNED name is not
-    /// taken either; a genuinely new name still is.
+    /// Why: #3065.
     #[test]
     #[serial_test::serial]
     fn a_name_another_entry_has_learned_is_not_learned_but_a_new_name_is() {
@@ -1135,10 +973,7 @@ mod tests {
         assert_eq!(learn("studio-now").as_deref(), Some("studio-now"), "a new name is learned");
     }
 
-    /// (#3220) A peer that drops the TCP handshake (no answer, no RST) costs
-    /// `fleet_get` its own bound, not ureq's 30 s default connect timeout,
-    /// which takes precedence over a request's `timeout`. The call runs on a
-    /// thread so a regression fails here within seconds, not after 30 s.
+    /// Runs on a thread, so a regression fails in seconds, not after ureq's 30 s. Why: #3220.
     #[test]
     fn a_blackholed_peer_fails_within_the_request_bound() {
         let bound = Duration::from_millis(500);

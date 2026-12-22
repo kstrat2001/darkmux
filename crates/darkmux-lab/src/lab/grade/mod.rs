@@ -1,38 +1,5 @@
-//! (#3353) The coding grader: checks on a coding-task run's result, each tied
-//! to the prompt sentence it grades.
-//!
-//! The write-the-tests work gate (`crate::lab::verify_gate`) asks whether the
-//! suite grew and stayed green. That passes a run that adds one trivial test,
-//! edits `src/`, or deletes a test the prompt said to leave alone. A workload
-//! that declares `verify.grade` (`crate::workloads::grade_spec`) is graded on
-//! top of the gate, by these checks, in this order:
-//!
-//! - `run_finished` (always): the dispatch completed. A run that errored,
-//!   crashed or was cut off is not usable downstream, whatever its tests say.
-//! - `scope`: which files the result touched, against the pristine fixture.
-//! - `suite`: the grader's own run of the tests, on a copy of the result,
-//!   read from a standard report (`junit`), green and (optionally) larger
-//!   than the fixture's baseline.
-//! - `portable`: the same suite, green from a second copy at another path.
-//! - `style`: strings every new file of a kind must contain.
-//! - `behaviors`: planted bugs, each applied to the fixture's own copy of a
-//!   file inside a copy of the result; the suite must go red for every one.
-//!   One pass/fail; the evidence names the behaviors whose bugs survived.
-//! - `reply_required`: the run ended with a final reply. Its content is never
-//!   graded: a free-text reply is not a structured-output request.
-//!
-//! Every declared check must quote at least one prompt sentence, and each
-//! quoted sentence must be in the prompt word for word; a grader that quotes
-//! something the prompt does not say refuses to grade. The model's side is
-//! never touched: every check runs on copies, under a scratch directory in
-//! the run directory, removed afterwards.
-//!
-//! SECURITY (#906): the suite runs the code the model wrote, so, like the
-//! verify command (`coding_task::run_verify_command`), it runs where
-//! [`Runner`] says: by default in a container with only the copy mounted, no
-//! network and no capabilities (`darkmux_crew::contained_command`); on the
-//! host as the operator only with `runtime.tests_on_host`. Either way it is
-//! bounded by a timeout and killed as a process group.
+//! (#3353) The coding grader: each check is tied to the prompt sentence it grades, on copies only. SECURITY: the
+//! suite runs the model's code, in a sandbox unless `runtime.tests_on_host`. Why: #906.
 
 mod files;
 mod junit;
@@ -52,39 +19,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// The scratch directory, inside the run directory, that every copy lives in.
 const WORK_DIR: &str = "grade-work";
-/// The default bound on one run of the suite command.
 const DEFAULT_SUITE_TIMEOUT_SECONDS: u64 = 120;
 
-/// Where the grader runs the suite: where the run's verify command runs.
 pub(crate) use crate::providers::coding_task::TestRunner as Runner;
 
-/// Everything one grading reads. Nothing here is written to.
 pub(crate) struct GradeInput<'a> {
     pub spec: &'a GradeSpec,
-    /// The prompt as the model was given it (placeholders expanded).
+    /// Placeholders expanded, as the model was given it.
     pub prompt: &'a str,
-    /// The pristine fixture the run started from.
     pub fixture: &'a Path,
-    /// The run's result: its sandbox after the dispatch.
     pub result: &'a Path,
     pub dispatch: &'a DispatchEnd,
-    /// The model's final reply, when there was one.
     pub reply: Option<&'a str>,
-    /// How the runtime says the dispatch ended (its envelope's `result`).
     pub result_kind: Option<&'a str>,
-    /// The fixture's `baseline.test_count`, when it declares one.
     pub baseline_test_count: Option<u64>,
-    /// An empty scratch directory the grader may fill.
+    /// Empty; the grader may fill it.
     pub work: &'a Path,
-    /// Where the suite runs.
     pub runner: &'a Runner,
 }
 
-/// Where each suite run's copy lives: `<work>/<opaque>/result`, the opaque
-/// name drawn per grading, so a test cannot tell from its path whether a
-/// planted bug is in (it could otherwise fail on purpose there).
+/// The name is opaque, so a test cannot tell from its path that a planted bug is in. Why: #3354.
 struct Copies<'a> {
     work: &'a Path,
     seed: std::collections::hash_map::RandomState,
@@ -100,7 +55,6 @@ impl<'a> Copies<'a> {
         }
     }
 
-    /// A fresh, empty directory to put one copy in.
     fn fresh(&self) -> Result<PathBuf> {
         use std::hash::BuildHasher;
         let n = self.next.get();
@@ -111,9 +65,7 @@ impl<'a> Copies<'a> {
     }
 }
 
-/// Grade a result. `Err` means the grader could not grade at all (a quoted
-/// sentence the prompt does not hold, a planted bug that no longer applies,
-/// a suite that could not be started): the caller fails the run closed.
+/// `Err` means the grader could not grade at all, and the caller fails the run closed. Why: #3354.
 pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     check_asks(input.spec, input.prompt)?;
     check_criteria(input.spec, Some(input.fixture))?;
@@ -137,11 +89,7 @@ pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     })
 }
 
-/// (#3386) Each declared criterion, met or missed, in the registry's order.
-/// A criterion is met when every planted bug that names it turned the suite
-/// red (`survived` lists the bugs, by index, that did not; `None` when the
-/// bugs could not be graded, so none is met) and every test it names passed
-/// in the grader's run of the suite.
+/// `survived` lists the bugs by index; `None` when they could not be graded, so no criterion is met. Why: #3386.
 fn criteria_met(
     spec: &GradeSpec,
     survived: Option<&[usize]>,
@@ -172,20 +120,15 @@ fn criteria_met(
     )
 }
 
-/// The longest criterion id, name, description and anchor, and how many
-/// criteria a workload may declare: the evals site's own bounds.
+/// The evals site's own bounds. Why: #3386.
 const MAX_CRITERIA: usize = 50;
 const MAX_CRITERION_ID: usize = 48;
 const MAX_CRITERION_NAME: usize = 60;
 const MAX_CRITERION_DESCRIPTION: usize = 280;
 const MAX_ANCHOR: usize = 500;
 
-/// (#3386) A criteria registry the grader can grade and the evals site can
-/// link: ids are unique slugs, every planted bug's `criterion` is declared,
-/// every criterion is graded by a planted bug or a named test, and, given
-/// the fixture checkout `root`, each `source.anchor` occurs exactly once in
-/// its `source.path` (the site places the link there). Every problem is
-/// named, not only the first.
+/// Every problem is named, not only the first. An anchor must occur exactly once: the site links there.
+/// Why: #3386.
 pub(crate) fn check_criteria(spec: &GradeSpec, root: Option<&Path>) -> Result<()> {
     let mutants = spec.behaviors.as_ref().map_or(&[][..], |b| &b.mutants[..]);
     let Some(criteria) = &spec.criteria else {
@@ -213,7 +156,6 @@ pub(crate) fn check_criteria(spec: &GradeSpec, root: Option<&Path>) -> Result<()
     bail!("verify.grade.criteria cannot be graded:\n  {}", problems.join("\n  "))
 }
 
-/// A criterion id: lowercase letters, digits and `-`, not starting with `-`.
 fn is_criterion_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_CRITERION_ID
@@ -221,7 +163,6 @@ fn is_criterion_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-/// Its id a slug not used by an earlier criterion, its texts within the site's bounds.
 fn criterion_shape_problems(
     at: &str,
     c: &crate::workloads::grade_spec::Criterion,
@@ -248,7 +189,6 @@ fn criterion_shape_problems(
     problems
 }
 
-/// Graded by a planted bug that names it or by the tests it names (which need a suite).
 fn criterion_grading_problems(
     at: &str,
     c: &crate::workloads::grade_spec::Criterion,
@@ -268,8 +208,6 @@ fn criterion_grading_problems(
     problems
 }
 
-/// Its source a plain path in the repo; given the checkout `root`, a file
-/// holding its anchor exactly once.
 fn criterion_source_problem(
     at: &str,
     c: &crate::workloads::grade_spec::Criterion,
@@ -289,7 +227,6 @@ fn criterion_source_problem(
     }
 }
 
-/// Each planted bug naming a criterion the registry does not declare.
 fn undeclared_criteria(
     mutants: &[crate::workloads::grade_spec::Mutant],
     criteria: &[crate::workloads::grade_spec::Criterion],
@@ -306,8 +243,6 @@ fn undeclared_criteria(
         .collect()
 }
 
-/// The suite's row and, when declared, the portable row, with the suite's
-/// run on the result; nothing when the workload declares no suite.
 fn suite_rows(input: &GradeInput, copies: &Copies) -> Result<(Vec<GradeCheck>, Option<SuiteRun>)> {
     let Some(spec) = &input.spec.suite else {
         return Ok((vec![], None));
@@ -328,8 +263,6 @@ fn scope_row(input: &GradeInput, changes: &files::Changes) -> Option<GradeCheck>
     ))
 }
 
-/// The suite on the result, judged against the fixture's own run of it,
-/// which names the tests that must still pass.
 fn suite_row<'s>(
     input: &GradeInput,
     spec: &'s SuiteGrade,
@@ -385,9 +318,7 @@ fn style_row(input: &GradeInput, changes: &files::Changes) -> Result<Option<Grad
     )))
 }
 
-/// The behaviors row, and the planted bugs (by index) the suite stayed green
-/// through: `None` when they could not be graded (no behaviors declared, a
-/// red suite, or tests that check the source text).
+/// Bugs by index. `None` when they could not be graded: none declared, a red suite, or source-text tests.
 fn behaviors_row(
     input: &GradeInput,
     suite_green: bool,
@@ -424,7 +355,7 @@ fn reply_row(input: &GradeInput) -> Option<GradeCheck> {
     ))
 }
 
-/// Every declared check quotes the prompt, word for word.
+/// A check that quotes what the prompt does not say refuses to grade. Why: #3353.
 fn check_asks(spec: &GradeSpec, prompt: &str) -> Result<()> {
     let declared: Vec<(&str, &Vec<String>)> = [
         spec.suite.as_ref().map(|s| ("suite", &s.asks)),
@@ -459,9 +390,8 @@ fn check_asks(spec: &GradeSpec, prompt: &str) -> Result<()> {
     Ok(())
 }
 
-/// Finished means the model stopped on its own: the dispatch completed AND
-/// the runtime's envelope says `stop`. A turn limit or a missing envelope is
-/// not a finish, though the dispatch may exit cleanly on either.
+/// Only the runtime's `stop` is the model stopping itself; a dispatch can exit cleanly at its turn limit.
+/// Why: #3353.
 fn run_finished(dispatch: &DispatchEnd, result_kind: Option<&str>) -> GradeCheck {
     let problems = match (dispatch, result_kind) {
         (DispatchEnd::Escalated { reason }, _) => vec![format!(
@@ -486,7 +416,6 @@ fn run_finished(dispatch: &DispatchEnd, result_kind: Option<&str>) -> GradeCheck
     )
 }
 
-/// One check row: passed when there are no problems.
 fn row(id: &str, asks: &[String], problems: Vec<String>, ok: &str) -> GradeCheck {
     GradeCheck {
         id: id.to_string(),
@@ -501,7 +430,6 @@ fn row(id: &str, asks: &[String], problems: Vec<String>, ok: &str) -> GradeCheck
     }
 }
 
-/// One run of the suite command on a copy.
 struct SuiteRun {
     outcome: SuiteOutcome,
     counts: Option<junit::Counts>,
@@ -544,34 +472,29 @@ impl SuiteRun {
     }
 }
 
-/// Copy `source` to `<root>/<rel>/result` and run the suite there. `rel`
-/// moves the copy to another path, inside a container too.
+/// `rel` moves the copy to another path, inside a container too.
 fn run_suite(runner: &Runner, spec: &SuiteGrade, source: &Path, root: &Path, rel: &str) -> Result<SuiteRun> {
     copy_into(source, &root.join(rel))?;
     run_suite_in(runner, spec, root, &Path::new(rel).join("result"))
 }
 
-/// [`run_suite`] on the result: what its copy meets in the result's own tree
-/// is attributed by [`on_result`].
+/// A fault in the result's own tree is attributed by [`on_result`]. Why: #3774.
 fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, root: &Path, rel: &str) -> Result<SuiteRun> {
     copy_result_into(input.result, &root.join(rel))?;
     run_suite_in(input.runner, spec, root, &Path::new(rel).join("result"))
 }
 
-/// [`copy_into`] for the result: the work dir is the machine's, what the
-/// copy meets in the result is attributed by [`on_result`].
+/// The work dir's faults are the machine's; the result's are attributed by [`on_result`]. Why: #3774.
 fn copy_result_into(result: &Path, at: &Path) -> Result<PathBuf> {
     fs::create_dir_all(at).with_context(|| format!("creating {}", at.display()))?;
     clone_into(result, at).map_err(|e| on_result(e, "the result cannot be copied for its suite"))
 }
 
-/// Copy `source` to `<at>/result`, creating `at`.
 fn copy_into(source: &Path, at: &Path) -> Result<PathBuf> {
     fs::create_dir_all(at).with_context(|| format!("creating {}", at.display()))?;
     clone_into(source, at)
 }
 
-/// Clone `source` to `<at>/result`, its run droppings pruned.
 fn clone_into(source: &Path, at: &Path) -> Result<PathBuf> {
     let dir = at.join("result");
     crate::lab::cow_clone::cow_clone_dir_excluding(
@@ -583,9 +506,7 @@ fn clone_into(source: &Path, at: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Run the suite command in `<root>/<dir>`, its report written to
-/// `<root>/report/report.xml`. Only `root` is mounted when it runs in a
-/// container.
+/// Only `root` is mounted in a container. Why: #906.
 fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> Result<SuiteRun> {
     let reports = root.join("report");
     fs::create_dir_all(&reports).with_context(|| format!("creating {}", reports.display()))?;
@@ -603,9 +524,7 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
         env: &[],
     };
     let ran = contained_command::run(&runner.placement, &run, Duration::from_secs(seconds));
-    // (#3774) A signal that landed while the suite ran is a stop however the
-    // child ended: one that died in the same instant reads as `Finished`
-    // (killed by a signal), which would otherwise grade a red suite.
+    // A child that dies in the same instant reads as `Finished`, which would grade a red suite. Why: #3774.
     if darkmux_types::interrupt::is_set() {
         return Err(Interrupted.into());
     }
@@ -624,8 +543,6 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
     Ok(SuiteRun { outcome, counts })
 }
 
-/// Where `runner` runs a suite, for a message: its sandbox, or this machine
-/// under `runtime.tests_on_host`.
 fn suite_place(runner: &Runner) -> String {
     runner.sandbox.map_or_else(|| "this machine (`runtime.tests_on_host`)".to_string(), darkmux_sandbox::placed_in)
 }
@@ -678,9 +595,7 @@ fn suite_check(
     ))
 }
 
-/// The fixture's passing tests (by name, counted) that the result's run does
-/// not pass as many times. A test switched off inside its file (an early
-/// `return`, a comment) passes scope's line check and lands here.
+/// Catches a test switched off inside its file, which passes scope's line check. Why: #3354.
 fn no_longer_passing(before: &SuiteRun, after: &SuiteRun) -> Vec<String> {
     fn count(run: &SuiteRun) -> std::collections::BTreeMap<&str, usize> {
         let mut m = std::collections::BTreeMap::new();
@@ -706,15 +621,8 @@ fn behavior_names(spec: &crate::workloads::grade_spec::BehaviorsGrade) -> Vec<St
     names
 }
 
-/// Run every planted bug; return one problem per behavior a bug survived in,
-/// and the bugs (by index) that survived (`None` when the control failed and
-/// no bug was graded).
-///
-/// First, a control: each file a bug is planted in gets an edit that changes
-/// no behavior (a trailing blank line), written the same way. The suite must
-/// stay green through it. Tests that react to it check the source text (a
-/// hash, a size, a modified time), not what the code does, and would "catch"
-/// every planted bug for that reason alone.
+/// A no-op control edit runs first: tests that react to it check the source text and would "catch" every bug.
+/// `None` when the control failed. Why: #3354.
 fn missed_behaviors(
     input: &GradeInput,
     spec: &crate::workloads::grade_spec::BehaviorsGrade,
@@ -744,8 +652,6 @@ fn missed_behaviors(
     Ok((problems, Some(indices)))
 }
 
-/// Each behavior with a planted bug the suite stayed green through, and the
-/// numbers of those bugs.
 fn surviving_bugs(
     input: &GradeInput,
     spec: &crate::workloads::grade_spec::BehaviorsGrade,
@@ -757,8 +663,7 @@ fn surviving_bugs(
     for (i, mutant) in spec.mutants.iter().enumerate() {
         let original = &originals[&mutant.file];
         let planted = original.replacen(&mutant.find, &mutant.replace, 1);
-        // A timeout counts as caught: the suite did not pass with the bug in
-        // (and the control above shows the tests do not tell an edit apart).
+        // A timeout counts as caught: the suite did not pass with the bug in.
         if run_planted(input, suite, copies, &mutant.file, &planted)?.green() {
             match survived.iter_mut().find(|(b, _)| *b == mutant.behavior) {
                 Some((_, ids)) => ids.push(i + 1),
@@ -769,8 +674,7 @@ fn surviving_bugs(
     Ok(survived)
 }
 
-/// The control: each planted file with a blank line added, which changes no
-/// behavior. A suite that fails on it tests the source text.
+/// A suite that fails on an added blank line tests the source text. Why: #3354.
 fn control_problem(
     input: &GradeInput,
     spec: &crate::workloads::grade_spec::BehaviorsGrade,
@@ -807,9 +711,8 @@ fn control_problem(
     Ok(None)
 }
 
-/// The span a planted bug replaces, with one space doubled: the first space
-/// after a non-space character, so leading indentation is never touched. A
-/// test that asserts the span's text goes red on it; code does not.
+/// A test that asserts the span's own text goes red on a doubled space; code does not. Skips the leading
+/// indentation. Why: #3953.
 fn respace(find: &str) -> Option<String> {
     let at = find
         .char_indices()
@@ -819,8 +722,7 @@ fn respace(find: &str) -> Option<String> {
     Some(format!("{} {}", &find[..at], &find[at..]))
 }
 
-/// The fixture's text of every file a bug is planted in, each bug's text
-/// checked to be there exactly once.
+/// Each bug's text must be there exactly once.
 fn planted_files(
     fixture: &Path,
     spec: &crate::workloads::grade_spec::BehaviorsGrade,
@@ -848,9 +750,7 @@ fn planted_files(
     Ok(originals)
 }
 
-/// Copy the result, put `content` at `file` (the fixture's file, edited), and
-/// run the suite. Never writes through a symlink: a link in the copy could
-/// lead out of it, into the run's own sandbox or anywhere else.
+/// Never writes through a symlink: a link in the copy could lead out of it. Why: #3354.
 fn run_planted(
     input: &GradeInput,
     suite: &SuiteGrade,
@@ -870,7 +770,6 @@ fn run_planted(
     Ok(run)
 }
 
-/// Write a planted bug's `content` at `target`, making its folder.
 fn write_planted(target: &Path, content: &str) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -878,11 +777,8 @@ fn write_planted(target: &Path, content: &str) -> Result<()> {
     Ok(fs::write(target, content)?)
 }
 
-/// How the tree `dir` blocks a planted bug at `file`, or `None`: a symlink on
-/// the way, a file where a folder goes, a folder where the file goes. Whose
-/// fault that is depends on the tree (the fixture: the eval's; the result:
-/// the model's), so the caller says. A path that is not plain and relative is
-/// the workload's to get right.
+/// Whose fault it is depends on the tree (fixture: the eval's; result: the model's), so the caller says.
+/// Why: #3774.
 fn planted_path_block(dir: &Path, file: &str) -> Result<Option<String>> {
     let parts: Vec<_> = Path::new(file).components().collect();
     let mut walked = dir.to_path_buf();
@@ -900,9 +796,6 @@ fn planted_path_block(dir: &Path, file: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// How an entry on a planted bug's path blocks it, `last` when it is the
-/// file itself: a symlink, a folder where the file goes, a file where a folder
-/// goes.
 fn blocks(m: &fs::Metadata, last: bool) -> Option<&'static str> {
     if m.file_type().is_symlink() {
         Some("through a symlink")
@@ -913,7 +806,6 @@ fn blocks(m: &fs::Metadata, last: bool) -> Option<&'static str> {
     }
 }
 
-/// The model's final reply, from the runtime envelope the run kept.
 pub(crate) fn final_reply(run_dir: &Path) -> Option<String> {
     // The runtime writes `<empty>` when the model gave no final answer.
     envelope(run_dir)?
@@ -923,7 +815,6 @@ pub(crate) fn final_reply(run_dir: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// How the runtime says the dispatch ended: its envelope's `result`.
 pub(crate) fn result_kind(run_dir: &Path) -> Option<String> {
     envelope(run_dir)?
         .get("result")?
@@ -941,20 +832,12 @@ fn baseline_test_count(fixture: &Path) -> Option<u64> {
     manifest.baseline.get("test_count")?.as_u64()
 }
 
-/// A signal stopped the grader. Never a verdict about the result: the run
-/// was not graded, it was stopped. Its record says so (a failed `grader`
-/// row, so the manifest never keeps a pass the grader did not reach), and the
-/// stop is passed on, so the run ends interrupted, not complete (#3774).
+/// Never a verdict about the result: recorded as not graded, then the stop is passed on. Why: #3774.
 #[derive(Debug)]
 pub(crate) struct Interrupted;
 
-/// A grading the RESULT made impossible, attributed by the tree the problem
-/// is in: something in the result it cannot read or copy (`chmod 000` is
-/// the model's to run), or a planted-bug path the result blocks (a symlink, a
-/// file where a folder goes, a folder where the file goes). The model's work,
-/// so a graded fail (a `result` row) that `lab submit` shares, never a
-/// `grader` row: only what is wrong in the fixture, the eval's definition or
-/// the machine says nothing about the model.
+/// A grading the RESULT made impossible is the model's work: a graded fail that is shared, never a `grader` row.
+/// Why: #3774.
 #[derive(Debug)]
 pub(crate) struct ResultFault(String);
 
@@ -966,10 +849,7 @@ impl std::fmt::Display for ResultFault {
 
 impl std::error::Error for ResultFault {}
 
-/// An error met on the result's own tree, attributed by its cause. What the
-/// result made unreadable, or blocked with the wrong kind of entry, is its
-/// own doing: a [`ResultFault`] saying `what` and why. Anything else (a tree
-/// that is gone, a full disk) is the machine's, passed on as it was.
+/// What the result made unreadable or blocked is a [`ResultFault`]; anything else is the machine's. Why: #3774.
 pub(crate) fn on_result(e: anyhow::Error, what: &str) -> anyhow::Error {
     use std::io::ErrorKind::{IsADirectory, NotADirectory, PermissionDenied};
     let caused = e
@@ -983,10 +863,8 @@ pub(crate) fn on_result(e: anyhow::Error, what: &str) -> anyhow::Error {
     }
 }
 
-/// The id of the row a grading the result made impossible records.
 pub(crate) const RESULT_CHECK: &str = "result";
 
-/// A grading's error, with a [`ResultFault`] made the graded fail it is.
 fn fault_graded(e: anyhow::Error) -> Result<GradeRecord> {
     match e.downcast::<ResultFault>() {
         Ok(fault) => Ok(failed_row(RESULT_CHECK, fault.0)),
@@ -1002,8 +880,7 @@ impl std::fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-/// Grade a result into a record, in a scratch dir under the run that is
-/// removed afterwards. `Err` when the grader could not grade at all.
+/// `Err` when the grader could not grade at all.
 pub(crate) fn try_grade_run(
     run_dir: &Path,
     spec: &GradeSpec,
@@ -1037,11 +914,8 @@ pub(crate) fn try_grade_run(
     graded
 }
 
-/// The lab run's grading, the one place its outcome becomes a record: a
-/// grader that cannot grade is recorded as a failed `grader` row rather than
-/// an error, so the run fails closed and says why. A grader a signal stopped
-/// is recorded the same way, as not graded, and the stop is handed back
-/// beside the record: a stopped run is neither a pass nor a failed one.
+/// The one place an outcome becomes a record: a grader that cannot grade fails the run closed, and a stop is
+/// handed back beside the record. Why: #3774.
 pub(crate) fn grade_run(
     run_dir: &Path,
     spec: &GradeSpec,
@@ -1058,22 +932,17 @@ pub(crate) fn grade_run(
     }
 }
 
-/// The id of the check a grader that did not finish records (the eval or the
-/// machine stopped it, never the result): no verdict about the result, so
-/// `lab submit` refuses the run.
+/// No verdict about the result, so `lab submit` refuses the run. Why: #3774.
 pub(crate) const GRADER_CHECK: &str = "grader";
 
-/// A record for a run the grader could not grade: one failed `grader` row.
 fn cannot_grade(e: &anyhow::Error) -> GradeRecord {
     not_graded(format!("could not grade: {e:#}"))
 }
 
-/// A record whose only row is the failed `grader` one, saying why.
 fn not_graded(evidence: String) -> GradeRecord {
     failed_row(GRADER_CHECK, evidence)
 }
 
-/// A record whose only row is the failed `id` one, saying why.
 fn failed_row(id: &str, evidence: String) -> GradeRecord {
     GradeRecord {
         passed: false,
@@ -1087,7 +956,6 @@ fn failed_row(id: &str, evidence: String) -> GradeRecord {
     }
 }
 
-/// The one-line verdict a graded run's `verify.details` carries.
 pub(crate) fn summary(record: &GradeRecord) -> String {
     if record.passed {
         return format!("graded: pass ({} checks)", record.checks.len());
@@ -1101,9 +969,7 @@ pub(crate) fn summary(record: &GradeRecord) -> String {
     format!("graded: fail ({})", failed.join("; "))
 }
 
-/// The verdict before grading: the raw verify command and the work gate.
-/// Taken before the grader runs any of the result's code, so nothing that
-/// code writes to disk can change it.
+/// Taken before any of the result's code runs, so nothing it writes can change this. Why: #3354.
 #[derive(Debug, Clone)]
 pub struct Ungraded {
     pub passed: bool,
@@ -1111,8 +977,7 @@ pub struct Ungraded {
 }
 
 impl Ungraded {
-    /// What a kept run's manifest says, read before regrading: the verdict a
-    /// first grading recorded, else the report as the run left it.
+    /// The ungraded verdict a first grading recorded, so a regrade never ANDs with its own.
     fn from_manifest(manifest: &RunManifest) -> Self {
         match manifest.verify_report() {
             Some(report) => match report.grade.as_ref() {
@@ -1137,7 +1002,6 @@ impl Ungraded {
     }
 }
 
-/// The manifest's verify report, created empty when the run has none yet.
 /// A `verify` that is not an object is refused rather than overwritten.
 fn verify_report_mut(manifest: &mut RunManifest) -> Result<&mut ManifestVerifyReport> {
     if !matches!(manifest.verify, Some(Some(_))) {
@@ -1155,8 +1019,6 @@ fn verify_report_mut(manifest: &mut RunManifest) -> Result<&mut ManifestVerifyRe
     }
 }
 
-/// The verify details a graded run records: the grade's summary, after the
-/// ungraded check's failure when it failed.
 fn graded_details(ungraded: &Ungraded, record: &GradeRecord) -> String {
     if ungraded.passed {
         summary(record)
@@ -1167,8 +1029,7 @@ fn graded_details(ungraded: &Ungraded, record: &GradeRecord) -> String {
     }
 }
 
-/// Write a record into the run's manifest. The verdict is the ungraded one
-/// AND the grader's.
+/// The verdict is the ungraded one AND the grader's. Why: #3354.
 pub(crate) fn record(
     run_dir: &Path,
     mut record: GradeRecord,
@@ -1186,8 +1047,7 @@ pub(crate) fn record(
     Ok(record)
 }
 
-/// The provider schema a grade record needs: v9 `verify.grade`, v10 its
-/// `criteria` (#3386), v11 its `ran_in` (#3832).
+/// v9 adds `verify.grade` (#3353), v10 its `criteria` (#3386), v11 its `ran_in` (#3832).
 fn grade_schema_version(record: &GradeRecord) -> u64 {
     match (record.ran_in.is_some(), record.criteria.is_some()) {
         (true, _) => 11,
@@ -1196,24 +1056,13 @@ fn grade_schema_version(record: &GradeRecord) -> u64 {
     }
 }
 
-/// Where a grader's suite runs under `placement`, in `isolation.tests`'s
-/// words (`run_isolation`'s, so the two compare): `declared` is the
-/// workload's pinned image.
+/// In `isolation.tests`'s words, so the two compare. Why: #3832.
 pub(crate) fn suite_placed(placement: &crate::providers::coding_task::RunPlacement, declared: Option<&str>) -> Option<String> {
     crate::providers::coding_task::run_isolation(declared, placement.tests_on_host, placement.sandbox.clone()).tests
 }
 
-/// The lab-run step: grade the run's result after the work gate, record it,
-/// and hand back the verdict the in-memory outcome must agree with. A run
-/// with no `verify.grade` is untouched (`gate` is returned as it was).
-/// `raw` is the verify command's own verdict, for a run the gate skipped.
-/// Every graded run is recorded, a gate or prompt that failed included: the
-/// verdict is then a fail that says why.
-///
-/// `placement` is the run's own (`RunResult::placement`): the suite runs
-/// where the run placed its own tests, from the run's one read. A run that
-/// made none (no provider of a graded workload does today) reads the
-/// settings here, in the same process.
+/// Every graded run is recorded, one whose gate or prompt failed included. `placement` is the run's own, so the
+/// suite runs where the run's tests did. Why: #3354, #3832.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     run_dir: &Path,
@@ -1265,9 +1114,7 @@ pub(crate) fn apply(
     }))
 }
 
-/// [`record`], then the signal that stopped the grading, when one did
-/// (#3774): the stop is recorded first, then passed on, so the run ends
-/// stopped whether or not its record could be written.
+/// Recorded first, then the stop is passed on, whether or not the record could be written. Why: #3774.
 fn record_or_stop(
     run_dir: &Path,
     graded: GradeRecord,
@@ -1282,14 +1129,8 @@ fn record_or_stop(
     }
 }
 
-/// The verdict before grading, and the tests the gate counted as added.
-///
-/// A grader `suite` reads its runner's report, so it supersedes the work
-/// gate, whose test count reads `node --test` output only: the ungraded
-/// verdict is then the verify command's own (every other gate rule has a
-/// grader check: run_finished, scope, suite). The gate still runs and
-/// records its evidence. A declared `coverage_min_pct` has no grader check,
-/// so with one the gate's verdict stands.
+/// A grader `suite` supersedes the gate, which counts `node --test` output only. `coverage_min_pct` has no
+/// grader check, so with one the gate's verdict stands. Why: #3953.
 fn ungraded_verdict(
     spec: &GradeSpec,
     coverage_min_pct: Option<f32>,
@@ -1331,26 +1172,18 @@ fn ungraded_verdict(
     }
 }
 
-/// `darkmux lab grade <run>`: grade a kept run again, without re-running it.
 pub struct Regrade {
     pub run_dir: PathBuf,
     pub record: GradeRecord,
-    /// The verdict before grading, which the run's verdict ANDs with.
     pub ungraded: Ungraded,
-    /// Whether the record was written into the run's manifest.
     pub recorded: bool,
 }
 
-/// Grade a kept run with its workload's current `verify.grade`. The fixture is
-/// the run's own (`fixture.source_path`) unless `fixture` names another
-/// checkout; either way its content must hash to the run's recorded
-/// `baseline_hash`, so the run is graded against what it started from.
-/// Writes into the run's manifest only when `write` is set.
+/// Graded against what the run started from: the fixture must hash to the run's `baseline_hash`. Why: #3354.
 pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade> {
     regrade_with(run, fixture, write, &crate::lab::runtimes::in_image)
 }
 
-/// [`regrade`], reading a Docker image's runtimes with `probe` (#3832).
 pub(crate) fn regrade_with(run: &str, fixture: Option<&Path>, write: bool, probe: crate::lab::runtimes::Probe) -> Result<Regrade> {
     let run_dir = crate::lab::inspect::resolve_run_dir(run);
     let manifest = RunManifest::read(&run_dir)?;
@@ -1369,14 +1202,8 @@ pub(crate) fn regrade_with(run: &str, fixture: Option<&Path>, write: bool, probe
     })
 }
 
-/// A kept run's result graded by its workload's current grader, against the
-/// fixture it started from. Any error, a signal included, ends here: a kept
-/// run's manifest is written only with a verdict the grader reached. A
-/// grading the result made impossible ([`ResultFault`]) is that verdict: a
-/// graded fail, as the lab run records it.
-/// (#3832 review) With `record`, a regrade whose placement moved from where
-/// the run's tests ran is refused before it grades: its verdict would
-/// replace the run's shareable one with a verdict reached elsewhere.
+/// A kept run's manifest is written only with a verdict the grader reached. With `record`, a moved placement is
+/// refused first. Why: #3774, #3832.
 fn grade_kept(
     run_dir: &Path,
     manifest: &RunManifest,
@@ -1395,8 +1222,7 @@ fn grade_kept(
     Ok(graded)
 }
 
-/// `darkmux lab grade <run>...`: print each run's checks; 1 when any run
-/// fails or cannot be graded, else 0.
+/// 1 when any run fails or cannot be graded, else 0.
 pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
     let mut code = 0;
     for run in runs {
@@ -1416,7 +1242,6 @@ pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
     code
 }
 
-/// The prompt the model was given, and where the suite runs.
 fn prompt_and_runner(
     loaded: &crate::workloads::types::LoadedWorkload,
     placement: &crate::providers::coding_task::RunPlacement,
@@ -1424,14 +1249,7 @@ fn prompt_and_runner(
     Ok((crate::providers::coding_task::graded_prompt(loaded)?, Runner::for_workload(loaded, placement)?))
 }
 
-/// Where a regrade runs its suite: where the settings say now, read once
-/// (`RunPlacement::read`), as main always did, so this host's check of the
-/// backend and every remedy (`config set runtime.sandbox …`,
-/// `runtime.tests_on_host`) are the current settings' own. A regrade is its
-/// own process, run whenever the operator asks; when that is not where the
-/// run's own tests ran (its manifest's `isolation.tests`), the note names
-/// both, so the move is said, never made silently. `declared` is the
-/// workload's pinned image.
+/// Where the settings say now; when that is not where the run's tests ran, the note names both. Why: #3832.
 pub(crate) fn regrade_placement(
     manifest: &RunManifest,
     declared: Option<&str>,
@@ -1449,10 +1267,7 @@ pub(crate) fn regrade_placement(
     (placement, note)
 }
 
-/// (#3832 re-review F2) Refuse a Docker regrade's record when the image its
-/// suite runs in no longer has a runtime at the version the run measured
-/// there (`isolation.image_runtimes`): each such runtime, both versions and
-/// the image named. A runtime the run did not measure is no drift.
+/// A runtime the run did not measure is no drift. Why: #3832.
 fn refuse_image_drift(
     ran: Option<&crate::lab::manifest::RunIsolation>,
     now: &std::collections::BTreeMap<String, String>,
@@ -1476,16 +1291,11 @@ fn refuse_image_drift(
     )
 }
 
-/// Whether a regrade placed by `placement` runs its suite in an image.
 fn suite_in_image(placement: &crate::providers::coding_task::RunPlacement) -> bool {
     crate::lab::runtimes::in_docker(placement) && !placement.tests_on_host
 }
 
-/// Where a regrade of a run of `loaded` grades, after every refusal that
-/// comes before grading: the run's placement for `--record` (`record`), the
-/// build of each runtime darkmux supplies, and under Docker with `record`,
-/// the image's runtimes as `probe` reads them now. A move without
-/// `--record` is said on stderr.
+/// Every refusal that comes before grading. A move without `--record` is said on stderr. Why: #3832.
 fn placed_for_regrade(
     manifest: &RunManifest,
     loaded: &crate::workloads::types::LoadedWorkload,
@@ -1507,10 +1317,7 @@ fn placed_for_regrade(
     Ok(placement)
 }
 
-/// (#3832 re-review F1) What `--record` refuses before grading: a run that
-/// recorded no placement for its tests (no recorded grade could be shown to
-/// be where they ran, so `lab submit` would refuse the run for good), and a
-/// regrade whose placement `moved` ([`regrade_placement`]'s note).
+/// No grade of a run that recorded no placement could be shown to be where its tests ran. Why: #3832.
 fn refuse_unrecordable(manifest: &RunManifest, moved: Option<&str>) -> Result<()> {
     if manifest.isolation.as_ref().and_then(|i| i.tests.as_ref()).is_none() {
         bail!(
@@ -1525,8 +1332,7 @@ fn refuse_unrecordable(manifest: &RunManifest, moved: Option<&str>) -> Result<()
     }
 }
 
-/// (#3832 review) Why `lab grade --record` refuses a regrade whose placement
-/// moved: `note` is [`regrade_placement`]'s, naming both placements.
+/// Why: #3832.
 fn record_refusal(note: &str) -> String {
     let moved = note.strip_prefix("darkmux lab grade: ").unwrap_or(note);
     format!(
@@ -1536,11 +1342,7 @@ fn record_refusal(note: &str) -> String {
     )
 }
 
-/// (#3831 review) Refuse a regrade whose suite would run another build of a
-/// runtime than the run's did: each runtime the run recorded
-/// (`isolation.runtimes`) that darkmux would now supply at another version
-/// (a re-pinned release), both named. A runtime the regrade does not get
-/// from darkmux (Docker: the image's) is the placement note's to say.
+/// Covers what darkmux supplies; a runtime a Docker image supplies is the placement note's to say. Why: #3831.
 fn refuse_runtime_drift(ran: Option<&crate::lab::manifest::RunIsolation>, now: &std::collections::BTreeMap<String, String>) -> Result<()> {
     let ran = ran.map(|i| &i.runtimes).into_iter().flatten();
     let moved: Vec<String> = ran
@@ -1556,7 +1358,6 @@ fn refuse_runtime_drift(ran: Option<&crate::lab::manifest::RunIsolation>, now: &
     )
 }
 
-/// The workload's `verify.grade`, which a regrade needs.
 fn declared_grade(loaded: &crate::workloads::types::LoadedWorkload) -> Result<&GradeSpec> {
     loaded
         .manifest
@@ -1567,11 +1368,8 @@ fn declared_grade(loaded: &crate::workloads::types::LoadedWorkload) -> Result<&G
         .ok_or_else(|| anyhow!("workload \"{}\" declares no verify.grade", loaded.manifest.workload.id))
 }
 
-/// The run's own sandbox, where the lab keeps it; the manifest's path only
-/// for a run kept elsewhere (a run folder copied between machines still
-/// carries the first machine's path).
-/// It must still hash to the run's recorded `final_hash`, when there is one:
-/// a sandbox changed after the run is not what the run produced.
+/// The manifest's path is a fallback: a run folder copied between machines still carries the first one's.
+/// It must hash to `final_hash`, or it is not what the run produced. Why: #3953.
 fn kept_result(run_dir: &Path, manifest: &RunManifest) -> Result<PathBuf> {
     let kept = run_dir.join("sandbox");
     let result = if kept.is_dir() {
@@ -1594,7 +1392,6 @@ fn kept_result(run_dir: &Path, manifest: &RunManifest) -> Result<PathBuf> {
     Ok(result)
 }
 
-/// How a kept run's dispatch ended, from its manifest.
 fn kept_dispatch(manifest: &RunManifest) -> DispatchEnd {
     match (&manifest.escalation, manifest.ok) {
         (Some(reason), _) => DispatchEnd::Escalated {
@@ -1605,9 +1402,7 @@ fn kept_dispatch(manifest: &RunManifest) -> DispatchEnd {
     }
 }
 
-/// The workload a kept run names, loaded after the same unknown-key refusal a
-/// lab run gives (contract 7): a typo in `verify.grade` must not grade with a
-/// check left out.
+/// An unknown key is refused as a lab run does, so a typo in `verify.grade` never drops a check (contract 7).
 fn graded_workload(
     run_dir: &Path,
     manifest: &RunManifest,
@@ -1626,9 +1421,7 @@ fn graded_workload(
     loaded
 }
 
-/// The fixture a kept run is graded against: its own (`fixture.source_path`)
-/// unless `fixture` names another checkout, and either way hashing to the
-/// run's recorded `baseline_hash`.
+/// Any checkout will do if it hashes to the run's `baseline_hash`. Why: #3354.
 fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<PathBuf> {
     let fixture_dir = match fixture {
         Some(f) => f.to_path_buf(),
@@ -1661,9 +1454,8 @@ fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -
     Ok(fixture_dir)
 }
 
-/// The text `lab grade` prints for one run.
 impl Regrade {
-    /// The run's verdict: the ungraded one AND the grader's.
+    /// The ungraded verdict AND the grader's.
     pub fn passed(&self) -> bool {
         self.ungraded.passed && self.record.passed
     }

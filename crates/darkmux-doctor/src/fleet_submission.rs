@@ -1,38 +1,29 @@
-//! (#2916) `darkmux doctor`'s fleet work-submission rows: who this machine
-//! takes work from and in what scope, whether the fleet token resolves,
-//! whether the listener is bound, and what the identity provider reports.
-//!
-//! A pure evaluator over [`FleetSubmissionFacts`]; the binary gathers the
-//! facts (the doctor crate does not depend on the fleet crate). No row ever
-//! prints a node id, a token, or a hardware id.
+//! Pure over [`FleetSubmissionFacts`], which the binary gathers. No row ever prints a node id, a token
+//! or a hardware id: #2916.
 
 use crate::{Check, Status};
 
-/// What the identity provider reported, reduced to what doctor shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderReport {
-    /// The value names no provider this darkmux knows.
+    /// No provider this darkmux knows.
     Unknown { value: String },
     /// The provider could not answer.
     Down { value: String, detail: String },
-    /// This machine's node on the network: its name and the address the
-    /// listener binds.
+    /// `local_addr` is what the listener binds.
     Up { value: String, local_name: String, local_addr: Option<String> },
 }
 
-/// One allow-list entry, as doctor shows it.
+/// One allow-list entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustView {
-    /// The allow-list key (the peer's machine name).
+    /// The peer's machine name.
     pub name: String,
-    /// Whether the entry carries a node id at all.
     pub has_node_id: bool,
-    /// The node's name on the network NOW (looked up by its id), when the
-    /// provider could list nodes and the node is still there.
+    /// The node's name now, looked up by its id. `None`: the node is gone, or the provider could not list nodes.
     pub network_name: Option<String>,
-    /// Whether the provider sees the node online, when it says.
+    /// `None` when the provider does not say.
     pub online: Option<bool>,
-    /// False when the provider answered and the node is not on the network.
+    /// `false` only when the provider answered and the node is not there.
     pub node_on_network: bool,
     pub profiles: Vec<String>,
     pub roles: Vec<String>,
@@ -42,18 +33,14 @@ pub struct TrustView {
     pub workspace: bool,
 }
 
-/// (#2916 stage 2, #3035) A listener's busy settings: its
-/// `fleet.busy_policy`. (How many jobs one unmanaged endpoint takes at once
-/// is that endpoint's own `limits.concurrent_calls`, not a listener setting.)
+/// Not how many jobs an unmanaged endpoint takes: that is its own `limits.concurrent_calls`: #3035.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusySettings {
     pub policy: darkmux_types::config::BusyPolicy,
 }
 
-/// (#2916 stage 2 review C5) The busy settings the running daemon reports
-/// (what is in force; it reads config once, at start) and the ones
-/// `config.json` holds now (`None` when a value is bad: the generic
-/// enum-settings row reports that).
+/// The daemon reads config once, at start, so `running` is what is in force. `configured` is `None` when
+/// a value is bad: #2916.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BusyFacts {
     pub running: Option<BusySettings>,
@@ -66,68 +53,48 @@ pub struct FleetSubmissionFacts {
     pub port: u16,
     pub token_present: bool,
     pub provider: ProviderReport,
-    /// `Some(true)` = something accepts on the listener address,
-    /// `Some(false)` = nothing does, `None` = not probed (off, or no address).
+    /// `None`: not probed (off, or no address).
     pub listener_bound: Option<bool>,
-    /// `Err` = the allow-list could not be read.
+    /// `Err`: the allow-list could not be read.
     pub trusted: Result<Vec<TrustView>, String>,
-    /// The retired `darkmux:work` streams still present in Redis, when Redis
-    /// was configured and could be read.
+    /// The retired `darkmux:work` streams still in Redis.
     pub retired_streams: Vec<String>,
-    /// Consumers still registered on those streams (`XINFO CONSUMERS`), by
-    /// name (a machine id), with how long each has been idle. A consumer
-    /// idle for seconds is a 3.x daemon still claiming queue work.
+    /// Each stream consumer's machine id and how long it has been idle. One idle for seconds is a 3.x daemon
+    /// still claiming queue work.
     pub queue_consumers: Vec<(String, u64)>,
-    /// What the running daemon reports about its listener (`/health`'s
-    /// `fleet_listener`), when the daemon answered.
+    /// `/health`'s `fleet_listener`, when the daemon answered.
     pub daemon_listener_state: Option<String>,
-    /// Whether the running daemon reports a fleet token in ITS environment
-    /// (`/health`'s `fleet_token_set`), when it answered. The shell doctor
-    /// runs in may not have the one the daemon was started with.
+    /// `/health`'s `fleet_token_set`: the token in the daemon's environment, which the shell doctor runs in may
+    /// not have.
     pub daemon_token_set: Option<bool>,
-    /// Whether the running daemon can publish to the fleet hub's flow stream
-    /// (`/health`'s `hub_link`), when the daemon answered and a hub is configured.
+    /// `/health`'s `hub_link`, when the daemon answered and a hub is configured.
     pub daemon_hub_link: Option<darkmux_flow::HubLink>,
-    /// (#2916 stage 2) How the listener answers a busy seat.
     pub busy: BusyFacts,
-    /// (#2916 stage 2) This machine's resolved `machine_id`: the name a
-    /// `profile@machine` address uses for it.
+    /// The name a `profile@machine` address uses for this machine.
     pub local_machine: Option<String>,
-    /// (#3017) Each machine's clock against the hub's, in milliseconds
-    /// (negative = behind), from its newest presence beat: name and skew.
-    /// Only machines with a beat and a readable hub clock appear.
+    /// `(machine, milliseconds)` against the hub's clock, negative when behind. Only machines with a presence
+    /// beat and a readable hub clock: #3017.
     pub clock_skews: Vec<(String, i64)>,
 }
 
-/// The row naming this machine's node on the network and the address its
-/// listener binds.
 pub const IDENTITY_ROW: &str = "fleet identity";
-/// The row naming the listener's address, port and busy policy.
 pub const LISTENER_ROW: &str = "fleet listener";
-/// The row listing each allow-list entry's scope and node.
 pub const TRUST_ROW: &str = "fleet trust";
-/// (5.0) The rows whose detail IS the execution surface (the listener's
-/// address, port and busy policy, this machine's node, and what each trusted
-/// machine may run here): a remote viewer's doctor keeps each row and its
-/// remedy and withholds the detail ([`crate::shape_for_remote`]), as
-/// `/health` gives a non-local caller only the listener's coarse state.
+/// A remote viewer gets these rows and their remedies without the detail, which is what may run here
+/// ([`crate::shape_for_remote`]): #3157.
 pub const EXECUTION_SURFACE_ROWS: &[&str] = &[IDENTITY_ROW, LISTENER_ROW, TRUST_ROW];
 
 fn check(name: &str, status: Status, message: String, hint: Option<String>) -> Check {
     Check { name: name.into(), status, message, hint }
 }
 
-/// The rows. Nothing at all for a machine with the listener off and an
-/// empty allow-list and no leftover queue (a single machine has nothing to
-/// report).
+/// No rows with the listener off, an empty allow-list and no leftover queue: nothing to report.
 pub fn fleet_submission_checks(f: &FleetSubmissionFacts) -> Vec<Check> {
     let trusted_any = f.trusted.as_ref().map(|t| !t.is_empty()).unwrap_or(true);
     let mut rows = Vec::new();
     if f.listener_enabled || trusted_any {
         rows.push(token_row(f));
-        // (#2947) An unknown provider value is bad config, reported ONCE by
-        // the generic `fleet.identity.provider` enum-settings row (value,
-        // where it was set, valid values). No second Fail row here.
+        // The enum-settings row reports an unknown provider, once: #2947.
         if !matches!(f.provider, ProviderReport::Unknown { .. }) {
             rows.push(identity_row(f));
         }
@@ -174,9 +141,7 @@ pub fn fleet_submission_checks(f: &FleetSubmissionFacts) -> Vec<Check> {
     rows
 }
 
-/// (#3017) A machine whose clock differs from the hub's by more than
-/// `CLOCK_SKEW_THRESHOLD_MS`, in the same wording `machine list` prints. No
-/// row at all when every clock is within the threshold.
+/// In the wording `machine list` prints; `None` when every clock is within the threshold: #3017.
 fn clock_skew_row(f: &FleetSubmissionFacts) -> Option<Check> {
     let skewed: Vec<String> = f
         .clock_skews
@@ -199,9 +164,8 @@ fn clock_skew_row(f: &FleetSubmissionFacts) -> Option<Check> {
     ))
 }
 
-/// The daemon's link to the hub's flow stream. While it is down the daemon
-/// keeps writing its local day files and re-sends them when the hub answers, so
-/// the row says what is owed, not that anything is lost.
+/// While the link is down the daemon keeps its local day files and re-sends them, so the row says what is
+/// owed, not that anything is lost.
 fn hub_link_row(link: &darkmux_flow::HubLink) -> Check {
     use darkmux_flow::HubLink;
     match link {
@@ -209,7 +173,7 @@ fn hub_link_row(link: &darkmux_flow::HubLink) -> Check {
         HubLink::Unverified => {
             check("flow hub link", Status::Pass, "no write has been attempted yet".into(), None)
         }
-        // (#3035) A link state a newer darkmux reported: not a pass.
+        // A link state a newer darkmux reported: not a pass.
         HubLink::Unknown => check(
             "flow hub link",
             Status::Warn,
@@ -283,9 +247,7 @@ fn identity_row(f: &FleetSubmissionFacts) -> Check {
             format!(
                 "{value}: this machine is `{local_name}`{}{}",
                 local_addr.as_deref().map(|a| format!(" at {a}")).unwrap_or_default(),
-                // (#2916 stage 2, decision 10) Addresses resolve at dispatch
-                // time against the roster, by machine_id; presence reads it
-                // once per daemon start.
+                // Resolved at dispatch time by machine_id; presence reads the roster once per daemon start.
                 f.local_machine
                     .as_deref()
                     .map(|m| format!(
@@ -337,8 +299,7 @@ fn listener_row(f: &FleetSubmissionFacts) -> Check {
     }
 }
 
-/// (#2916 stage 2) What a busy seat gets, for the listener row: the
-/// running daemon's settings, or the file's when the daemon did not say.
+/// The running daemon's settings, or the file's when the daemon did not say.
 fn busy_note(f: &FleetSubmissionFacts) -> String {
     let BusyFacts { running, configured } = f.busy;
     let Some(shown) = running.or(configured) else { return String::new() };
@@ -350,8 +311,7 @@ fn busy_note(f: &FleetSubmissionFacts) -> String {
         (Some(r), Some(c)) if r != c => {
             note.push_str(&format!("; config.json now says {}: restart `darkmux serve` to apply it", describe_busy(c)));
         }
-        // The daemon and the file agree, or the file's value is bad (the
-        // enum-settings row reports that), or neither said anything.
+        // A bad value in the file is the enum-settings row's to report.
         (Some(_), Some(_)) | (Some(_), None) | (None, None) => {}
     }
     note
@@ -363,9 +323,7 @@ fn describe_busy(b: BusySettings) -> String {
         BusyPolicy::Queue => "queues the rest",
         BusyPolicy::Refuse => "refuses the rest at once",
     };
-    // (#2916 stage 2 review C3) The listener counts only the jobs other
-    // machines submit; a local model this machine is using for its own
-    // dispatch is not "busy" to it.
+    // The listener counts only jobs other machines submit, not a model busy with this machine's own dispatch.
     format!(
         "one fleet job per local model (this machine's own dispatches are not counted), and per \
          unmanaged endpoint as many as its limits.concurrent_calls allows (one when it declares none); \
@@ -538,8 +496,6 @@ mod tests {
         assert!(row(&rows, "fleet identity").message.contains("this machine is `studio`"));
     }
 
-    /// (#2916 stage 2) The rows say how a busy seat is answered, and what
-    /// name a `profile@machine` address uses for this machine.
     #[test]
     fn the_rows_name_the_busy_policy_and_the_address_name() {
         let f = FleetSubmissionFacts { busy: BusyFacts { running: Some(queue()), configured: Some(queue()) }, ..facts() };
@@ -549,15 +505,12 @@ mod tests {
         assert!(!l.contains("config.json"), "the daemon and the file agree: {l}");
         let i = &row(&rows, "fleet identity").message;
         assert!(i.contains("`<profile>@studio`") && i.contains("restart `darkmux serve`"), "{i}");
-        // A bad policy value is the enum-settings row's to report, not this one's.
+        // A bad policy value is the enum-settings row's to report.
         let f = FleetSubmissionFacts { busy: BusyFacts::default(), ..facts() };
         assert_eq!(row(&fleet_submission_checks(&f), "fleet listener").message, "listening on 100.64.0.2:8766");
     }
 
-    /// (#2916 stage 2 review C5) The row shows what the running daemon
-    /// uses; a file that says otherwise is named, with the restart that
-    /// applies it; with no daemon answer, the file's values are marked as
-    /// such.
+    /// Why: #2916.
     #[test]
     fn the_busy_row_shows_the_running_values_and_what_a_restart_would_change() {
         let f = FleetSubmissionFacts { busy: BusyFacts { running: Some(refuse()), configured: Some(queue()) }, ..facts() };
@@ -569,8 +522,7 @@ mod tests {
         assert!(l.contains("`queue`") && l.contains("from config.json; the running daemon did not report"), "{l}");
     }
 
-    /// (#2947) A bad provider value gets no `fleet identity` row: the
-    /// generic enum-settings row is the one Fail for it.
+    /// Why: #2947.
     #[test]
     fn an_unknown_provider_value_is_left_to_the_enum_settings_row() {
         let f = FleetSubmissionFacts { provider: ProviderReport::Unknown { value: "zz".into() }, ..facts() };
@@ -579,8 +531,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
     }
 
-    /// (#3017) Doctor warns on a clock past the threshold, in `machine list`'s
-    /// wording, and says nothing under it.
+    /// Why: #3017.
     #[test]
     fn a_clock_skew_warns_only_past_the_threshold() {
         let rows_for = |skews: Vec<(String, i64)>| {
@@ -602,9 +553,7 @@ mod tests {
         assert!(fleet_submission_checks(&f).is_empty());
     }
 
-    /// The shell has no token but the running daemon does: the row warns and
-    /// says whose environment holds it. Without that word from the daemon
-    /// (none reachable, or it reports none) the row keeps failing.
+    /// The shell doctor runs in may lack the token the daemon was started with.
     #[test]
     fn a_token_only_the_daemon_holds_warns_with_a_note() {
         let f = FleetSubmissionFacts { token_present: false, daemon_token_set: Some(true), ..facts() };
@@ -674,8 +623,7 @@ mod tests {
         assert!(rows[0].hint.as_deref().unwrap().contains("redis-cli DEL darkmux:work darkmux:work:inference"));
     }
 
-    /// (#2916 review C6) A 3.x daemon still consuming the queue is named and
-    /// fails; the listener row carries the daemon's own reason.
+    /// A 3.x daemon. Why: #2916.
     #[test]
     fn live_queue_consumers_fail_and_the_daemon_reason_shows() {
         let f = FleetSubmissionFacts {
@@ -703,8 +651,7 @@ mod tests {
 
     #[test]
     fn no_row_prints_a_node_id() {
-        // TrustView carries no id at all; this pins that the rendered text
-        // is built only from names.
+        // `TrustView` carries no node id, so the rendered text is built only from names.
         let rows = fleet_submission_checks(&facts());
         for c in rows {
             assert!(!c.message.contains("nLAPTOP") && !c.hint.unwrap_or_default().contains("nLAPTOP"));

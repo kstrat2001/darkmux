@@ -1,9 +1,5 @@
-//! (#3569) The `installed engines` row: an engine darkmux starts servers for
-//! (Tensorfold, rec's Flint) that is installed, usable and declared by no
-//! endpoint, with the command that adds it. Informational: it passes. Read-only: detection asks each
-//! installed binary its version and models
-//! (`darkmux_profiles::engine::detect`), and starts, loads and pulls
-//! nothing. LM Studio and the default engine have rows of their own.
+//! An installed, usable engine that no endpoint declares, with the command that adds it: #3569.
+//! Read-only: it starts, loads and pulls nothing.
 
 use crate::{Check, Status};
 use darkmux_profiles::engine::detect::{self, DetectedEngine, DetectedState};
@@ -13,8 +9,7 @@ const NAME: &str = "installed engines";
 pub(crate) fn check_installed_engines() -> Check {
     match darkmux_profiles::profiles::load_registry_quiet(None) {
         Ok(loaded) => installed_engines_row(&detect::detect_servers(Some(&loaded.registry))),
-        // Without the registry, what is configured is not known; the
-        // `profile registry` row reports why it does not load.
+        // What is configured is unknown; the `profile registry` row reports why it does not load.
         Err(_) => row(
             Status::Pass,
             "not checked: the profile registry does not load".into(),
@@ -23,8 +18,7 @@ pub(crate) fn check_installed_engines() -> Check {
     }
 }
 
-/// The row, its text safe on a terminal: a model id or reason an engine
-/// supplied may hold a control character, which is shown escaped.
+/// An engine supplies the model ids and reasons, so a control character in one is shown escaped: #3569.
 fn row(status: Status, message: String, hint: Option<String>) -> Check {
     let shown = |t: &str| darkmux_types::user_files::escape_text(t);
     Check {
@@ -35,13 +29,10 @@ fn row(status: Status, message: String, hint: Option<String>) -> Check {
     }
 }
 
-/// The row: a warning naming each engine that could be added, else what
-/// was found and why it needs nothing.
 pub(crate) fn installed_engines_row(found: &[DetectedEngine]) -> Check {
     let addable: Vec<&DetectedEngine> = found.iter().filter(|d| d.can_add).collect();
-    // Informational, never a warning: an engine installed and left out of
-    // profiles.json may be left out on purpose, and a row the operator
-    // cannot silence would only teach them to skip doctor's warnings.
+    // Never a warning: an engine may be left out on purpose, and a row the operator cannot silence teaches
+    // them to skip doctor's warnings: #3618.
     if !addable.is_empty() {
         return row(
             Status::Pass,
@@ -66,7 +57,6 @@ pub(crate) fn installed_engines_row(found: &[DetectedEngine]) -> Check {
     )
 }
 
-/// An addable engine: what it holds, and that nothing declares it.
 fn waiting(d: &DetectedEngine) -> String {
     let models = d
         .models
@@ -84,7 +74,6 @@ fn waiting(d: &DetectedEngine) -> String {
     )
 }
 
-/// An engine that needs nothing: configured, or not usable and why.
 fn standing(d: &DetectedEngine) -> String {
     let endpoints = || {
         d.endpoints
@@ -141,8 +130,6 @@ mod tests {
         )
     }
 
-    /// An installed, usable engine no endpoint declares is a warning naming
-    /// it, its models, and the command that adds it after confirming.
     #[test]
     fn an_installed_engine_no_endpoint_declares_is_named_with_the_command_that_adds_it() {
         let c = installed_engines_row(&[flint(&[("flint-int4", Some(262_144))], &[])]);
@@ -176,8 +163,7 @@ mod tests {
         );
     }
 
-    /// The command names the flags darkmux cannot fill in: the model when
-    /// the engine holds several, the context when it states none.
+    /// The model when the engine holds several, the context when it states none.
     #[test]
     fn the_add_command_names_what_darkmux_cannot_fill_in() {
         assert_eq!(
@@ -207,8 +193,6 @@ mod tests {
             .contains("--add-engine tensorfold --n-ctx <tokens>"));
     }
 
-    /// Nothing to add passes: no engine installed, one configured, or one
-    /// that cannot be used (which says why, and offers no command).
     #[test]
     fn nothing_to_add_passes_and_says_what_was_found() {
         let none = installed_engines_row(&[]);
@@ -240,8 +224,7 @@ mod tests {
         );
     }
 
-    /// (#3569 review) A model id an engine lists with a control character
-    /// is shown escaped, never written to the terminal as is.
+    /// Why: #3569.
     #[test]
     fn an_engines_control_characters_are_shown_escaped() {
         let tf = judge_tensorfold(

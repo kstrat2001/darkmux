@@ -1,28 +1,14 @@
-//! Every event a role execution writes to `trajectory.jsonl`, as one type.
-//!
-//! The runtime builds these and serializes them; the host and the lab parse
-//! the same type back. The `type` string of each event is its serde rename
-//! below and nowhere else, so a writer and a reader cannot spell an event
-//! differently.
-//!
-//! Reading is lenient, because the file is an append-only archive: every
-//! struct takes `#[serde(default)]`, so a field an older runtime did not
-//! write reads as its default, and an event type this build does not know
-//! reads as [`TrajectoryEvent::Unknown`]. A line that is not JSON, or whose
-//! known fields have the wrong JSON type, is skipped by [`parse_line`].
+//! Every event in `trajectory.jsonl`. One type for writer and reader: an event's name is its serde rename only.
+//! Archives are append-only, so reading is lenient: a missing field defaults, a new type is `Unknown`.
 
 use serde::{Deserialize, Serialize};
 
 use crate::usage::Usage;
 
-/// One trajectory line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum TrajectoryEvent {
-    /// The first line of a trajectory (#3035): the file's data-shape
-    /// version. Not an execution event: the fold records the version and
-    /// counts nothing for it, so an otherwise empty trajectory still folds
-    /// empty.
+    /// The first line, not an execution event: the fold counts nothing for it. Why: #3035.
     #[serde(rename = "trajectory.header")]
     Header(Header),
     #[serde(rename = "dispatch.start")]
@@ -97,21 +83,13 @@ pub enum TrajectoryEvent {
     FeedbackInjected(FeedbackInjected),
     #[serde(rename = "dispatch.endpoint.tool_call_refused")]
     EndpointToolCallRefused(EndpointToolCallRefused),
-    /// An event type this build does not know. Never written.
+    /// From a newer build; never written.
     #[serde(other)]
     Unknown,
 }
 
-/// Parse one trajectory line. `None` for a blank line, a line that is not
-/// JSON (a run killed mid-write ends in a partial line), or a known event
-/// whose `type`, `seq` or a number or flag field has the wrong JSON type:
-/// every count is built from those, so a wrong one is skipped, not
-/// guessed. A TEXT or opaque field of the wrong type (an older runtime's
-/// non-string `args`, say) reads as absent instead of dropping the event
-/// and every count it feeds. The token counts inside a `usage` block are
-/// read one by one on every path, the strict one included: a count that is
-/// not a whole number reads as unreported ([`crate::Usage`]), never as a
-/// reason to drop the event.
+/// `None` for a torn line, or a known event whose `type`, `seq`, number or flag has the wrong JSON type: every
+/// count is built from those. A mistyped text field reads as absent and keeps the event. Why: #2992.
 pub fn parse_line(line: &str) -> Option<TrajectoryEvent> {
     let line = line.trim();
     if line.is_empty() {
@@ -120,15 +98,10 @@ pub fn parse_line(line: &str) -> Option<TrajectoryEvent> {
     serde_json::from_str(line).ok().or_else(|| parse_tolerant(line))
 }
 
-/// The fields that identify an event: never dropped to rescue it.
+/// Never dropped to rescue the event.
 const IDENTIFYING_FIELDS: [&str; 2] = ["type", "seq"];
 
-/// The strict parse failed. Each field is judged on its own, beside the
-/// identifying fields (every event struct is flat and defaults whatever is
-/// absent): one that reads is kept; one that does not is dropped only when
-/// the event would accept text there, i.e. it is a text field. A mistyped
-/// number or flag leaves the event unreadable. Runs only on a line that
-/// already failed, so the ordinary path pays nothing for it.
+/// Keeps each field that reads; drops one that does not only when the event accepts text there. Why: #2992.
 fn parse_tolerant(line: &str) -> Option<TrajectoryEvent> {
     let serde_json::Value::Object(obj) = serde_json::from_str::<serde_json::Value>(line).ok()? else {
         return None;
@@ -151,14 +124,12 @@ fn parse_tolerant(line: &str) -> Option<TrajectoryEvent> {
     serde_json::from_value(serde_json::Value::Object(kept)).ok()
 }
 
-/// `trajectory.header`: the version of the shape the rest of the file is in.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Header {
     pub schema_version: String,
 }
 
-/// `dispatch.start`: the first execution event.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DispatchStart {
@@ -166,32 +137,25 @@ pub struct DispatchStart {
     pub model: String,
     pub system_chars: u64,
     pub prompt_chars: u64,
-    /// The ADVERTISED tool names: what the model was offered after the
-    /// allow-list, not what the host requested.
+    /// What the model was offered after the allow-list, not what the host requested.
     pub tools: Vec<String>,
 }
 
-/// The `dispatch.complete` result of an execution a signal ended (the
-/// runtime's SIGTERM/SIGINT path, or a host that found no terminal record
-/// after the execution died). Never a reason the loop chose.
+/// A signal ended the execution: never a reason the loop chose. Why: #3014.
 pub const RESULT_INTERRUPTED: &str = "interrupted";
 
-/// The prefix every runtime escalation reason carries (`escalation_*`).
 const ESCALATION_PREFIX: &str = "escalation";
 
-/// A `dispatch.complete` / envelope `result`, typed (F2). The one parse of
-/// that string, so no surface compares `result` text itself and a deliberate
-/// escalation can never be read as an error.
+/// The one parse of `result`, so a deliberate escalation never reads as an error. Why: #3039.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalResult {
     Stop,
     MaxTurns,
-    /// The runtime stopped on purpose, at an operator-configured bound or a
-    /// detected loop, and handed the work to a higher tier. Not a failure.
+    /// Stopped on purpose, at a configured bound or a detected loop: not a failure.
     Escalated,
     Interrupted,
     Error,
-    /// A result this reader does not know (a newer runtime).
+    /// From a newer runtime.
     Other,
 }
 
@@ -208,49 +172,41 @@ impl TerminalResult {
     }
 }
 
-/// `dispatch.complete`: the last event, written on every exit the runtime
-/// reaches. A SIGTERM or SIGINT writes it with `result: "interrupted"`
-/// ([`RESULT_INTERRUPTED`]); SIGKILL is uncatchable and writes none.
+/// Written on every exit the runtime reaches; SIGKILL cannot be caught and writes none.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DispatchComplete {
     pub ts: u64,
-    /// The terminal reason: `stop`, `max_turns`, an `escalation_*` reason,
-    /// `error`, or `interrupted` ([`RESULT_INTERRUPTED`]).
+    /// `stop`, `max_turns`, an `escalation_*` reason, `error` or [`RESULT_INTERRUPTED`].
     pub result: String,
-    /// The runtime's own wall clock for the execution, rests included.
+    /// Rests included.
     pub wall_ms: u64,
-    /// The POST-CLAMP turn delay the loop applied. `None` when the loop
-    /// returned an error (nothing to report) or the runtime predates it.
+    /// After clamping. `None` when the loop returned an error, or from an older runtime.
     pub turn_delay_effective_ms: Option<u64>,
 }
 
-/// `model.streaming.start`: a streamed call begins, before any chunk.
+/// Written before any chunk.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamingStart {
     pub seq: u64,
     pub ts: u64,
-    /// Total length of the system-role messages in the request.
     pub system_chars: u64,
-    /// Total length of every other message in the request.
+    /// Every message but the system ones.
     pub prompt_chars: u64,
 }
 
-/// What the model is doing mid-stream, when it is more than writing text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamPhase {
-    /// A tool call has been named and its arguments are being written. The
-    /// viewer matches this spelling (`ui/src/lib/tokenRate.ts`).
+    /// The viewer matches this spelling (`ui/src/lib/tokenRate.ts`).
     WritingToolCall,
-    /// (#3035) A value a newer darkmux wrote that this build does not know.
-    /// Never written by this build; read, never treated as any known value.
+    /// From a newer darkmux; never written: #3035.
     #[serde(other)]
     Unknown,
 }
 
-/// `model.partial`: one streamed chunk. Stats only, never the chunk text.
+/// Stats only, never the chunk text.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Partial {
@@ -258,20 +214,18 @@ pub struct Partial {
     pub ts: u64,
     pub partial_index: u64,
     pub delta_chars: u64,
-    /// Answer text so far in THIS stream (reasoning excluded).
+    /// Answer text in this stream, reasoning excluded.
     pub cumulative_chars: u64,
     pub tool_calls_present: bool,
-    /// Generated chars so far including separate-field reasoning.
+    /// Reasoning and tool-call arguments included: #2877.
     pub generated_chars: Option<u64>,
-    /// Absent while no tool call is named.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<StreamPhase>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
 }
 
-/// `model.tool_call.writing`: a tick while the endpoint is silent and a tool
-/// call has been named. Not a chunk: its counts are the last chunk's.
+/// A tick while the endpoint is silent mid tool call: its counts are the last chunk's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolCallWriting {
@@ -298,22 +252,17 @@ impl Default for ToolCallWriting {
     }
 }
 
-/// `model.prompt.progress` (#3210, trajectory 1.1): the engine reported how
-/// much of this request's uncached prompt it has processed, in tokens, before its first output
-/// ([`crate::PromptProgressSample`] recognizes the shapes). Not a chunk.
+/// Prefill progress before the first output; not a chunk. Why: #3210.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PromptProgress {
     pub seq: u64,
     pub ts: u64,
-    /// Tokens of the uncached prompt processed so far.
     pub processed: u64,
-    /// Tokens the engine has to process: this request's prompt less what
-    /// its prompt cache held, not the whole prompt.
+    /// The uncached prompt: what the prompt cache held is not in it.
     pub total: u64,
 }
 
-/// `model.streaming.end`: the stream terminated, before `model.completed`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamingEnd {
@@ -324,20 +273,17 @@ pub struct StreamingEnd {
     pub tool_calls_count: u64,
     /// How many times the runtime looked at this call's output mid-stream.
     pub observations: Option<u64>,
-    /// Generated chars over the endpoint's `completion_tokens`; `None` when
-    /// the endpoint reported no usage.
+    /// `None` when the endpoint reported no usage.
     pub chars_per_token: Option<f64>,
 }
 
-/// One tool call a `model.completed` reported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolCallEntry {
     pub id: String,
     pub name: String,
     pub arguments_chars: u64,
-    /// The call's `path` argument, for a tool that takes one. Never the
-    /// content.
+    /// The call's `path` argument, never its content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// `Some(false)` on a call that will not run; absent on one that will.
@@ -345,43 +291,34 @@ pub struct ToolCallEntry {
     pub runs: Option<bool>,
 }
 
-/// `model.completed`: one chat-completion response. A checkpoint
-/// continuation reports its own, under the SAME `seq` as the turn it
-/// resumes.
+/// A checkpoint continuation writes its own, under the `seq` of the turn it resumes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelCompleted {
     pub seq: u64,
     pub ts: u64,
     pub finish_reason: String,
-    /// `None` when the reply carried no usage block (a cut stream is never
-    /// billed).
+    /// `None` when the reply carried none: a cut stream is never billed.
     pub usage: Option<Usage>,
     pub tool_calls: Option<Vec<ToolCallEntry>>,
-    /// The model the server says answered. Absent when it named none.
+    /// As the server names it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_model: Option<String>,
     /// True when `tool_calls` carry their `runs` marks.
     #[serde(default, skip_serializing_if = "is_false")]
     pub calls_planned: bool,
-    /// The runtime's own estimate of the completion tokens of a call IT cut
-    /// (the degeneracy gate, a silent stream). Such a call has `usage: None`
-    /// because the endpoint never sent one; this is what streamed past
-    /// before the cut, never a reported count.
+    /// The runtime's estimate for a call it cut itself, which has no `usage`. Why: #3018.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_estimate: Option<u64>,
 }
 
 impl ModelCompleted {
-    /// A `length` finish is a continuation of the same logical turn, not its
-    /// end. The loop decides whether to run its terminal fold on exactly
-    /// this test.
+    /// A `length` finish continues the same turn. The loop's terminal fold runs on this same test.
     pub fn ends_turn(&self) -> bool {
         self.finish_reason != "length"
     }
 }
 
-/// `model.reasoning`: the thinking text of one turn, in full.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Reasoning {
@@ -389,29 +326,23 @@ pub struct Reasoning {
     pub ts: u64,
     pub reasoning_text: String,
     pub reasoning_chars: u64,
-    /// `inline-think-tags` or `separate-field`. Absent on the oldest
-    /// runtimes, which only parsed inline tags.
+    /// `inline-think-tags` or `separate-field`; absent on the oldest runtimes.
     pub reasoning_format: Option<String>,
 }
 
-/// How a tool call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolOutcomeKind {
-    /// Ran and reported success.
     Ok,
-    /// Ran and reported a non-zero result (a red test is work).
+    /// Ran with a non-zero result: a red test is work.
     Reported,
     /// Did not run, or could not complete.
     Failed,
-    /// (#3035) A value a newer darkmux wrote that this build does not know.
-    /// Never written by this build; read, never treated as any known value.
+    /// From a newer darkmux; never written: #3035.
     #[serde(other)]
     Unknown,
 }
 
-/// `tool.completed`: one executed tool call, with its arguments preview and
-/// its result in full.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolCompleted {
@@ -422,19 +353,17 @@ pub struct ToolCompleted {
     /// A preview, capped by the runtime.
     pub args: String,
     pub args_chars: u64,
-    /// An accepted `create_finding`'s emission, verbatim; `None` for every
-    /// other call. Free-form JSON by contract (#3035): the model's own arguments.
+    /// An accepted `create_finding`'s arguments, free-form because the model wrote them: #3035.
     pub emitted: Option<serde_json::Value>,
-    /// The emission's 1-based ordinal in this execution.
+    /// 1-based within the execution.
     pub emit_seq: Option<u64>,
-    /// The TRUE result length, so a future cap's truncation is visible.
+    /// Before any cap, so truncation is visible.
     pub result_chars: u64,
     pub result: String,
     pub outcome: Option<ToolOutcomeKind>,
     pub exit_code: Option<i64>,
     pub failure_reason: Option<String>,
-    /// Did the tool do its job (true for a red test). Absent on runtimes
-    /// older than #469, which counted every call as a success.
+    /// True for a red test. Absent before #469, when every call counted as a success.
     pub ok: bool,
 }
 
@@ -459,8 +388,7 @@ impl Default for ToolCompleted {
     }
 }
 
-/// `tool_call.promoted`: plain-text tool-call markup the runtime turned back
-/// into structured calls.
+/// Plain-text markup turned back into structured calls.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolCallPromoted {
@@ -488,8 +416,7 @@ impl Default for ToolCallPromoted {
     }
 }
 
-/// `tool_call.promotion_suppressed`: nothing promoted because every opener
-/// sat inside a markdown fence.
+/// Every opener sat inside a markdown fence.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PromotionSuppressed {
@@ -498,16 +425,13 @@ pub struct PromotionSuppressed {
     pub xml_openers_skipped_as_fenced: u64,
 }
 
-/// Why the loop slept.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub enum RestReason {
-    /// Routine turn-to-turn cool-down (`turn_delay_ms`). The reading of a
-    /// rest recorded before reasons existed.
+    /// Also the reading of a rest recorded before reasons existed.
     #[default]
     TurnDelay,
-    /// A paced rest: the pace file's own reason (a manual pause, or the
-    /// thermal governor's `thermal-duty-cycle`).
+    /// The pace file's own reason: a manual pause, or `thermal-duty-cycle`.
     Paced(String),
 }
 
@@ -532,8 +456,7 @@ impl From<RestReason> for String {
     }
 }
 
-/// `runtime.rest`: one sleep between turns. `ms` is the duration actually
-/// slept.
+/// `ms` is what was actually slept.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rest {
@@ -541,23 +464,22 @@ pub struct Rest {
     pub ts: u64,
     pub ms: u64,
     pub reason: RestReason,
-    /// The pace file's `state` (e.g. the thermal state that tripped it).
+    /// The pace file's `state`.
     pub state: Option<String>,
 }
 
-/// `compaction.start`: a compaction is about to call its compactor.
+/// Written before the compactor is called.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionStart {
     pub generation: u64,
     pub ts: u64,
-    /// The compactor model id; absent when the runtime was given none.
+    /// Absent when the runtime was given none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_model: Option<String>,
 }
 
-/// `compaction.call`: one compactor model call that got a reply. A
-/// sub-execution of the utility role, never a turn.
+/// A compactor call that got a reply: a sub-execution of the utility role, never a turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionCall {
@@ -569,7 +491,7 @@ pub struct CompactionCall {
     pub reported_model: Option<String>,
 }
 
-/// `compaction`: a compaction was installed.
+/// Written once the compaction is installed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Compaction {
@@ -578,18 +500,16 @@ pub struct Compaction {
     pub before_messages: u64,
     pub after_messages: u64,
     pub summary_chars: u64,
-    /// The exact prompt-token count that triggered it.
+    /// The exact count that triggered it.
     pub tokens_before: Option<u64>,
     /// A chars/4 estimate of the compacted buffer.
     pub tokens_after: Option<u64>,
-    /// (#3074) The compactor's reply was cut off and lexically repaired
-    /// before it parsed, so the installed summary is lossy. Absent when the
-    /// reply parsed cleanly.
+    /// The reply was cut off and repaired before it parsed, so the summary is lossy. Why: #3074.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lexically_repaired: bool,
 }
 
-/// `compaction.skipped`: triggered and refused; nothing was installed.
+/// Triggered and refused: nothing was installed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionSkipped {
@@ -600,8 +520,7 @@ pub struct CompactionSkipped {
     pub reason: String,
 }
 
-/// `compaction.unproductive`: compaction keeps leaving the thread above its
-/// own trigger.
+/// Compaction keeps leaving the thread above its own trigger.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompactionUnproductive {
@@ -612,20 +531,18 @@ pub struct CompactionUnproductive {
     pub trigger_tokens: u64,
 }
 
-/// `dispatch.context`: per-turn context occupancy.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Context {
     pub seq: u64,
     pub ts: u64,
-    /// The exact prompt-token count the endpoint reported.
+    /// The count the endpoint reported.
     pub used: u64,
-    /// The configured context window; `None` when unconfigured.
+    /// `None` when unconfigured.
     pub max: Option<u64>,
 }
 
-/// `dispatch.context.stale_tokens`: the endpoint's prompt count froze while
-/// the thread grew.
+/// The endpoint's prompt count froze while the thread grew.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StaleContextTokens {
@@ -637,8 +554,7 @@ pub struct StaleContextTokens {
     pub message_count: u64,
 }
 
-/// `dispatch.pre_send_bound`: the assembled prompt exceeded the declared
-/// window, and what was trimmed.
+/// The assembled prompt exceeded the declared window, and this is what was trimmed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PreSendBound {
@@ -651,23 +567,19 @@ pub struct PreSendBound {
     pub fits: bool,
 }
 
-/// What a checkpoint decided.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Let the turn keep going.
     #[default]
     Continue,
     /// Close the thought and ask for the answer.
     Conclude,
-    /// (#3035) A value a newer darkmux wrote that this build does not know.
-    /// Never written by this build; read, never treated as any known value.
+    /// From a newer darkmux; never written: #3035.
     #[serde(other)]
     Unknown,
 }
 
-/// `dispatch.checkpoint`: the harness checked in on a turn at the reasoning
-/// interval.
+/// The harness checked in on a turn at the reasoning interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Checkpoint {
@@ -676,31 +588,25 @@ pub struct Checkpoint {
     pub checkpoint: u64,
     /// `None` when the slice was too short to judge.
     pub slice_tokens: Option<u64>,
-    /// `None` when the slice was too short to judge (never a 0.0, which
-    /// would read as maximally repetitive).
+    /// `None` when too short to judge: 0.0 would read as maximally repetitive.
     pub tail_ratio: Option<f64>,
     pub verdict: Verdict,
     pub judged_chars: Option<u64>,
-    /// The degeneracy policy in force, as recorded (`off`/`record`/`warn`/
-    /// `conclude`, or `enforce`/`observe` before 4.0).
+    /// `off`, `record`, `warn` or `conclude`; `enforce` or `observe` before 4.0.
     pub policy: Option<String>,
-    /// What the detector FOUND, independent of whether it was allowed to
-    /// act. Absent on records older than the field.
+    /// What the detector found, even where the policy kept it from acting.
     pub would_conclude: Option<bool>,
-    /// The bound judged against, with its provenance. Opaque here: the host
-    /// forwards it verbatim.
+    /// Opaque here: the host forwards it verbatim.
     pub bound: Option<serde_json::Value>,
 }
 
 impl Checkpoint {
-    /// Whether the detector judged this slice degenerate. A record older
-    /// than `would_conclude` only knows what it did, so a conclusion counts.
+    /// A record older than `would_conclude` only knows what it did, so a conclusion counts.
     pub fn judged_degenerate(&self) -> bool {
         self.would_conclude.unwrap_or(self.verdict == Verdict::Conclude)
     }
 }
 
-/// `dispatch.gate.observation`: one look at the stream.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GateObservation {
@@ -716,7 +622,7 @@ pub struct GateObservation {
     pub acted: Option<bool>,
 }
 
-/// `dispatch.gate.abort`: the in-stream observer ended a call itself.
+/// The in-stream observer ended the call itself.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GateAbort {
@@ -726,14 +632,13 @@ pub struct GateAbort {
     pub slice_chars: u64,
     pub generated_chars: u64,
     pub interval_tokens: u64,
-    /// Always false for a degeneracy abort; a `true` is a bug announcing
-    /// itself.
+    /// Always false for a degeneracy abort: a `true` is a bug.
     pub tool_call_in_flight: bool,
     pub policy: Option<String>,
     pub acted: bool,
 }
 
-/// `dispatch.cycle.suspected`: the same tool call K times in a window.
+/// The same tool call K times in a window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CycleSuspected {
@@ -741,15 +646,14 @@ pub struct CycleSuspected {
     pub ts: u64,
     pub tool_name: String,
     pub canonical_args: String,
-    /// The target file's firing-time content hash; absent without a target.
+    /// The target file's hash at firing time; absent without a target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_hash: Option<String>,
     pub count: u64,
     pub window_size: u64,
 }
 
-/// `dispatch.reasoning_loop.suspected`: the same reasoning K times in a
-/// window.
+/// The same reasoning K times in a window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReasoningLoopSuspected {
@@ -759,8 +663,7 @@ pub struct ReasoningLoopSuspected {
     pub window_size: u64,
 }
 
-/// `dispatch.reasoning_bound.not_applied`: the model does not appear to
-/// reason, so the check-in interval is not applied to fresh turns.
+/// The model does not seem to reason, so fresh turns get no check-in interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReasoningBoundNotApplied {
@@ -768,7 +671,7 @@ pub struct ReasoningBoundNotApplied {
     pub ts: u64,
 }
 
-/// `dispatch.tool.repeated_failure`: one call signature kept failing.
+/// One call signature kept failing.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RepeatedToolFailure {
@@ -781,23 +684,20 @@ pub struct RepeatedToolFailure {
     pub failure_count: u64,
 }
 
-/// `dispatch.intra_turn_stall.recovered` and
-/// `dispatch.empty_tool_calls.recovered`: a useless turn was dropped and
-/// retried.
+/// A useless turn was dropped and retried; two event types share this shape.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StallRecovered {
     pub seq: u64,
     pub ts: u64,
-    /// `None` when the response carried no usage ("unknown", not 0).
+    /// `None` is unknown, not 0.
     pub completion_tokens: Option<u64>,
     pub recoveries_used: u64,
     pub recoveries_budget: u64,
     pub bound: Option<serde_json::Value>,
 }
 
-/// `dispatch.per_turn_cap.salvaged`: well-formed tool calls dispatched from
-/// a turn cut at its cap.
+/// Well-formed tool calls dispatched from a turn cut at its cap.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerTurnCapSalvaged {
@@ -809,8 +709,7 @@ pub struct PerTurnCapSalvaged {
     pub bound: Option<serde_json::Value>,
 }
 
-/// `dispatch.tool_call.discarded`: a call thrown away because the cut
-/// landed inside its arguments.
+/// The cut landed inside the call's arguments.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolCallDiscarded {
@@ -822,29 +721,21 @@ pub struct ToolCallDiscarded {
     pub cut: String,
 }
 
-/// (#2169) Why a structured tool call is not dispatchable. Two different
-/// causes, never one bucket: telling a model it called a fictional tool
-/// when it named `bash` correctly without the grant misleads it, and a
-/// permission refusal mixed into the "garbage tool-call names" count would
-/// corrupt the signal that count exists to surface.
+/// Never one bucket: a model refused a real tool must not be told that tool does not exist. Why: #2169.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MalformedReason {
-    /// No darkmux tool is named this (e.g. model content sliced around a
-    /// `[TOOL_CALLS]` marker became the name). The reading of a record
-    /// older than the field.
+    /// No darkmux tool has this name. Also the reading of a record older than the field.
     #[default]
     NotATool,
-    /// A real darkmux tool this execution's role was not granted.
+    /// A real tool this role was not granted.
     RealToolNotGranted,
-    /// (#3035) A value a newer darkmux wrote that this build does not know.
-    /// Never written by this build; read, never treated as any known value.
+    /// From a newer darkmux; never written: #3035.
     #[serde(other)]
     Unknown,
 }
 
-/// `dispatch.tool.malformed_names`: one turn's calls whose names the
-/// runtime refused, coalesced per reason.
+/// One turn's refused calls, coalesced per reason.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MalformedToolNames {
@@ -852,24 +743,23 @@ pub struct MalformedToolNames {
     pub ts: u64,
     pub count: u64,
     pub model: String,
-    /// One representative name, already sanitized by the runtime.
+    /// Already sanitized by the runtime.
     pub sample_name_prefix: String,
     pub reason: MalformedReason,
 }
 
-/// `dispatch.escalation.triggered`: the execution terminated by escalation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EscalationTriggered {
     pub seq: u64,
     pub ts: u64,
-    /// The same string the envelope's `result` carries for it.
+    /// The same string as the envelope's `result`.
     pub reason: String,
     pub model: String,
     pub prompt_tokens: u64,
 }
 
-/// `dispatch.feedback.injected`: system messages delivered to the model.
+/// System messages delivered to the model.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeedbackInjected {
@@ -879,28 +769,19 @@ pub struct FeedbackInjected {
     pub signal_kinds: Vec<String>,
 }
 
-/// `dispatch.endpoint.tool_call_refused` (#3839, trajectory 1.2): the
-/// endpoint ended the stream with an error event saying the model's tool
-/// call was malformed or named a tool the request did not offer, instead of
-/// returning the call. The turn ended there; the next one is retried with a
-/// note quoting `message`, unless this turn reached the malformed-turn bound
-/// (`consecutive_malformed_turns` equal to `limit`), which escalates.
+/// The endpoint ended the stream over the model's tool call instead of returning it. The next turn is retried
+/// with `message` quoted, unless `consecutive_malformed_turns` has reached `limit`. Why: #3839.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EndpointToolCallRefused {
     pub seq: u64,
     pub ts: u64,
-    /// The server's own message, capped by the runtime.
+    /// The server's own, capped by the runtime.
     pub message: String,
-    /// Consecutive turns, this one included, that ran no tool call: the
-    /// counter a turn of only invalid tool-call names also moves.
+    /// Turns in a row, this one included, that ran no tool call.
     pub consecutive_malformed_turns: u64,
-    /// The bound that counter escalates at.
     pub limit: u64,
-    /// For a call naming a tool the request did not offer, why the runtime
-    /// would have refused that name itself: the bucket the same call takes
-    /// on an endpoint that returns it. Absent for a call the endpoint could
-    /// not parse.
+    /// What the runtime would have called the same name; absent for a call the endpoint could not parse: #3839.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<MalformedReason>,
 }
@@ -913,19 +794,16 @@ fn is_false(b: &bool) -> bool {
 type Stamp = (Option<u64>, u64);
 
 impl TrajectoryEvent {
-    /// The turn an event belongs to, for the events that carry one.
+    /// `None` for the events outside any turn.
     pub fn seq(&self) -> Option<u64> {
         self.stamp().and_then(|(seq, _)| seq)
     }
 
-    /// When the runtime wrote the event, in unix milliseconds. `None` for
-    /// the events that carry no clock.
+    /// Unix milliseconds; `None` for the events that carry no clock.
     pub fn ts(&self) -> Option<u64> {
         self.stamp().map(|(_, ts)| ts)
     }
 
-    /// Turn and clock, read family by family; `None` for the events that
-    /// carry no clock (the header, an unknown type).
     fn stamp(&self) -> Option<Stamp> {
         self.stream_stamp()
             .or_else(|| self.turn_stamp())
@@ -934,7 +812,6 @@ impl TrajectoryEvent {
             .or_else(|| self.recovery_stamp())
     }
 
-    /// A model stream's own events.
     fn stream_stamp(&self) -> Option<Stamp> {
         use TrajectoryEvent as E;
         match self {
@@ -949,7 +826,6 @@ impl TrajectoryEvent {
         }
     }
 
-    /// A turn's tools, rest, context and checkpoint.
     fn turn_stamp(&self) -> Option<Stamp> {
         use TrajectoryEvent as E;
         match self {
@@ -965,7 +841,7 @@ impl TrajectoryEvent {
         }
     }
 
-    /// The events outside any turn: the execution's bookends and compaction.
+    /// The execution's bookends and compaction.
     fn outside_turn_stamp(&self) -> Option<Stamp> {
         use TrajectoryEvent as E;
         match self {
@@ -980,7 +856,6 @@ impl TrajectoryEvent {
         }
     }
 
-    /// The detectors' findings.
     fn detector_stamp(&self) -> Option<Stamp> {
         use TrajectoryEvent as E;
         match self {
@@ -994,8 +869,7 @@ impl TrajectoryEvent {
         }
     }
 
-    /// The loop's recoveries and interventions. Exhaustive, so a new event
-    /// type must be placed in a family before it compiles.
+    /// Exhaustive: a new event type must be placed in a family before it compiles.
     fn recovery_stamp(&self) -> Option<Stamp> {
         use TrajectoryEvent as E;
         match self {

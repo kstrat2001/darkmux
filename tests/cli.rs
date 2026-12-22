@@ -1,9 +1,3 @@
-//! Integration tests for the darkmux CLI.
-//!
-//! These spawn the compiled binary and assert its observable surface:
-//! exit codes, stdout/stderr shape, and behavior across the basic
-//! subcommands. Tests that need a real `lms` are skipped when the
-//! `DARKMUX_LMS_BIN` is unset (i.e., not in CI without LMStudio).
 
 use assert_cmd::Command;
 use darkmux_types::test_isolation::neutralize_state_vars;
@@ -15,11 +9,7 @@ use tempfile::TempDir;
 #[path = "e2e/fixture_port.rs"]
 mod fixture_port;
 
-/// (#2898) A port for a daemon this file spawns (`serve`, `client serve`)
-/// to bind. Chosen here and bound by the child a moment later, so it must
-/// not be an OS ephemeral port: in that gap any `bind(0)` or outgoing
-/// connection's source port can take one, and the child then exits with
-/// "Address already in use". From the fleet harness's allocator.
+/// Not an OS ephemeral port: an outgoing connection could take one before the child binds it. Why: #2898.
 fn daemon_port() -> u16 {
     fixture_port::pick_fixture_port().expect("a free fixture port")
 }
@@ -37,81 +27,14 @@ fn every_port_handed_to_a_spawned_daemon_is_outside_the_os_ephemeral_range() {
 }
 
 // ===== DARKMUX-SPAWN-HELPERS: BEGIN (#2184) ==========================
-//
-// The only place this file names the darkmux binary. Every child process
-// this file starts goes through `darkmux_cmd()` or `darkmux_std_cmd()`,
-// and both scope the child to a FRESH, empty pair of roots by setting
-// `DARKMUX_HOME` AND `HOME` (see `isolated_roots` for why one is not
-// enough, and why they are siblings rather than nested).
-//
-// Why that is load-bearing and not hygiene: these spawn a real
-// subprocess, so nothing about being launched FROM a test makes the
-// child read a test-shaped configuration. `DARKMUX_HOME` is the FIRST
-// tier of `paths::resolve` (`crates/darkmux-types/src/paths.rs`);
-// without it the child resolves the developer's
-// actual `~/.darkmux`, and every accessor that has no test-build guard
-// of its own (`fleet_file`,
-// `identity_path_override`) then reads and WRITES
-// the operator's real state. Measured 2026-09-07 against this file's own
-// binary: with `DARKMUX_HOME` unset, `darkmux machine add` created
-// `$HOME/.darkmux/fleet.json`.
-//
-// The incident that named this (#2184) is the same failure one crate
-// over: during an ordinary `cargo test` sweep on 2026-08-31, five flow
-// records were POSTed to a live crawl-tracker on 127.0.0.1:8790, because
-// `hooks.enabled` and its rules were read out of the operator's real
-// `~/.darkmux/config.json`. That particular vector happens to be closed
-// for THIS file by an unrelated mechanism: `cargo test` feature-unifies
-// `darkmux-types/test-support` (root `[dev-dependencies]`) into the bin
-// target, so `config_access::config()` is empty by construction in the
-// spawned child. Measured 2026-09-07, same `config.json` both ways:
-// `flow status --json` reports `hooks.enabled: false` from the `cargo
-// test` binary and `true` from a plain `cargo build` one. That is a
-// side effect of a feature-resolution rule nobody stated as a guarantee,
-// and it does nothing for the path tiers above. Isolate at the spawn.
-//
-// `every_darkmux_spawn_in_the_tests_dir_goes_through_an_isolating_helper`
-// (below) is the structural half: it fails if a raw spawn is ever
-// reintroduced anywhere outside a marker-fenced block — in this file or
-// in any other integration target under `tests/` (#2710).
+// The only place this file names the darkmux binary: a raw spawn reads the developer's real state. Why: #2184.
 
-/// The darkmux binary under test. `CARGO_BIN_EXE_darkmux` is cargo's own
-/// compile-time path to the bin target built for this integration test:
-/// exact, and one source for both helpers below.
 fn darkmux_bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_darkmux")
 }
 
-/// A fresh `(HOME, DARKMUX_HOME)` pair for ONE spawned command.
-///
-/// Per-call rather than per-file so two tests running concurrently in
-/// this process can never collide on `fleet.json` / `missions/`; plain
-/// `PathBuf`s rather than a `TempDir` because a `TempDir` returned from
-/// here would be dropped (and its directory deleted) at the end of the
-/// caller's expression, typically before the child has even run. Both
-/// live under one pid-named parent so a leftover tree is obviously this
-/// test binary's.
-///
-/// (#2707) That parent is now `test_isolation::process_scratch_dir`'s, so
-/// it is removed when this process ends instead of kept forever. The name
-/// is unchanged — `$TMPDIR/darkmux-cli-tests-<pid>`, with the same
-/// `spawn-NNNN` children under it. Measured before: 297 of these on one
-/// developer machine, each holding a spawn-numbered tree of isolated
-/// `HOME`s, which is the `fleet.json` / `missions/` / `audit/` shape
-/// written out once per spawned command and never collected.
-///
-/// They are SIBLINGS, not `<home>/.darkmux`, and that is load-bearing.
-/// Six accessors in `config_access` (`lab_dir_default`,
-/// `flows_dir_default`, `hooks_outbox_dir_default`,
-/// `findings_dir_default`, `mods_dir_default`, `liveness_dir_default`)
-/// carry a test-build guard that reads "if the resolved root IS
-/// `dirs::home_dir()/.darkmux`, this test forgot to isolate itself" and
-/// redirects to `<test-isolated root>/...`. Nesting `DARKMUX_HOME`
-/// under `HOME` makes a properly isolated child look exactly like an
-/// un-isolated one to that check, and it fires: measured 2026-09-07,
-/// `lab notebook draft` (since retired, #2913) then resolved its run dir to
-/// `<test-isolated root>/runs` and could not see the fixture the
-/// test had just written. Sibling roots keep the two distinguishable.
+/// Fresh per call, and siblings: a nested pair reads as un-isolated to the test-build path guards (#3953).
+/// Plain paths, since a `TempDir` returned from here would be dropped before the child runs.
 fn isolated_roots() -> (std::path::PathBuf, std::path::PathBuf) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -127,29 +50,7 @@ fn isolated_roots() -> (std::path::PathBuf, std::path::PathBuf) {
     (home, darkmux_home)
 }
 
-/// (#2707) Point a spawned child's `TMPDIR` at its own isolated root.
-///
-/// Every temp path darkmux builds resolves through
-/// `std::env::temp_dir()`, which honors `TMPDIR`. Two of them are
-/// PRODUCTION paths a real dispatch takes and keeps ON PURPOSE — the
-/// out-dir `darkmux-out-<role>-<micros>`, which holds that run's prompt,
-/// trajectory and checkpoint, and the auto workspace
-/// `darkmux-dispatch-<role>-<micros>`. Keeping them is right for an
-/// operator's dispatch and wrong for a test's, and the test side cannot
-/// fix that by asking the production path to clean up after itself.
-///
-/// So the child is given a temp root of its own, inside the tree
-/// `isolated_roots` already hands out. A production path that keeps its
-/// directory still keeps it; the directory is simply inside something
-/// this process removes on its way out.
-///
-/// Measured before this line, one `cargo nextest run --test cli`:
-/// `darkmux-out-coder-1789474353075448` and
-/// `darkmux-dispatch-coder-1789474353075448` left in the developer's own
-/// temp root, one pair per run, collected by nothing.
-///
-/// Structural rather than per-site on purpose: it covers a temp path
-/// some future child builds as well as the two that exist today.
+/// A dispatch keeps its out-dir and workspace on purpose, so they must land in this process's own tree (#2707).
 fn pin_child_tmpdir(cmd: &mut std::process::Command, home: &std::path::Path) {
     let tmp = home.parent().unwrap_or(home).join("tmp");
     fs::create_dir_all(&tmp)
@@ -157,90 +58,26 @@ fn pin_child_tmpdir(cmd: &mut std::process::Command, home: &std::path::Path) {
     cmd.env("TMPDIR", tmp);
 }
 
-/// A `std::process::Command` for the darkmux binary, isolated. Use when
-/// the test needs `.spawn()` / `Stdio` plumbing that
-/// `assert_cmd::Command` does not offer.
-///
-/// TWO env vars, because `DARKMUX_HOME` alone does not actually contain
-/// the child. It is the first tier of `paths::resolve`, and most darkmux
-/// directories route through that — but several accessors reach for
-/// `dirs::home_dir()` directly and never consult it:
-/// `config_access::fleet_file`, `config_access::cache_dir`,
-/// `residency_lease`'s root, `dispatch_liveness`'s root, and
-/// `crew::dispatch`'s `identity.md`. Measured 2026-09-07: with
-/// `DARKMUX_HOME` pointed at a tempdir, `darkmux machine add` still wrote
-/// `$HOME/.darkmux/fleet.json`. `dirs::home_dir()` honors `$HOME` on
-/// unix, so setting BOTH closes the whole family at once instead of
-/// enumerating the leaks (and re-enumerating them every time a new one is
-/// written). They point at the same tree, so a child sees one coherent
-/// root either way it resolves.
-///
-/// (#2704 fix-pass, MUST FIX 4) And now EVERY other state variable, taken
-/// from `test_isolation`'s two lists rather than one at a time. Hand-
-/// maintaining this helper's own little set is the bug class #2697
-/// filed, reproduced here: one variable was cleared because someone
-/// hit it, and the others were inherited straight from the ambient
-/// shell. `DARKMUX_AUDIT_DIR` is the one that mattered. Measured at this
-/// head with the dir set exported to a sentinel and a fake `$HOME`:
-/// `cargo test --test cli -- machine_ flow_ init_ config_` returned
-/// EXIT=0, 27 passed, while writing `sentinel/audit/2026-09-12.jsonl`
-/// with 26 BLAKE3-chained records — `mission start`, `phase start`,
-/// `step start` and `dispatch start` for a fabricated mission, with
-/// `model: stub-model`, carrying the operator's real `machine_id` and
-/// `machine_uid`. A green suite, and #2697's stated harm exactly:
-/// hash-chained records cannot be removed without breaking the chain.
-///
-/// They are REMOVED rather than pinned, so each falls back to a default
-/// derived from the `DARKMUX_HOME` this helper pins below — which keeps
-/// `darkmux_cmd_in_project`'s single `.env("DARKMUX_HOME", …)` override
-/// sufficient to move the whole set at once. A later `.env` still wins
-/// over an `env_remove`, so the handful of tests that exercise a specific
-/// override are untouched.
-///
-/// (#2710) `neutralize_state_vars` no longer lives in this file. It was
-/// private to this test BINARY, which exports nothing, so the four other
-/// integration targets that spawn darkmux could not call it and did not
-/// copy it — they pinned `HOME`, removed `DARKMUX_HOME`, and inherited the
-/// other twelve. It now sits beside `IsolatedState` in
-/// `darkmux_types::test_isolation`, one call away from every target.
-///
-/// Two consequences here. The helper clears `DARKMUX_HOME` too (no
-/// exception, so a caller whose point is default resolution gets a removal
-/// rather than the ambient shell's value), and therefore the ORDER
-/// inverted: neutralize FIRST, pin SECOND. `Command` applies `.env` and
-/// `.env_remove` in call order, so the two pins below would be erased if
-/// they came first. `the_spawn_helper_neutralizes_every_variable_the_
-/// isolation_guard_knows_about` reads the built `Command` back and holds
-/// both halves — the removals AND that `DARKMUX_HOME` survives as a
-/// tempdir path — so getting the order wrong is a RED test, not a silent
-/// fallback to defaults under an unpinned `HOME`.
+/// Pins both roots, since some accessors read the home directory directly (#3953). The state variables are
+/// removed first: a `Command` applies env calls in order, so a later removal would erase a pin. Why: #2710.
 fn darkmux_std_cmd() -> std::process::Command {
     let (home, darkmux_home) = isolated_roots();
     let mut cmd = std::process::Command::new(darkmux_bin_path());
     neutralize_state_vars(&mut cmd);
     pin_child_tmpdir(&mut cmd, &home);
     cmd.env("HOME", home).env("DARKMUX_HOME", darkmux_home);
-    // (#2923) Every spawn resolves `docker` to a shim that refuses loudly,
-    // so no CLI test can pull, build, tag or run a real image on a
-    // developer machine or in CI. A test that needs Docker behavior puts
-    // its own fake `docker` earlier on PATH (`fake_docker_for_runtime_image`).
+    // Every spawn resolves `docker` to a refusing shim, so no test reaches the host's Docker. Why: #2923.
     let real_path = std::env::var("PATH").unwrap_or_default();
     cmd.env("PATH", format!("{}:{real_path}", docker_shim_dir().display()));
-    // (#3112) Every spawn runs under the Docker sandbox, whatever this host's
-    // default (Seatbelt on a Mac), so no CLI test's outcome depends on the
-    // machine it runs on: the same rule as the `test-support` build. A test
-    // about another sandbox, or the host's default, sets or removes it.
+    // Pinned so no test's outcome depends on the host's default sandbox. Why: #3112.
     cmd.env("DARKMUX_SANDBOX", "docker");
     cmd
 }
 
-/// Exit code of the refusing `docker` shim; distinctive so a failure that
-/// came from it is recognizable.
+/// Distinctive, so a failure that came from the shim is recognizable.
 const DOCKER_SHIM_EXIT: i32 = 97;
 
-/// A directory holding only a `docker` that refuses every call, written
-/// once per test run under cargo's per-target temp dir (never the shared
-/// temp root, #2707).
+/// Under cargo's per-target temp dir, never the shared temp root. Why: #2707.
 fn docker_shim_dir() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -263,19 +100,14 @@ fn docker_shim_dir() -> std::path::PathBuf {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // Atomic publish: nextest runs each test in its own process, and a
-        // half-written shim would be an exec failure, not a refusal.
+        // Atomic publish: a parallel test process must never exec a half-written shim.
         fs::rename(&tmp, &shim).unwrap();
         dir
     })
     .clone()
 }
 
-/// (#2923) The guard itself: through the spawn helper's own PATH, an
-/// accidental `docker pull` (or any other docker call) fails loudly instead
-/// of reaching the host's Docker. Before this, `mission launch review`
-/// tests ran the real image resolver, and one pulled a GHCR image onto a
-/// developer machine.
+/// Why: #2923.
 #[test]
 fn cli_spawns_cannot_reach_the_hosts_docker() {
     use std::ffi::OsStr;
@@ -301,17 +133,7 @@ fn cli_spawns_cannot_reach_the_hosts_docker() {
     }
 }
 
-/// (#2707) The child's temp root is pinned under this spawn's own tree.
-///
-/// Read back off the built `Command`, like the neutralization assertions
-/// below, so it costs nothing and cannot be satisfied by coincidence.
-///
-/// The variable matters because two PRODUCTION darkmux paths resolve
-/// through `std::env::temp_dir()` and deliberately keep what they create
-/// — a dispatch's out-dir and its auto workspace. Unpinned, a test that
-/// exercises either one writes into the developer's shared temp root and
-/// leaves it there: measured as one `darkmux-out-coder-*` +
-/// `darkmux-dispatch-coder-*` pair per `--test cli` run, forever.
+/// Why: #2707.
 #[test]
 fn the_spawn_helper_gives_the_child_its_own_temp_root() {
     use std::ffi::OsStr;
@@ -349,17 +171,7 @@ fn the_spawn_helper_gives_the_child_its_own_temp_root() {
     assert!(tmpdir.is_dir(), "the child's TMPDIR must exist before the child runs");
 }
 
-/// The helper above, asserted — cheaply, without spawning anything.
-///
-/// `darkmux_std_cmd`'s isolation is a property of the `Command` it
-/// returns, so it can be read back from `get_envs()`. That makes the
-/// contract enforceable in-process: every variable `test_isolation` knows
-/// about must be either pinned under this spawn's own root or explicitly
-/// removed, with nothing left to inherit from the ambient shell.
-///
-/// Self-maintaining off the two lists, which is the point: a destination
-/// added to `PINNED_STATE_VARS` later is covered here the moment it lands,
-/// rather than waiting for someone to notice a fourth hand-rolled copy.
+/// Why: #2697, #2710.
 #[test]
 fn the_spawn_helper_neutralizes_every_variable_the_isolation_guard_knows_about() {
     use darkmux_types::test_isolation::{CLEARED_STATE_VARS, PINNED_STATE_VARS};
@@ -401,56 +213,19 @@ fn the_spawn_helper_neutralizes_every_variable_the_isolation_guard_knows_about()
     }
 }
 
-/// The default: an `assert_cmd::Command` for the darkmux binary,
-/// isolated. Same idiom as the e2e harness's `FleetNode::cmd()`
-/// (`tests/e2e/harness.rs`): one constructor owns the isolation env, so
-/// no call site can forget it.
-///
-/// A test that needs a SPECIFIC root (one it seeds, or one it later
-/// asserts against) still comes through here and overrides with its own
-/// `.env("DARKMUX_HOME", ...)`. A later `.env` wins, so the override is
-/// explicit and the default is never a raw inherit.
+/// A test that needs a specific root overrides it with a later `.env`, which wins.
 fn darkmux_cmd() -> Command {
     Command::from_std(darkmux_std_cmd())
 }
 
-/// The one named override: a spawn scoped to a PROJECT-LOCAL darkmux
-/// root at `<dir>/.darkmux`, with `<dir>` as the child's cwd.
-///
-/// The `lab fixture` / `lab doctor` / `lab run` tests
-/// below seed a tempdir, create `<tempdir>/.darkmux`, and then assert
-/// against that root (or run a SECOND command that has to see what the
-/// first one wrote). They cannot take `darkmux_cmd()`'s per-call root:
-/// each spawn would get a fresh one, so a `fixture register` in spawn 1
-/// is invisible to a `fixture list` in spawn 2.
-///
-/// This is the override shape `darkmux_cmd()`'s doc describes — the root
-/// is NAMED, not inherited — and the `HOME` half of the isolation from
-/// `darkmux_std_cmd()` is untouched, so the `dirs::home_dir()` accessors
-/// (`fleet_file` and friends) still cannot reach the operator.
-///
-/// `DARKMUX_HOME` is the one relocation (a `./.darkmux` is never adopted on
-/// its own), and an explicit value can't be defeated by an inherited one.
+/// For tests whose commands must share one root: `darkmux_cmd` hands each spawn a fresh one.
 fn darkmux_cmd_in_project(dir: &std::path::Path) -> Command {
     let mut cmd = darkmux_cmd();
     cmd.current_dir(dir).env("DARKMUX_HOME", dir.join(".darkmux"));
     cmd
 }
 
-/// (#2184) The BEHAVIORAL half. The structural guard below proves every
-/// spawn is ROUTED through the helper; it cannot tell whether the helper
-/// still isolates anything.
-///
-/// So: read the root the helper picked straight off the command it built,
-/// then RUN that command and prove the operator state landed THERE and
-/// nowhere near this process's own home. `machine add` is the probe on
-/// purpose. Its roster path (`config_access::fleet_file`) is one of the
-/// accessors that reaches `dirs::home_dir()` WITHOUT consulting
-/// `DARKMUX_HOME`, so a helper that kept only the `DARKMUX_HOME` half
-/// fails here rather than passing.
-///
-/// The child's cwd is a fresh tempdir, so a write that fell through to the cwd
-/// shows up as a `./.darkmux` there.
+/// The behavioral half of the spawn guard below: it runs a command the helper built. Why: #2184.
 #[test]
 fn darkmux_cmd_keeps_a_child_out_of_the_process_home() {
     let mut cmd = darkmux_std_cmd();
@@ -499,18 +274,7 @@ fn darkmux_cmd_keeps_a_child_out_of_the_process_home() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Anti-vacuity: the negative assertions below mean nothing unless this
-    // command really does write a roster somewhere.
-    //
-    // (#2450) Under EITHER helper root, not `HOME`'s specifically. Before
-    // #2450 the roster came from `dirs::home_dir()`, so it could only land
-    // under `<child_home>/.darkmux`; now `fleet_file` resolves through
-    // `paths::resolve`, whose first branch is `DARKMUX_HOME` — so it
-    // correctly lands under `child_darkmux_home` instead. Pinning the HOME
-    // root specifically would make this guard fail on a fix that is working,
-    // which is exactly what it did when the two branches first met. What the
-    // guard is actually for is unchanged: the child wrote its state inside
-    // the helper's own tree rather than into the operator's.
+    // Anti-vacuity: the command must really write a roster, under either root (#2450).
     let roster_under_home = child_home.join(".darkmux").join("fleet.json");
     let roster_under_darkmux_home = child_darkmux_home.join("fleet.json");
     assert!(
@@ -528,8 +292,6 @@ fn darkmux_cmd_keeps_a_child_out_of_the_process_home() {
     );
 }
 
-/// Every `.rs` file under `rel` (a path relative to this crate's root),
-/// recursively. Sorted, so a failure message is stable run to run.
 fn rust_sources_under(rel: &str) -> Vec<std::path::PathBuf> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let entries = fs::read_dir(dir)
@@ -550,178 +312,30 @@ fn rust_sources_under(rel: &str) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// Every `.rs` file under `tests/`, recursively.
 fn rust_sources_under_tests() -> Vec<std::path::PathBuf> {
     rust_sources_under("tests")
 }
 
-/// (#2184/#2710) The structural half of the fix: a source-scanning
-/// conformance test, in the shape this repo already uses elsewhere.
-///
-/// Before #2184, `tests/cli.rs` named the binary at 135 sites and set
-/// `DARKMUX_HOME` at 55 of them. Nothing made the other 80 visible, and
-/// nothing stopped site 136 from being written the same way tomorrow. So
-/// the invariant is asserted against the source: the binary may be named
-/// ONLY inside a marker-fenced helper block, and that block must call
-/// `neutralize_state_vars`.
-///
-/// (#2710) The scan now WALKS `tests/` instead of reading one hardcoded
-/// path. The old version pinned `concat!(env!("CARGO_MANIFEST_DIR"),
-/// "/tests/cli.rs")`, so it was blind to all ten other integration targets
-/// **by construction** — and that blindness is the whole reason #2710
-/// existed. Four of those targets were spawning the real binary with
-/// nothing neutralized; two of them wrote `fleet.json` into a sentinel
-/// root, and one wrote a BLAKE3-chained `mission start` into the audit
-/// chain. A guard that can only see the file it was written in cannot
-/// catch a sixth copy anywhere else; it guarantees the sixth copy goes
-/// somewhere it cannot look.
-///
-/// Two assertions, because "fenced" and "isolated" are different claims:
-///
-/// 1. Every spawn token outside a fenced block is an offender. A new test
-///    file that spawns darkmux with no markers at all fails here, named by
-///    file and line.
-/// 2. Every fenced block that CONTAINS a spawn token must also CALL
-///    `neutralize_state_vars`. Without this, fencing a raw spawn would
-///    silence the guard while changing nothing — the markers would become
-///    a way to opt OUT of isolation rather than into it.
-///
-/// The blocks are the trusted region, deliberately: each is short, fenced
-/// by two markers, and is where a reviewer looking for "how does this
-/// target isolate itself" already has to look.
-///
-/// # What this guard does NOT hold
-///
-/// (#2710 review round 1, MUST FIX 2) Stated plainly, because an
-/// overclaim here is what makes the next reviewer skip the check.
-///
-/// This is a TEXT SCAN. What it holds is narrower than "a sixth copy
-/// cannot be added quietly": **a sixth copy written in one of the four
-/// recognized textual forms in `SPAWN_TOKENS` cannot be added quietly,
-/// unless its fence contains any textual occurrence of the call form that
-/// does not execute.** The scan checks that the call APPEARS on a
-/// non-`//` line inside the fence; it never checks that it RUNS.
-/// Everything outside that set is invisible to it, and no amount of
-/// further token-matching closes the gap — each of these was demonstrated
-/// against this guard, not imagined:
-///
-/// * A call that appears but never executes satisfies the rule. All three
-///   of these were measured with a real spawn through a recognized token
-///   in the same fence — guard EXIT=0, target EXIT=0 and green, two files
-///   leaked:
-///
-///   ```ignore
-///   /* removed for speed: neutralize_state_vars(&mut cmd); */
-///   const HOWTO: &str = "remember to neutralize_state_vars(&mut cmd) first";
-///   #[cfg(any())] fn unused() { neutralize_state_vars(&mut cmd); }
-///   ```
-///
-///   The first is the one that matters, because it is an ACCIDENT rather
-///   than an evasion: `is_code` excludes `//` but not `/* */`, and
-///   commenting out a SELECTION with a block comment is what most editors
-///   do by default. Someone temporarily disabling the call while chasing
-///   an unrelated failure leaves the guard green and the leak live — this
-///   issue's own harm, re-entering through the mechanism built to prevent
-///   it. Presence is not effect; catching it belongs to an
-///   execution-side check, not to more matching here.
-/// * A fenced block that spawns darkmux RAW while calling the helper on an
-///   unrelated decoy `Command` passes both assertions. Guard green, target
-///   green, two files leaked. That is exactly the green-and-leaking shape
-///   this whole change argues the fix must be structural to prevent, and
-///   text matching cannot reach it.
-/// * `SPAWN_TOKENS` is an allowlist of SPELLINGS. A resolver named
-///   anything other than `darkmux_release_binary` is invisible, and both a
-///   path-built `Command::new(<pathbuf>)` and a PATH-resolved
-///   `Command::new("darkmux")` pass while leaking.
-/// * The `fenced_spawn_blocks >= 2` floor tolerates single-token drift:
-///   deleting the one token that caught four of the five original
-///   offenders leaves the guard green with a raw unfenced spawn present.
-/// * The walk stops at this crate's `tests/`. `crates/*/tests/`,
-///   `runtime/tests/` and `examples/` are out of scope — nothing there
-///   spawns darkmux today, and nothing prevents it tomorrow.
-///
-/// (#2717) None of these is closed by more tokens or a wider walk, so the
-/// durable answer was built beside this one rather than folded into it:
-/// `tests/state_leak_execution_guard.rs` runs each test unit under a
-/// sentinel state tree and asserts the file census is empty. That observes
-/// the EFFECT, so every shape above collapses into one check — and it
-/// reaches shapes this scan cannot see at all, including in-process
-/// writers that spawn nothing (#2718) and destinations in directories
-/// nobody thought to walk.
-///
-/// It is NOT a superset, and it shares the boundary named in the last
-/// bullet above: its units are the ROOT `tests/*.rs` plus `-p <member>
-/// --lib`, and `--lib` never builds a package's own integration targets,
-/// so `crates/*/tests/` is outside BOTH checks. Its own module doc
-/// carries the decoy measurement that proves it.
-///
-/// This scan is KEPT as the fast pre-check, because it earns its keep on
-/// one axis the execution check cannot reach: a text scan names the
-/// offending FILE AND LINE and costs milliseconds on every `cargo test`,
-/// where a file census can only name the target and has to re-run it.
-/// Measured against the same tree, with a new target spawning the binary
-/// off a path derived from `current_exe()` — a spelling none of the four
-/// tokens recognizes: this scan was EXIT=0, and the execution check named
-/// `cargo test --test w34a_decoy_spawn` with 2 leaked files
-/// (`fleet.json`, `fleet.json.lock`) while the child itself exited 0.
+/// A text scan over known spellings: it checks that the neutralizer call appears, not that it runs (#2710).
+/// It names the file and line; `state_leak_execution_guard.rs` checks the effect. Why: #2717.
 #[test]
 fn every_darkmux_spawn_in_the_tests_dir_goes_through_an_isolating_helper() {
-    // Split with `concat!` on purpose: written as one literal, these two
-    // lines would themselves contain the markers, and the scan below would
-    // find the END marker HERE instead of at the real end of the block,
-    // silently shrinking the trusted region to nothing.
+    // `concat!` keeps these two lines from containing the markers the scan looks for.
     const BEGIN: &str = concat!("DARKMUX-SPAWN-", "HELPERS: BEGIN");
     const END: &str = concat!("DARKMUX-SPAWN-", "HELPERS: END");
-    // The tokens that can only mean "this line resolves or spawns the
-    // darkmux binary": `assert_cmd`'s `Command::cargo_bin` /
-    // `assert_cmd::cargo::cargo_bin`, cargo's own `CARGO_BIN_EXE_darkmux`
-    // env, and — for the e2e harness, which deliberately runs a plain
-    // `cargo build --release` artifact rather than a `cargo test` one —
-    // `darkmux_release_binary`, the resolver that names
-    // `target/release/darkmux`.
-    //
-    // The fourth is narrower on purpose. `run_wait_command` spawns `sh`,
-    // not darkmux — but hands the child the binary in `DARKMUX_BIN` and
-    // the script calls it, so the grandchild is a darkmux process that
-    // inherits whatever the `sh` got. Nothing on those lines named the
-    // binary, so the guard could not see them, and that blind spot
-    // produced a real red while #2710 was being written: reordering
-    // `neutralize_state_vars` to run first (it clears `DARKMUX_HOME` now)
-    // silently erased the caller's pin at those two sites, and
-    // `the_wait_command_returns_at_once…` burned its full 60-second bound.
-    // Matching the `.env("DARKMUX_BIN"` form rather than the bare name
-    // keeps the prose and assertion lists that merely MENTION the variable
-    // from reading as spawn sites.
+    // The last token is a shell script handed the binary: its darkmux grandchild inherits that env. Why: #2710.
     const SPAWN_TOKENS: [&str; 4] = [
         "cargo_bin",
         "CARGO_BIN_EXE_darkmux",
         "darkmux_release_binary",
         ".env(\"DARKMUX_BIN\"",
     ];
-    // The CALL form, not the bare name — and split with `concat!` for the
-    // same reason the markers are: written as one literal, this very line
-    // would contain the token and satisfy the requirement for the block it
-    // sits in.
-    //
-    // (#2710 review round 1, MUST FIX 1) Both details are load-bearing,
-    // and both were wrong first. Matching the bare name meant the `use`
-    // IMPORT satisfied the rule, and in four of the five converted files
-    // that import sits INSIDE the fence — so each was one deleted line
-    // from silently regressing. Measured before this fix, deleting ONLY
-    // the call (1 line): `fleet_concurrent_add_no_lost_writes.rs:50` and
-    // `state_files_owner_only_mode.rs:52` each left the guard at EXIT=0
-    // while the target went EXIT=101 and leaked `fleet.json` + its lock
-    // into a sentinel. Separately, this const written as a plain literal
-    // was itself a code line carrying the bare name — the guard's own
-    // token declaration satisfying the guard's own assertion.
+    // The call form, so a `use` import does not satisfy it; `concat!`, so this line does not either. Why: #2710.
     const NEUTRALIZER: &str = concat!("neutralize_state_vars", "(");
 
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let files = rust_sources_under_tests();
 
-    // Anti-vacuity: a walk that silently returned nothing (a renamed
-    // directory, a permissions change) would make every assertion below
-    // pass while checking no source at all.
     assert!(
         files.len() >= 10,
         "the tests/ walk found only {} .rs file(s); this guard is scanning an empty or wrong \
@@ -738,9 +352,6 @@ fn every_darkmux_spawn_in_the_tests_dir_goes_through_an_isolating_helper() {
 
     let mut offenders: Vec<String> = Vec::new();
     let mut unisolated_blocks: Vec<String> = Vec::new();
-    // Anti-vacuity again, one level down: at least one fenced block must
-    // actually match a spawn token, or the token list has drifted away
-    // from how this repo names the binary and the scan matches nothing.
     let mut fenced_spawn_blocks = 0usize;
 
     for path in &files {
@@ -748,10 +359,6 @@ fn every_darkmux_spawn_in_the_tests_dir_goes_through_an_isolating_helper() {
         let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("reading {rel}: {e}"));
         let lines: Vec<&str> = src.lines().collect();
 
-        // Pair the markers up. Multiple blocks per file are allowed: the
-        // e2e harness resolves its binary in one place and spawns from
-        // two, and forcing those into one contiguous region would mean
-        // moving unrelated code to satisfy a guard.
         let mut blocks: Vec<(usize, usize)> = Vec::new();
         let mut open: Option<usize> = None;
         for (i, line) in lines.iter().enumerate() {
@@ -787,11 +394,6 @@ fn every_darkmux_spawn_in_the_tests_dir_goes_through_an_isolating_helper() {
                 continue;
             }
             fenced_spawn_blocks += 1;
-            // A `use` line can never BE the call, only name it, so it is
-            // excluded explicitly as well as by the call-form token above.
-            // Belt and braces on purpose: the token shape is what actually
-            // held in the red-prove, and this makes the intent readable
-            // without having to reason about substrings.
             let is_call = |l: &&str| {
                 is_code(l) && !l.trim_start().starts_with("use ") && l.contains(NEUTRALIZER)
             };
@@ -844,11 +446,6 @@ fn every_darkmux_spawn_in_the_tests_dir_goes_through_an_isolating_helper() {
 
 // ===== DARKMUX-SPAWN-HELPERS: END (#2184) ============================
 
-/// The source roots whose tests never get `CARGO_BIN_EXE_darkmux`: the
-/// root crate's `src/` (unit tests), and every workspace crate's
-/// `crates/<name>/src/` and `crates/<name>/tests/` (cargo sets the variable
-/// only for the package that owns the binary, and only in its integration
-/// targets, which are the root `tests/`).
 fn sources_without_the_darkmux_binary() -> Vec<String> {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut roots = vec!["src".to_string()];
@@ -864,8 +461,6 @@ fn sources_without_the_darkmux_binary() -> Vec<String> {
     roots
 }
 
-/// The code lines (comments skipped) of `src` that contain any of `tokens`,
-/// as `rel:line: text`.
 fn code_lines_naming(rel: &str, src: &str, tokens: &[&str]) -> Vec<String> {
     src.lines()
         .enumerate()
@@ -874,38 +469,15 @@ fn code_lines_naming(rel: &str, src: &str, tokens: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// (#2513) No test outside the root `tests/` resolves the darkmux binary
-/// through cargo. Cargo sets `CARGO_BIN_EXE_darkmux` only for this
-/// package's integration targets, so a unit test, or a workspace crate's
-/// own test, that asks for it gets `assert_cmd`'s fallback: a lookup of
-/// `target/debug/darkmux` that passes or panics on whether an earlier
-/// build happened to leave that file behind. Such a test drives the code
-/// in process; a test that needs the binary lives under the root `tests/`.
-///
-/// What this text scan does NOT catch, stated rather than discovered:
-/// - A literal path lookup (`target/debug/darkmux`,
-///   `target/release/darkmux`) or a `Command::new("darkmux")` resolved
-///   from `PATH`. Both have the same ambient dependence, but matching them
-///   as text also matches strings that only mention such a path (a
-///   fixture answer in `src/radio_answer.rs` does), so they are not tokens
-///   here. The one known path lookup is the `#[ignore]`d
-///   `fleet_snapshot_cli_end_to_end_matches_a_bare_invocation` in
-///   `crates/darkmux-serve/src/lib_tests.rs`, which skips when the release
-///   binary is missing.
-/// - Only lines whose first characters are `//` are skipped as comments.
-///   A token inside a block comment, after code on the same line, or in a
-///   string literal is reported, so a false positive is possible; reword
-///   or split the token with `concat!` as the constant below does.
+/// Cargo gives these tests no binary, only a lookup of whatever an earlier build left behind. Why: #2513.
+/// Not caught: a literal path or a `PATH` lookup. Why: #3628.
 #[test]
 fn no_test_outside_the_root_tests_dir_resolves_the_darkmux_binary() {
-    // Split with `concat!` so these lines do not name the binary
-    // themselves and trip the spawn guard above.
+    // `concat!` keeps these lines from tripping the spawn guard above.
     const TOKENS: [&str; 2] = [concat!("cargo", "_bin"), concat!("CARGO_BIN_EXE_", "darkmux")];
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let roots = sources_without_the_darkmux_binary();
     let files: Vec<std::path::PathBuf> = roots.iter().flat_map(|r| rust_sources_under(r)).collect();
-    // Anti-vacuity: the walk must reach the root crate, a workspace crate's
-    // source and a workspace crate's integration tests.
     for expected in [
         "src/acp_panel.rs",
         "crates/darkmux-types/src/test_isolation.rs",
@@ -913,8 +485,7 @@ fn no_test_outside_the_root_tests_dir_resolves_the_darkmux_binary() {
     ] {
         assert!(files.iter().any(|p| p.ends_with(expected)), "the walk over {roots:?} missed {expected}");
     }
-    // Positive control: the scan fires on each form it exists to catch, so a
-    // typo in a token cannot switch the guard off.
+    // Positive control: the scan fires on each form it exists to catch.
     for planted in [
         concat!("    let mut cmd = Command::", "cargo", "_bin(\"dark", "mux\").unwrap();"),
         concat!("    let bin = env!(\"CARGO_BIN_EXE_", "darkmux\");"),
@@ -981,7 +552,6 @@ fn help_lists_subcommands() {
         .stdout(predicate::str::contains("lab"));
 }
 
-// (#1426) The top-level `profiles` verb retired into `profile list`.
 #[test]
 fn profile_list_lists_from_explicit_config() {
     let tmp = TempDir::new().unwrap();
@@ -996,8 +566,6 @@ fn profile_list_lists_from_explicit_config() {
         .stdout(predicate::str::contains("(default)"));
 }
 
-// (#2902 step 4) `profile list` shows an `endpoints` section only when the
-// registry defines endpoints, and says what each one is.
 #[test]
 fn profile_list_omits_the_endpoints_section_when_none_are_defined() {
     let tmp = TempDir::new().unwrap();
@@ -1030,15 +598,7 @@ fn profile_list_names_each_defined_endpoint() {
         .stdout(predicate::str::contains("hosted: unmanaged @ h.example"));
 }
 
-/// (#3466) `profile list --json` lists each profile model's availability:
-/// a stopped Tensorfold server whose engine is verified and has the model is
-/// `startable`, a model on LM Studio while LM Studio does not answer is
-/// `unknown`, and an unmanaged endpoint is `external`. The registry is still
-/// printed as before. Fakes stand in for `lms` and `tensorfold-native`, and
-/// each logs its calls: the listing loads and starts nothing, and asks LM
-/// Studio's server only for its status (`lms server status --json`, #3578),
-/// never to start. (#3574) A
-/// model the engine does not list is `unavailable` with its dispatch code.
+/// Why: #3466, #3574, #3578.
 #[test]
 fn profile_list_json_reports_each_models_availability() {
     let tmp = TempDir::new().unwrap();
@@ -1048,9 +608,7 @@ fn profile_list_json_reports_each_models_availability() {
         fs::write(&path, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\n{body}", calls.display())).unwrap();
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        // A freshly written script's first exec can take seconds on a loaded
-        // Mac; run it once (logged as `--version`, a read-only question) so
-        // the listing's bound measures the listing.
+        // A new script's first exec can take seconds on a loaded Mac; run once so only the listing is timed (#3953).
         let _ = std::process::Command::new(&path).arg("--version").output();
         path
     };
@@ -1097,7 +655,6 @@ fn profile_list_json_reports_each_models_availability() {
     assert_eq!(row("b-tf")["model"], "TF/m");
     assert_eq!(row("c-api")["state"], "external", "{v}");
     assert_eq!(row("c-api")["engine"], serde_json::Value::Null);
-    // (#3574) An `unavailable` carries its dispatch code; no other state does.
     assert_eq!((row("d-tf")["state"].as_str(), row("d-tf")["code"].as_str()), (Some("unavailable"), Some("model_start_failed")), "{v}");
     for profile in ["a-lms", "b-tf", "c-api"] {
         assert!(row(profile).get("code").is_none(), "{profile}: {v}");
@@ -1111,9 +668,7 @@ fn profile_list_json_reports_each_models_availability() {
     }
 }
 
-/// (#3466 review) `profile list --json` reads the dispatch preflight: a
-/// registry it refuses (an `engine_args` flag darkmux sets itself) makes
-/// every model `unavailable`, naming why.
+/// Why: #3466.
 #[test]
 fn profile_list_json_reads_the_dispatch_preflight() {
     let tmp = TempDir::new().unwrap();
@@ -1138,9 +693,7 @@ fn profile_list_json_reads_the_dispatch_preflight() {
     }
 }
 
-/// (#3466 review) `profile list --json` leaves no probe behind: an `lms`
-/// that never answers is killed when the listing stops waiting for it, and
-/// the CLI exits only after that, so no child outlives the command.
+/// Why: #3466.
 #[test]
 fn profile_list_json_leaves_no_probe_running() {
     let tmp = TempDir::new().unwrap();
@@ -1170,8 +723,6 @@ fn profile_list_json_leaves_no_probe_running() {
     }
 }
 
-// `lab loop` rejects an out-of-range adaptive-trigger ratio before any
-// dispatch, loudly (a trust-the-bench surface). No model is touched.
 #[test]
 fn lab_loop_rejects_an_out_of_range_compact_threshold_ratio() {
     darkmux_cmd()
@@ -1181,9 +732,6 @@ fn lab_loop_rejects_an_out_of_range_compact_threshold_ratio() {
         .stderr(predicate::str::contains("--compact-threshold-ratio 5 is out of range"));
 }
 
-/// `--execution` takes the `exec-...` id `dispatch` prints. A session-shaped
-/// value is a usage error (exit 2) on every verb that has the flag, naming
-/// what the flag wants; it never reaches the flow trail.
 #[test]
 fn execution_flags_refuse_a_session_shaped_value() {
     let session = "run-a.adhoc.coder.x";
@@ -1206,8 +754,7 @@ fn execution_flags_refuse_a_session_shaped_value() {
     }
 }
 
-/// (#2954) A non-UTF-8 argument alongside a bad flag is clap's usage error
-/// (exit 2), never a panic (101) from decoding argv.
+/// Why: #2954.
 #[cfg(unix)]
 #[test]
 fn a_non_utf8_argument_with_a_bad_flag_is_a_usage_error_not_a_panic() {
@@ -1223,10 +770,6 @@ fn a_non_utf8_argument_with_a_bad_flag_is_a_usage_error_not_a_panic() {
         .stderr(predicate::str::contains("panicked").not());
 }
 
-/// `profile scan` lists the LM Studio LLMs no profile covers, each with a
-/// suggested task class and a draft command, and exits 0. A model whose
-/// size LM Studio does not report is suggested the `fast` class. Driven
-/// against a fake `lms`; nothing here touches the operator's LM Studio.
 #[test]
 fn profile_scan_lists_uncovered_llms_and_exits_zero() {
     let tmp = TempDir::new().unwrap();
@@ -1269,12 +812,7 @@ EOF
     assert!(!stdout.contains("nomic-embed"), "a non-LLM is not listed: {stdout}");
 }
 
-/// (#316 stage 3.3) `profile scan`'s whole stdout, byte for byte, from a
-/// catalog that reaches every branch of each uncovered model's block: a
-/// display name, an id without one, a derived-name collision, a MoE that
-/// draws a compactor, and a model not trained for tool use. Pinned before
-/// its listing moved behind the engine facade, so the move is proven to
-/// print exactly what the direct `lms ls` call printed.
+/// Why: #316.
 #[test]
 fn profile_scan_prints_each_catalog_entry_exactly() {
     let tmp = TempDir::new().unwrap();
@@ -1344,12 +882,7 @@ EOF
         "\n",
         "✓ big-moe-35b-a3b\n",
         "    id=big-moe-35b-a3b  params=35B-A3B  arch=Moe  size=20.0GB  maxCtx=32000\n",
-        // The model's own 32000 cap binds on every host: the heuristics'
-        // RAM-sized context (262144 on a 128 GB Mac, 64000 on a CI runner)
-        // would otherwise make this line machine-dependent. The compactor
-        // pairing is the host's heuristics provider's call (a 128 GB Apple
-        // Silicon Mac pairs one, a Linux runner does not), so it is asked of
-        // that provider rather than written in.
+        // The model's own 32000 cap binds on every host; the compactor pairing depends on the host, so it is asked for.
         &format!("    suggested task class: `long` (n_ctx=32000, compactor={moe_compactor})\n"),
         "    draft: `darkmux profile draft big-moe-35b-a3b-long --model big-moe-35b-a3b --task-class long`\n",
         "\n",
@@ -1376,9 +909,7 @@ fn profile_list_errors_when_config_missing() {
         );
 }
 
-// (#2664) A relative DARKMUX_HOME names a different root in every directory,
-// so a command refuses to start, naming the absolute form it meant here;
-// `config` is refused too (it would write config.json under that root).
+// Why: #2664.
 #[test]
 fn a_relative_darkmux_home_refuses_to_start() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -1394,8 +925,7 @@ fn a_relative_darkmux_home_refuses_to_start() {
     assert!(!tmp.path().join(".dmrel").exists(), "nothing was written under the relative root");
 }
 
-// (#1426) The retired top-level spellings now fail with an unknown-subcommand
-// error (no compat alias — pre-2.0 clean removal).
+// Why: #1426.
 #[test]
 fn retired_top_level_profiles_verb_is_unknown() {
     let mut cmd = darkmux_cmd();
@@ -1440,8 +970,6 @@ fn retired_top_level_notebook_verb_is_unknown() {
         ));
 }
 
-/// (4.0) `mission migrate` (the pre-#148 flat-layout migration) is gone, with
-/// no alias: an operator on the flat layout runs it on 3.x before upgrading.
 #[test]
 fn retired_mission_migrate_verb_is_unknown() {
     let tmp = TempDir::new().unwrap();
@@ -1453,10 +981,7 @@ fn retired_mission_migrate_verb_is_unknown() {
         .stderr(predicate::str::contains("unrecognized subcommand 'migrate'"));
 }
 
-/// (#1426 phase 2) The `skills` top-level verb retired — `init` is the one
-/// setup/refresh verb (it refreshes the bundled darkmux-* skills on re-run,
-/// and `darkmux doctor` flags stale ones). The spelling has NO compat alias,
-/// so clap rejects it as an unknown subcommand.
+/// Why: #1426.
 #[test]
 fn retired_top_level_skills_verb_is_unknown() {
     let mut cmd = darkmux_cmd();
@@ -1468,12 +993,7 @@ fn retired_top_level_skills_verb_is_unknown() {
         ));
 }
 
-/// (#1426 ship-2) The `crew` family retired ENTIRELY: phase 2 promoted
-/// `dispatch` to a top-level verb, and the crew REGISTRY dissolved (a crew is
-/// a derived view of a mission's resourcing), taking the registry-read verbs
-/// (`crew list`/`show`/`index`) with it. Every crew spelling — the bare family
-/// and each old sub-verb — is now an unknown TOP-LEVEL verb with no compat
-/// alias (pre-2.0 clean removal).
+/// Why: #1426.
 #[test]
 fn retired_crew_family_is_unknown_entirely() {
     for args in [
@@ -1493,13 +1013,7 @@ fn retired_crew_family_is_unknown_entirely() {
     }
 }
 
-/// (#1426, decision 17) The replacement surface EXISTS: `memory` carries both
-/// kinds, `memory lesson` keeps all seven of the retired family's sub-verbs
-/// (behavior + flags unchanged — the verb moved, nothing else), and
-/// `memory correction` is read-only (a `list` and no write verb, since
-/// corrections are recorded by the review path, never hand-authored).
-/// The retirement test above only proves the OLD spelling is gone; this proves
-/// the new one landed, so a rename that dropped a sub-verb can't pass both.
+/// The retirement tests prove only that the old spelling is gone; this proves the new one landed. Why: #1426.
 #[test]
 fn memory_family_carries_both_kinds() {
     let help = |args: &[&str]| -> String {
@@ -1526,8 +1040,7 @@ fn memory_family_carries_both_kinds() {
 
     let correction = help(&["memory", "correction"]);
     assert!(correction.contains("list"), "{correction}");
-    // Read-only by construction (#849): the review path records corrections as
-    // flow notes, so a write verb here would be inventing a surface.
+    // Read-only: the review path records corrections. Why: #849.
     for write_verb in ["add", "edit", "remove", "import"] {
         assert!(
             !correction.contains(&format!("  {write_verb} ")),
@@ -1536,15 +1049,7 @@ fn memory_family_carries_both_kinds() {
     }
 }
 
-/// (#1465) The `lab` second-level surface regrouped: the flat plural-noun
-/// leaves (`lab runs`/`lab workloads`/`lab fixtures`), the flat run leaves
-/// (`lab inspect`/`lab compare`), the flat fixture-mutation leaves
-/// (`lab register`/`lab unregister`), and the role-scoped snowflake
-/// (`lab review-bench`) all retired into kind-families (`lab run {list,
-/// inspect,compare}`, `lab workload list`, `lab fixture {list,register,
-/// unregister}`). `lab` survives, so each is an
-/// unknown SUB-verb within the surviving family. No compat alias (pre-2.0
-/// clean removal).
+/// Why: #1465.
 #[test]
 fn retired_lab_flat_subverbs_are_unknown() {
     for args in [
@@ -1567,10 +1072,7 @@ fn retired_lab_flat_subverbs_are_unknown() {
     }
 }
 
-/// (#1465) The replacement `lab` surface EXISTS: `lab --help` lists the new
-/// kind-families, and each family's `--help` keeps its members. The retirement
-/// test above only proves the OLD spellings are gone; this proves the new ones
-/// landed, so a regroup that dropped a member can't pass both.
+/// The retirement test proves only that the old spellings are gone; this proves the new ones landed. Why: #1465.
 #[test]
 fn lab_kind_families_carry_their_members() {
     let help = |args: &[&str]| -> String {
@@ -1587,7 +1089,6 @@ fn lab_kind_families_carry_their_members() {
         assert!(lab.contains(family), "lab --help lists `{family}`: {lab}");
     }
 
-    // `lab run` is the launcher only; the recorded-run verbs are `run`'s.
     let lab_run = help(&["lab", "run"]);
     assert!(
         lab_run.to_lowercase().contains("workload"),
@@ -1610,10 +1111,7 @@ fn lab_kind_families_carry_their_members() {
     }
 }
 
-/// (#1463) The `phase` top-level verb family retired ENTIRELY: `estimate` +
-/// `review` + the `start`/`complete`/`abandon` lifecycle trio. Every spelling —
-/// the bare family and each old sub-verb — is now an unknown TOP-LEVEL verb with
-/// no compat alias (pre-2.0 clean removal).
+/// Why: #1463.
 #[test]
 fn retired_phase_family_is_unknown_entirely() {
     for args in [
@@ -1634,10 +1132,7 @@ fn retired_phase_family_is_unknown_entirely() {
     }
 }
 
-/// (#1463) `mission ship` retired (the frontier does git/gh by hand, then
-/// `mission finalize`) and `mission close` renamed to `mission finalize`. Both
-/// old spellings are now unknown SUB-verbs within the surviving `mission`
-/// family. No compat alias (pre-2.0 clean removal).
+/// Why: #1463.
 #[test]
 fn retired_mission_ship_and_close_subverbs_are_unknown() {
     for args in [
@@ -1654,12 +1149,7 @@ fn retired_mission_ship_and_close_subverbs_are_unknown() {
     }
 }
 
-/// (#1463, #2954) The replacement surface EXISTS: the `mission` family lists
-/// `launch` and the two whole-mission terminals `finalize` and `abort`, while
-/// `ship`/`close` (#1463) and the hand-built verbs `add-phase`/`dispatch`/
-/// `start`/`pause`/`resume` (#2954) are gone. A change that dropped a
-/// terminal or re-added a retired verb can't pass both this and the
-/// retirement tests above.
+/// Why: #1463, #2954.
 #[test]
 fn mission_family_has_launch_finalize_abort_but_no_retired_verb() {
     let out = darkmux_cmd()
@@ -1704,11 +1194,7 @@ fn mission_family_has_launch_finalize_abort_but_no_retired_verb() {
     }
 }
 
-/// (#1426 ship-4) VERBPAT drift guard: the `mission` family exposes NO `run`
-/// subcommand after the collapse, but DOES keep `launch`. Anchored on the exact
-/// command-column token so it never false-matches `mission launch` (the
-/// two-word `mission run` anchor the ship-4 coverage directive names). Re-adding
-/// `MissionCmd::Run` would list `run` in the help and fail this.
+/// Why: #1426.
 #[test]
 fn mission_run_verb_absent_from_help_but_launch_present() {
     let out = darkmux_cmd()
@@ -1716,9 +1202,7 @@ fn mission_run_verb_absent_from_help_but_launch_present() {
         .output()
         .expect("mission --help runs");
     let help = String::from_utf8_lossy(&out.stdout);
-    // Collect the command-name column under the "Commands:" section — the
-    // verb token sits at a shallow (<=3 space) indent; wrapped description
-    // lines sit deeper and are skipped, so we never read a description word.
+    // Verb tokens sit at a shallow indent; deeper lines are wrapped descriptions.
     let mut in_commands = false;
     let mut verbs: Vec<String> = Vec::new();
     for line in help.lines() {
@@ -1752,11 +1236,6 @@ fn mission_run_verb_absent_from_help_but_launch_present() {
     );
 }
 
-// (#1860) `mission config list`/`show` wiring — help-level presence plus one
-// real end-to-end invocation of each, isolated via `DARKMUX_HOME` so the
-// user tier is empty and deterministic (the on-disk `templates/builtin/`
-// tier still resolves from cwd, and the two embedded built-ins always
-// resolve regardless of either).
 
 #[test]
 fn mission_help_lists_config() {
@@ -1786,10 +1265,6 @@ fn mission_config_help_lists_list_and_show() {
 fn mission_config_list_json_includes_the_two_embedded_builtins() {
     let tmp = TempDir::new().unwrap();
     let out = darkmux_cmd()
-        // (merge-gate CONSIDER 5) `DARKMUX_HOME` isolates config.json +
-        // profiles.json + mission-configs all at once (never the
-        // operator's real `~/.darkmux`); `DARKMUX_LMS_BIN=/usr/bin/true`
-        // means `lms ps --json` never shells to a real LMStudio.
         .env("DARKMUX_HOME", tmp.path())
         .env("DARKMUX_LMS_BIN", "/usr/bin/true")
         .args(["mission", "config", "list", "--json"])
@@ -1823,8 +1298,6 @@ fn mission_config_show_review_names_every_phase_and_flags_unconstructible_kinds(
     let phase_ids: Vec<&str> =
         v["phases"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
     assert_eq!(phase_ids, vec!["plan", "review", "summarize", "create-mods", "deliver"]);
-    // Every step review.json declares is a real registered kind (Tier 1 +
-    // the review Tier 3 kinds) — none should be flagged unconstructible.
     for phase in v["phases"].as_array().unwrap() {
         for task in phase["tasks"].as_array().unwrap() {
             for step in task["steps"].as_array().unwrap() {
@@ -1838,11 +1311,7 @@ fn mission_config_show_review_names_every_phase_and_flags_unconstructible_kinds(
     }
 }
 
-/// (#316 stage 3.2) `mission config show`'s residency reads what LM Studio
-/// reports: a fake `lms ps` with the profile's model resident under its
-/// darkmux identifier at a sufficient window shows the reviewer `loaded`,
-/// and an `lms` that cannot run shows the residency block unavailable,
-/// never an empty listing.
+/// Why: #316.
 #[test]
 fn mission_config_show_residency_reads_the_engines_listing() {
     let tmp = TempDir::new().unwrap();
@@ -1884,21 +1353,7 @@ fn mission_config_show_residency_reads_the_engines_listing() {
     assert_eq!(reviewer, "unavailable");
 }
 
-/// (#2310 P4c-2 review item 3 — proven; #2404 P4d round 3: `bundler`, the
-/// shipped `review.json` input this test originally used, was removed
-/// outright, so the test was retargeted to review's `mode` input; the
-/// post-#2431 fix loop then deleted `mode` too — see review.json's own
-/// `inputs` doc — once nothing turned out to pass it. Retargeting a THIRD
-/// time to some other shipped config's ignored input would just repeat the
-/// same fragility, so this test now plants its OWN synthetic config with
-/// one `ignored: true` input, same as `an_ignored_input_no_step_references_
-/// is_clean` does at the unit level in `mission_config/inputs.rs` — the
-/// rendering this proves has nothing to do with WHICH config declares the
-/// input.) `mission config show` must render an ignored input's
-/// `ignored`/`ignored_reason` — both in `--json` (typed fields, always
-/// present) and in the text form (`(optional, ignored: <reason>)`), so an
-/// operator sees the same signal launch-time gives without having to
-/// launch first.
+/// A synthetic config, so the test does not depend on a shipped config keeping an ignored input. Why: #2310.
 #[test]
 fn mission_config_show_renders_an_ignored_input() {
     let tmp = TempDir::new().unwrap();
@@ -1957,8 +1412,6 @@ fn mission_config_show_renders_an_ignored_input() {
         "text output must render the ignored form:\n{text}"
     );
 
-    // A LIVE (non-ignored) input on the same config must NOT get the
-    // ignored suffix.
     assert!(
         text.contains("message (required)\n") || text.contains("message (required,"),
         "a live input keeps the plain form:\n{text}"
@@ -1981,11 +1434,7 @@ fn mission_config_show_unknown_id_exits_nonzero_with_hint() {
         .stderr(predicate::str::contains("not found"));
 }
 
-/// (merge-gate MUST-FIX 3; #2310 P4d) `--param <role>=<profile>` no longer
-/// applies as a launch binding on ANY route — the review route was the only
-/// launcher that did, and it retired with the bespoke funnel. `show` must
-/// mirror that: the override is reported as ignored, with a warning, and the
-/// role still resolves through the registry's own binding.
+/// Why: #2310.
 #[test]
 fn mission_config_show_review_param_override_is_reported_ignored_with_a_warning() {
     let tmp = TempDir::new().unwrap();
@@ -2034,10 +1483,6 @@ fn mission_config_show_review_param_override_is_reported_ignored_with_a_warning(
     );
 }
 
-/// (merge-gate MUST-FIX 3, end to end) `mission launch` never converts
-/// `--param <role>=<profile>` into a binding for a NON-review-route config
-/// (coder-phase's `--param role=<id>` is a different knob entirely). `show`
-/// must neuter the override and warn, not silently apply it.
 #[test]
 fn mission_config_show_coder_phase_param_is_neutered_with_warning() {
     let tmp = TempDir::new().unwrap();
@@ -2078,9 +1523,6 @@ fn mission_config_show_coder_phase_param_is_neutered_with_warning() {
     );
 }
 
-/// (merge-gate CONSIDER 7) Mirrors `machine_status_explicit_bad_profiles_file_errors_loudly`:
-/// an EXPLICIT `--profiles-file` that fails to load errors loudly. Only
-/// the no-arg default degrades.
 #[test]
 fn mission_config_show_explicit_bad_profiles_file_errors_loudly() {
     let tmp = TempDir::new().unwrap();
@@ -2104,10 +1546,7 @@ fn mission_config_show_explicit_bad_profiles_file_errors_loudly() {
         );
 }
 
-// (#1426 phase 3) `swap`, `status`, `model`, `fleet`, and `recommendations`
-// all retired as top-level verbs with NO compat alias (pre-2.0 clean removal).
-// `swap` (the second residency writer) is gone entirely; `status`/`model`/
-// `fleet` folded into the `machine` family.
+// Why: #1426.
 #[test]
 fn retired_top_level_recommendations_verb_is_unknown() {
     let mut cmd = darkmux_cmd();
@@ -2117,9 +1556,6 @@ fn retired_top_level_recommendations_verb_is_unknown() {
     );
 }
 
-// (#1426) The `machine` family is present. `machine status` (absorbs the
-// retired `status`) shows the matching-profile line; bare `machine` routes to
-// `machine status` (one code path, no separate overview render).
 #[test]
 fn machine_status_runs_with_explicit_profiles() {
     let tmp = TempDir::new().unwrap();
@@ -2144,9 +1580,6 @@ fn bare_machine_routes_to_status() {
         .stdout(predicate::str::contains("darkmux-managed"));
 }
 
-/// (#1426) `machine status --json` emits the machine-readable shape the
-/// frontier orchestrator parses: ownership groups plus the absorbed `status`
-/// verb's `matching_profiles` + `registry` provenance keys.
 #[test]
 fn machine_status_json_carries_matching_profiles_and_registry_keys() {
     let tmp = TempDir::new().unwrap();
@@ -2171,9 +1604,6 @@ fn machine_status_json_carries_matching_profiles_and_registry_keys() {
     assert!(json["matching_profiles"].is_array());
 }
 
-/// (#1426 gate fix) An EXPLICIT `--profiles-file` that doesn't load errors
-/// loudly — the retired `status` verb's behavior. Only the no-arg default
-/// degrades to residents-without-match.
 #[test]
 fn machine_status_explicit_bad_profiles_file_errors_loudly() {
     let mut cmd = darkmux_cmd();
@@ -2188,8 +1618,6 @@ fn machine_status_explicit_bad_profiles_file_errors_loudly() {
         );
 }
 
-/// Serve `count` canned HTTP responses on an ephemeral loopback port,
-/// then stop. Returns the bound `host:port`.
 fn canned_http_peer(status_line: &'static str, body: &'static str, count: usize) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -2209,8 +1637,6 @@ fn canned_http_peer(status_line: &'static str, body: &'static str, count: usize)
     addr
 }
 
-/// Register `id` at `addr` in a roster under a per-test DARKMUX_FLEET_FILE,
-/// via the real `machine add` verb. Returns the roster file path.
 fn roster_with_peer(tmp: &TempDir, id: &str, addr: &str) -> std::path::PathBuf {
     let fleet_file = tmp.path().join("fleet.json");
     darkmux_cmd()
@@ -2222,11 +1648,7 @@ fn roster_with_peer(tmp: &TempDir, id: &str, addr: &str) -> std::path::PathBuf {
     fleet_file
 }
 
-/// (#2924) `machine add` refuses a loopback address end to end: argv parse,
-/// the refusal on stderr, exit 2, and an untouched roster. The documented
-/// self-registration recipe (`machine add <me> --address 127.0.0.1:8765`)
-/// is what put a loopback entry in the Studio's roster, where no peer could
-/// use it. `--allow-loopback` still writes it, for same-host test fleets.
+/// Why: #2924.
 #[test]
 fn machine_add_refuses_a_loopback_address_unless_allowed() {
     let tmp = TempDir::new().unwrap();
@@ -2254,13 +1676,7 @@ fn machine_add_refuses_a_loopback_address_unless_allowed() {
     assert!(roster.contains("127.0.0.1:8765"), "{roster}");
 }
 
-/// (#2924 MF-3) `machine list` builds this machine's own row from a local
-/// card, never by dialing its roster address. The roster address is the
-/// peer-facing DNS name, which in the hub guide's default topology (daemon on
-/// loopback behind `tailscale serve --https=443`) answers nothing at :8765,
-/// so the hub's own row used to read unreachable. Runs the real verb: the
-/// roster address here is an unresolvable name, and the row still carries a
-/// card.
+/// In the hub's default topology its own roster address answers nothing locally. Why: #2924.
 #[test]
 fn machine_list_builds_this_machines_row_from_a_local_card_and_never_dials_its_address() {
     let tmp = TempDir::new().unwrap();
@@ -2290,11 +1706,7 @@ fn machine_list_builds_this_machines_row_from_a_local_card_and_never_dials_its_a
     assert_eq!(v["cache_ttl_ms"], 0, "the CLI's gather is not cached");
 }
 
-/// (#2924) `darkmux doctor` actually appends the fleet-roster rows. The
-/// evaluators and the row builder are tested as pure functions; deleting the
-/// one `report.checks.extend(fleet_cli::roster_doctor_checks())` line in
-/// `cmd_doctor` would leave all of those green, so this runs the real verb
-/// against a roster holding the Studio's loopback self entry.
+/// Pins the call in `cmd_doctor`, which the pure-function tests cannot see. Why: #2924.
 #[test]
 fn doctor_reports_a_loopback_roster_entry() {
     let tmp = TempDir::new().unwrap();
@@ -2309,8 +1721,7 @@ fn doctor_reports_a_loopback_roster_entry() {
         .env_remove("DARKMUX_REDIS_URL")
         .env("DARKMUX_LMSTUDIO_URL", "http://127.0.0.1:9")
         .env("DARKMUX_LMS_BIN", "/nonexistent/lms")
-        // The identity row is a note here (nothing is known against
-        // `studio`), and a passing row prints only under --verbose.
+        // A passing row prints only under `--verbose`.
         .args(["doctor", "--verbose"])
         .output()
         .unwrap();
@@ -2320,19 +1731,7 @@ fn doctor_reports_a_loopback_roster_entry() {
     assert!(stdout.contains("roster identity"), "{stdout}");
 }
 
-/// (#2782 C4) The brew wrapper passes NO `--bind` / `--port`.
-///
-/// `packaging/homebrew/darkmux-serve-wrapped` is read by no test and no CI
-/// job, so a later edit re-adding either flag would reintroduce #2765
-/// invisibly, on the RECOMMENDED install path: a flag outranks every other
-/// tier, so the wrapper would pin the built-in default on every launch and
-/// `darkmux config set serve.port` could never take effect under `brew
-/// services` — healthy daemon, silent wrong port, no error anywhere.
-///
-/// Asserts on the EXEC line rather than the whole file, because the flag
-/// names appear throughout the comment block that explains why they are
-/// gone, and a guard that forbade the strings outright would forbid the
-/// explanation too.
+/// A flag outranks every other tier, so a wrapper that passed one would override the configured port. Why: #2765.
 #[test]
 fn the_brew_wrapper_passes_no_bind_or_port_flag() {
     let wrapper = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2360,9 +1759,7 @@ fn the_brew_wrapper_passes_no_bind_or_port_flag() {
     );
 }
 
-/// (#1426 gate fix) A peer whose daemon answers but can't reach LMStudio
-/// (`lms_unreachable: true`) must NOT render as a healthy-empty machine —
-/// residents are UNKNOWN, not zero. Loud message, exit 2.
+/// Why: #1426.
 #[test]
 fn machine_status_remote_degraded_peer_is_not_healthy_empty() {
     let addr = canned_http_peer("200 OK", r#"{"models":[],"lms_unreachable":true,"generated_at_ms":1}"#, 1);
@@ -2383,8 +1780,7 @@ fn machine_status_remote_degraded_peer_is_not_healthy_empty() {
     );
 }
 
-/// (#316 stage 4.5) A peer whose engine does not report what it holds is
-/// said to be so, exit 0: not unreachable (exit 2) and not an empty machine.
+/// Why: #316.
 #[test]
 fn machine_status_remote_engine_that_does_not_report_residency_says_so() {
     let body = r#"{"models":[],"lms_unreachable":true,"engine":{"name":"local-8080","reports_residency":false,"usable":true},"generated_at_ms":1}"#;
@@ -2411,8 +1807,7 @@ fn machine_status_remote_engine_that_does_not_report_residency_says_so() {
     }
 }
 
-/// (#316 review) A peer whose `engine` does not parse is refused, never read
-/// as an LM Studio with nothing loaded.
+/// Why: #316.
 #[test]
 fn machine_status_remote_unreadable_engine_is_refused() {
     let body = r#"{"models":[],"lms_unreachable":false,"engine":{"name":7},"generated_at_ms":1}"#;
@@ -2425,9 +1820,7 @@ fn machine_status_remote_unreadable_engine_is_refused() {
     assert!(stderr.contains("an engine this darkmux does not read"), "{stderr}");
 }
 
-/// (#316 review F1, F2) A residency that is not known for any reason but
-/// "the engine does not report it" is a failure, exit 2: a setting that names
-/// no usable engine here, and a peer whose engine read failed.
+/// Why: #316.
 #[test]
 fn machine_status_unknown_residents_that_are_not_by_design_exit_2() {
     let tmp = TempDir::new().unwrap();
@@ -2452,8 +1845,7 @@ fn machine_status_unknown_residents_that_are_not_by_design_exit_2() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("UNKNOWN"), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// (#316 stage 4.5) This machine on an engine that does not report what it
-/// holds: exit 0, the engine named, not `lms_unreachable`.
+/// Why: #316.
 #[test]
 fn machine_status_local_engine_that_does_not_report_residency_says_so() {
     let tmp = TempDir::new().unwrap();
@@ -2472,8 +1864,6 @@ fn machine_status_local_engine_that_does_not_report_residency_says_so() {
     assert_eq!(v["managed"], serde_json::json!([]), "{v}");
 }
 
-/// (#1426) A healthy peer read renders its residents partitioned by
-/// ownership; `--json` carries the `machine_id` provenance key.
 #[test]
 fn machine_status_remote_happy_path_json_carries_machine_id() {
     let body = r#"{"models":[{"identifier":"darkmux:qwen-x","model":"qwen-x","status":"loaded","size":"4 GB","context":32000}],"lms_unreachable":false,"generated_at_ms":1}"#;
@@ -2491,16 +1881,7 @@ fn machine_status_remote_happy_path_json_carries_machine_id() {
     assert_eq!(json["managed"][0]["identifier"], "darkmux:qwen-x");
 }
 
-/// (#2774 round-9 review C1) The LOCAL branch must answer an unreachable
-/// LMStudio the SAME way the remote branch above does.
-///
-/// `lms::list_loaded` now distinguishes "nothing is loaded" from "I could
-/// not tell", and a bare `?` on the local path turned the second into an
-/// anyhow chain with rc 1 and — the part that actually breaks a caller —
-/// ZERO bytes on stdout in `--json` mode, where the identical condition on
-/// a PEER hands back a parseable object and rc 2. Driven through the real
-/// binary against a fake `lms` that fails; nothing here touches the
-/// operator's LMStudio.
+/// Why: #2774.
 #[test]
 fn machine_status_local_unreachable_lms_matches_the_remote_shape() {
     let tmp = TempDir::new().unwrap();
@@ -2532,12 +1913,9 @@ fn machine_status_local_unreachable_lms_matches_the_remote_shape() {
     assert_eq!(json["lms_unreachable"], true);
     assert_eq!(json["managed"], serde_json::json!([]));
     assert_eq!(json["user_state"], serde_json::json!([]));
-    // `machine_id` is present and may be null — this host need not have
-    // declared one, and inventing a name would be worse than saying so.
+    // May be null: this host need not have declared one.
     assert!(json.get("machine_id").is_some(), "{json}");
 
-    // Non-JSON mode says the same thing in a sentence, on stderr, with the
-    // same exit code.
     let plain = darkmux_cmd()
         .env("DARKMUX_LMS_BIN", &fake)
         .args(["machine", "status"])
@@ -2551,12 +1929,7 @@ fn machine_status_local_unreachable_lms_matches_the_remote_shape() {
     );
 }
 
-/// A peer payload whose shape this darkmux does not read (an older or newer
-/// daemon) is never printed raw and never rendered as an empty machine. The
-/// verbs that fail say what was observed (the peer's own versions, when it
-/// gives any) and claim no version mismatch that was not; `--json` prints only
-/// its output type, so a refusal leaves stdout empty. `machine resources` in
-/// text mode degrades to a note instead, exit 0.
+/// Why: #3000.
 #[test]
 fn a_peer_answering_in_another_shape_is_refused_not_printed_raw() {
     for (args, why) in [
@@ -2577,8 +1950,6 @@ fn a_peer_answering_in_another_shape_is_refused_not_printed_raw() {
     }
 }
 
-/// `machine resources <peer>` in text mode, against a body it cannot read:
-/// a note naming the peer and what it reported, not a bare failure.
 #[test]
 fn an_unreadable_peer_ledger_reads_as_a_note_in_text_mode() {
     let addr = canned_http_peer("200 OK", r#"{"future_shape":true,"schema_version":"9.0"}"#, 1);
@@ -2608,8 +1979,6 @@ fn lab_with_no_subcommand_reports() {
         .stderr(predicate::str::contains("not yet wired").or(predicate::str::contains("lab")));
 }
 
-/// `lab submit` refuses before reading anything: no runs named, no token
-/// stored for the site (before any weights are hashed), a token that is not one.
 #[test]
 fn lab_submit_refuses_early_and_plainly() {
     darkmux_cmd()
@@ -2617,8 +1986,7 @@ fn lab_submit_refuses_early_and_plainly() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("name the lab runs to share"));
-    // (#3400) A site no one has logged in to, so the refusal is the same on
-    // every machine and a maintainer's evals.darkmux.com token is never read.
+    // A site no one has logged in to, so a maintainer's real token is never read. Why: #3400.
     darkmux_cmd()
         .args(["lab", "submit", "no-such-run", "--site", "https://no-token.invalid"])
         .assert()
@@ -2639,28 +2007,11 @@ fn lab_submit_refuses_early_and_plainly() {
         .stderr(predicate::str::contains("no-such-run").or(predicate::str::contains("Apple Silicon")));
 }
 
-/// End-to-end: `darkmux lab run quick-q` works from a non-source CWD using the
-/// embedded built-in workload. This is the headline guarantee of the embedded
-/// approach — `cargo install --path .` produces a binary that doesn't need
-/// the source tree at runtime.
-///
-/// **Requires Docker** (#1405 removed the legacy openclaw shell-out runtime,
-/// which this test previously mocked via `--runtime-cmd /usr/bin/true` to
-/// avoid needing a real backend in CI). The internal runtime is now the only
-/// dispatch path and it always spawns a real container, so this test needs
-/// `darkmux-runtime:latest` built locally — matches the
-/// `mock_dispatch_proof` test's "Docker required → `#[ignore]`d by default"
-/// convention so `cargo test --workspace` never requires Docker. Run
-/// explicitly with:
-///
-/// ```sh
-/// cargo test --test cli lab_run_quick_q_from_clean_cwd_uses_embedded_workload -- --ignored
-/// ```
+/// Needs Docker and a locally built runtime image, so it is ignored by default. Why: #1405.
 #[test]
 #[ignore]
 fn lab_run_quick_q_from_clean_cwd_uses_embedded_workload() {
     let tmp = TempDir::new().unwrap();
-    // Profile registry with `deep` as default.
     let cfg = tmp.path().join("profiles.json");
     fs::write(
         &cfg,
@@ -2678,13 +2029,10 @@ fn lab_run_quick_q_from_clean_cwd_uses_embedded_workload() {
     )
     .unwrap();
 
-    // Pre-create the project dir; `darkmux_cmd_in_project` points DARKMUX_HOME
-    // at it so the test writes to the tempdir, not the user's home.
     fs::create_dir_all(tmp.path().join(".darkmux")).unwrap();
 
     let mut cmd = darkmux_cmd_in_project(tmp.path());
-    // Force an empty templates dir so on-disk lookup doesn't accidentally
-    // resolve before the embedded fallback. This proves the embedded path.
+    // An empty templates dir, so only the embedded workload can resolve.
     cmd.env(
         "DARKMUX_TEMPLATES_DIR",
         tmp.path().join("nope").to_str().unwrap(),
@@ -2700,8 +2048,6 @@ fn lab_run_quick_q_from_clean_cwd_uses_embedded_workload() {
     .assert()
     .success();
 
-    // The run dir should exist under .darkmux/lab/<id>/ in the tempdir,
-    // and contain a v2 manifest with the right run_id.
     let runs_dir = tmp.path().join(".darkmux").join("lab");
     assert!(
         runs_dir.is_dir(),
@@ -2723,22 +2069,13 @@ fn lab_run_quick_q_from_clean_cwd_uses_embedded_workload() {
 
     let manifest_raw = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
     let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
-    // (#487, #489) Phase 2 of the lab cluster: lab/run.rs's
-    // enrich_manifest_with_fixture_info adds the `fixture` section
-    // post-provider and bumps schema_version to 4. Pre-Phase-1 was v2;
-    // Phase 1 (coding-task only) was v3; Phase 2 brings v4 to ALL
-    // providers via the enrich step.
     assert_eq!(manifest["schema_version"].as_u64(), Some(4));
     assert_eq!(manifest["workload"].as_str(), Some("quick-q"));
     assert_eq!(manifest["provider"].as_str(), Some("prompt"));
     assert_eq!(manifest["profile"].as_str(), Some("deep"));
     assert_eq!(manifest["run_id"].as_str(), Some(run_id.as_str()));
     assert_eq!(manifest["ok"].as_bool(), Some(true));
-    // Phase 2 fixture section: for a self-contained workload (quick-q
-    // has no source sandbox) BOTH baseline_hash and source_path are
-    // null — the #496 resolution records an explicit "no source" signal
-    // rather than a non-canonical raw-path fallback that would
-    // spuriously mismatch a canonicalized run under `dm lab compare`.
+    // A workload with no source sandbox records an explicit null, never a raw path. Why: #496.
     assert!(
         manifest["fixture"].is_object(),
         "expected fixture section, got: {}",
@@ -2756,9 +2093,7 @@ fn lab_run_quick_q_from_clean_cwd_uses_embedded_workload() {
     );
 }
 
-/// (#1426) `external` retired entirely — the pipe was the interface (any text
-/// on stdin). The old top-level verb now fails with an
-/// unknown-subcommand error (no compat alias — pre-2.0 clean removal).
+/// Why: #1426.
 #[test]
 fn retired_top_level_external_verb_is_unknown() {
     let mut cmd = darkmux_cmd();
@@ -2772,9 +2107,7 @@ fn retired_top_level_external_verb_is_unknown() {
         ));
 }
 
-/// (#2912, 4.0) `mission propose` retired outright with the mission-compiler
-/// role — no compat alias, so clap rejects `propose` as an unknown
-/// subcommand of `mission`.
+/// Why: #2912.
 #[test]
 fn retired_mission_propose_is_unknown() {
     let mut cmd = darkmux_cmd();
@@ -2791,9 +2124,7 @@ fn retired_mission_propose_is_unknown() {
         );
 }
 
-/// (#2913, 4.0) `lab notebook draft`/`list` retired outright with the scribe
-/// role; the bundled `darkmux-lab-notebook` skill replaces them. No compat
-/// alias, so clap rejects `notebook` as an unknown subcommand of `lab`.
+/// Why: #2913.
 #[test]
 fn retired_lab_notebook_is_unknown() {
     let mut cmd = darkmux_cmd();
@@ -2810,12 +2141,7 @@ fn retired_lab_notebook_is_unknown() {
         );
 }
 
-/// (#2912 review M1) The upgrade repro: a pre-4.0 user-tier
-/// `roles/mission-compiler.json` names the `mission-compiling` skill 4.0
-/// deleted. Before the fix, the crew index rebuild failed its deferred FK at
-/// COMMIT and EVERY `role list` / `role show` exited with `FOREIGN KEY
-/// constraint failed`. Now the dangling link is skipped with a warning and
-/// both verbs work.
+/// Why: #2912.
 #[test]
 fn role_verbs_survive_a_leftover_role_naming_a_deleted_skill() {
     let tmp = TempDir::new().unwrap();
@@ -2849,15 +2175,10 @@ fn role_verbs_survive_a_leftover_role_naming_a_deleted_skill() {
         .success();
 }
 
-// ─── (#491) Phase 4 lab CLI verbs: register / unregister / fixtures / doctor ──
 
-/// Operator runs `dm lab fixture register <path>` against a fixture dir with
-/// a valid `.fixture.json`. Registry file is created at
-/// `{paths.root}/lab-registry.json` with one entry.
 #[test]
 fn lab_register_creates_registry_entry() {
     let tmp = TempDir::new().unwrap();
-    // Create the fixture dir + manifest.
     let fixture_dir = tmp.path().join("my-fixture");
     fs::create_dir_all(&fixture_dir).unwrap();
     fs::write(
@@ -2867,7 +2188,6 @@ fn lab_register_creates_registry_entry() {
     .unwrap();
     fs::write(fixture_dir.join("a.txt"), "alpha").unwrap();
 
-    // Force project-scope so registry lands in tmp.
     fs::create_dir_all(tmp.path().join(".darkmux")).unwrap();
 
     let mut cmd = darkmux_cmd_in_project(tmp.path());
@@ -2884,7 +2204,6 @@ fn lab_register_creates_registry_entry() {
     assert!(raw.contains("\"content_hash\""));
 }
 
-/// `dm lab fixtures` shows the registered entry after a register.
 #[test]
 fn lab_fixtures_shows_registered_entries() {
     let tmp = TempDir::new().unwrap();
@@ -2894,13 +2213,11 @@ fn lab_fixtures_shows_registered_entries() {
     fs::write(fixture_dir.join("a.txt"), "x").unwrap();
     fs::create_dir_all(tmp.path().join(".darkmux")).unwrap();
 
-    // Register first.
     darkmux_cmd_in_project(tmp.path())
         .args(["lab", "fixture", "register", fixture_dir.to_str().unwrap()])
         .assert()
         .success();
 
-    // Now list.
     darkmux_cmd_in_project(tmp.path())
         .args(["lab", "fixture", "list"])
         .assert()
@@ -2909,7 +2226,6 @@ fn lab_fixtures_shows_registered_entries() {
         .stdout(predicate::str::contains("1 fixture"));
 }
 
-/// `dm lab unregister` removes the entry without touching the dir.
 #[test]
 fn lab_unregister_removes_entry_but_not_dir() {
     let tmp = TempDir::new().unwrap();
@@ -2930,31 +2246,18 @@ fn lab_unregister_removes_entry_but_not_dir() {
         .success()
         .stdout(predicate::str::contains("Unregistered"));
 
-    // Dir still on disk (operator-sovereignty).
     assert!(fixture_dir.join(".fixture.json").exists());
-    // Registry no longer has the entry.
     let raw = fs::read_to_string(tmp.path().join(".darkmux/lab-registry.json")).unwrap();
     assert!(!raw.contains("\"demo\""));
 }
 
-/// (#2613) A fixture registered from one directory must be visible from
-/// ANOTHER directory — including one that has its own project-local
-/// `.darkmux/`, which is exactly the state that made them diverge. Unlike
-/// every other fixture test in this file, this one deliberately does NOT
-/// go through `darkmux_cmd_in_project` (which pins the root via an
-/// explicit `DARKMUX_HOME` override — the override wins identically
-/// whether the registry resolves `Auto` or `ForceUser`, so it can't
-/// exercise this divergence at all). Instead: `DARKMUX_HOME` is removed
-/// entirely and only `HOME` is isolated, so `paths::resolve` has to make
-/// its own Auto-vs-ForceUser decision from the real cwd.
+/// Not `darkmux_cmd_in_project`: pinning the root would hide the cwd-dependent resolution under test. Why: #2613.
 #[test]
 fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
     let fake_home = TempDir::new().unwrap();
     let plain_dir = TempDir::new().unwrap();
     let project_dir = TempDir::new().unwrap();
-    // A GENUINE project-local `.darkmux/` — pre-existing, not created by
-    // this test's own commands — is what makes `Auto` resolution diverge
-    // from the home tier.
+    // A project-local root that already exists is what makes the two resolutions differ.
     fs::create_dir_all(project_dir.path().join(".darkmux")).unwrap();
 
     let fixture_dir = plain_dir.path().join("my-fixture");
@@ -2968,8 +2271,6 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
 
     let home_registry = fake_home.path().join(".darkmux").join("lab-registry.json");
 
-    // Register from a PLAIN directory (no project-local `.darkmux/`
-    // anywhere in cwd) — lands at the home tier.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -2981,9 +2282,6 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
         .stdout(predicate::str::contains(home_registry.display().to_string()));
     assert!(home_registry.exists(), "registry should exist at {}", home_registry.display());
 
-    // `lab fixture list` from the PROJECT directory — its own `.darkmux/`
-    // exists — must still show the fixture, from the SAME home-rooted
-    // registry, not a fresh empty one.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -2995,15 +2293,12 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
         .stdout(predicate::str::contains("1 fixture"))
         .stdout(predicate::str::contains(home_registry.display().to_string()));
 
-    // The project-local root never received a registry of its own.
     assert!(
         !project_dir.path().join(".darkmux").join("lab-registry.json").exists(),
         "the project-local .darkmux/ must NOT get its own registry — the fixture registry is \
          always home-tier"
     );
 
-    // `lab doctor` from the project directory agrees: it's looking at the
-    // SAME populated registry, not reporting an empty/missing one.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -3013,14 +2308,7 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
         .success()
         .stdout(predicate::str::contains("1 fixture"));
 
-    // (#2613 MUST FIX 1) Register a SECOND fixture with cwd ITSELF set to
-    // the project directory (its own `.darkmux/` exists) — this is the
-    // leg the read-side assertions above cannot cover. `plain_dir` has no
-    // project-local `.darkmux/` anywhere in cwd, so for the FIRST register
-    // above `Auto` and `ForceUser` resolve identically and a `cmd_register`
-    // reverted back to `Auto` would still pass every assertion in this
-    // test up to this point. Only a register issued FROM a directory whose
-    // own `.darkmux/` exists can catch that regression.
+    // Registering from inside the project dir is the only leg that catches a cwd-based registry root. Why: #2613.
     let fixture_dir_2 = plain_dir.path().join("my-fixture-2");
     fs::create_dir_all(&fixture_dir_2).unwrap();
     fs::write(
@@ -3047,8 +2335,6 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
         project_dir.path().join(".darkmux").join("lab-registry.json").display()
     );
 
-    // And it actually RESOLVES from elsewhere — not just fails to create
-    // a stray project-local file.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -3059,9 +2345,6 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
         .stdout(predicate::str::contains("demo2"))
         .stdout(predicate::str::contains("2 fixtures"));
 
-    // And unregistering from the project directory removes it from the
-    // SAME home-tier registry a later `list` from the plain directory
-    // would also read.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -3076,13 +2359,7 @@ fn fixture_registered_from_one_cwd_is_visible_from_a_project_local_cwd() {
         from the home-tier registry: {raw}");
 }
 
-/// (#2613 CONSIDER 3) `lab fixture list` and `lab doctor`, run from a
-/// directory whose OWN `.darkmux/lab-registry.json` still holds a
-/// populated registry (left behind by a pre-#2613 build, or hand-crafted),
-/// must say so — not just report "no registry" / empty at the home tier
-/// and go silent about the populated file sitting right there in cwd. The
-/// file itself is never touched (operator-sovereignty); this only tests
-/// the DISCLOSURE half.
+/// Why: #2613.
 #[test]
 fn lab_list_and_doctor_signpost_an_orphaned_project_local_registry() {
     let fake_home = TempDir::new().unwrap();
@@ -3099,10 +2376,7 @@ fn lab_list_and_doctor_signpost_an_orphaned_project_local_registry() {
     .unwrap();
     fs::write(fixture_dir.join("a.txt"), "x").unwrap();
 
-    // Populate `project_dir/.darkmux/lab-registry.json` DIRECTLY — pointing
-    // `DARKMUX_HOME` straight at it — mimicking a registry that predates
-    // (or was hand-written outside) this fix, sitting in a directory's own
-    // `.darkmux/` rather than the home tier.
+    // Points the root at the project dir, to mimic a registry left there by an older build.
     darkmux_cmd()
         .env("DARKMUX_HOME", &project_darkmux)
         .current_dir(project_dir.path())
@@ -3114,9 +2388,6 @@ fn lab_list_and_doctor_signpost_an_orphaned_project_local_registry() {
 
     let expected_home_registry = fake_home.path().join(".darkmux").join("lab-registry.json");
 
-    // `lab fixture list` from that SAME directory, but with the real home
-    // tier empty (no registry there at all) — must name the orphaned
-    // project-local file, not just report "no registry" and stop.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -3131,7 +2402,6 @@ fn lab_list_and_doctor_signpost_an_orphaned_project_local_registry() {
         .stdout(predicate::str::contains(project_registry.display().to_string()))
         .stdout(predicate::str::contains("never consulted"));
 
-    // `lab doctor` from the same directory agrees.
     darkmux_cmd()
         .env_remove("DARKMUX_HOME")
         .env("HOME", fake_home.path())
@@ -3141,13 +2411,10 @@ fn lab_list_and_doctor_signpost_an_orphaned_project_local_registry() {
         .stdout(predicate::str::contains(project_registry.display().to_string()))
         .stdout(predicate::str::contains("never consulted"));
 
-    // The orphaned file itself was never touched by either read.
     let raw = fs::read_to_string(&project_registry).unwrap();
     assert!(raw.contains("\"orphan\""), "orphaned registry content must survive untouched: {raw}");
 }
 
-/// `dm lab doctor` with no registry exits non-zero + emits a warning
-/// with the three options for the operator.
 #[test]
 fn lab_doctor_warns_when_no_registry() {
     let tmp = TempDir::new().unwrap();
@@ -3163,7 +2430,6 @@ fn lab_doctor_warns_when_no_registry() {
     assert!(stdout.contains("lab-init.sh") || stdout.contains("dm lab fixture register"), "got: {stdout}");
 }
 
-/// `dm lab doctor` passes when a registered fixture is unchanged.
 #[test]
 fn lab_doctor_passes_for_clean_fixture() {
     let tmp = TempDir::new().unwrap();
@@ -3186,8 +2452,6 @@ fn lab_doctor_passes_for_clean_fixture() {
         .stdout(predicate::str::contains("demo"));
 }
 
-/// `dm lab doctor` warns + exits non-zero when a registered fixture's
-/// content has drifted (hash mismatch).
 #[test]
 fn lab_doctor_warns_on_hash_drift() {
     let tmp = TempDir::new().unwrap();
@@ -3202,7 +2466,6 @@ fn lab_doctor_warns_on_hash_drift() {
         .assert()
         .success();
 
-    // Mutate the fixture → drift.
     fs::write(fixture_dir.join("source.txt"), "MUTATED").unwrap();
 
     let output = darkmux_cmd_in_project(tmp.path())
@@ -3218,16 +2481,12 @@ fn lab_doctor_warns_on_hash_drift() {
     );
 }
 
-// ─── (#492) Phase 5: built-in fixture + lab-init.sh + demo-quickstart workload ──
 
-/// The built-in `demo-tiny-py` fixture ships with a valid
-/// `.fixture.json` that registers successfully.
 #[test]
 fn lab_register_builtin_demo_tiny_py_succeeds() {
     let tmp = TempDir::new().unwrap();
     fs::create_dir_all(tmp.path().join(".darkmux")).unwrap();
 
-    // Resolve the in-tree built-in fixture path from CARGO_MANIFEST_DIR.
     let repo_root = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR set by cargo");
     let fixture_path = format!(
         "{}/templates/builtin/lab-fixtures/demo-tiny-py",
@@ -3242,15 +2501,7 @@ fn lab_register_builtin_demo_tiny_py_succeeds() {
         .stdout(predicate::str::contains("tiny-python-suite@1.0"));
 }
 
-/// `darkmux lab doctor` passes against the freshly-registered
-/// Recursively copy `src` → `dst`, skipping run-artifact dirs (the
-/// `crates/darkmux-lab` `RUN_ARTIFACT_DIRS` set). (#613) A dev machine that has
-/// run a dispatch against the in-repo builtin fixture leaves `__pycache__/` /
-/// `coverage/` / `.darkmux-runtime/` under it; registering that raw source
-/// would trip `lab doctor`'s cleanliness check (warn → exit 1) and fail the
-/// test below locally, though CI (fresh checkout) stays green. Registering a
-/// pruned copy gives the test the same isolation the real lab flow gets from
-/// its COW clone (#609), so the result no longer depends on dev-machine cruft.
+/// Skips run artifacts: a dev machine's leftovers in the in-repo fixture fail the cleanliness check. Why: #613.
 fn copy_pruned(src: &std::path::Path, dst: &std::path::Path) {
     const PRUNE: &[&str] = &[
         ".darkmux-runtime",
@@ -3276,9 +2527,6 @@ fn copy_pruned(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-/// `demo-tiny-py` built-in — schema check, required_files present,
-/// hash matches. Registers a pruned copy (not the raw in-repo source) so
-/// dev-machine artifact cruft can't trip the cleanliness check (#613).
 #[test]
 fn lab_doctor_passes_for_builtin_demo_tiny_py() {
     let tmp = TempDir::new().unwrap();
@@ -3288,8 +2536,6 @@ fn lab_doctor_passes_for_builtin_demo_tiny_py() {
         "{}/templates/builtin/lab-fixtures/demo-tiny-py",
         repo_root
     );
-    // Copy to an isolated, artifact-pruned location and register THAT, so the
-    // test is hermetic regardless of cruft under the in-repo fixture (#613).
     let fixture_dir = tmp.path().join("demo-tiny-py");
     copy_pruned(std::path::Path::new(&fixture_src), &fixture_dir);
     let fixture_path = fixture_dir.to_string_lossy().to_string();
@@ -3303,21 +2549,14 @@ fn lab_doctor_passes_for_builtin_demo_tiny_py() {
         .assert()
         .success()
         .stdout(predicate::str::contains("demo-tiny-py"))
-        // (#3830) The fixture's row and the workloads' row against the
-        // sandbox in effect (Docker in every CLI test).
+        // Docker is the sandbox in effect in every CLI test (#3830).
         .stdout(predicate::str::contains("workloads checked against the docker sandbox"))
         .stdout(predicate::str::contains("2 pass, 0 warn"));
 }
 
-/// (#1426 / #386) `darkmux dispatch <role> [MESSAGE]` sources the message
-/// from a positional argument, `--message-from-file`, or stdin. The positional
-/// and the file flag are mutually exclusive, and the file is resolved at the
-/// top of the handler — all before any container work, so these need no
-/// docker / model.
+/// Every refusal here comes before any container work, so no Docker or model is needed. Why: #1426.
 #[test]
 fn dispatch_message_source_contract() {
-    // Mutual exclusion: positional MESSAGE AND --message-from-file → clap
-    // rejects. (Proves the positional exists and conflicts with the file flag.)
     darkmux_cmd()
         .args([
             "dispatch",
@@ -3330,9 +2569,6 @@ fn dispatch_message_source_contract() {
         .failure()
         .stderr(predicate::str::contains("cannot be used with"));
 
-    // Missing --message-from-file → resolved early, fails loud BEFORE any
-    // dispatch setup (the message is resolved at the top of the handler, ahead
-    // of out-dir creation / container spawn).
     darkmux_cmd()
         .args([
             "dispatch",
@@ -3349,10 +2585,7 @@ fn dispatch_message_source_contract() {
         );
 }
 
-/// (#2265) `dispatch --finding <key>` refuses a key that addresses no stored
-/// finding, BEFORE any dispatch setup — a silently missing brief would send
-/// the role to work on an observation it never saw. The refusal names the
-/// second producer that can fill the store.
+/// Why: #2265.
 #[test]
 fn dispatch_finding_refuses_a_key_with_no_stored_record() {
     let store = TempDir::new().unwrap(); // empty store
@@ -3364,13 +2597,11 @@ fn dispatch_finding_refuses_a_key_with_no_stored_record() {
         .stderr(
             predicate::str::contains("no finding sess-x/9")
                 .and(predicate::str::contains("darkmux finding sync"))
-                // Refused ahead of the dispatch: the seat classification never ran,
-                // and nothing reached docker.
+                // Absent output: the dispatch never reached the seat classification or Docker.
                 .and(predicate::str::contains("claims a LOCAL model seat").not())
                 .and(predicate::str::contains("docker").not()),
         );
 
-    // A key of the wrong SHAPE is refused with the form it should have.
     darkmux_cmd()
         .env("DARKMUX_FINDINGS_DIR", store.path())
         .args(["dispatch", "coder", "--finding", "not-a-key", "smoke"])
@@ -3379,10 +2610,7 @@ fn dispatch_finding_refuses_a_key_with_no_stored_record() {
         .stderr(predicate::str::contains("<execution>/<seq>"));
 }
 
-/// (#2295) The same refusal rule for the second record kind: `dispatch --mod
-/// <key>` with a key that addresses no stored mod refuses BEFORE any dispatch
-/// setup. Proven by ABSENCE — the seat classification, which this dispatch would
-/// otherwise reach, and any docker work, must both be unreached.
+/// Why: #2295.
 #[test]
 fn dispatch_mod_refuses_a_key_with_no_stored_record() {
     let store = TempDir::new().unwrap(); // empty store
@@ -3398,7 +2626,6 @@ fn dispatch_mod_refuses_a_key_with_no_stored_record() {
                 .and(predicate::str::contains("docker").not()),
         );
 
-    // A key that could escape the store is refused as a key, never read.
     darkmux_cmd()
         .env("DARKMUX_MODS_DIR", store.path())
         .args(["dispatch", "coder", "--mod", "../etc", "smoke"])
@@ -3407,11 +2634,7 @@ fn dispatch_mod_refuses_a_key_with_no_stored_record() {
         .stderr(predicate::str::contains("is not a mod key"));
 }
 
-/// (#2265) A key that DOES address a stored finding is loaded and the dispatch
-/// proceeds — proven at the scheduler's seat classification (no profile
-/// registry in the scratch home, so the step's placement cannot resolve),
-/// which runs before any Docker work.
-/// `--finding` is repeatable, and both keys resolve.
+/// Proven at the seat classification, which fails without a registry and runs before any Docker work. Why: #2265.
 #[test]
 fn dispatch_finding_loads_a_stored_record_and_proceeds() {
     let store = TempDir::new().unwrap();
@@ -3448,24 +2671,7 @@ fn dispatch_finding_loads_a_stored_record_and_proceeds() {
         );
 }
 
-/// (#2265 review, IMPORTANT 4 + CRITICAL 8) The END-TO-END pin for
-/// `--finding`, through the path a real `darkmux dispatch` takes: the CLI ->
-/// the crew-of-one graph (`dispatch_as_crew_of_one::build_graph`) -> the step
-/// kind -> `dispatch_internal`, with the assertions made on the `dispatch
-/// start` FLOW RECORD that dispatch actually wrote.
-///
-/// Both halves matter and neither was covered before. The earlier CLI tests
-/// asserted only that a good key reaches the seat classification and a bad one is refused
-/// — nothing about the brief or the record — so the append could be deleted
-/// and they stayed green, and the crew-of-one graph could drop the keys (it
-/// did) with nothing to catch it. Here: `prompt_chars` must exceed the
-/// operator's own message, proving the finding block was appended, and
-/// `brief_refs` must name the records, proving the hand-off survived every
-/// hop.
-///
-/// (#2295) Extended to BOTH record kinds in one dispatch: a finding and a mod,
-/// in the order given, with the mod's attachment named by the container path
-/// it is mounted at.
+/// End to end through the crew-of-one graph, where the keys were once dropped unseen. Why: #2265, #2295.
 #[test]
 fn dispatch_finding_reaches_the_flow_record_with_the_brief_and_the_keys() {
     let stub = RespondingStubServer::start();
@@ -3477,7 +2683,6 @@ fn dispatch_finding_reaches_the_flow_record_with_the_brief_and_the_keys() {
     let profiles_path = home.path().join("profiles.json");
     fs::write(&profiles_path, responding_endpoint_profiles_json(stub.port)).unwrap();
 
-    // A finding in the store, with a distinctive marker the brief must carry.
     let dir = findings.path().join("sess-pin").join("4");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
@@ -3494,7 +2699,6 @@ fn dispatch_finding_reaches_the_flow_record_with_the_brief_and_the_keys() {
     )
     .unwrap();
 
-    // A mod in the store, with its own distinctive kit and one attachment.
     let mod_dir = mods.path().join("mod-9-pin");
     fs::create_dir_all(mod_dir.join("attachments")).unwrap();
     fs::write(mod_dir.join("attachments").join("fix.patch"), b"body").unwrap();
@@ -3514,9 +2718,7 @@ fn dispatch_finding_reaches_the_flow_record_with_the_brief_and_the_keys() {
     .unwrap();
 
     let message = "fix it";
-    // `pr-reviewer` is TOOL-LESS, so this takes the light single-shot
-    // hosted path (a host `curl` to the stub) rather than a
-    // `darkmux-runtime` container — no Docker, no image, no model.
+    // `pr-reviewer` is tool-less, so this takes the hosted `curl` path to the stub: no Docker, no model.
     darkmux_cmd()
         .env("DARKMUX_PROFILES", &profiles_path)
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -3578,10 +2780,7 @@ fn dispatch_finding_reaches_the_flow_record_with_the_brief_and_the_keys() {
         prompt.contains("/darkmux-mods/mod-9-pin/attachments/fix.patch"),
         "the mod block names its attachment by the container path it is mounted at: {start}"
     );
-    // (#2295 review, CRITICAL 1) EXACTLY once. Resolution moved from the CLI
-    // down to the step kind so a mission graph gets its blocks too; if the CLI
-    // kept appending as well, a `darkmux dispatch --finding` would send the
-    // model the same record twice and nothing above would notice.
+    // Exactly once: the step kind resolves the blocks, so the CLI must not append them too. Why: #2295.
     assert_eq!(
         prompt.matches("MARKER-three-unnamed-operands").count(),
         1,
@@ -3599,11 +2798,7 @@ fn dispatch_finding_reaches_the_flow_record_with_the_brief_and_the_keys() {
     );
 }
 
-/// (#2295 review, CRITICAL 1) The refs cannot ride the fleet work queue — its
-/// job shape has no field for them and the peer's stores are its own — so a
-/// remote `--machine` dispatch that names one is refused rather than routed
-/// with its blocks silently missing. Refused BEFORE the seat classification, like every
-/// other brief-ref refusal.
+/// The remote job shape has no field for record refs. Why: #2295.
 #[test]
 fn dispatch_refuses_a_record_ref_routed_to_another_machine() {
     let store = TempDir::new().unwrap();
@@ -3636,8 +2831,7 @@ fn dispatch_refuses_a_record_ref_routed_to_another_machine() {
         );
 }
 
-/// (#2916 stage 2) `dispatch --machine` is gone, with no alias: the
-/// profile names its machine (`--profile <p>@<machine>`).
+/// Why: #2916.
 #[test]
 fn dispatch_has_no_machine_flag() {
     darkmux_cmd()
@@ -3647,8 +2841,7 @@ fn dispatch_has_no_machine_flag() {
         .stderr(predicate::str::contains("unexpected argument '--machine'"));
 }
 
-/// (#2916 stage 2) A malformed profile address is refused by name, before
-/// the message is read or anything is routed.
+/// Why: #2916.
 #[test]
 fn dispatch_refuses_a_malformed_profile_address() {
     darkmux_cmd()
@@ -3658,10 +2851,7 @@ fn dispatch_refuses_a_malformed_profile_address() {
         .stderr(predicate::str::contains("profile address `host@stu.dio`").and(predicate::str::contains("contains '.'")));
 }
 
-/// (#1426) The POSITIONAL message reaches the dispatch path. With no profile
-/// registry in the scratch home, the step's seat cannot resolve, which is
-/// reported before any Docker work: a CI-safe way to prove the positional message was
-/// accepted and routed without a real model.
+/// With no profile registry the seat cannot resolve, which proves the message was routed without a model. Why: #1426.
 #[test]
 fn dispatch_positional_message_reaches_the_seat_classification() {
     darkmux_cmd()
@@ -3670,18 +2860,12 @@ fn dispatch_positional_message_reaches_the_seat_classification() {
         .failure()
         .stderr(
             predicate::str::contains("claims a LOCAL model seat but its placement could not be resolved")
-                // The positional was consumed: no "no message given" guard.
                 .and(predicate::str::contains("no message given").not())
                 .and(predicate::str::contains("docker run").not()),
         );
 }
 
-/// (#1426) When the positional MESSAGE is omitted, the message is read from
-/// stdin (pipe composition: `git diff | darkmux dispatch pr-reviewer`). Piping
-/// a message to `coder` proves the stdin channel drives the message (no
-/// TTY-absent error fires) and the dispatch reaches the seat classification,
-/// which runs before Docker. CI-safe: `write_stdin` makes stdin a non-TTY pipe, the
-/// path the byte-faithful `read_to_string` consumes.
+/// Why: #1426.
 #[test]
 fn dispatch_stdin_message_reaches_the_seat_classification() {
     darkmux_cmd()
@@ -3691,17 +2875,12 @@ fn dispatch_stdin_message_reaches_the_seat_classification() {
         .failure()
         .stderr(
             predicate::str::contains("claims a LOCAL model seat but its placement could not be resolved")
-                // The TTY-absent guard did NOT fire (stdin was a pipe with
-                // content), and no docker work happened.
                 .and(predicate::str::contains("no message given").not())
                 .and(predicate::str::contains("docker run").not()),
         );
 }
 
-/// (#1426) Empty piped stdin bails LOUDLY with its own error — distinct from
-/// the terminal-guard's "no message given" text — instead of dispatching a
-/// blank brief (an empty `git diff |` is the most common accident). The
-/// dispatch never starts: no model selection, no docker.
+/// Why: #1426.
 #[test]
 fn dispatch_empty_stdin_bails_loudly() {
     darkmux_cmd()
@@ -3711,18 +2890,13 @@ fn dispatch_empty_stdin_bails_loudly() {
         .failure()
         .stderr(
             predicate::str::contains("stdin was empty")
-                // Distinct from the TTY-absent guard's error.
                 .and(predicate::str::contains("no message given").not())
-                // Bailed before any dispatch machinery.
                 .and(predicate::str::contains("claims a LOCAL model seat").not())
                 .and(predicate::str::contains("docker").not()),
         );
 }
 
-/// (#1426) A whitespace-only pipe (`echo |` produces a lone "\n" — the second
-/// most common accident) gets the same loud empty-stdin bail. The emptiness
-/// check trims for the CHECK only; a message with real content is still
-/// delivered byte-faithfully (covered by dispatch_stdin_message_reaches_the_seat_classification).
+/// Only the emptiness check trims; a real message is delivered byte for byte. Why: #1426.
 #[test]
 fn dispatch_whitespace_only_stdin_bails_loudly() {
     darkmux_cmd()
@@ -3736,9 +2910,7 @@ fn dispatch_whitespace_only_stdin_bails_loudly() {
         );
 }
 
-/// (#1426) An empty (or whitespace-only) --message-from-file gets the same
-/// trim-empty bail for consistency, with a distinct error naming the file
-/// path — resolved at the top of the handler, before any dispatch setup.
+/// Why: #1426.
 #[test]
 fn dispatch_empty_message_file_bails_loudly() {
     let tmp = TempDir::new().unwrap();
@@ -3760,11 +2932,7 @@ fn dispatch_empty_message_file_bails_loudly() {
         );
 }
 
-/// (#3036) The persona roles (health, legal, fitness, trip, logistics,
-/// editing, lab-manager) were removed in 5.0, so a dispatch to one of their
-/// ids fails with the ordinary unknown-role error, never a leftover consent
-/// prompt. Run against a runtime image the fake docker reports as current, so
-/// the dispatch gets as far as resolving the role.
+/// Why: #3036.
 #[test]
 fn dispatch_to_a_removed_persona_role_fails_with_the_unknown_role_error() {
     let tmp = TempDir::new().unwrap();
@@ -3791,40 +2959,8 @@ fn dispatch_to_a_removed_persona_role_fails_with_the_unknown_role_error() {
 }
 
 
-/// (Second review round, MUST FIX 1 follow-up: "neither disclosure call
-/// site is test-covered") Pins the HOST-side half of the unset-compactor
-/// disclosure (`CompactionDispatchArgs::unset_compactor_warning`, wired at
-/// its call site in `dispatch_internal.rs`'s compactor-residency block) at
-/// the real CLI boundary — the runtime half already gets an equivalent
-/// integration assertion (`runtime/tests/`, spawning `darkmux-runtime`
-/// directly). Before this, `dispatch_internal.rs`'s own comment on that call
-/// site said plainly: "Still NOT covered ... deleting this whole call
-/// compiles and stays green ... covering it needs a dispatch()-level
-/// integration test this crate does not have" — `darkmux-crew` cannot spawn
-/// `CARGO_BIN_EXE_darkmux` (that binary belongs to a different workspace
-/// member, so Cargo never sets the env var there); this file's own package
-/// IS that binary's package, so it can.
-///
-/// Fully hermetic, no `#[ignore]` needed: `DARKMUX_LMS_BIN` and `PATH` point
-/// at fake `lms`/`docker` stand-ins (`install_fake_docker`'s idiom in
-/// `crates/darkmux-crew/src/dispatch_internal_tests.rs`, reproduced here
-/// since a cross-crate `dev-dependency` on that test-only helper would be
-/// backwards). The fake `lms ps --json` reports `model-a` already resident
-/// under its namespaced identifier (`darkmux:model-a`) at a context >= the
-/// profile's declared `n_ctx`, so `ensure_model_resident` takes its early
-/// `return Ok(())` and never calls `lms load` — no real model dispatch, no
-/// real LMStudio contact, anywhere on this path (per the standing "do not
-/// dispatch local models" guardrail). The fixture profile registry declares
-/// no `internal.utility` binding and a real `n_ctx`, so the host reaches its
-/// compactor-residency block with `compactor_model: None` and
-/// `context_window: Some(32000)` — exactly `unset_compactor_warning`'s
-/// firing condition. `--skip-preflight` is the CLI's own existing debug
-/// escape hatch (already used this way in `darkmux-crew`'s own
-/// `dispatch_preflight_probe_opts`) and only skips the SEPARATE
-/// `check_docker_preflight` reachability/pull check; the fake `docker` on
-/// `PATH` stands in for the `docker run` the dispatch still performs right
-/// after — this test only cares what printed BEFORE that point, so the fake
-/// docker just exits 0 immediately.
+/// Lives here because `darkmux-crew`'s own tests cannot spawn this binary. Why: #2604.
+/// The fake `lms` reports the model resident, so nothing loads.
 #[test]
 fn dispatch_host_side_unset_compactor_disclosure_fires_on_the_local_path() {
     let tmp = TempDir::new().unwrap();
@@ -3846,9 +2982,7 @@ fn dispatch_host_side_unset_compactor_disclosure_fires_on_the_local_path() {
     )
     .unwrap();
 
-    // The stable fakes (#2923): `lms ps` reports the model resident; `docker
-    // image inspect` answers with a runtime image built for this darkmux,
-    // since `--skip-preflight` skips only the daemon probe.
+    // `--skip-preflight` skips only the daemon probe, so the fake must still answer the image check (#2923).
     fs::write(
         tmp.path().join("lms-ps.json"),
         r#"[{"identifier":"darkmux:model-a","modelKey":"model-a","status":"loaded","sizeBytes":1000000000,"contextLength":32000}]"#,
@@ -3879,10 +3013,7 @@ fn dispatch_host_side_unset_compactor_disclosure_fires_on_the_local_path() {
         );
 }
 
-/// (#3461) Through the real binary, a `--workdir` checkout whose `.git` is a
-/// real directory gets that `.git` bound read-only over the writable
-/// workspace, and `dispatch.start` says so; `--workdir-git-writable` binds
-/// none and says `read_write`. The fake `docker` records the argv.
+/// Why: #3461.
 #[test]
 fn a_workdir_checkouts_git_dir_is_mounted_read_only_unless_opted_in() {
     for writable in [false, true] {
@@ -3940,11 +3071,7 @@ fn a_workdir_checkouts_git_dir_is_mounted_read_only_unless_opted_in() {
     }
 }
 
-/// (#3207) A utility binding on an UNMANAGED endpoint compacts there: the/// (#3207) A utility binding on an UNMANAGED endpoint compacts there: the
-/// container's compactor gets the bare id, the endpoint's chat URL (as the
-/// container reaches this machine) and its dialect, and darkmux never asks
-/// `lms` about the utility model (no load, no `ps` match, no eject). The work
-/// model stays on LM Studio, so `lms` still runs for IT.
+/// Why: #3207.
 #[test]
 fn a_utility_binding_on_an_unmanaged_endpoint_compacts_there_and_never_loads_it() {
     let tmp = TempDir::new().unwrap();
@@ -3979,8 +3106,7 @@ fn a_utility_binding_on_an_unmanaged_endpoint_compacts_there_and_never_loads_it(
         .output()
         .expect("darkmux runs");
     let log = fs::read_to_string(&docker_log).unwrap_or_default();
-    // The argv spans several log lines (the system prompt has newlines), so
-    // read from `run` to the end of the log.
+    // The argv spans several log lines: the system prompt has newlines.
     let run = &log[log.find("run --rm").unwrap_or_else(|| panic!("no `docker run` in {log}"))..];
     for want in [
         "--compactor-model mlx-util ",
@@ -3997,10 +3123,7 @@ fn a_utility_binding_on_an_unmanaged_endpoint_compacts_there_and_never_loads_it(
     assert!(!lms.lines().any(|l| l.starts_with("load") || l.starts_with("unload")), "no load or eject at all: {lms}");
 }
 
-/// (#3207 review F2) The unmanaged utility endpoint's credential reaches the
-/// container: `-i` and `--compactor-auth-header-stdin` on its argv, and the
-/// header in the stdin blob under `compactor`, the pipe then closed (the fake
-/// `docker run` reads stdin to EOF; an unclosed pipe hangs and times out).
+/// The fake run reads stdin to EOF, so a pipe left open hangs and times out. Why: #3207.
 #[test]
 fn an_unmanaged_utility_endpoints_auth_is_piped_to_the_container() {
     let tmp = TempDir::new().unwrap();
@@ -4050,8 +3173,7 @@ fn an_unmanaged_utility_endpoints_auth_is_piped_to_the_container() {
     assert!(v.get("header").is_none(), "no brain header: {blob}");
 }
 
-/// (#3207) With no `endpoint` on the binding, the container's compactor
-/// argv is today's: the namespaced id, and none of the unmanaged flags.
+/// Why: #3207.
 #[test]
 fn a_utility_binding_with_no_endpoint_keeps_the_lm_studio_compactor_argv() {
     let tmp = TempDir::new().unwrap();
@@ -4080,8 +3202,7 @@ fn a_utility_binding_with_no_endpoint_keeps_the_lm_studio_compactor_argv() {
         .output()
         .expect("darkmux runs");
     let log = fs::read_to_string(&docker_log).unwrap_or_default();
-    // The argv spans several log lines (the system prompt has newlines), so
-    // read from `run` to the end of the log.
+    // The argv spans several log lines: the system prompt has newlines.
     let run = &log[log.find("run --rm").unwrap_or_else(|| panic!("no `docker run` in {log}"))..];
     assert!(run.contains("--compactor-model darkmux:util-4b "), "{run}");
     for absent in ["--compactor-chat-url", "--compactor-dialect", "--compactor-auth-header-stdin", "--auth-header-stdin"] {
@@ -4092,10 +3213,7 @@ fn a_utility_binding_with_no_endpoint_keeps_the_lm_studio_compactor_argv() {
     assert!(!tmp.path().join("docker.stdin").exists(), "nothing was piped to the container");
 }
 
-/// (#3164) Runs a full local dispatch through the stable fakes, the model
-/// resident and the runtime image built for this darkmux. The fake `docker
-/// run` exits 0 with empty stdout, which is not an envelope: exactly what the
-/// host's enrichment warns about when it reads one.
+/// The fake run exits 0 with empty stdout, which is not an envelope. Why: #3164.
 fn dispatch_through_fakes(extra: &[&str]) -> assert_cmd::assert::Assert {
     let tmp = TempDir::new().unwrap();
     fs::write(
@@ -4114,12 +3232,7 @@ fn dispatch_through_fakes(extra: &[&str]) -> assert_cmd::assert::Assert {
     out
 }
 
-/// (#3164) A text-mode dispatch never reads the runtime's stdout as an
-/// envelope, so it never warns that it is not one. The pair below proves the
-/// dispatch reached the enrichment point at all: with `--json` the same fake
-/// output does draw the warning. Pins the call site in `dispatch()`, which
-/// the helper's own unit tests cannot see (a falsification review proved
-/// `runtime_stdout_for_caller(true, ...)` there left them green).
+/// The `--json` half is the control: the same output does draw the warning there. Why: #3164.
 #[test]
 fn a_text_mode_dispatch_does_not_warn_that_its_output_is_not_an_envelope() {
     dispatch_through_fakes(&[]).stderr(predicate::str::contains("not an envelope").not());
@@ -4130,25 +3243,9 @@ fn a_json_dispatch_still_warns_when_its_output_is_not_an_envelope() {
     dispatch_through_fakes(&["--json"]).stderr(predicate::str::contains("not an envelope"));
 }
 
-// ─── #2923: a runtime image built for another darkmux is refused before it runs ──
 
-/// Stable fake `docker` and `lms`, shared by every test in this binary and
-/// parameterized by `$FAKE_DOCKER_STATE_DIR` (a per-test directory):
-/// - `docker` appends its argv to `<state>/docker.log`; answers `version`;
-///   answers `image inspect <ref>` from `<state>/docker-labels` (lines of
-///   `<ref>=<label>`, empty label = present but unlabeled; an unlisted ref is
-///   absent) in the `{{.Id}}|<label>` shape dispatch asks for; fails `pull`;
-///   exits 0 for everything else.
-/// - `lms` prints `<state>/lms-ps.json` for `ps` (or `[]`).
-///
-/// (#2923) Written ONCE per build at a stable path, never per test. macOS
-/// runs an XProtect assessment on the first exec of every newly written
-/// executable and those assessments serialize: measured, 48 concurrent
-/// first-execs took up to 10.4s and 200 up to 21.2s, against 0.02s for
-/// re-execs of an assessed file. A per-test fake under load therefore read
-/// as a `docker image inspect` that did not answer within
-/// `runtime_image::INSPECT_TIMEOUT` (15s), failing the test for a reason
-/// that had nothing to do with it.
+/// Written once per build at a stable path: macOS assesses every new executable on its first exec, slowly
+/// enough under load to time out the image check. Why: #3953.
 fn stable_cli_fakes() -> std::path::PathBuf {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-fake-bin");
     fs::create_dir_all(&dir).unwrap();
@@ -4177,9 +3274,7 @@ fn stable_cli_fakes() -> std::path::PathBuf {
         if fs::read_to_string(&path).ok().as_deref() == Some(body) {
             continue;
         }
-        // Same-directory temp + atomic rename: parallel test processes never
-        // exec a half-written file, and an unchanged fake is never re-created
-        // (a re-created file is a new file to XProtect).
+        // Atomic rename, and an unchanged fake is never rewritten: a re-created file is new to macOS (#3953).
         let tmp = dir.join(format!("{name}.tmp.{}", std::process::id()));
         fs::write(&tmp, body).unwrap();
         #[cfg(unix)]
@@ -4192,7 +3287,7 @@ fn stable_cli_fakes() -> std::path::PathBuf {
     dir
 }
 
-/// Pins the #2923 fix: asking for the fakes again must not re-create them.
+/// Why: #3953.
 #[test]
 fn the_cli_fakes_are_written_once_not_per_test() {
     let first = stable_cli_fakes();
@@ -4204,10 +3299,7 @@ fn the_cli_fakes_are_written_once_not_per_test() {
     assert_eq!(before, modified(&second), "an unchanged fake must not be rewritten");
 }
 
-/// Set up the stable fakes for one test: `labels` maps an image ref to the
-/// version label its fake reports (`""` = present but unlabeled). Returns
-/// (fake-bin dir, docker log path). Use with [`dispatch_with_fake_docker`],
-/// which points the fakes at `tmp`.
+/// An empty label means the image is present but unlabeled.
 fn fake_docker_for_runtime_image(
     tmp: &std::path::Path,
     labels: &[(&str, &str)],
@@ -4253,8 +3345,7 @@ fn dispatch_role_with_fake_docker(
         .assert()
 }
 
-/// Nothing beyond inspecting images may have happened: no container, no
-/// extraction. (A pull may be attempted on the default path; it fails here.)
+/// A pull may be attempted on the default path; the fake fails it.
 fn assert_no_container_ran(log: &std::path::Path) {
     let calls = fs::read_to_string(log).unwrap_or_default();
     for line in calls.lines() {
@@ -4267,9 +3358,7 @@ fn assert_no_container_ran(log: &std::path::Path) {
 
 #[test]
 fn dispatch_refuses_an_explicit_unlabeled_darkmux_runtime_tag_before_running() {
-    // The operator's side-by-side case: `--image darkmux-runtime:4.0-rc`,
-    // built with no DARKMUX_VERSION build-arg. It must be checked (not treated
-    // as a BYO image and injected), and refused naming the image and the fix.
+    // A darkmux tag with no version label is checked, not treated as a bring-your-own image. Why: #2923.
     let tmp = TempDir::new().unwrap();
     let (fake_bin, log) =
         fake_docker_for_runtime_image(tmp.path(), &[("darkmux-runtime:4.0-rc", "")]);
@@ -4309,9 +3398,7 @@ fn dispatch_refuses_an_explicit_mismatched_darkmux_runtime_tag_naming_both_versi
 
 #[test]
 fn dispatch_skips_a_stale_unlabeled_latest_and_refuses_when_the_pin_cannot_be_pulled() {
-    // The Studio's shape (#2923): an unlabeled local `darkmux-runtime:latest`
-    // and no pinned image. The local image must not run; with the pull
-    // failing, the refusal names the skipped image, this version, and the fix.
+    // Why: #2923.
     let tmp = TempDir::new().unwrap();
     let (fake_bin, log) =
         fake_docker_for_runtime_image(tmp.path(), &[("darkmux-runtime:latest", "")]);
@@ -4332,9 +3419,7 @@ fn dispatch_skips_a_stale_unlabeled_latest_and_refuses_when_the_pin_cannot_be_pu
 
 #[test]
 fn dispatch_skip_preflight_still_refuses_a_stale_unlabeled_latest() {
-    // (#2923 review C1) `--skip-preflight` (and the `skip_preflight` mission
-    // step key) skips the daemon probe only. It used to return
-    // `darkmux-runtime:latest` unchecked, so the Studio's stale image ran.
+    // `--skip-preflight` skips the daemon probe only, never the image check. Why: #2923.
     let tmp = TempDir::new().unwrap();
     let (fake_bin, log) =
         fake_docker_for_runtime_image(tmp.path(), &[("darkmux-runtime:latest", "")]);
@@ -4351,8 +3436,7 @@ fn dispatch_skip_preflight_still_refuses_a_stale_unlabeled_latest() {
 
 #[test]
 fn dispatch_says_pulling_the_pinned_image_not_that_none_is_local_after_a_skip() {
-    // (#2923 review C8) Right after "local `darkmux-runtime:latest` … not
-    // using it", the pull line must not claim there is no local image.
+    // Why: #2923.
     let tmp = TempDir::new().unwrap();
     let (fake_bin, _log) =
         fake_docker_for_runtime_image(tmp.path(), &[("darkmux-runtime:latest", "0.0.1")]);
@@ -4366,10 +3450,7 @@ fn dispatch_says_pulling_the_pinned_image_not_that_none_is_local_after_a_skip() 
 
 #[test]
 fn dispatch_byo_image_takes_its_injected_runtime_from_the_matching_image_not_a_stale_latest() {
-    // (#703 + #2923) `--image rust:slim` injects darkmux's runtime binary,
-    // extracted from a darkmux image. That source must be the image built
-    // for this darkmux, not a stale local `:latest`, or the injected runtime
-    // is stale and the #1730 cache stamps it as current.
+    // The injected binary must come from the image built for this darkmux, not a stale local one. Why: #2923.
     let tmp = TempDir::new().unwrap();
     let version = env!("CARGO_PKG_VERSION");
     let pinned = format!("ghcr.io/kstrat2001/darkmux-runtime:{version}");
@@ -4377,11 +3458,10 @@ fn dispatch_byo_image_takes_its_injected_runtime_from_the_matching_image_not_a_s
         tmp.path(),
         &[("darkmux-runtime:latest", ""), (pinned.as_str(), version)],
     );
-    // The fake `docker create` prints no container id, so extraction stops
-    // right there; what matters is which image it was asked to extract from.
+    // The fake prints no container id, so extraction stops here; only the source image matters.
     let _ = dispatch_with_fake_docker(tmp.path(), &fake_bin, &["--image", "rust:slim"]);
     let calls = fs::read_to_string(&log).unwrap_or_default();
-    // By the id the gate checked (#2923 review C6), never by a tag.
+    // By the id the gate checked, never by a tag (#2923).
     assert!(
         calls.contains(&format!("create -- sha256:id-of-{pinned}")),
         "the injected runtime comes from the pinned image:\n{calls}"
@@ -4393,33 +3473,9 @@ fn dispatch_byo_image_takes_its_injected_runtime_from_the_matching_image_not_a_s
     );
 }
 
-// ─── #2124: SIGTERM mid-probe leaves a terminal record + no orphaned curl ──
 
-/// A tiny local server that ACCEPTS every connection and never responds —
-/// makes a review probe's remote `curl` call (`darkmux-crew`'s
-/// `remote_chat_attempt`) hang exactly the way a live LLM endpoint that
-/// stopped answering would. Each accepted connection gets its own thread
-/// that DRAINS whatever the peer sends (curl's request line, headers, and
-/// body all arrive before curl blocks waiting for a response) and keeps
-/// the socket open across every `Ok(n > 0)` read — the connection is only
-/// released, and the stream only dropped, once a read returns `Ok(0)`
-/// (peer sent FIN) or `Err` (peer reset). That is the instant `curl`
-/// itself actually dies, which is what [`Self::wait_for_a_connection_to_close`]
-/// below waits on.
-///
-/// (#2461) An earlier version of this handler read exactly ONE byte and
-/// then let `stream` fall out of scope — which itself closed the
-/// server's end of the socket right after curl's very first byte
-/// (`'P'` of `POST`) landed. Two bugs from that one line: the stub never
-/// actually held a connection open (curl got an immediate empty reply and
-/// exited in milliseconds, so there was never a long-lived process for
-/// `assert_no_surviving_remote_curl` to find), and the "closed" signal
-/// fired on the request ARRIVING rather than on a real peer close. The
-/// loop below fixes both: nothing closes this end until the peer does.
-///
-/// This is a more precise proof of reaping than polling `ps`/`pgrep` for a
-/// process that might not exist yet: it observes the OS actually tearing
-/// the connection down, not just a name disappearing from a process list.
+/// Accepts and never answers. The socket stays open until the peer closes it, so a closed connection
+/// proves the `curl` is gone. Why: #2461.
 struct HangingStubServer {
     port: u16,
     accepted_rx: std::sync::mpsc::Receiver<()>,
@@ -4437,73 +3493,35 @@ impl HangingStubServer {
                 let Ok(mut stream) = stream else { continue };
                 let _ = accepted_tx.send(());
                 let closed_tx = closed_tx.clone();
-                // (#2461) This reader thread's own lifetime is bounded by
-                // the PEER, never by this process: it only returns once
-                // curl's socket actually closes (curl exits, whether from
-                // the production SIGKILL reap, its own `-m` bound, or the
-                // whole test binary exiting and tearing down every fd on
-                // the way out). Every caller that blocks on
-                // `closed_rx`/`accepted_rx` already bounds ITS OWN wait
-                // with `recv_timeout`, so a peer that never closes fails
-                // that caller's assertion instead of hanging the suite.
+                // Bounded by the peer, not here: every caller waits with `recv_timeout`.
                 std::thread::spawn(move || {
                     use std::io::Read;
                     let mut buf = [0u8; 8192];
                     loop {
                         match stream.read(&mut buf) {
-                            // The peer is still sending (or handed back a
-                            // short read) — keep draining without closing
-                            // our end. This server never writes a
-                            // response, so curl blocks waiting for one
-                            // until it is killed or its own `-m` bound
-                            // fires.
                             Ok(n) if n > 0 => continue,
-                            // (#2461 review) EINTR is NOT a peer close --
-                            // it is a signal landing on THIS process while
-                            // the read was parked. `std`'s bare
-                            // `Read::read` does not retry it (only
-                            // `read_exact`/`read_to_end` do), so without
-                            // this arm a stray signal would fire the
-                            // "closed" signal while curl is still very much
-                            // alive -- re-opening exactly the false-`closed`
-                            // hole this loop exists to close.
+                            // EINTR is a signal to this process, not a peer close, and a bare `read` does not retry it.
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            // Ok(0): peer sent FIN. Err: peer reset.
-                            // Either way this is a REAL close, not the
-                            // request merely arriving.
                             _ => break,
                         }
                     }
                     let _ = closed_tx.send(());
-                    // `stream` drops here, AFTER the real peer close —
-                    // never before it.
+                    // `stream` drops only here, after the real peer close.
                 });
             }
         });
         Self { port, accepted_rx, closed_rx }
     }
 
-    /// Block until curl has actually connected — the precise "now it's
-    /// mid-probe" signal this test sends SIGTERM against, in place of a
-    /// fixed sleep that would either race a slow CI runner or waste time
-    /// on a fast one.
     fn wait_for_a_connection(&self, timeout: std::time::Duration) -> bool {
         self.accepted_rx.recv_timeout(timeout).is_ok()
     }
 
-    /// Block until SOME accepted connection's read returned — i.e. some
-    /// `curl` this test's review dispatch spawned has been torn down.
     fn wait_for_a_connection_to_close(&self, timeout: std::time::Duration) -> bool {
         self.closed_rx.recv_timeout(timeout).is_ok()
     }
 }
 
-/// (#2265 review) A stub endpoint that ANSWERS — the counterpart to
-/// `HangingStubServer`, for tests that need a dispatch to run to completion
-/// and leave its flow records behind rather than to hang mid-probe. Replies
-/// to every request with one minimal chat completion. No model, no Docker: the
-/// role it serves is tool-less, so `dispatch_internal` takes the light
-/// single-shot hosted path (a plain host `curl`).
 struct RespondingStubServer {
     port: u16,
 }
@@ -4513,9 +3531,6 @@ impl RespondingStubServer {
         Self::start_with(|_| "ack".to_string())
     }
 
-    /// The same stub, replying with the content `reply` picks from the full
-    /// request text (head and body). `lab loop --ab` uses it so the injected
-    /// context can move the verdict.
     fn start_with(reply: fn(&str) -> String) -> Self {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("binding the stub listener");
@@ -4547,9 +3562,7 @@ impl RespondingStubServer {
     }
 }
 
-/// Read one HTTP request: the head, then as many body bytes as its
-/// `Content-Length` names (curl waits for the response, so this terminates).
-/// Answers an `Expect: 100-continue` so a large body is sent at once.
+/// Answers an `Expect: 100-continue`, so `curl` sends a large body at once.
 fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     use std::io::{Read, Write};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -4596,11 +3609,7 @@ fn responding_endpoint_profiles_json(port: u16) -> String {
     )
 }
 
-/// (#2914) A registry whose ONLY model is the machine utility binding: the
-/// radio routing seat runs on it, over the LMStudio URL the test points at
-/// its stub (`DARKMUX_LMSTUDIO_URL`), with `DARKMUX_LMS_BIN=/usr/bin/true`
-/// so the residency preflight never shells to a real LMStudio. `n_ctx`
-/// small on purpose: nothing here loads anything.
+/// The only model is the utility binding the radio routing seat runs on. Why: #2914.
 fn utility_binding_profiles_json() -> String {
     r#"{
         "profiles": { "work": { "models": [ {"id": "stub-worker", "n_ctx": 8000} ] } },
@@ -4626,15 +3635,8 @@ fn hanging_endpoint_profiles_json(port: u16) -> String {
     )
 }
 
-/// Assert that no `curl` spawned by the darkmux child `pid` outlives it.
-/// Polls the process table for that child's own `darkmux-remote-<pid>-`
-/// config-file marker (see `remote_chat_attempt`) for up to 30s: the OS
-/// tears the table down asynchronously after SIGKILL, and instrumented
-/// (coverage) builds and loaded hosts are slower than a fixed settle delay
-/// allows for. A clean table returns on the first poll, so the bound costs
-/// nothing unless a curl really survives (#2976).
-/// Scoped to `pid` so a sibling test's live curl is never mistaken for a
-/// survivor of this one.
+/// Polls because the process table clears asynchronously after a SIGKILL. Scoped to `pid` so a sibling
+/// test's live `curl` is not counted as a survivor. Why: #2976.
 fn assert_no_surviving_remote_curl(pid: u32, label: &str) {
     let marker = format!("darkmux-remote-{pid}-");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -4654,51 +3656,8 @@ fn assert_no_surviving_remote_curl(pid: u32, label: &str) {
     );
 }
 
-/// (#2476 review round 2, MUST FIX 4) `darkmux acp`'s own OS-signal
-/// wiring (`acp::run()`'s `tokio::spawn(host_shutdown_reap_loop(
-/// reap_on_host_shutdown))`, installed unconditionally before the ACP
-/// stdio loop starts serving) has NEVER been constructed by any test —
-/// every existing `acp.rs` signal test proves a piece of the mechanism
-/// in-process (`wait_for_host_shutdown_signal_ready` reacts to a real
-/// SIGTERM, `host_shutdown_reap_loop` calls its `on_signal` callback,
-/// `child_registry::kill_all` kills a real registered pid), but nothing
-/// spawns the REAL `darkmux acp` binary and signals it. `src/acp.rs`'s
-/// own production closure (`reap_on_host_shutdown`, wired into `run()`)
-/// was consequently silently deletable — deleting the `tokio::spawn(...)`
-/// call in `run()` leaves every existing unit test green, since none of
-/// them construct `acp::run()` itself.
-///
-/// This spawns the real binary in `acp` mode with piped stdio (stdin
-/// held open by this test so the ACP stdio loop never sees an EOF that
-/// would exit the process on its own, independent of signal handling —
-/// this test needs the process to still be alive when SIGTERM lands, not
-/// racing an unrelated early exit), waits for it to be observably
-/// running, sends a real SIGTERM, and asserts it exits within a bound at
-/// the documented exit code (143, 128 + SIGTERM: `reap_on_host_shutdown`'s own
-/// `std::process::exit(shutdown_exit_code(..))`, matching the mission-launch SIGTERM
-/// precedent's exit code elsewhere in this file).
-///
-/// RED-PROVED by hand: commenting out the `tokio::spawn(host_shutdown_
-/// reap_loop(reap_on_host_shutdown));` line in `acp::run()` makes this
-/// test fail — the process then has no signal handler installed at all,
-/// SIGTERM takes default disposition (process-terminated-by-signal, no
-/// exit code), and `exit_status.code()` reports `None` instead of
-/// `Some(143)`, so the process also never got the chance to reap
-/// anything it might have had in flight.
-///
-/// **Retries, growing the pre-signal wait, rather than one fixed sleep.**
-/// There is no in-process readiness latch reachable from OUTSIDE a spawned
-/// BINARY the way `acp.rs`'s own `wait_for_host_shutdown_signal_ready`
-/// tests use one — a fixed sleep is the only pre-signal readiness signal
-/// available here, and measured directly on this machine under real
-/// concurrent load (multiple live `darkmux` processes + other cargo
-/// activity, `uptime` load average in the 20s), even 2.5s was
-/// insufficient often enough to make a single fixed-sleep attempt
-/// unreliable — a genuinely loaded box can push a debug binary's tokio
-/// runtime startup + first task scheduling round past that. Retrying
-/// with a longer wait on each attempt (rather than one long wait
-/// up-front) keeps the common case fast while still tolerating a
-/// once-in-a-while slow scheduling round without flaking outright.
+/// The only test that drives `acp::run()`'s own signal wiring. Why: #2476.
+/// Retries with a longer wait: nothing outside the process says the listener is installed (#3953).
 #[test]
 fn acp_sigterm_reaps_children_and_exits_143() {
     const WAITS_MS: [u64; 4] = [1_000, 3_000, 6_000, 10_000];
@@ -4713,13 +3672,7 @@ fn acp_sigterm_reaps_children_and_exits_143() {
             .spawn()
             .expect("spawning darkmux acp");
         let pid = child.id();
-        // Held so the child's stdin never sees EOF — an ACP agent seeing
-        // EOF on stdin is a legitimate "the client disconnected" exit on
-        // its own, which would race this test's SIGTERM instead of
-        // proving anything about signal handling. Never written to; the
-        // ACP protocol handshake is irrelevant here —
-        // `host_shutdown_reap_loop` is spawned independently of (and
-        // before) the stdio-driven `serve()` loop.
+        // Held open: EOF on stdin is a normal exit, which would race the SIGTERM.
         let _stdin_holder = child.stdin.take();
 
         std::thread::sleep(std::time::Duration::from_millis(*wait_ms));
@@ -4752,13 +3705,7 @@ fn acp_sigterm_reaps_children_and_exits_143() {
             return; // PASS — the documented signal-handling contract held.
         }
 
-        // A signal-terminated exit (no code at all) with a SHORT wait
-        // behind it is exactly the "listener wasn't installed yet on a
-        // loaded box" outcome this retry loop exists to tolerate — but
-        // ONLY on the shortest attempt; a longer wait still landing here
-        // stops looking like scheduling noise. Any OTHER exit code (a
-        // real crash / clean-but-wrong exit) is never worth retrying —
-        // that is a genuine finding, reported immediately.
+        // No exit code means the listener was not installed yet, so retry. Any other code is a real failure.
         use std::io::Read;
         let mut out = String::new();
         let mut err = String::new();
@@ -4785,9 +3732,6 @@ fn acp_sigterm_reaps_children_and_exits_143() {
     );
 }
 
-/// Poll `GET /health` on `port` until it answers or `timeout` elapses —
-/// a real observable readiness signal for `darkmux serve`, not a fixed
-/// sleep.
 fn wait_for_serve_health(port: u16, timeout: std::time::Duration) {
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let deadline = std::time::Instant::now() + timeout;
@@ -4800,45 +3744,8 @@ fn wait_for_serve_health(port: u16, timeout: std::time::Duration) {
     }
 }
 
-/// (#2476 review round 2, MUST FIX 4) `darkmux_serve::run()`'s own
-/// shutdown wiring — specifically the `reap_dispatch_children_on_
-/// shutdown()` call inside `run()`'s shutdown task — has NEVER been
-/// constructed by any test. `lib_tests.rs`'s own
-/// `reap_dispatch_children_on_shutdown_kills_a_real_registered_child`
-/// calls that function DIRECTLY (its own doc concedes "no OS signal
-/// needed HERE") — proving the function's own behavior, never that
-/// `run()` actually CALLS it on a real SIGTERM. Deleting the call site
-/// (`crates/darkmux-serve/src/lib.rs`'s `reap_dispatch_children_on_
-/// shutdown();` inside `run()`) leaves every existing `darkmux-serve`
-/// unit test green.
-///
-/// This spawns a real `darkmux serve` daemon with a `DARKMUX_PROFILES`
-/// registry naming a HANGING endpoint (the same `HangingStubServer` +
-/// `hanging_endpoint_profiles_json` fixture the SIGTERM-mid-dispatch tests
-/// above use — no model dispatch required), SUBMITS one job for a tool-less
-/// role to the daemon's fleet listener (#2916: the Redis work queue this
-/// test used to publish onto is retired) so the daemon runs it and blocks
-/// on a real `curl` to the hanging stub — a REAL in-flight dispatch child
-/// registered in `child_registry` — then sends a real SIGTERM and asserts:
-/// the daemon exits within a bound, and the `curl` child is torn down
-/// rather than orphaned past the parent's exit.
-///
-/// The submission goes through the production gate end to end: the fleet
-/// token, then the identity provider's real command-line adapter (a fake
-/// `tailscale` script first on `PATH`, answering `status`/`whois` for this
-/// machine's own non-loopback address, which is what the listener binds),
-/// then the allow-list read from `config.json`.
-///
-/// **Scope, stated honestly.** The hosted/curl path (a tool-less role,
-/// which this test uses) needs only `kill_all`'s SIGKILL to reap
-/// cleanly. So this test proves the production wiring is exercised and
-/// that a real curl child does not orphan past `darkmux serve`'s exit — it
-/// does NOT reach the container-specific `docker kill <container>` window,
-/// which needs Docker + the runtime image.
-///
-/// RED-PROVED by hand: commenting out the `reap_dispatch_children_on_
-/// shutdown();` call inside `darkmux-serve/src/lib.rs`'s `run()` makes
-/// this test fail — the job's `curl` child is never signaled.
+/// The only test that drives `run()`'s own reap on SIGTERM. Why: #2476.
+/// It covers the hosted `curl` child only, not the container path.
 #[test]
 fn serve_sigterm_reaps_the_fleet_runners_curl_child() {
     let stub = HangingStubServer::start();
@@ -4861,10 +3768,7 @@ fn serve_sigterm_reaps_the_fleet_runners_curl_child() {
         None,
         None,
         None,
-        // (#2976) The job's own timeout (curl's `-m`) must far outlast
-        // FLEET_TEST_HANG_BOUND: a curl that gives up on its own also closes
-        // its connection, and the close-wait below could no longer tell a
-        // reaped child from a timed-out one.
+        // Must outlast the hang bound: a `curl` that times out on its own also closes its connection (#2976).
         600,
         None,
     );
@@ -4879,8 +3783,6 @@ fn serve_sigterm_reaps_the_fleet_runners_curl_child() {
     assert_eq!(code, 202, "the listener must accept the job: {reply:?}");
     assert_eq!(reply.profile.as_deref(), Some("hang"));
 
-    // A REAL observable readiness signal, not a fixed sleep: the job's
-    // dispatch `curl` has actually reached the hanging stub.
     assert!(
         stub.wait_for_a_connection(FLEET_TEST_HANG_BOUND),
         "the submitted job never reached a dispatch call to the stub server within {FLEET_TEST_HANG_BOUND:?}"
@@ -4913,23 +3815,14 @@ fn serve_sigterm_reaps_the_fleet_runners_curl_child() {
     assert_no_surviving_remote_curl(serve_pid, "serve");
 }
 
-/// (#2916) A running `darkmux serve` with its fleet listener on, the gate
-/// wired end to end: the fleet token, then a fake `tailscale` tool first on
-/// PATH (its `status` reports this machine at its own non-loopback address,
-/// `whois` of that address names a PEER node, `nPEERTEST`), then the
-/// allow-list (`config.json`) trusting that node for profile `hang` and role
-/// `pr-reviewer`. `nofile` pins the daemon's open-file limit (soft AND
-/// hard) before exec. `None` when the machine has no non-loopback address.
+/// `nofile` pins the soft and hard open-file limits. `None` without a non-loopback address. Why: #2916.
 struct FleetDaemon {
     child: DirectChildGuard,
     serve_port: u16,
     fleet_addr: std::net::SocketAddr,
 }
 
-/// (#2976) The bound on every wait in the fleet-daemon tests below. Each is
-/// a polled condition that returns the moment it holds, so the bound only
-/// decides how long a REAL hang takes to fail; it is not the claim. The old
-/// 3s to 20s bounds failed on a loaded host with nothing wrong.
+/// A hang guard, not the claim: every wait polls and returns the moment its condition holds. Why: #2976.
 const FLEET_TEST_HANG_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 fn spawn_fleet_daemon(profiles_json: &str, nofile: Option<u64>) -> Option<FleetDaemon> {
@@ -4964,11 +3857,7 @@ fn spawn_fleet_daemon(profiles_json: &str, nofile: Option<u64>) -> Option<FleetD
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // (#2976) Exec the fake tool once before the daemon can. On macOS the
-    // first exec of a freshly written executable can take tens of seconds on
-    // a loaded host (measured 2.4s to 32s; the second takes milliseconds),
-    // which would land inside the daemon's bounded identity lookup. An
-    // unknown subcommand is a side-effect-free `exit 2`.
+    // A new executable's first exec can take tens of seconds on a loaded Mac; spend it here (#3953).
     let _ = std::process::Command::new(&tool).arg("warm-up").status();
     let path = format!(
         "{}:{}:{}",
@@ -5006,8 +3895,6 @@ fn spawn_fleet_daemon(profiles_json: &str, nofile: Option<u64>) -> Option<FleetD
         }
     }
     let child = DirectChildGuard(cmd.spawn().expect("spawning darkmux serve"));
-    // (#2976) Readiness waits are hang guards, sized for a loaded host: a
-    // freshly built binary's first exec alone can take seconds on a busy Mac.
     wait_for_serve_health(serve_port, FLEET_TEST_HANG_BOUND);
     let fleet_addr = std::net::SocketAddr::new(lan_ip, fleet_port);
     let deadline = std::time::Instant::now() + FLEET_TEST_HANG_BOUND;
@@ -5018,9 +3905,7 @@ fn spawn_fleet_daemon(profiles_json: &str, nofile: Option<u64>) -> Option<FleetD
     Some(FleetDaemon { child, serve_port, fleet_addr })
 }
 
-/// (#2916 re-review C3) `darkmux serve` raises its open-file soft limit at
-/// start: started at 256 (launchd's default) with a higher hard limit, the
-/// running daemon reports a soft limit well above 256.
+/// 256 is launchd's default soft limit. Why: #2916.
 #[test]
 fn serve_raises_its_open_file_soft_limit_at_start() {
     let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -5055,7 +3940,6 @@ fn serve_raises_its_open_file_soft_limit_at_start() {
         }
     }
     let _child = DirectChildGuard(cmd.spawn().expect("spawning darkmux serve"));
-    // (#3100) A hang guard sized for a loaded host, like the fleet daemon's.
     wait_for_serve_health(port, FLEET_TEST_HANG_BOUND);
     let body = ureq::get(&format!("http://127.0.0.1:{port}/health")).call().unwrap().into_string().unwrap();
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -5063,10 +3947,7 @@ fn serve_raises_its_open_file_soft_limit_at_start() {
     assert!(soft >= 1024, "the daemon's soft open-file limit stayed at {soft}");
 }
 
-/// (#3007) A daemon started with `--port N` (a port config never heard of) is found
-/// by every client on the machine: doctor's `daemon reachable` row names the
-/// record as its source, the `fleet token` row asks THAT daemon (token set in
-/// its environment only) and passes, and a clean shutdown removes the record.
+/// Why: #3007.
 #[test]
 fn a_daemon_started_with_a_port_flag_is_found_by_doctor_and_unrecorded_on_exit() {
     let port = daemon_port();
@@ -5085,8 +3966,6 @@ fn a_daemon_started_with_a_port_flag_is_found_by_doctor_and_unrecorded_on_exit()
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = DirectChildGuard(cmd.spawn().expect("spawning darkmux serve"));
-    // (#3100) Hang guards sized for a loaded host, like the fleet daemon's:
-    // each poll returns the moment the daemon answers.
     wait_for_serve_health(port, FLEET_TEST_HANG_BOUND);
     let record = std::path::Path::new(&darkmux_home).join("run/daemon.json");
     let deadline = std::time::Instant::now() + FLEET_TEST_HANG_BOUND;
@@ -5101,8 +3980,7 @@ fn a_daemon_started_with_a_port_flag_is_found_by_doctor_and_unrecorded_on_exit()
         .env("DARKMUX_LMSTUDIO_URL", "http://127.0.0.1:9")
         .env("DARKMUX_LMS_BIN", "/nonexistent/lms")
         .env_remove("DARKMUX_SERVE_TOKEN")
-        // The `fleet token` row prints only on a machine that takes or sends
-        // fleet work; the daemon above was not told, doctor is.
+        // The `fleet token` row prints only on a machine that takes or sends fleet work.
         .env("DARKMUX_FLEET_LISTENER_ENABLED", "true")
         .args(["doctor", "--verbose"])
         .output()
@@ -5119,12 +3997,7 @@ fn a_daemon_started_with_a_port_flag_is_found_by_doctor_and_unrecorded_on_exit()
     assert!(!record.exists(), "a clean shutdown removes the record");
 }
 
-/// (#2916 review M1) A tokenless peer flooding the fleet listener with
-/// half-sent requests must not take the daemon down: under an open-file
-/// limit of 256 (launchd's default; pinned soft AND hard so the daemon
-/// cannot raise it), 300 half-open connections leave the VIEWER port
-/// answering `/health`, and the listener closes a half-sent request once
-/// its header deadline passes.
+/// 256 is launchd's default limit, pinned soft and hard so the daemon cannot raise it. Why: #2916.
 #[test]
 fn a_flooded_fleet_listener_leaves_the_viewer_answering() {
     use std::io::{Read, Write};
@@ -5142,11 +4015,7 @@ fn a_flooded_fleet_listener_leaves_the_viewer_answering() {
             Err(_) => break,
         }
     }
-    // The viewer still answers while the flood is held open. (#2976) "While"
-    // is checked as an ordering, not a 3s timeout that failed on a loaded
-    // host: the viewer answers, and only THEN is the first flood connection
-    // confirmed still open. A viewer that only answered once the header
-    // deadline had released the flood fails the second check.
+    // An ordering, not a timeout: the viewer answers, and only then is the flood confirmed still open (#2976).
     let health = ureq::AgentBuilder::new()
         .timeout(FLEET_TEST_HANG_BOUND)
         .build()
@@ -5157,8 +4026,6 @@ fn a_flooded_fleet_listener_leaves_the_viewer_answering() {
     let still_held = matches!(held[0].read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
     held[0].set_nonblocking(false).unwrap();
     assert!(still_held, "the viewer answered only after the flood had already been released");
-    // The first half-sent connection (holding a slot) is closed by the
-    // header deadline (10s in production), not held forever.
     let first = &mut held[0];
     first.set_read_timeout(Some(FLEET_TEST_HANG_BOUND)).unwrap();
     let mut b = [0u8; 64];
@@ -5172,21 +4039,7 @@ fn a_flooded_fleet_listener_leaves_the_viewer_answering() {
     drop(daemon);
 }
 
-/// Best-effort cleanup for a `Child` this test spawned and holds
-/// DIRECTLY — always kill-then-wait on drop, regardless of which exit
-/// path (normal return, an early `assert!` panic mid-test) got there.
-/// Safe unconditionally, unlike the pid-remembering `KillOnDrop` above:
-/// this guard always holds the ORIGINAL `Child` handle rather than a
-/// bare pid, so there is no window in which the underlying pid could
-/// have been reaped and recycled onto an unrelated process before this
-/// fires — killing (or re-killing an already-exited) `Child` through its
-/// own handle is always safe (`std::process::Child::kill`'s own doc: an
-/// already-exited child is simply a no-op-ish `Err`, ignored here).
-///
-/// (#2476 review round 2 — cleanup gap caught during development, see
-/// `serve_sigterm_reaps_the_fleet_runners_curl_child`'s own comment)
-/// `Deref`/`DerefMut` to `Child` so call sites read exactly like they
-/// would against a bare `Child` (`.id()`, `.try_wait()`).
+/// Holds the original `Child`, so its pid cannot be recycled before the kill, unlike `KillOnDrop`'s.
 struct DirectChildGuard(std::process::Child);
 
 impl std::ops::Deref for DirectChildGuard {
@@ -5209,52 +4062,8 @@ impl Drop for DirectChildGuard {
     }
 }
 
-// ─── #2131: the shared LaunchFinalizeGuard, ported to crawl + generic ─────
-//
-// (#2131, historical) When this proof was written, `src/crawl_launch.rs` was a
-// separate literal-routed launcher sharing the `LaunchFinalizeGuard`; it and
-// `crawl_launch_tests.rs` were DELETED in #2301 — crawl now runs through the
-// generic launcher this file proves, and its finalize/interrupt coverage lives
-// in `crates/darkmux-lab/src/crawl/unit_step_tests.rs` (the scheduler-level
-// probe that runs plan → unit → summary through `run_step_graph` with an
-// injected dispatch). The paragraph that follows describes the situation as
-// it was, kept because it explains why the live test below exercises the
-// tool-less hosted path rather than a container:
-// (then) `crawl_launch.rs` gained the same `LaunchFinalizeGuard` + SIGTERM/SIGHUP
-// this file adds a live binary-level proof for below (the generic-graph/
-// coder-phase launcher), but does NOT get an equivalent live-dispatch
-// integration test here: crawl's role_id is hardcoded to `"crawler"`
-// (tool-granting), so its dispatch always goes through the agentic
-// `darkmux-runtime` CONTAINER path (`dispatch_internal.rs`'s docker spawn,
-// #2114's own concurrent surface) rather than the tool-less light
-// single-shot HOSTED path (a plain host `curl`) the test below exercises —
-// and that container path's child pid isn't registered into
-// `darkmux_types::child_registry` yet, so a real "no lingering container"
-// proof isn't reachable without either Docker + the runtime image
-// (unavailable in this environment; the release-gate doctrine reserves
-// that kind of real-container run for dogfood, not `cargo test`) or wiring
-// `child_registry` into the docker spawn site — deliberately left
-// untouched here per this task's own boundary. Crawl's coverage instead
-// rests on: `crawl_launch_tests.rs`'s
-// `a_panic_mid_loop_still_finalizes_via_the_raii_guard` (proves the
-// Drop-abort-writer shape survived the guard extraction) and
-// `interrupted_at_readback_reports_interrupted_not_error` (proves the
-// interrupt-flag read path), both passing unchanged against the shared
-// guard, plus `crate::launch_guard::arm()` replacing the old SIGINT-only
-// `darkmux_types::interrupt::install()` call (verified by `cargo check` +
-// the module's own doc). Follow-up: wire `child_registry` into the docker
-// spawn path, then add crawl's own live SIGTERM+reap test the same shape
-// as the one below.
 
-/// (#2131) `kill <pid>` (SIGTERM) on `mission launch <generic-graph-config>`
-/// blocked mid-dispatch (a real `curl` call to an endpoint that never
-/// answers) must: exit within 5s, leave the mission `finalized` with the
-/// phase `abandoned` (never stuck `active`), and leave no `curl` process
-/// still holding the stub connection open. This is the launcher #2131's own
-/// issue named as having NO guard at all before this PR — a minimal
-/// user-tier config with a single `dispatch.internal` step exercises the
-/// SAME generic-graph path `coder-phase` and every hand-written
-/// config also run through.
+/// Why: #2131.
 #[test]
 fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     let stub = HangingStubServer::start();
@@ -5267,14 +4076,7 @@ fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
 
     let config_dir = home.path().join("mission-configs");
     fs::create_dir_all(&config_dir).unwrap();
-    // (#2131) `pr-reviewer` is deliberately TOOL-LESS
-    // (`tool_palette.allow: []`) — `dispatch_internal.rs` routes a
-    // tool-less role's remote dispatch through the light single-shot
-    // HOSTED path (a plain host-side `curl`, already `child_registry`-
-    // wired) rather than spinning up a `darkmux-runtime` container, which
-    // this test environment has neither Docker nor the image for. A
-    // tool-granting role (e.g. `crawler`) would instead need a real
-    // container.
+    // `pr-reviewer` is tool-less, so its dispatch is a host `curl`: no Docker, no image.
     let config_json = r#"{
         "id": "sigterm-generic-test",
         "name": "SIGTERM Generic Test",
@@ -5366,12 +4168,7 @@ fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     }
     assert!(saw_a_phase, "the mint must have produced at least one phase to check");
 
-    // The operator's rule (2026-10-07): a run's status is decided once, where
-    // it ends, and every view renders it. The SIGTERM is named on the
-    // envelope (the row's source), the run's `run.error` and its execution's
-    // `dispatch.error` (what a view with only the flow reads), and the row
-    // reads aborted, the word a dispatch or lab run stopped the same way
-    // reads. Before, the run read "error" on every view.
+    // The status is decided once, where the run ends, and every view reads the same word. Why: #3158.
     let envelope: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(missions_dir.join(&mission_id).join("envelope.json")).unwrap()).unwrap();
     assert_eq!(envelope["stop_reason"], "SIGTERM", "{envelope}");
@@ -5383,11 +4180,7 @@ fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     assert_eq!((&row["status"], &row["abandoned_reason"]), (&serde_json::json!("abandoned"), &serde_json::json!("aborted")), "{row}");
     assert_eq!(row["dispatch_id"], format!("{mission_id}.run"), "a mission row names its own run session: {row}");
 
-    // Step and task nodes read the same decided word (operator, 2026-10-07).
-    // The step the signal cut off read "error" in `mission show`, its `--json`
-    // (the mission graph's own payload) and the debrief, under a run whose row
-    // read aborted. It is abandoned with the aborted reason, as a run's row
-    // is, and its task and phase roll up from it.
+    // Step and task nodes read the run's decided word too. Why: #3158.
     assert_eq!(stops_named(&records, "step.error"), [serde_json::json!("SIGTERM")], "the step's own terminal names the stop");
     let cli = |args: &[&str]| {
         let out = darkmux_cmd()
@@ -5420,9 +4213,6 @@ fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     assert!(debrief_text.contains("[aborted]"), "the debrief text reads aborted:\n{debrief_text}");
 }
 
-/// Spawns `mission launch` on a one-step hanging-dispatch graph with
-/// `DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS` set to `bound_seconds` (#2678),
-/// returning the stub endpoint, the temp dirs and the child.
 fn spawn_wall_clock_launch(
     bound_seconds: &str,
 ) -> (HangingStubServer, TempDir, TempDir, std::process::Child) {
@@ -5458,10 +4248,7 @@ fn spawn_wall_clock_launch(
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
         .env("DARKMUX_PROFILES", &profiles_path)
-        // (#2678) The bound under test — deliberately short so the test
-        // stays fast, and deliberately shorter than `--timeout` below so
-        // the WALL-CLOCK bound is what fires, not the per-dispatch
-        // inactivity cap.
+        // Shorter than `--timeout`, so the wall-clock bound is what fires (#2678).
         .env("DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS", bound_seconds)
         .args(["mission", "launch", "wall-clock-generic-test", "--timeout", "60"])
         .stdout(std::process::Stdio::null())
@@ -5471,30 +4258,12 @@ fn spawn_wall_clock_launch(
     (stub, home, flows, child)
 }
 
-/// (#2678) `runtime.mission_wall_clock_timeout_seconds` (here set via its
-/// `DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS` env override) must stop a
-/// grinding `mission launch <generic-graph-config>` on ITS OWN, with NO
-/// external signal ever sent — the exact scenario #2678 exists for: a CI
-/// job's `timeout-minutes` killing the whole process tree with nothing
-/// rendered. Bound to an explicit deadline throughout (this test sends no
-/// real signal and starts no thread of its own that could hang the suite).
-///
-/// Distinguishes itself from
-/// `mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl`
-/// (above) in the one place that matters: a REAL operator signal still
-/// finalizes `error`, but the run's OWN bound must finalize `degraded`
-/// with a reason naming the bound — an honest partial outcome the
-/// operator opted into, not a failure (darkmux describes, never
-/// adjudicates: it never asserts why the run was slow).
+/// The run's own bound finalizes `degraded`, unlike an operator's signal. Why: #2678.
 #[test]
 fn mission_launch_wall_clock_bound_self_terminates_and_renders_degraded() {
     let (stub, home, flows, mut child) = spawn_wall_clock_launch("1");
 
-    // NO signal is ever sent here: the process must stop itself. The 1s
-    // bound is measured from process start, so on a slow host it fires
-    // during the mint and no wave ever starts; on a fast one the step
-    // connects first. Either is a valid run for this test, so the wait is
-    // on the exit, and the connection is checked afterwards (#3074).
+    // The bound runs from process start, so on a slow host it can fire before any step connects. Why: #3074.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let exit_status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -5506,10 +4275,7 @@ fn mission_launch_wall_clock_bound_self_terminates_and_renders_degraded() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    // The bound is not an operator signal: the run finalizes `degraded`, and a
-    // degraded generic run exits 0 (`mission_launch::launch`'s exit-code map).
-    // It exited 130, the code for an operator's SIGINT, because the reap at
-    // the end of the launch read the raised interrupt flag as a signal.
+    // The bound is not an operator signal, so a degraded run exits 0. Why: #3158.
     assert_eq!(exit_status.code(), Some(0), "a run its own wall-clock bound ended exits as its decided status (degraded) says");
 
     let records = flow_actions(&flows);
@@ -5529,8 +4295,6 @@ fn mission_launch_wall_clock_bound_self_terminates_and_renders_degraded() {
 
     assert_no_surviving_remote_curl(child.id(), "wall-clock");
 
-    // (#3074) The bound is a Degraded outcome, not a failure: the whole-run
-    // bookend closes `run.complete` naming Degraded, never `run.error`.
     let run_closes: Vec<&serde_json::Value> = records
         .iter()
         .filter(|r| r["action"] == "run.complete" || r["action"] == "run.error")
@@ -5572,18 +4336,8 @@ fn mission_launch_wall_clock_bound_self_terminates_and_renders_degraded() {
     );
 }
 
-/// (#2678) The mid-dispatch half of the wall-clock bound. The 1s test above
-/// may fire before the stub is ever contacted (slow host), so it cannot pin the
-/// reap. Here the test first WAITS for the stub to see a connection, so the
-/// bound provably fires mid-dispatch: the watchdog must tear the `curl` down,
-/// and the run must still close `run.complete` Degraded.
-///
-/// (#3100) The bound is measured from process start, and the mint before the
-/// dispatch took more than 5s on a loaded host, so a 6s bound left the test at
-/// the host's mercy. The bound is now far above any realistic mint, and the
-/// wait for the connection runs until shortly before it: a run whose dispatch
-/// connects at all connects inside that window, and one that never connects
-/// still fails here rather than passing without the bound firing mid-dispatch.
+/// Waits for the stub's connection first, so the bound provably fires mid-dispatch. Why: #2678.
+/// The bound sits far above the mint time of a loaded host. Why: #3100.
 #[test]
 fn mission_launch_wall_clock_bound_fires_mid_dispatch_and_reaps_curl() {
     const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
@@ -5629,10 +4383,7 @@ fn mission_launch_wall_clock_bound_fires_mid_dispatch_and_reaps_curl() {
     assert_eq!(closes[0]["action"], "run.complete", "{closes:#?}");
     assert_eq!(closes[0]["payload"]["status"], "Degraded", "{closes:#?}");
 
-    // The bound is not the operator's stop ("aborted" means a human tore it
-    // down, #2462): the execution the bound cut names none, so it reads as
-    // the error it was, never aborted; and the run reads degraded on its row
-    // as its `run.complete` says.
+    // Aborted means a person stopped it, so an execution cut by the bound names no stop. Why: #2462.
     let execution_stops = stops_named(&records, "dispatch.error");
     assert!(!execution_stops.is_empty(), "the bound cut the execution mid-dispatch: {records:#?}");
     assert!(execution_stops.iter().all(serde_json::Value::is_null), "the bound named as a stop: {execution_stops:?}");
@@ -5642,55 +4393,22 @@ fn mission_launch_wall_clock_bound_fires_mid_dispatch_and_reaps_curl() {
     assert_eq!(row["dispatch_id"], format!("{mission_id}.run"), "a mission row names its own run session: {row}");
 }
 
-/// (#2262) `kill <pid>` (SIGTERM) on a plain `darkmux dispatch <role>`
-/// blocked mid-dispatch (a real `curl` call to an endpoint that never
-/// answers) must: exit within 5s, leave a terminal `dispatch.error`
-/// bookend behind (surfaced here via the crew-of-one mission this dispatch
-/// mints — `dispatch_as_crew_of_one.rs`'s `finalize`/`reconcile_on_error`
-/// reach the SAME `finalize_mission` a `mission launch` run does), and
-/// leave no `curl` process still holding the stub connection open. Before
-/// #2262's fix, `dispatch` installed no signal handling at all — the
-/// same gap `mission launch` had before #2131, just never closed here —
-/// so a SIGTERM killed the process outright (default disposition), no
-/// `Drop` ran, and the container/curl child was orphaned.
+/// Why: #2262.
 #[test]
 fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     let stub = HangingStubServer::start();
 
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
-    // (#2262 review) The spawned binary gets an isolated OS `HOME` as well as
-    // an isolated `DARKMUX_HOME` — a SIBLING temp root, never a parent of it.
-    // `DARKMUX_HOME` only covers darkmux's OWN root (`paths::resolve` returns
-    // early on it); anything the dispatch shells out to still resolves the
-    // real `$HOME`. Measured on the `lab run` twin below, which writes
-    // `$HOME/.lmstudio-home-pointer` on every run; done here too so the two
-    // proofs isolate identically rather than one of them relying on the
-    // dispatch path happening not to reach an `lms` shell-out today.
+    // A sibling temp home: what a dispatch shells out to ignores the darkmux root. Why: #2467.
     let os_home = TempDir::new().unwrap();
 
     let profiles_path = home.path().join("profiles.json");
     fs::write(&profiles_path, hanging_endpoint_profiles_json(stub.port)).unwrap();
 
-    // (#2262, matching #2131's own test) `pr-reviewer` is a built-in,
-    // deliberately TOOL-LESS role (`tool_palette.allow: []`) — so
-    // `dispatch_internal.rs` routes its remote dispatch through the light
-    // single-shot HOSTED path (a plain host-side `curl`, already
-    // `child_registry`-wired) rather than a `darkmux-runtime` container,
-    // which this test environment has neither Docker nor the image for.
-    // (#2184) Through the isolating helper, not a raw spawn — the structural
-    // guard in this file refuses the latter. Both overrides below are the
-    // helper's own documented escape: a later `.env` wins, so this test still
-    // gets the specific roots it seeds and asserts against, while the DEFAULT
-    // is isolation rather than a raw inherit.
+    // `pr-reviewer` is tool-less, so its dispatch is a host `curl`: no Docker, no image.
 
-    // (#2462 review) stderr goes to a FILE, not `/dev/null` — the operator's
-    // whole diagnosis lives there, and sending it to the void is exactly why
-    // the first cut of this fix shipped a force-exit that discarded the
-    // message the fix exists to produce (see `launch_guard::
-    // report_reap_and_exit_on_signal`). A file rather than a pipe on
-    // purpose: this test polls `try_wait` instead of reading the child, so a
-    // pipe could fill and deadlock the very process it is timing.
+    // A file, not a pipe: this test polls `try_wait`, so a full pipe would deadlock the child.
     let stderr_path = home.path().join("dispatch-stderr.log");
     let stderr_file = fs::File::create(&stderr_path).unwrap();
     let mut child = darkmux_std_cmd()
@@ -5730,15 +4448,7 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert!(!exit_status.success(), "a signal-interrupted dispatch must not exit 0");
-    // (#2462, #3073-P3-1) The terminal mission record is already durable by the time
-    // `dispatch_as_crew_of_one::dispatch` returns its `Err` (asserted via
-    // `mission_json["status"]` below) — `main.rs`'s `cmd_dispatch` then
-    // calls `launch_guard::reap_and_exit_on_signal()` on that `Err`, which
-    // force-exits 143 (128 + SIGTERM 15), the SAME code
-    // `mission launch` already exits with on a caught SIGTERM. Before this
-    // fix, the `Err` just propagated up to the default error handler,
-    // which exits 1 — indistinguishable from a real endpoint failure to
-    // any wrapper script reading the exit code alone.
+    // The code `mission launch` exits with on a caught SIGTERM. Why: #2462, #3073.
     assert_eq!(
         exit_status.code(),
         Some(143),
@@ -5755,11 +4465,7 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
 
     assert_no_surviving_remote_curl(child.id(), "dispatch");
 
-    // `darkmux dispatch` routes through `dispatch_as_crew_of_one`, which
-    // mints a real (cardinality-one) mission for every dispatch — its
-    // `finalize`/`reconcile_on_error` reach the same `finalize_mission`
-    // a `mission launch` run does, so the terminal-record shape is
-    // directly comparable to the #2131 test above.
+    // Every dispatch mints a crew-of-one mission, so it leaves the same terminal record.
     let missions_dir = home.path().join("missions");
     let mission_id = fs::read_dir(&missions_dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", missions_dir.display()))
@@ -5776,12 +4482,7 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
         "an interrupted dispatch must reach a terminal mission status, never stay active: {mission_json}"
     );
 
-    // (#2462) `envelope.json`'s `reason` is what an operator actually reads
-    // to find out WHY a dispatch didn't finish. Before this fix it came
-    // straight from `describe_curl_failure`'s bare "chat request to ...
-    // failed (curl exit -1): " — no stderr (SIGKILL leaves none), reading
-    // exactly like the endpoint broke. It didn't; darkmux killed its own
-    // curl because the operator sent a signal.
+    // The reason names the signal, never an endpoint failure. Why: #2462.
     let envelope_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(missions_dir.join(&mission_id).join("envelope.json")).unwrap())
             .unwrap();
@@ -5792,15 +4493,7 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
          as an endpoint failure: {reason:?}"
     );
 
-    // (#2462 review) The record on disk being right is not enough — the
-    // OPERATOR'S SCREEN is the surface this fix is about, and the exit-130
-    // path force-exits before `main`'s own `Error: ...` printing ever runs.
-    // Measured on the real binary: with the bare `reap_and_exit_on_signal()`
-    // call, this file held the interrupt banner and nothing else. Both
-    // halves are asserted — that stderr names the signal, and that it does
-    // NOT read as an endpoint failure — because the pre-fix message
-    // (`describe_curl_failure`'s "chat request to ... failed (curl exit
-    // -1): ") would satisfy a looser "something was printed" check.
+    // The force-exit runs before `main` prints its error, so stderr must carry the reason too. Why: #2462.
     let stderr_text = fs::read_to_string(&stderr_path).unwrap();
     assert!(
         stderr_text.contains("interrupted by an operator signal"),
@@ -5813,12 +4506,7 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
         "stderr must not blame the endpoint for darkmux killing its own child: {stderr_text:?}"
     );
 
-    // The operator's rule (2026-10-07): a run's status is decided once and
-    // every view renders it. The execution's `dispatch.error` (what a view
-    // with only the flow reads) and the envelope (the row's source) name the
-    // same stop, so the row reads aborted as the flow does. Before, the row
-    // read "error" while the flow read "aborted": the run page and timeline
-    // bar answered differently with the row and without it.
+    // The flow and the envelope name the same stop. Why: #3158.
     assert_eq!(envelope_json["stop_reason"], "SIGTERM", "{envelope_json}");
     assert_eq!(stops_named(&flow_actions(&flows), "dispatch.error"), [serde_json::json!("SIGTERM")]);
     let row = run_list_row(&home, &flows, &mission_id);
@@ -5826,35 +4514,20 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     assert_eq!((&row["status"], &row["abandoned_reason"]), (&serde_json::json!("abandoned"), &serde_json::json!("aborted")), "{row}");
 }
 
-/// (#2262) `kill <pid>` (SIGTERM) on `darkmux lab run <workload>` blocked
-/// mid-dispatch (a real `curl` call to an endpoint that never answers)
-/// must: exit within 5s, leave the run's `lifecycle.json` in a TERMINAL
-/// status (never stuck `running`), and leave no `curl` process still
-/// holding the stub connection open. Mirrors the `dispatch` proof above —
-/// `lab run`'s dispatch goes through the same `crew::dispatch::dispatch`
-/// primitive, one layer further from the mission machinery (no mission is
-/// minted for a lab run at all — see `crates/darkmux-lab/src/lab/
-/// lifecycle.rs`'s own `RunLifecycle`), so the terminal record this test
-/// checks is the lab run's own lifecycle bookend, not a mission envelope.
+/// A lab run mints no mission: its terminal record is `lifecycle.json`. Why: #2262.
 #[test]
 fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
     let stub = HangingStubServer::start();
 
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
-    // (#2262 review) See the `dispatch` twin above. Load-bearing HERE
-    // specifically: measured, this run reaches an `lms` shell-out, which
-    // writes `$HOME/.lmstudio-home-pointer` — so without this the test wrote
-    // into the developer's (and CI's) REAL home directory on every run.
+    // This run reaches an `lms` call that writes into the home directory. Why: #2467.
     let os_home = TempDir::new().unwrap();
 
     let profiles_path = home.path().join("profiles.json");
     fs::write(&profiles_path, hanging_endpoint_profiles_json(stub.port)).unwrap();
 
-    // A user-tier workload (the `prompt` provider — no sandbox, no Docker
-    // seed) bound to the same tool-less `pr-reviewer` role the
-    // `dispatch` proof above uses, so this run ALSO takes the light
-    // single-shot HOSTED `curl` path rather than a container.
+    // The `prompt` provider and a tool-less role: no sandbox, no Docker, a host `curl`.
     let workloads_dir = home.path().join("workloads");
     fs::create_dir_all(&workloads_dir).unwrap();
     let workload_json = r#"{
@@ -5868,16 +4541,8 @@ fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
     }"#;
     fs::write(workloads_dir.join("sigterm-lab-hang-test.json"), workload_json).unwrap();
 
-    // (#2184) Through the isolating helper, not a raw spawn — the structural
-    // guard in this file refuses the latter. Both overrides below are the
-    // helper's own documented escape: a later `.env` wins, so this test still
-    // gets the specific roots it seeds and asserts against, while the DEFAULT
-    // is isolation rather than a raw inherit.
 
-    // (#2462 review) stderr to a FILE, not `/dev/null` — see the `dispatch`
-    // twin above for why (the force-exit runs before `main` prints the
-    // error, and `/dev/null` is what hid that) and for why a file rather
-    // than a pipe (this test polls `try_wait`; a full pipe would deadlock).
+    // A file, not a pipe: this test polls `try_wait`, so a full pipe would deadlock the child.
     let stderr_path = home.path().join("lab-run-stderr.log");
     let stderr_file = fs::File::create(&stderr_path).unwrap();
     let mut child = darkmux_std_cmd()
@@ -5918,14 +4583,7 @@ fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert!(!exit_status.success(), "a signal-interrupted lab run must not exit 0");
-    // (#2462, #3073-P3-1) `lab_run`'s own `lifecycle.json` terminal write is already
-    // durable by the time it returns its `Err` (asserted via
-    // `lifecycle_json["status"]` below) — `lab_cli.rs`'s `cmd_lab` then
-    // calls `launch_guard::reap_and_exit_on_signal()` on that `Err`, which
-    // force-exits 143 (128 + SIGTERM 15), the SAME code `mission launch`/`dispatch` exit with
-    // on a caught SIGTERM. Before this fix the `Err` just propagated to the
-    // default error handler (exit 1) — indistinguishable from a real
-    // failure to any wrapper script reading the exit code alone.
+    // The code `mission launch` exits with on a caught SIGTERM. Why: #2462, #3073.
     assert_eq!(
         exit_status.code(),
         Some(143),
@@ -5959,12 +4617,7 @@ fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
         "an interrupted lab run must reach a terminal lifecycle status, never stay `running`: \
          {lifecycle_json}"
     );
-    // (#2462) The whole point: a signal-caused failure must not be
-    // archived as `error` — that is the "the endpoint broke" misattribution
-    // the issue is about. It must read `interrupted`, and the `error` field
-    // must say WHY in terms of the signal, not `describe_curl_failure`'s
-    // bare "chat request to ... failed (curl exit -1): " (empty stderr,
-    // since SIGKILL leaves none).
+    // The record names the signal, never an endpoint failure. Why: #2462.
     assert_eq!(
         lifecycle_json["status"], "interrupted",
         "a signal-caused lab run failure must be archived as `interrupted`, not `error` — \
@@ -5977,11 +4630,7 @@ fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
          endpoint failure: {error:?}"
     );
 
-    // (#2462 review) And the same message must reach the OPERATOR'S SCREEN,
-    // not only the archive. The exit-130 path force-exits before `main`'s
-    // own `Error: ...` printing runs, so a correct `lifecycle.json` next to
-    // a blank stderr is a real, measured failure mode — it is what the first
-    // cut of this fix actually shipped.
+    // The force-exit runs before `main` prints its error, so stderr must carry the reason too. Why: #2462.
     let stderr_text = fs::read_to_string(&stderr_path).unwrap();
     assert!(
         stderr_text.contains("operator signal"),
@@ -5993,29 +4642,13 @@ fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
         "stderr must not blame the endpoint for darkmux killing its own child: {stderr_text:?}"
     );
 
-    // The operator's rule (2026-10-07): the lab record (the row's source) and
-    // the execution's flow terminal name the same stop, so the row and a view
-    // with only the flow both read aborted.
+    // The lab record and the flow terminal name the same stop. Why: #3158.
     assert_eq!(stops_named(&flow_actions(&flows), "dispatch.error"), [serde_json::json!("SIGTERM")]);
     let row = run_list_row(&home, &flows, &run_id);
     assert_eq!((&row["status"], &row["abandoned_reason"]), (&serde_json::json!("abandoned"), &serde_json::json!("aborted")), "{row}");
 }
 
-/// (#2463) `kill <pid>` (SIGTERM) on `darkmux radio "<text>"` blocked
-/// mid-dispatch (a real `curl` call to an endpoint that never answers)
-/// must: exit within 5s and leave no `curl` process still holding the
-/// stub connection open. `darkmux radio` is a genuinely different
-/// dispatch shape from `dispatch`/`lab run` above: its
-/// routing seat (`radio::dispatch_router_call`) goes through
-/// `dispatch_local_single_shot` — the container-free direct-HTTP primitive
-/// (#1698 Packet B), not `crew::dispatch::dispatch`'s container-or-remote
-/// fork — which still falls through to the SAME `dispatch_unmanaged` light
-/// single-shot hosted `curl` call when the resolved profile targets a
-/// remote endpoint (`radio-router`'s own role manifest is already
-/// tool-less, `tool_palette.allow: []`, so no role override is needed).
-/// Before #2463, this path
-/// had no signal handling at all — a caught SIGTERM here just killed the
-/// process outright (default disposition) and orphaned the `curl` child.
+/// Radio's routing seat has its own container-free dispatch path, separate from `dispatch`'s. Why: #2463.
 #[test]
 fn radio_sigterm_mid_dispatch_reaps_curl() {
     let stub = HangingStubServer::start();
@@ -6024,10 +4657,7 @@ fn radio_sigterm_mid_dispatch_reaps_curl() {
     let flows = TempDir::new().unwrap();
     let os_home = TempDir::new().unwrap();
 
-    // (#2914) The routing seat runs on the machine's utility model over the
-    // LOCAL LMStudio path, so the hanging stub is reached as the LMStudio
-    // URL and the binding (not a profile) names the model; a fake `lms`
-    // keeps the residency preflight off any real LMStudio.
+    // The routing seat runs on the utility binding, so the stub stands in for LM Studio. Why: #2914.
     let profiles_path = home.path().join("profiles.json");
     fs::write(&profiles_path, utility_binding_profiles_json()).unwrap();
 
@@ -6080,25 +4710,8 @@ fn radio_sigterm_mid_dispatch_reaps_curl() {
     assert_no_surviving_remote_curl(child.id(), "radio");
 }
 
-/// (#2477) A best-effort SIGKILL, at drop time, on a `mission launch`
-/// child this test spawned only INDIRECTLY (`darkmux radio` spawns it,
-/// never this test) and drives against a stub server that never answers —
-/// so if the forwarding under proof here regresses, the child keeps
-/// running against that hang for its own default (3600s) step timeout. A
-/// live pid at drop time, whether from a genuine regression or a panicked
-/// assertion mid-test, must not sit in the background for an hour.
-/// Cleanup only, never part of the proof (the proof is the mission's own
-/// terminal record, read before this guard ever drops).
-///
-/// **Why it re-checks the command line before signalling.** This test does
-/// not own the pid the way `Child::id()` owns one: by drop time `darkmux
-/// radio` has exited, so the launcher is an orphan reparented to `launchd`
-/// — which reaps it the moment it exits, freeing the pid for reuse. A bare
-/// `kill -KILL <remembered pid>` here could therefore land on an unrelated
-/// process on the developer's own machine, with their privileges. Killing
-/// only a pid whose CURRENT command line still names this test's unique
-/// config id closes that to a window in which a recycled pid would have to
-/// be running a command containing `radio-forward-signal-test`.
+/// Cleanup only. The launcher is orphaned by drop time and its pid may be recycled, so it is killed only
+/// while its command line still names this test's config. Why: #2490.
 struct KillOnDrop {
     pid: Option<u32>,
     marker: &'static str,
@@ -6114,9 +4727,6 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// The current command line of `pid`, or `None` if it is gone. `ps` prints
-/// nothing (and a non-zero status) for a pid that does not exist, which is
-/// the "already gone" answer every caller here wants.
 fn cmdline_of(pid: u32) -> Option<String> {
     let out = std::process::Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output().ok()?;
     if !out.status.success() {
@@ -6130,19 +4740,7 @@ fn cmdline_of(pid: u32) -> Option<String> {
     }
 }
 
-/// Poll for the direct child of `parent_pid` whose command line contains
-/// `marker` — the `mission launch` process `darkmux radio` spawns, which
-/// this test never gets a `Child` handle to directly (only `radio_cli.rs`'s
-/// own `spawn_mission_launch` does).
-///
-/// **Parentage first, marker second, and the order matters.** An earlier
-/// cut searched by `pgrep -f <marker>` alone. That finds a matching process
-/// anywhere on the machine — including one belonging to a SIBLING checkout
-/// of this repo running this same test concurrently, which is an ordinary
-/// state on this developer's machine. It would then have been that other
-/// run's launcher this test measured and (via [`KillOnDrop`]) killed.
-/// `pgrep -P` restricts the search to processes this test's own `darkmux
-/// radio` actually forked, so the answer can only ever be ours.
+/// This test's own children only: a machine-wide match could be a sibling checkout's run. Why: #2490.
 fn find_child_pid_of(parent_pid: u32, marker: &str, timeout: std::time::Duration) -> Option<u32> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -6163,20 +4761,8 @@ fn find_child_pid_of(parent_pid: u32, marker: &str, timeout: std::time::Duration
     }
 }
 
-/// Poll `mission.json` until its `status` reaches `want`, or `timeout`
-/// elapses; returns the LAST value read either way, so a failing assertion
-/// can print what was actually on disk.
-///
-/// **Why a poll and not a single read.** The child's finalize is
-/// deliberately asynchronous to radio's own exit (`radio_cli.rs`'s
-/// `forward_signal_and_wait` bounds only how long RADIO waits, and never
-/// forces the child down when that bound expires — a `SIGKILL` there would
-/// destroy the very finalize this test asserts). On a loaded machine the
-/// child's `save_json` fsyncs can outlast radio's grace window, so reading
-/// once at the instant radio exits races a finalize that is still in
-/// flight. Polling asserts the CONTRACT (the child was told to stop and
-/// therefore finalizes) rather than an incidental ordering between two
-/// processes.
+/// Polls because the child finalizes asynchronously to radio's exit. Why: #2490.
+/// Returns the last status read, for the failure message.
 fn wait_for_mission_status(mission_json_path: &std::path::Path, want: &str, timeout: std::time::Duration) -> serde_json::Value {
     let deadline = std::time::Instant::now() + timeout;
     let mut last = serde_json::Value::Null;
@@ -6196,12 +4782,7 @@ fn wait_for_mission_status(mission_json_path: &std::path::Path, want: &str, time
     }
 }
 
-/// (#2477) The routing seat's own stub — distinct from `RespondingStubServer`
-/// (a fixed "ack") because the shape it must produce is dictated by
-/// `radio.rs`'s own parser (`validate_router_output`): a fenced ```json
-/// block naming a `command` the catalog advertises. Always answers the SAME
-/// canned decision, regardless of what's asked — this test only ever routes
-/// one message to one command.
+/// Replies in the one shape `validate_router_output` accepts: a fenced JSON block naming a command. Why: #2477.
 fn start_route_decision_stub(command: &str) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the route-decision stub");
     let port = listener.local_addr().unwrap().port();
@@ -6234,31 +4815,7 @@ fn start_route_decision_stub(command: &str) -> u16 {
     port
 }
 
-/// (#2477) `kill <pid>` (SIGTERM), TARGETED at `darkmux radio`'s OWN pid —
-/// never the foreground process group — while it has already routed and
-/// spawned `darkmux mission launch <config>` as a child, and that child is
-/// itself blocked mid-dispatch (a real `curl` call to a stub endpoint that
-/// never answers).
-///
-/// This is the exact gap #2463 named and left for its own test: #2463 made
-/// radio itself honor a targeted kill (exit within 5s instead of hanging
-/// for the launch's whole duration), but the LAUNCHED CHILD was left to its
-/// own signal handling — a targeted kill on radio's pid never reaches it
-/// (unlike a real Ctrl-C, which hits the whole foreground group), so the
-/// mission kept running and finalized on its own schedule, long after radio
-/// itself had already exited.
-///
-/// The behavior this proves: radio forwards its own caught signal to the
-/// child BEFORE exiting, so the child's own `LaunchFinalizeGuard`
-/// (`launch_guard.rs`) runs and writes a terminal record — the mission
-/// reaches `finalized` (never left `active`), with its phase `abandoned`
-/// (never left `active` either). Two DIFFERENT paths keep the routing call
-/// (the utility binding over the LMStudio URL, #2914) and the launched
-/// dispatch (`pr-reviewer`, pinned via the step's OWN `profile_name`)
-/// pointed at two DIFFERENT stub servers, so the router call can answer
-/// immediately (routing this test's message to the launch target) while the
-/// LAUNCHED dispatch hangs (giving this test a real mid-dispatch window to
-/// signal against) — without either dispatch racing the other's server.
+/// Only radio's own pid is signaled, never the process group, so radio must forward it. Why: #2477.
 #[test]
 fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
     let route_port = start_route_decision_stub("radio-forward-signal-test");
@@ -6268,10 +4825,7 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
     let flows = TempDir::new().unwrap();
     let os_home = TempDir::new().unwrap();
 
-    // (#2914) The routing seat runs on the machine's utility binding over
-    // the LOCAL LMStudio path (`DARKMUX_LMSTUDIO_URL` = the route stub, a
-    // fake `lms` for the residency preflight); the LAUNCHED dispatch keeps
-    // its own hosted pin at the hang stub. Two servers, two paths, no race.
+    // Two servers: the router answers from one while the launched dispatch hangs on the other (#2914).
     let profiles_path = home.path().join("profiles.json");
     fs::write(
         &profiles_path,
@@ -6295,14 +4849,7 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
 
     let config_dir = home.path().join("mission-configs");
     fs::create_dir_all(&config_dir).unwrap();
-    // Launchable (so radio's catalog names it) and classified
-    // `Launch` (so it spawns a `mission launch` subprocess, not an
-    // in-process ephemeral run) by having a `dispatch.internal` step — the
-    // SAME shape `mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl`
-    // above proves finalizes correctly on a direct SIGTERM. `pr-reviewer`
-    // is tool-less, so it takes the light single-shot hosted `curl` path
-    // (no Docker, no image). Its OWN `profile_name` pins it to the "hang"
-    // stub, independent of `default_profile` (which the routing call uses).
+    // A `dispatch.internal` step makes radio spawn a real launch; its own `profile_name` pins the hanging stub.
     let config_json = r#"{
         "id": "radio-forward-signal-test",
         "name": "Radio Forward Signal Test",
@@ -6341,9 +4888,6 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
          routing never resolved to a Launch, or the launched child never dispatched"
     );
 
-    // Belt-and-suspenders cleanup from here on, regardless of how the rest
-    // of this test ends (a passing assertion, a panicking one, or a
-    // deliberate RED run with the forwarding fix reverted).
     let launched_pid =
         find_child_pid_of(radio_pid, "radio-forward-signal-test", std::time::Duration::from_secs(5));
     let _cleanup = KillOnDrop { pid: launched_pid, marker: "radio-forward-signal-test" };
@@ -6377,9 +4921,7 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
     };
     assert!(!exit_status.success(), "a signal-interrupted radio invocation must not exit 0");
 
-    // The core assertion: the LAUNCHED CHILD's own terminal record exists —
-    // never provable by radio's own exit code, which #2463 already made
-    // well-behaved without any forwarding at all.
+    // The launched child's own record: radio's exit code alone says nothing about forwarding. Why: #2477.
     let missions_dir = home.path().join("missions");
     let mission_id = fs::read_dir(&missions_dir)
         .unwrap_or_else(|e| panic!("reading {}: {e}", missions_dir.display()))
@@ -6403,9 +4945,7 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
     let phases_dir = missions_dir.join(&mission_id).join("phases");
     let mut saw_a_phase = false;
     for entry in fs::read_dir(&phases_dir).unwrap().filter_map(|e| e.ok()) {
-        // The same filter every production reader applies (`crew::loader`):
-        // an interrupted `save_json` can leave a `<id>.json.tmp` behind,
-        // which is not a phase record and must not be parsed as one.
+        // An interrupted `save_json` can leave a `.json.tmp` behind, which is not a phase record.
         if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
@@ -6419,12 +4959,7 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
     assert!(saw_a_phase, "the mint must have produced at least one phase to check");
 }
 
-/// (#2477 review) A stub endpoint that ANSWERS with an error-shaped body —
-/// `dispatch_internal.rs::parse_hosted_response`'s documented contract:
-/// curl exits 0 on an HTTP body carrying `{"error": {...}}` (no `-f` flag),
-/// so the endpoint's own JSON is what turns this into a failed dispatch,
-/// never the HTTP status line. Used below to give the launched mission's
-/// step a genuine non-zero outcome without Docker or a real model.
+/// `curl` exits 0 on an error body, so the endpoint's JSON is what fails the dispatch.
 fn start_hosted_error_stub() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the error stub");
     let port = listener.local_addr().unwrap().port();
@@ -6451,27 +4986,18 @@ fn start_hosted_error_stub() -> u16 {
     port
 }
 
-/// The controlling side of a pseudo-terminal a test hands a child as its
-/// stdin and stdout. Dropping it hangs the terminal up, so a test keeps it
-/// alive until the child has exited.
+/// Dropping it hangs up the terminal, so keep it alive until the child has exited.
 #[cfg(unix)]
 struct PtyMaster {
     _file: fs::File,
 }
 
-/// Start `cmd` with a pseudo-terminal as stdin and stdout (stderr null) and
-/// type `y` + Enter at it, the way a user answers radio's "Run it? [y/N]".
-/// Radio only asks on a real terminal, so a test that needs a routed launch
-/// to RUN has to give it one. A thread drains the terminal's output so the
-/// child never blocks writing to it.
+/// Radio asks only on a real terminal. A thread drains the output so the child never blocks on a write.
 #[cfg(unix)]
 fn spawn_answering_yes_on_a_pty(cmd: &mut std::process::Command) -> (std::process::Child, PtyMaster) {
     spawn_on_a_pty(cmd, b"y\n")
 }
 
-/// [`spawn_answering_yes_on_a_pty`] with `typed` written to the terminal
-/// instead of a `y` (nothing when it is empty), for a test that answers
-/// something else or never answers.
 #[cfg(unix)]
 fn spawn_on_a_pty(cmd: &mut std::process::Command, typed: &[u8]) -> (std::process::Child, PtyMaster) {
     use std::io::{Read, Write};
@@ -6502,12 +5028,7 @@ fn spawn_on_a_pty(cmd: &mut std::process::Command, typed: &[u8]) -> (std::proces
     (child, PtyMaster { _file: master })
 }
 
-/// One `darkmux radio "<text>"` invocation that routes to `mission launch
-/// <config_id>` (the routing seat on the utility binding, answered by the
-/// route stub standing in as LMStudio, #2914), is NEVER signaled, and runs
-/// to natural completion against `dispatch_port` (pr-reviewer's own
-/// `profile_name` pin, same shape as the SIGTERM test above). Returns
-/// radio's own exit status.
+/// The unsignaled counterpart of the SIGTERM test above. Why: #2477.
 fn run_radio_launch_to_completion(config_id: &str, dispatch_port: u16) -> (std::process::ExitStatus, TempDir) {
     let route_port = start_route_decision_stub(config_id);
 
@@ -6515,10 +5036,7 @@ fn run_radio_launch_to_completion(config_id: &str, dispatch_port: u16) -> (std::
     let flows = TempDir::new().unwrap();
     let os_home = TempDir::new().unwrap();
 
-    // (#2914) The routing seat runs on the utility binding over the local
-    // LMStudio path (the route stub); the launched dispatch pins its own
-    // hosted profile. See `radio_sigterm_forwards_to_the_launched_child_
-    // which_finalizes` for the same split.
+    // Two servers: the router answers from one, the launched dispatch from the other (#2914).
     let profiles_path = home.path().join("profiles.json");
     fs::write(
         &profiles_path,
@@ -6573,12 +5091,7 @@ fn run_radio_launch_to_completion(config_id: &str, dispatch_port: u16) -> (std::
     (status, home)
 }
 
-/// (#2918) A fake `lms` that records every argv it is called with to
-/// `argv_log` (one line per call) and answers `ps --json` with ONE
-/// darkmux-managed resident, whose `status` is `status`. Everything else
-/// exits 0 silently. The status word is a parameter because #2917's busy
-/// check reads exactly that field: `idle` is the resting shape, and the
-/// non-idle words are LM Studio's own (`generating`, `processingPrompt`).
+/// `status` takes LM Studio's own words, since the busy check reads that field. Why: #2917.
 fn write_recording_fake_lms(dir: &std::path::Path, argv_log: &std::path::Path, status: &str) -> std::path::PathBuf {
     let fake = dir.join("lms");
     fs::write(
@@ -6604,15 +5117,7 @@ fn write_recording_fake_lms(dir: &std::path::Path, argv_log: &std::path::Path, s
     fake
 }
 
-/// (#2918) "Which models are loaded on this machine right now?" used to be
-/// REFUSED: the catalog radio hands its router had no machine command in it,
-/// so the question fell through to the answering seat. The built-in
-/// `machine-status` config is now offered like any other launchable config:
-/// the router (mocked, answering `machine-status`) is OFFERED it in its
-/// catalog, and radio then prints the exact command and asks before running
-/// it. Here there is no terminal, so it prints the command, says it was not
-/// run, and exits 1 without touching `lms ps`. No model, no LM Studio, no
-/// Docker.
+/// Why: #2918.
 #[test]
 fn radio_routes_a_loaded_models_question_to_machine_status_and_confirms_before_running_it() {
     let (route_port, router_requests) = start_capturing_route_decision_stub("machine-status");
@@ -6638,37 +5143,27 @@ fn radio_routes_a_loaded_models_question_to_machine_status_and_confirms_before_r
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    // The catalog OFFERED to the router carried the command — read off the
-    // router's own request body, not inferred from the route it returned
-    // (the stub answers `machine-status` whatever it is asked).
+    // Read off the router's request: the stub answers `machine-status` whatever it is asked.
     let offered = router_requests.lock().unwrap().join("\n");
     assert!(
         offered.contains("- machine-status:"),
         "the router's catalog must list the built-in machine-status command (#2918):\n{offered}"
     );
 
-    // The router's pick is never the consent: with no terminal to confirm on,
-    // radio prints the exact command, says it did not run it, and exits 1.
     assert_eq!(output.status.code(), Some(1), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stdout.contains("routing to `mission launch machine-status`"), "{stdout}");
     assert!(stdout.contains("    darkmux mission launch machine-status\n"), "the exact command is printed:\n{stdout}");
     assert!(stdout.contains("not run") && stdout.contains("no interactive terminal"), "{stdout}");
-    // Nothing ran: `machine status` would have rendered the fake's one
-    // resident. (The recorded argv cannot tell: the ROUTER's own residency
-    // preflight, #2914, also calls `lms ps --json`.)
+    // The recorded argv cannot tell: the router's own preflight also calls `lms` (#2914).
     assert!(!stdout.contains("darkmux-managed"), "the routed command must not have run:\n{stdout}");
     let argv = fs::read_to_string(&argv_log).expect("the fake lms must have been called");
     assert!(!argv.contains("unload"), "{argv}");
 }
 
-/// Count the `lms ps` calls a recording fake `lms` logged.
 fn count_lms_ps_calls(argv_log: &std::path::Path) -> usize {
     fs::read_to_string(argv_log).unwrap_or_default().lines().filter(|l| l.trim().starts_with("ps")).count()
 }
 
-/// A routed `machine-status` pick, with the isolated env every radio test
-/// here uses, run either on a terminal that answers `y` or with no terminal.
-/// Returns the child's exit code and how many times `lms ps` ran.
 fn run_radio_machine_status(answer_yes_on_a_pty: bool) -> (Option<i32>, usize) {
     let route_port = start_route_decision_stub("machine-status");
     let home = TempDir::new().unwrap();
@@ -6695,10 +5190,7 @@ fn run_radio_machine_status(answer_yes_on_a_pty: bool) -> (Option<i32>, usize) {
     (code, count_lms_ps_calls(&argv_log))
 }
 
-/// The other half of the consent gate: an APPROVED routed ephemeral launch
-/// really runs. `machine status` shells to `lms ps` itself, so the approved
-/// run makes strictly more `lms ps` calls than the unapproved one (the router's
-/// own residency preflight makes the same call in both).
+/// An approved run makes strictly more calls: the router's own preflight makes the same one in both.
 #[cfg(unix)]
 #[test]
 fn radio_runs_an_approved_ephemeral_pick() {
@@ -6712,8 +5204,6 @@ fn radio_runs_an_approved_ephemeral_pick() {
     );
 }
 
-/// A fresh git repo with two commits on `main`, so `review` has a diff to
-/// synthesize inputs from.
 fn two_commit_repo() -> TempDir {
     let repo = TempDir::new().unwrap();
     let git = |args: &[&str]| {
@@ -6731,9 +5221,7 @@ fn two_commit_repo() -> TempDir {
     repo
 }
 
-/// `review` is the main free-text target and a shell launch never synthesizes
-/// its `diff_file`, so the confirmation has to show the inputs that WILL run
-/// and, with no terminal, say the printed command is not runnable as it stands.
+/// A shell launch never synthesizes `diff_file`, so the printed command is not runnable as it stands.
 #[test]
 fn radio_review_pick_shows_the_synthesized_inputs_and_qualifies_the_advice() {
     let route_port = start_route_decision_stub("review");
@@ -6770,7 +5258,6 @@ fn radio_review_pick_shows_the_synthesized_inputs_and_qualifies_the_advice() {
     assert_eq!(dir_entries(tmp.path()), Vec::<String>::new(), "the synthesized inputs must be removed on exit");
 }
 
-/// The names in `dir`, sorted (empty when it is empty).
 fn dir_entries(dir: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> =
         fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -6778,11 +5265,7 @@ fn dir_entries(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
-/// A Ctrl-C at radio's `Run it? [y/N]` prompt must end the prompt at once,
-/// run nothing, and leave no synthesized input behind. The SIGINT handler is
-/// installed with SA_RESTART, so a plain blocking read used to keep waiting
-/// (and a third signal killed the process past every destructor, leaking the
-/// temp dir).
+/// The SIGINT handler is installed with SA_RESTART, so a plain blocking read would keep waiting. Why: #3953.
 #[cfg(unix)]
 #[test]
 fn radio_ctrl_c_at_the_prompt_ends_it_promptly_and_removes_the_synthesized_inputs() {
@@ -6807,8 +5290,7 @@ fn radio_ctrl_c_at_the_prompt_ends_it_promptly_and_removes_the_synthesized_input
         .args(["radio", "review this branch"]);
     let (mut child, _pty) = spawn_on_a_pty(&mut cmd, b"");
 
-    // The temp dir appearing means the launch was prepared, so radio is at
-    // (or a moment from) the prompt.
+    // The temp dir appears once the launch is prepared, so radio is at the prompt or a moment from it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while dir_entries(tmp.path()).is_empty() {
         assert!(std::time::Instant::now() < deadline, "radio never prepared the review inputs");
@@ -6834,17 +5316,7 @@ fn radio_ctrl_c_at_the_prompt_ends_it_promptly_and_removes_the_synthesized_input
     assert_eq!(dir_entries(tmp.path()), Vec::<String>::new(), "the synthesized inputs must be removed after an interrupt");
 }
 
-/// (#2917) One LM Studio instance serves one request at a time, so a radio
-/// request from another process used to queue inside LM Studio, silently,
-/// until the 300s ceiling. Radio now checks the instance its ANSWERING seat
-/// would send to BEFORE sending: here the fake `lms ps --json` reports the
-/// seat's instance (`darkmux:stub-worker`, the default profile's model)
-/// `generating`, so radio answers at once that the model is busy, names
-/// what LM Studio reports, and never opens a connection for the answer —
-/// the stub sees exactly ONE request, the router's. No lease and no live
-/// run name the occupant, so the copy says the work is not darkmux's.
-/// Exit 1: the question was not answered, and a script must be able to
-/// tell that from an answer.
+/// The one request at the stub is the router's: a busy answering seat is never sent to. Why: #2917.
 #[test]
 fn radio_answers_at_once_that_the_answering_model_is_busy_instead_of_queueing() {
     let (port, connections) = start_counting_refusal_stub();
@@ -6890,8 +5362,6 @@ fn radio_answers_at_once_that_the_answering_model_is_busy_instead_of_queueing() 
     assert_eq!(output.status.code(), Some(1), "a busy answer is not an answer: exit 1\n{stdout}\n{stderr}");
 }
 
-/// (#2917) A fake `lms` whose `ps --json` prints `ps_json` verbatim —
-/// several residents, each with LM Studio's own `status` and `queued`.
 fn write_fake_lms_ps(dir: &std::path::Path, ps_json: &str) -> std::path::PathBuf {
     let ps_file = dir.join("ps.json");
     fs::write(&ps_file, ps_json).unwrap();
@@ -6911,12 +5381,7 @@ fn write_fake_lms_ps(dir: &std::path::Path, ps_json: &str) -> std::path::PathBuf
     fake
 }
 
-/// (#2917 review C2) The busy check reads the instance the answering
-/// dispatch would ACTUALLY use. With `radio.answerer_profile` naming a
-/// second profile, only that profile's instance is busy (the default
-/// profile's model is idle), so radio must answer at once that
-/// `darkmux:stub-answer` is busy and never send: were the check to read the
-/// default profile's instance instead, it would find it idle and send.
+/// Only the `answerer_profile` instance is busy; the default profile's is idle. Why: #2917.
 #[test]
 fn the_busy_check_reads_the_instance_radio_answerer_profile_points_at() {
     let (port, connections) = start_counting_refusal_stub();
@@ -6964,13 +5429,7 @@ fn the_busy_check_reads_the_instance_radio_answerer_profile_points_at() {
     assert_eq!(output.status.code(), Some(1), "{stdout}\n{stderr}");
 }
 
-/// (#2917 review M1 + C3) The router-wait notice on the CLI surface, the
-/// review's case A: the routing call is slow and the ONLY request on the
-/// utility instance is radio's own (LM Studio reports it generating,
-/// nothing queued). Past the notice bound (shortened by the test hook)
-/// radio says so on stderr — and says that no other request is ahead,
-/// never that the work is someone else's. The routing call still
-/// completes and radio carries on to an answer.
+/// Why: #2917.
 #[test]
 fn a_slow_router_notice_on_the_cli_does_not_call_its_own_call_other_work() {
     let (port, connections) = start_slow_first_refusal_stub(std::time::Duration::from_millis(1500));
@@ -7011,8 +5470,6 @@ fn a_slow_router_notice_on_the_cli_does_not_call_its_own_call_other_work() {
     );
 }
 
-/// (#2917) [`start_counting_refusal_stub`] whose FIRST request (the
-/// router's) is held for `delay` before it answers.
 fn start_slow_first_refusal_stub(delay: std::time::Duration) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the slow refusal stub");
     let port = listener.local_addr().unwrap().port();
@@ -7049,11 +5506,7 @@ fn start_slow_first_refusal_stub(delay: std::time::Duration) -> (u16, std::sync:
     (port, connections)
 }
 
-/// (#2917) A stub LM Studio whose every chat completion is a router-shaped
-/// REFUSAL (`{"refuse": …}`), counting the connections it accepts. Both
-/// seats share one `DARKMUX_LMSTUDIO_URL`, so the count is the number of
-/// model calls radio actually made: 1 = the router only; 2 = the answering
-/// seat was sent to as well.
+/// Both seats share one URL, so the count is the calls radio made: 1 is the router alone (#2917).
 fn start_counting_refusal_stub() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the refusal stub");
     let port = listener.local_addr().unwrap().port();
@@ -7087,10 +5540,6 @@ fn start_counting_refusal_stub() -> (u16, std::sync::Arc<std::sync::atomic::Atom
     (port, connections)
 }
 
-/// (#2918) [`start_route_decision_stub`], additionally capturing every
-/// request body it receives so a test can assert on the CATALOG the router
-/// was offered (the `Available commands:` block of the user message), not
-/// only on the decision the stub hands back.
 fn start_capturing_route_decision_stub(command: &str) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the route-decision stub");
     let port = listener.local_addr().unwrap().port();
@@ -7127,30 +5576,12 @@ fn start_capturing_route_decision_stub(command: &str) -> (u16, std::sync::Arc<st
     (port, requests)
 }
 
-/// (#2477 review) Inverted-direction proof for the fix above: an
-/// UNSIGNALLED `darkmux radio` invocation whose launched child completes on
-/// its own must still return exactly the CHILD's exit code, unchanged by
-/// the new forwarding branch — which must fire ONLY when `darkmux radio`
-/// itself catches a signal (`darkmux_types::interrupt::is_set()`), never on
-/// the ordinary `try_wait` = `Some(status)` path a clean exit already takes.
-/// Two shapes, both against the SAME light single-shot hosted `curl` path
-/// the SIGTERM test above uses (no Docker, no model): a dispatch that
-/// SUCCEEDS (the launched mission finalizes clean, `mission launch` itself
-/// exits 0) and one that FAILS (`start_hosted_error_stub`'s error-shaped
-/// body, `mission launch` itself exits 1) — proving the pass-through
-/// carries the real code both ways, not just a hardcoded "0 unless
-/// signaled."
+/// Forwarding must fire only when radio itself caught a signal. Why: #2477.
 #[test]
 fn radio_normal_run_returns_the_launched_childs_exit_code_unchanged() {
     let respond = RespondingStubServer::start();
     let (status, home) = run_radio_launch_to_completion("radio-forward-signal-completion-ok", respond.port);
-    // The headline assertion FIRST. It used to sit below the mission-record
-    // reads, so a mutation that made the forwarding branch fire
-    // unconditionally reddened this test by panicking on a missing
-    // `missions/` directory (the child was signalled before it minted
-    // anything) instead of printing the exit-code message written to
-    // explain exactly that failure. A red that does not say what broke is
-    // most of a test's value thrown away.
+    // First, so a wrong exit code is what fails, not a panic on a missing `missions/` directory.
     assert!(
         status.success(),
         "an unsignalled `darkmux radio` whose launched child dispatched successfully must \
@@ -7179,16 +5610,7 @@ fn radio_normal_run_returns_the_launched_childs_exit_code_unchanged() {
     );
 }
 
-/// (#2345 C2) `outcome_from` names the task whose last step's output the
-/// launcher promotes as the `mission close` record's payload. Before this
-/// fix, a typo'd `outcome_from` was refused only AFTER the whole run — the
-/// close-time check in `run_summary_payload` — so a config-authoring
-/// mistake on a long-running mission surfaced only once every step had
-/// already dispatched. `MissionConfig::validate` now catches it
-/// statically, and `mission_launch::launch` runs `validate` (and `bail!`s
-/// on any `Error` finding) BEFORE minting a mission at all — so a bad
-/// `outcome_from` must fail loud with NO `missions/` entry ever created.
-/// `procedural.noop` needs no model/network/Docker — purely hermetic.
+/// Why: #2345.
 #[test]
 fn mission_launch_outcome_from_unknown_task_refused_before_minting() {
     let home = TempDir::new().unwrap();
@@ -7225,46 +5647,8 @@ fn mission_launch_outcome_from_unknown_task_refused_before_minting() {
     );
 }
 
-/// (#2359) `mission launch` must never leak flow records into the *process*
-/// `HOME`'s `.darkmux/flows` — the actual incident (2026-09-05): four
-/// synthetic reviewer-probe missions landed in the operator's real
-/// `~/.darkmux/flows` because a `DARKMUX_HOME=<tmp>` launch with no
-/// `DARKMUX_FLOWS_DIR` override still resolved the flows default via
-/// `dirs::home_dir()` directly (`config_access::flows_dir_default`, fixed
-/// alongside this test to derive from `paths::resolve(Auto)` instead —
-/// see `crates/darkmux-types/src/config_access.rs`'s
-/// NOTE (#2363 review): `flows_dir_honors_darkmux_home` pins the cfg(test) twin body,
-/// not the production `flows_dir_default`; the production fix has NO automated pin here.
-/// Its evidence is the manual run of a non-test-support binary recorded in PR #2363;
-/// the available real pin is an `#[ignore]`d test (or a CI step) that builds and runs
-/// the release-cfg binary with DARKMUX_HOME set and a fake HOME.
-/// that fix). `HOME` is pointed at a SEPARATE tempdir here (never the
-/// operator's real home) so this test can prove the negative without ever
-/// touching a real machine's state.
-///
-/// This test runs the SAME hermetic launch twice, split into what each half
-/// can actually observe through a `cargo test`-compiled binary:
-///
-///   - **Half 1 (`DARKMUX_FLOWS_DIR` unset)** proves the negative this
-///     incident is about: nothing lands under the fake HOME's
-///     `.darkmux/flows`. It can't additionally assert records DO land
-///     under `<DARKMUX_HOME>/flows`, because `LocalFileSink::
-///     local_sink_dir()` has its OWN older, even more defensive test-cfg
-///     guard (#1355): when `DARKMUX_FLOWS_DIR` is unset, a `cfg(any(test,
-///     test-support))` build (which `cargo test`'s `CARGO_BIN_EXE_darkmux`
-///     always is, via feature unification with this crate's dev-deps)
-///     redirects LocalFileSink to a per-PID ephemeral temp dir and never
-///     calls `flows_dir()` at all — so the production default-resolution
-///     fix is provably unreachable from an integration test in this shape,
-///     by DESIGN, not by gap. That's *stronger* isolation than this issue
-///     needs, so it's a feature, not something to route around.
-///   - **Half 2 (`DARKMUX_FLOWS_DIR` explicitly set under `DARKMUX_HOME`)**
-///     forces `LocalFileSink` through the real `flows_dir()` resolution and
-///     proves records land exactly where told, end to end — the closest a
-///     subprocess test can get to exercising the real write path.
-///
-/// `procedural.noop` needs no model/network/Docker — both runs are
-/// hermetic and near-instant.
+/// A test build redirects an unset flows dir (#1355), so half 1 can only prove the negative.
+/// The production default is not pinned here; its proof was a manual run. Why: #2363.
 #[test]
 fn mission_launch_flows_never_leak_into_process_home() {
     fn write_flows_root_test_config(darkmux_home: &std::path::Path) {
@@ -7285,15 +5669,11 @@ fn mission_launch_flows_never_leak_into_process_home() {
         fs::write(config_dir.join("flows-root-test.json"), config_json).unwrap();
     }
 
-    // ── Half 1: DARKMUX_FLOWS_DIR unset — the actual incident shape ──
+    // Half 1: no flows override, the shape of the incident (#2359).
     {
         let darkmux_home = TempDir::new().unwrap();
         let fake_home = TempDir::new().unwrap();
 
-        // The shape of the leak this test guards against: if `flows_dir`'s
-        // default ever reaches for `dirs::home_dir()` again (and the
-        // #1355 LocalFileSink test-cfg guard is ever weakened too),
-        // records land here.
         let leak_target = fake_home.path().join(".darkmux").join("flows");
         fs::create_dir_all(&leak_target).unwrap();
 
@@ -7315,8 +5695,7 @@ fn mission_launch_flows_never_leak_into_process_home() {
         );
     }
 
-    // ── Half 2: DARKMUX_FLOWS_DIR set under DARKMUX_HOME — records land
-    // exactly where told, proving the write path end to end ──
+    // Half 2: an explicit flows dir, through the real write path.
     {
         let darkmux_home = TempDir::new().unwrap();
         let fake_home = TempDir::new().unwrap();
@@ -7348,10 +5727,7 @@ fn mission_launch_flows_never_leak_into_process_home() {
 
 #[test]
 fn mission_launch_run_on_unknown_value_refused_before_minting() {
-    // (#2310 P4a review M3) The CLI-refuse-before-mint twin of
-    // `mission_launch_outcome_from_unknown_task_refused_before_minting`
-    // above — a `run_on` validate Error (unknown value) must refuse the
-    // SAME way, before anything is minted.
+    // Why: #2310.
     let home = TempDir::new().unwrap();
 
     let config_dir = home.path().join("mission-configs");
@@ -7386,39 +5762,8 @@ fn mission_launch_run_on_unknown_value_refused_before_minting() {
     );
 }
 
-// ── `darkmux radio` (#1698 Packet A) ─────────────────────────────────────
-//
-// No assert_cmd binary-level test exists for `radio`'s live routing path,
-// for a reason worth recording: the built-in `review` mission config
-// (`templates/builtin/mission-configs/review.json`) is launchable, so it is
-// ALWAYS merged into `radio::compile_catalog`'s output
-// regardless of `DARKMUX_HOME` — built-ins are embedded at compile
-// time, independent of the user-tier root an isolated TempDir can
-// override. There is therefore no environment override that produces a
-// genuinely EMPTY catalog (the fail-closed short-circuit
-// `radio::route_with_empty_catalog_refuses_without_invoking_call` covers),
-// and every non-empty-catalog path — a real route OR a real refusal —
-// requires an actual dispatch to the `radio-router` role through a live
-// LMStudio instance, which a deterministic test must never depend on
-// (verified empirically while writing these tests: a real local run here
-// dispatched successfully and routed `"review this for me"` to `/review`
-// end-to-end — reassuring, but not something a test suite can rely on
-// being true on every machine/CI run). This mirrors the codebase's
-// existing precedent: the other CLI verbs built on the same
-// `crate::fleet::dispatch_routed` mechanism likewise have no
-// assert_cmd-level test of their own live dispatch — only their pure
-// parsing/validation functions are unit tested.
-// `radio`'s full contract (catalog compilation, the frozen prompt
-// assembly, all five fail-closed validation paths, the dry-run decision
-// shape) is covered at the function level instead, with an injected
-// canned model call — see `src/radio.rs::tests` and
-// `src/radio_cli.rs::tests`.
 
-/// (#1769, 5.0) A day file whose header carries no `hash_format` marker (every
-/// file written before 2.6.0) is not verified: through the real binary,
-/// `flow integrity-check` exits 2 and names a break at line 1, and `--json`
-/// reports 0 records checked with none of the removed `legacy_format` / `note`
-/// fields.
+/// Why: #1769.
 #[test]
 fn integrity_check_reports_a_header_without_the_marker_as_a_break_at_line_1() {
     let audit = TempDir::new().unwrap();
@@ -7451,16 +5796,12 @@ fn integrity_check_reports_a_header_without_the_marker_as_a_break_at_line_1() {
     assert_eq!(r["records_checked"], 0, "{v}");
     assert!(r.get("legacy_format").is_none() && r.get("note").is_none(), "{v}");
 
-    // The retired flag is rejected by clap.
     let out = darkmux_cmd().env("DARKMUX_AUDIT_DIR", audit.path()).args(["flow", "integrity-check", "--strict"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--strict"));
 }
 
-/// Through the real binary: a day file cut to 0 bytes, and a dropped audit
-/// write the local flow files recorded on an earlier day, each make
-/// `flow integrity-check` exit 3 (chains verify, the trail is incomplete),
-/// and `--json` names the dropped writes.
+/// Why: #3650.
 #[test]
 fn integrity_check_exits_3_for_an_emptied_day_file_and_for_a_dropped_write() {
     let audit = TempDir::new().unwrap();
@@ -7476,9 +5817,7 @@ fn integrity_check_exits_3_for_an_emptied_day_file_and_for_a_dropped_write() {
     };
     let emptied = audit.path().join("2026-01-02.jsonl");
     fs::write(&emptied, "x").unwrap();
-    // Emptied after it was born, as a real cut file is: Linux stamps files
-    // from a coarse clock (one tick, at most 10 ms), and a file created and
-    // emptied within one tick reads as just created.
+    // Linux stamps files from a coarse clock: emptied within one tick, the file reads as just created.
     std::thread::sleep(std::time::Duration::from_millis(50));
     fs::File::create(&emptied).unwrap();
     let out = check(&[]);
@@ -7511,9 +5850,7 @@ fn integrity_check_exits_3_for_an_emptied_day_file_and_for_a_dropped_write() {
     assert_eq!(check(&["--path", one_day.to_str().unwrap()]).status.code(), Some(0), "another day's drop is not this file's");
 }
 
-/// Through the real binary: a flows dir that cannot be written is said on
-/// stderr, naming the day file and the OS error. The default sink setup (no
-/// audit, Redis or hooks) is the bare local sink.
+/// Why: #3650.
 #[test]
 fn an_unwritable_flows_dir_is_said_on_stderr() {
     let tmp = TempDir::new().unwrap();
@@ -7530,11 +5867,7 @@ fn an_unwritable_flows_dir_is_said_on_stderr() {
     assert!(said[0].contains(&blocker.display().to_string()) && said[0].contains("os error"), "{stderr}");
 }
 
-/// (#2093, folded into `flow status` by #1959's flow-hooks-family
-/// retirement) `darkmux flow status` wires the hooks section end-to-end:
-/// parses, dispatches, and prints valid JSON naming the resolved
-/// (disabled-by-default) state — a fresh `DARKMUX_HOME` has no
-/// config.json, so hooks are off and no rules are configured.
+/// Why: #2093.
 #[test]
 fn flow_status_json_reports_hooks_disabled_by_default() {
     let tmp = tempfile::tempdir().unwrap();
@@ -7549,8 +5882,6 @@ fn flow_status_json_reports_hooks_disabled_by_default() {
     assert_eq!(v["hooks"]["rules"], serde_json::json!([]));
 }
 
-/// The human-formatted form names the disabled state too, without needing
-/// `--json`.
 #[test]
 fn flow_status_human_reports_hooks_disabled_by_default() {
     let tmp = tempfile::tempdir().unwrap();
@@ -7563,13 +5894,7 @@ fn flow_status_human_reports_hooks_disabled_by_default() {
         .stdout(predicate::str::contains("enabled:      false"));
 }
 
-/// Sets a process-global env var and restores its previous value on drop.
-///
-/// Same shape as `crates/darkmux-serve/src/lib_tests.rs`'s `CrewDirGuard`.
-/// Process env is shared by every test in this binary AND inherited by
-/// every `assert_cmd` subprocess it spawns, so a test that sets one
-/// without restoring it is an order-dependent flake waiting for the next
-/// test to be appended below it.
+/// Every subprocess inherits this process's env, so an unrestored variable makes later tests order-dependent.
 struct EnvVarGuard {
     key: &'static str,
     prev: Option<std::ffi::OsString>,
@@ -7594,9 +5919,7 @@ impl Drop for EnvVarGuard {
     }
 }
 
-/// (#3467) `run list --json` shows a dispatch that is starting its model as
-/// running with `activity: "starting_model"` and the latest `.loading`'s
-/// elapsed time, the reading `GET /runs` takes (one union, one lifecycle).
+/// Why: #3467.
 #[test]
 #[serial_test::serial]
 fn run_list_json_shows_a_dispatch_starting_its_model() {
@@ -7631,24 +5954,7 @@ fn run_list_json_shows_a_dispatch_starting_its_model() {
     assert_eq!(row["activity_elapsed_ms"], 20_000, "{row}");
 }
 
-/// (#1905) End-to-end conformance for `runs.rs`'s "Two callers, one union"
-/// contract: the `darkmux run list` BINARY and a direct
-/// `darkmux_serve::build_runs` call must report the same runs for the same
-/// on-disk state.
-///
-/// This is the half `crates/darkmux-serve/src/lib_tests.rs`'s
-/// `run_list_verb_and_runs_handler_agree_on_the_same_fixture` explicitly
-/// cannot cover: that test proves the HTTP handler does not transform rows
-/// on the way out, but it never invokes the verb, so it stays green if the
-/// verb stops calling the shared union and starts computing its own. This
-/// test spawns the real binary, so a verb that grew a private aggregation,
-/// a private filter, or a different input triple fails HERE.
-///
-/// Every input is pinned by env so both sides read the SAME state: the
-/// subprocess gets them as env vars, and the in-process side gets them via
-/// `set_var` (hence `#[serial]` — this mutates process-global env).
-/// `DARKMUX_HOME` isolates config.json, and `DARKMUX_REDIS_URL` is removed
-/// on both sides so the fleet input is an empty slice for each.
+/// Spawns the real verb: the serve-side twin stays green if the verb computes its own list. Why: #1905.
 #[test]
 #[serial_test::serial]
 fn run_list_binary_agrees_with_the_shared_union_it_calls() {
@@ -7657,20 +5963,12 @@ fn run_list_binary_agrees_with_the_shared_union_it_calls() {
     let lab = TempDir::new().unwrap();
     let crew = TempDir::new().unwrap();
 
-    // A lab run is any directory carrying one of the three marker files
-    // `scan_lab_runs` matches on (`funnels.json` / `funnel-events.jsonl` /
-    // `scores.json`). One is enough to make the union non-empty, which is
-    // what stops this test from passing vacuously on two empty lists.
+    // One marker file makes this a lab run, so the two lists cannot agree by both being empty.
     let run_dir = lab.path().join("case-a/run1");
     fs::create_dir_all(&run_dir).unwrap();
     fs::write(run_dir.join("scores.json"), r#"{"cases":[]}"#).unwrap();
 
-    // A MISSION too, so the fixture spans two kinds. With a single-kind
-    // fixture this comparison discriminates on only one axis: a verb-side
-    // filter that dropped every mission row would leave both sides at the
-    // same lone lab row and pass. `spec.config_id` is deliberately not
-    // `"dispatch"` (which is how a crew-of-one dispatch is distinguished,
-    // #1509), so this lands as `kind: "mission"`.
+    // A second kind, so a filter that dropped missions fails. A "dispatch" id would read as a crew of one (#1509).
     let mission_dir = crew.path().join("missions/conformance-m1");
     fs::create_dir_all(&mission_dir).unwrap();
     fs::write(
@@ -7709,31 +6007,7 @@ fn run_list_binary_agrees_with_the_shared_union_it_calls() {
         .collect();
     verb_ids.sort();
 
-    // Only ONE env var is load-bearing on the in-process side, and it is
-    // restored rather than leaked. `build_runs` takes the flows and lab
-    // paths as ARGUMENTS, so `DARKMUX_FLOWS_DIR`/`DARKMUX_LAB_DIR` would
-    // be inert here; `darkmux-types` is compiled with `test-support` in
-    // this binary, so `config()` is empty;
-    // and the fleet slice is literally `&[]`, so Redis is never consulted.
-    // That leaves `DARKMUX_HOME`, which `user_state_root()` feeds to
-    // `load_missions()` — without it the in-process half would read the
-    // developer's REAL `~/.darkmux` missions and this comparison would be
-    // an accident.
-    //
-    // The restore is not hygiene theater. This process's env is shared by
-    // every test in this binary, and `#[serial]` orders this test against
-    // the file's other `#[serial]` tests only — the rest run concurrently
-    // in this same process. A leaked var pointing at a `TempDir` that has
-    // since been deleted turns green tests red depending on declaration
-    // order.
-    //
-    // (#2184) The CHILD side of that same problem is now handled one layer
-    // down instead of per-site: every spawn in this file goes through
-    // `darkmux_cmd()`, which stamps a fresh `DARKMUX_HOME` on the child.
-    // Before that, this file named the binary at 135 sites and set
-    // `DARKMUX_HOME` at 55 of them, so the rest inherited whatever the
-    // developer's shell had (usually nothing, which resolves their real
-    // `~/.darkmux`).
+    // The in-process half would otherwise read the developer's real missions.
     let _crew_guard = EnvVarGuard::set("DARKMUX_HOME", crew.path());
     let direct = darkmux_serve::build_runs(flows.path(), Some(lab.path()), &[]);
     let mut direct_ids: Vec<String> = direct
@@ -7749,9 +6023,6 @@ fn run_list_binary_agrees_with_the_shared_union_it_calls() {
         .collect();
     direct_ids.sort();
 
-    // Anti-vacuity, on the axis this test actually names: the fixture must
-    // produce BOTH kinds, or a same-kind filter on either side would be
-    // invisible and the comparison would pass by accident.
     assert!(
         direct_ids.iter().any(|s| s.starts_with("lab/")),
         "fixture produced no lab run: the marker file is no longer recognized, and this test \
@@ -7770,11 +6041,7 @@ fn run_list_binary_agrees_with_the_shared_union_it_calls() {
     );
 }
 
-/// (#2902 step 2b) The verb end to end: the TOKENS column, `--usage`'s
-/// breakdown (text and `--json`), `--since` as a duration and as a date,
-/// and a bad `--since` refused by name. Two dispatch sessions in today's
-/// day file: one with usage records (its complete is NOT read), one pre-5.0
-/// with tokens only on its complete (no usage record: nothing measured).
+/// Why: #2902.
 #[test]
 fn run_list_usage_breakdown_end_to_end() {
     let home = TempDir::new().unwrap();
@@ -7809,7 +6076,6 @@ fn run_list_usage_breakdown_end_to_end() {
             .unwrap()
     };
 
-    // --json --usage: every row's tokens plus the breakdown.
     let out = run(&["run", "list", "--json", "--usage", "--all"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -7827,7 +6093,6 @@ fn run_list_usage_breakdown_end_to_end() {
     assert_eq!(groups[0]["reported_model"], "qwen-a-served");
     assert_eq!(groups[1]["utility"]["total"], 90);
 
-    // Text: the TOKENS column and the breakdown under the table.
     let out = run(&["run", "list", "--usage", "--all"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -7837,8 +6102,6 @@ fn run_list_usage_breakdown_end_to_end() {
     assert!(text.contains("reported model: qwen-a-served"), "{text}");
     assert!(text.contains("1,290"), "{text}");
 
-    // --since as a duration keeps today's rows; as a far-future date it
-    // keeps none and the breakdown is empty.
     let out = run(&["run", "list", "--json", "--usage", "--since", "1h"]);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["total"], 2, "{json}");
@@ -7849,8 +6112,6 @@ fn run_list_usage_breakdown_end_to_end() {
     assert_eq!(json["total"], 0, "{json}");
     assert_eq!(json["usage"]["overall"]["total"], 0);
     assert_eq!(json["since"], "2999-01-01T00:00:00Z");
-    // (review CONSIDER 5/6) --since without --usage still names its bound,
-    // in JSON and in the text empty state.
     let out = run(&["run", "list", "--json", "--since", "2999-01-01"]);
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["since"], "2999-01-01T00:00:00Z", "{json}");
@@ -7859,16 +6120,13 @@ fn run_list_usage_breakdown_end_to_end() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("no run activity since 2999-01-01T00:00:00Z"), "{text}");
 
-    // A bound the verb cannot read is refused by name, not defaulted.
     let out = run(&["run", "list", "--since", "yesterday"]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("--since") && err.contains("24h") && err.contains("YYYY-MM-DD"), "{err}");
 }
 
-/// (#3067) The verb end to end over two machines' records that name the
-/// same `localhost` endpoint and model: two rows, each with its machine, in
-/// `--json` and in the text MACHINE column; the overall sums both.
+/// Why: #3067.
 #[test]
 fn run_list_usage_keys_rows_on_the_executing_machine() {
     let home = TempDir::new().unwrap();
@@ -7910,18 +6168,6 @@ fn run_list_usage_keys_rows_on_the_executing_machine() {
     assert_eq!(text.matches("http://localhost:1234/v1").count(), 2, "one row per machine: {text}");
 }
 
-// ── crawl --dry-run (#1959) ──
-//
-// Migrated from the retired `darkmux crawl plan` verb (deleted alongside
-// the standalone CLI family — see `src/cli.rs`'s Crawl retirement commit).
-// The equivalent surface today is `darkmux mission launch crawl
-// --dry-run`: it resolves + plans exactly the same way, mints nothing,
-// and either prints the human plan table (the default) or writes the
-// full plan JSON to `--param plan_out=<path>` when the assertion needs
-// structured data. `--param workspace=<spec.json>` replaces the old
-// positional manifest arg; the manifest/spec JSON SHAPE is unchanged
-// (`SourceSpec`/`EdgeSpec` are wire-compatible with the retired
-// `CorpusManifest`'s own fields).
 
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = std::process::Command::new("git")
@@ -7949,10 +6195,6 @@ fn commit_all(dir: &std::path::Path, message: &str) {
     git(dir, &["commit", "-q", "-m", message]);
 }
 
-/// Build the `app` consumer repo: a `.ts` file with two well-separated
-/// `catch` blocks (so their windows don't merge into one site — the
-/// prefilter is mechanical and must find both), a `package.json` pinning
-/// `@org/lib` to `pin_range`, and a `src/uses-lib.ts` that imports it.
 fn write_app_repo(dir: &std::path::Path, pin_range: &str) {
     init_repo(dir);
     fs::write(
@@ -7962,9 +6204,7 @@ fn write_app_repo(dir: &std::path::Path, pin_range: &str) {
     .unwrap();
     fs::create_dir_all(dir.join("src")).unwrap();
 
-    // Two catch sites separated by far more than 2x the built-in rule's
-    // window (30 lines each side), so they land as two DISTINCT sites
-    // rather than merging into one span.
+    // Farther apart than twice the built-in rule's window, so these stay two sites.
     let mut lines = vec!["function a() {".to_string(), "  try { risky(); }".to_string(), "  catch (e) { console.error(e); }".to_string(), "}".to_string()];
     for _ in 0..80 {
         lines.push(String::new());
@@ -7991,20 +6231,11 @@ fn write_lib_repo(dir: &std::path::Path, version: &str) {
         serde_json::json!({"name": "@org/lib", "version": version, "types": "index.d.ts"}).to_string(),
     )
     .unwrap();
-    // A resolvable entry point — #1959 second-round CONSIDER 5 stops
-    // emitting an edge unit when `library_surface` is empty, so a stale
-    // edge test needs the library to actually have one. `.d.ts` (not
-    // `.js`/`.ts`) deliberately: every built-in rule's `exclude` already
-    // drops `**/*.d.ts`, so this stays invisible to the site/read rules
-    // and doesn't perturb the unit counts those tests assert.
+    // An empty library surface emits no edge unit; every built-in rule excludes a `.d.ts`. Why: #1959.
     fs::write(dir.join("index.d.ts"), "export {};\n").unwrap();
     commit_all(dir, "lib: initial");
 }
 
-/// (#1959) `SourceSpec`/`EdgeSpec`'s wire shape is unchanged from the
-/// retired `CorpusManifest`'s own fields — only the file's ROLE changed
-/// (a generic `WorkspaceSpec` any mission can take, not a crawl-only
-/// manifest).
 fn write_workspace_spec(path: &std::path::Path, root: &std::path::Path, app: &std::path::Path, lib: &std::path::Path) {
     let spec = serde_json::json!({
         "schema_version": "1.0",
@@ -8020,9 +6251,7 @@ fn write_workspace_spec(path: &std::path::Path, root: &std::path::Path, app: &st
     fs::write(path, spec.to_string()).unwrap();
 }
 
-/// (#2430) A config naming a retired step kind id is refused before anything
-/// is minted, and the refusal names the id that replaced it. Not aliased:
-/// the same config with the new id launches.
+/// Why: #2430.
 #[test]
 fn a_config_naming_a_retired_step_kind_is_refused_naming_the_new_one() {
     let home = TempDir::new().unwrap();
@@ -8047,7 +6276,6 @@ fn a_config_naming_a_retired_step_kind_is_refused_naming_the_new_one() {
         stderr.contains("crawl.unit") && stderr.contains("dispatch.unit") && stderr.contains("renamed"),
         "the refusal names the old id and the new one: {stderr}"
     );
-    // The upgrade path is explicit: the file to edit, and BOTH replacements.
     assert!(stderr.contains("retired-kind-test.json"), "names the file: {stderr}");
     assert!(
         stderr.contains("rename `crawl.unit` to `dispatch.unit` and `crawl.summary` to `dispatch.summary`"),
@@ -8056,9 +6284,7 @@ fn a_config_naming_a_retired_step_kind_is_refused_naming_the_new_one() {
     assert!(!home.path().join("missions").exists(), "a refused launch mints nothing");
 }
 
-/// (#2312) A config wiring a task to a producer that provides the wrong kind
-/// of output is refused by `mission launch` before anything is minted, and
-/// `mission config show` reports the same finding.
+/// Why: #2312.
 #[test]
 fn a_task_wired_to_a_producer_of_the_wrong_kind_is_refused_before_minting() {
     let home = TempDir::new().unwrap();
@@ -8103,14 +6329,6 @@ fn a_task_wired_to_a_producer_of_the_wrong_kind_is_refused_before_minting() {
     assert!(shown.contains("config validation") && shown.contains("plan.sites"), "show reports the finding: {shown}");
 }
 
-/// (#2301) `mission launch crawl --dry-run` on the REAL built-in config.
-///
-/// The retired launcher's own dry run planned in-process and printed a plan
-/// table; the six tests that asserted on that table went with it (their
-/// subject — the plan shape — is covered directly by `darkmux-lab`'s
-/// `crawl::plan` unit tests, which run the same planner without a
-/// subprocess). What a dry run proves NOW is the generic thing: which
-/// graph this launch would mint.
 fn crawl_dry_run(home: &TempDir, spec_path: &std::path::Path, extra: &[&str]) -> std::process::Output {
     let mut args: Vec<String> = vec![
         "mission".into(),
@@ -8141,13 +6359,10 @@ fn crawl_dry_run_prints_the_graph_the_launch_would_mint() {
     let out = crawl_dry_run(&workdir, &spec_path, &[]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    // The document IS the crawl now: its three phases and its per-rule
-    // tracks are what a dry run shows.
     for want in ["Plan", "Crawl", "Summarize", "crawl.plan", "dispatch.unit", "dispatch.summary"] {
         assert!(stdout.contains(want), "dry run never mentioned `{want}`:\n{stdout}");
     }
-    // (#2302) The create-mods phase ships OFF, so it is PRUNED at mint and
-    // the default graph ends at Summarize — never drawn gray.
+    // The create-mods phase ships off, so it is pruned at mint. Why: #2302.
     assert!(
         !stdout.contains("Create mods"),
         "the create-mod task is `enabled: false`, so its phase is pruned:\n{stdout}"
@@ -8156,13 +6371,10 @@ fn crawl_dry_run_prints_the_graph_the_launch_would_mint() {
         stdout.trim_end().ends_with("[dispatch.summary]"),
         "and the default graph still ENDS at the summary, whose output is the close payload:\n{stdout}"
     );
-    // Nothing was minted, and nothing was planned.
     assert!(!workdir.path().join("missions").exists(), "a dry run mints nothing");
 }
 
-/// (#2302) The same document with the create-mod task turned ON — a
-/// user-tier copy of `crawl.json`, which is exactly how an operator enables
-/// it — shows the template in the graph it would mint.
+/// A user-tier copy is how an operator enables it. Why: #2302.
 #[test]
 fn crawl_dry_run_shows_the_create_mod_template_when_a_user_tier_copy_enables_it() {
     let workdir = TempDir::new().unwrap();
@@ -8173,7 +6385,6 @@ fn crawl_dry_run_shows_the_create_mod_template_when_a_user_tier_copy_enables_it(
     let spec_path = workdir.path().join("workspace.json");
     write_workspace_spec(&spec_path, workdir.path(), &app, &lib);
 
-    // The built-in document, copied to the user tier with ONE field flipped.
     let mut doc: serde_json::Value = serde_json::from_str(include_str!(
         "../templates/builtin/mission-configs/crawl.json"
     ))
@@ -8215,14 +6426,10 @@ fn crawl_dry_run_prunes_the_rules_the_launch_did_not_select() {
         !one_out.contains("unnamed-predicate"),
         "a deselected rule is PRUNED, never drawn gray:\n{one_out}"
     );
-    // Mutation guard: if the selection stopped pruning, these would match.
     assert_ne!(all_out, one_out, "`--param rules=` must change the minted graph");
 }
 
-/// (#3631) A `rules=` name the document declares no task for is refused at
-/// preflight, naming the input, the unknown value and the closest declared
-/// rule. Before this, the name pruned every rule task silently and the dry
-/// run exited 0 with nothing planned.
+/// Why: #3631.
 #[test]
 fn crawl_dry_run_refuses_a_rule_the_document_does_not_declare() {
     let workdir = TempDir::new().unwrap();
@@ -8242,7 +6449,6 @@ fn crawl_dry_run_refuses_a_rule_the_document_does_not_declare() {
     assert!(!workdir.path().join("missions").exists(), "a refused dry run mints nothing");
 }
 
-/// The review document's own launch, as the ACP panel synthesizes it.
 fn review_launch_with_rules(home: &TempDir, workdir: &TempDir, rules: &str, dry_run: bool) -> std::process::Output {
     let app = workdir.path().join("app");
     write_app_repo(&app, "^1.0.0");
@@ -8295,7 +6501,6 @@ fn review_dry_run_refuses_an_unknown_rule_naming_the_closest_one() {
     assert_nothing_minted(&home);
 }
 
-/// The real launch is refused at the same preflight, before anything mints.
 #[test]
 fn review_real_launch_refuses_an_unknown_rule_before_any_mint() {
     let home = TempDir::new().unwrap();
@@ -8307,8 +6512,6 @@ fn review_real_launch_refuses_an_unknown_rule_before_any_mint() {
     assert_nothing_minted(&home);
 }
 
-/// Every declared rule, and the explicitly empty selection (the operator's
-/// own no-op), still pass the preflight.
 #[test]
 fn review_dry_run_accepts_declared_rules_and_an_empty_selection() {
     for rules in ["swallowed-error,test-gap", ""] {
@@ -8319,12 +6522,7 @@ fn review_dry_run_accepts_declared_rules_and_an_empty_selection() {
     }
 }
 
-/// (#2310 P4c-2 item 4 — proven structurally) A SYNTHETIC config (not
-/// `review`, not any name the launcher's source recognizes) proves the
-/// `"ignored": true` input-declaration flag is honored by ANY config, not
-/// detected by matching `config.id`. Both legs: an ignored input supplied
-/// warns naming the input and reason; a LIVE (non-ignored) input supplied
-/// never warns, even on the same launch.
+/// A config name the launcher does not know: the flag is honored, not the id. Why: #2310.
 #[test]
 fn an_ignored_input_flag_warns_on_any_config_never_by_id() {
     let home = TempDir::new().unwrap();
@@ -8340,12 +6538,7 @@ fn an_ignored_input_flag_warns_on_any_config_never_by_id() {
                 {"name": "legacy_flag", "required": false, "ignored": true, "ignored_reason": "kept for CLI parity only, never read"},
                 {"name": "live_flag", "required": false}
             ],
-            // (#2386 MF1) `live_flag` must be genuinely LIVE — referenced by
-            // a step — or `check_supplied_inert_inputs` refuses a launch
-            // that supplies it, which is exactly the behavior this test's
-            // OTHER half (`with_ignored`) exists to prove is now wired up.
-            // An empty `phases: []` predates that refusal and made this
-            // test's own `live_flag` inert by construction.
+            // A step must reference `live_flag`, or the launch is refused for an unused input. Why: #2402.
             "phases": [{"id": "p", "tasks": [{
                 "id": "t",
                 "steps": [{"id": "t-step", "kind": "procedural.noop", "config": {"output": "{{live_flag}}"}}]
@@ -8394,11 +6587,7 @@ fn an_ignored_input_flag_warns_on_any_config_never_by_id() {
     );
 }
 
-// ─── (#2310 P4c-2 review MUST FIX) placeholder typos refused before
-// minting, on both --dry-run and a real (stubbed) launch ─────────────────
 
-/// No `missions/` dir at all, OR one with zero entries — either is "nothing
-/// minted".
 fn assert_nothing_minted(home: &TempDir) {
     let missions = home.path().join("missions");
     if !missions.exists() {
@@ -8457,8 +6646,7 @@ fn write_synthetic_grow_typo_config(home: &TempDir) {
     .unwrap();
 }
 
-/// A STATIC step's typo, `--dry-run`. Before the MUST FIX, `--dry-run`
-/// never called `interpret` at all and exited 0 regardless.
+/// Why: #2355.
 #[test]
 fn a_static_placeholder_typo_is_refused_on_dry_run() {
     let home = TempDir::new().unwrap();
@@ -8481,10 +6669,7 @@ fn a_static_placeholder_typo_is_refused_on_dry_run() {
     assert_nothing_minted(&home);
 }
 
-/// The SAME static typo, a REAL launch (stubbed before dispatch — the
-/// config dispatches nothing regardless, `procedural.noop`). Before the
-/// MUST FIX, `interpret` refused this, but only AFTER the mission
-/// directory (mission.json, phase records) was already written.
+/// Why: #2355.
 #[test]
 fn a_static_placeholder_typo_is_refused_before_any_mint_on_a_real_launch() {
     let home = TempDir::new().unwrap();
@@ -8501,7 +6686,7 @@ fn a_static_placeholder_typo_is_refused_before_any_mint_on_a_real_launch() {
     assert_nothing_minted(&home);
 }
 
-/// A `grow.config` typo, `--dry-run`.
+/// Why: #2355.
 #[test]
 fn a_grow_config_placeholder_typo_is_refused_on_dry_run() {
     let home = TempDir::new().unwrap();
@@ -8524,10 +6709,7 @@ fn a_grow_config_placeholder_typo_is_refused_on_dry_run() {
     assert_nothing_minted(&home);
 }
 
-/// The SAME `grow.config` typo, a REAL launch. Before the MUST FIX, this
-/// typo was refused only AFTER the ENTIRE `produce` phase had already run
-/// for real (a real `producer-step` dispatch), at the `consume` phase's
-/// growth boundary — abandoning a mission that had already done real work.
+/// Why: #2355.
 #[test]
 fn a_grow_config_placeholder_typo_is_refused_before_any_mint_on_a_real_launch() {
     let home = TempDir::new().unwrap();
@@ -8544,13 +6726,7 @@ fn a_grow_config_placeholder_typo_is_refused_before_any_mint_on_a_real_launch() 
     assert_nothing_minted(&home);
 }
 
-/// (#2310 P4c-2 review round 2, item a) An EMBEDDED placeholder naming a
-/// DECLARED but UNCOLLECTED OPTIONAL input — `"label": "run-{{tag}}"` where
-/// `tag` is optional and the operator never set it. `interpret`'s own
-/// `substitute_step_config` already refuses this (round-1's item 2), but
-/// only from `interpret`, which runs AFTER `--dry-run`'s short-circuit and
-/// AFTER minting — the exact "caught too late" shape the MUST FIX closed
-/// for an undeclared name. This config declares `tag` and never sets it.
+/// `tag` is declared, optional and never set. Why: #2355.
 fn write_synthetic_embedded_optional_config(home: &TempDir) {
     let config_dir = home.path().join("mission-configs");
     fs::create_dir_all(&config_dir).unwrap();
@@ -8575,10 +6751,7 @@ fn write_synthetic_embedded_optional_config(home: &TempDir) {
     .unwrap();
 }
 
-/// `--dry-run`. Before this fix: `--dry-run` never called `interpret` at
-/// all, so an embedded reference to an unset optional input exited 0,
-/// silent — the same gap `--dry-run` had for an undeclared name before the
-/// MUST FIX.
+/// Why: #2355.
 #[test]
 fn an_embedded_placeholder_naming_an_unset_optional_input_is_refused_on_dry_run() {
     let home = TempDir::new().unwrap();
@@ -8601,10 +6774,7 @@ fn an_embedded_placeholder_naming_an_unset_optional_input_is_refused_on_dry_run(
     assert_nothing_minted(&home);
 }
 
-/// The SAME config, a REAL launch. Before this fix: `interpret` refused
-/// this — but only AFTER the mission directory (mission.json, phase
-/// records) was already minted, exactly the shape the MUST FIX closed for
-/// an undeclared name.
+/// Why: #2355.
 #[test]
 fn an_embedded_placeholder_naming_an_unset_optional_input_is_refused_before_any_mint_on_a_real_launch() {
     let home = TempDir::new().unwrap();
@@ -8621,28 +6791,14 @@ fn an_embedded_placeholder_naming_an_unset_optional_input_is_refused_before_any_
     assert_nothing_minted(&home);
 }
 
-/// (#2310 P4c-2 item 0 — the P4c-1 BLOCKER, proven) A REAL (non-dry-run)
-/// `review` launch — stubbed before dispatch via `DARKMUX_LMS_BIN=/usr/
-/// bin/true`, so this proves MINTING, not model behavior — must leave no
-/// literal `{{` in ANY minted step's config, in both the statically
-/// declared `plan-<rule>-step`s (`{{workspace}}`/`{{diff_file}}`) and the
-/// GROWN `unit-<rule>-step`s (`{{intent_file}}`, wired into `grow.config`
-/// by this same packet). Before this packet, `crawl_plan_step_overrides`
-/// only ever substituted `{{workspace}}`, and only for `kind ==
-/// "crawl.plan"` — `review.json`'s `plan.sites` steps got NO
-/// substitution on a real launch, so this is the fix's own regression
-/// test, not incidental coverage.
+/// Covers the declared plan steps and the grown unit steps. Why: #2310.
 #[test]
 fn review_real_launch_leaves_no_literal_braces_in_any_minted_step_config() {
     let workdir = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     let app = workdir.path().join("app");
     write_app_repo(&app, "^1.0.0");
-    // A real `git diff` between the empty tree and the fully-populated
-    // `write_app_repo` state — the tree materializes at HEAD (the "after"
-    // state), and the diff's added lines are exactly that content, so
-    // `DiffSource`'s tree-agreement check passes and the bare
-    // `catch (e) { }` in `src/x.ts` is a genuine `swallowed-error` hit.
+    // The diff's added lines are exactly the tree's content, so the tree-agreement check passes.
     let empty_tree = std::process::Command::new("git")
         .current_dir(&app)
         .args(["hash-object", "-t", "tree", "/dev/null"])
@@ -8712,9 +6868,7 @@ fn review_real_launch_leaves_no_literal_braces_in_any_minted_step_config() {
         for step_entry in fs::read_dir(&phase_dir).unwrap() {
             let path = step_entry.unwrap().path();
             let step: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-            // Keyed on `kind`, not `id` — the id carries the composed real
-            // PHASE id as its prefix (`substitute_id`), not the document's
-            // bare `plan-`/`unit-` prefix.
+            // Keyed on `kind`: a minted id carries the phase id as its prefix.
             if step["kind"] == serde_json::json!("plan.sites") {
                 saw_plan_step = true;
                 assert_eq!(
@@ -8756,21 +6910,8 @@ fn review_real_launch_leaves_no_literal_braces_in_any_minted_step_config() {
     assert!(braces.is_empty(), "literal `{{{{` survived minting:\n{}", braces.join("\n"));
 }
 
-/// (#2310 P4c-2b self-QA) A REAL (non-dry-run) `review` launch — stubbed
-/// before dispatch via `DARKMUX_LMS_BIN=/usr/bin/true`, same discipline the
-/// sibling brace test above uses — proving the `deliver` phase this packet
-/// adds actually MINTS and RUNS to completion end to end through the real
-/// CLI, and that the `--param emit=<path>` this packet wires reaches
-/// `deliver.github_review`'s config and gets a real file written to it. A
-/// stub dispatch produces no real findings AND makes the grown unit step
-/// end `Error` (`/usr/bin/true`'s trivial reply isn't the JSON envelope
-/// the runtime expects), so the payload's own `mode` is `"degraded"`
-/// (#2310 P4c-2b PR #2357 review MUST FIX D) — this test is about the
-/// WIRING (the phase existing, running, and writing its file) and about
-/// the mode being HONEST about the error, not about model behavior;
-/// `crates/darkmux-lab/src/crawl/plan.rs`'s own
-/// `review_fixture_plans_every_rule_and_delivers_one_comment_per_form`
-/// unit test is what proves the full RENDER with real (stubbed) records.
+/// Proves the wiring and an honest `degraded` mode, not model behavior: the stub's reply fails the unit step.
+/// Why: #2357.
 #[test]
 fn review_real_launch_runs_the_deliver_phase_and_writes_the_emit_file() {
     let workdir = TempDir::new().unwrap();
@@ -8875,38 +7016,18 @@ fn review_real_launch_runs_the_deliver_phase_and_writes_the_emit_file() {
     assert!(emit_path.exists(), "deliver.github_review must have written its emit file:\n{combined}");
     let payload: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&emit_path).unwrap()).expect("the emit file is valid DeliverOutcome JSON");
-    // (#2310 P4c-2b PR #2357 review MUST FIX D, fixed here per the
-    // review's own instruction: "fix the CLI test that accepts noop ||
-    // review to assert the exact mode per scenario") `DARKMUX_LMS_BIN=
-    // /usr/bin/true` stubs the unit's dispatch to a trivial, non-JSON
-    // reply, so the grown `unit-swallowed-error` step ends `Error` — a
-    // run with zero findings AND a real error is `"degraded"`, never the
-    // `"noop"` a clean run gets. The scope line names the errored unit.
+    // The stubbed `lms` gives the unit a non-JSON reply, so its step errors: degraded, not noop. Why: #2310.
     assert_eq!(payload["mode"], serde_json::json!("degraded"), "{payload}");
     let body = payload["review"]["body"].as_str().unwrap();
     assert!(body.contains("Did not finish:") && body.contains("unit-swallowed-error"), "{payload}");
 
-    // (#2310 fix-loop C2 / C2-4) `review.json` declares
-    // `outcome_from: "deliver"`, which is what gives the
-    // exit-1-on-delivery-failure rule a production subscriber (the rule is
-    // scoped to an EXPLICIT declaration, never the positional guess).
-    // THIS run is the other side of that pair: the units errored, so the
-    // run is `Degraded` — but the DELIVERY itself succeeded, and a
-    // partially-constrained run that still shipped its review exits 0.
-    // (`review_real_launch_exits_non_zero_when_the_deliver_step_errors`
-    // is the failing half.)
+    // A degraded run whose delivery succeeded exits 0; only a failed `outcome_from` step exits 1. Why: #2310.
     assert_eq!(out.status.code(), Some(0), "{combined}");
     let close = flow_actions(&flows)
         .into_iter()
         .find(|r| r["action"] == serde_json::json!("mission.close"))
         .expect("a mission close record");
-    // (#2310 fix-loop E2) The close payload IS the delivery's verdict. The
-    // deliver step's output is a `{mode, summary, emit}` object — declaring
-    // `outcome_from: "deliver"` and then emitting a bare PATH promoted
-    // nothing, so a run whose whole purpose is to deliver a review closed
-    // with a null payload and the verdict was reachable only by opening the
-    // emit file. Pinned here because this is the seam where the kind's
-    // output contract meets `outcome_from`.
+    // `outcome_from` promotes the deliver step's output, so it must emit the verdict, not a path. Why: #2310.
     assert_eq!(
         close["payload"]["mode"],
         serde_json::json!("degraded"),
@@ -8935,11 +7056,7 @@ fn review_real_launch_runs_the_deliver_phase_and_writes_the_emit_file() {
     );
 }
 
-/// (#2310 fix-loop C2 / C2-4) The other half of declaring `outcome_from`:
-/// when the DELIVERING task itself errors, the run exits non-zero even
-/// though earlier steps completed. An `emit` path under a directory that
-/// does not exist makes `deliver.github_review`'s own write fail, which is
-/// the narrowest way to fail exactly that step.
+/// Why: #2310.
 #[test]
 fn review_real_launch_exits_non_zero_when_the_deliver_step_errors() {
     let workdir = TempDir::new().unwrap();
@@ -8962,7 +7079,6 @@ fn review_real_launch_exits_non_zero_when_the_deliver_step_errors() {
         "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1,2 +1,3 @@\n function f() {\n+  g();\n }\n",
     )
     .unwrap();
-    // Under a directory that was never created — `fs::write` fails.
     let emit_path = workdir.path().join("no-such-dir").join("review-payload.json");
 
     let out = darkmux_cmd()
@@ -9005,31 +7121,12 @@ fn review_real_launch_exits_non_zero_when_the_deliver_step_errors() {
     );
 }
 
-/// (#2310 P4c-2b PR #2357 review MUST FIX C, the reviewer's own live
-/// probe reproduced) A `workspace` naming a source path that does not
-/// exist makes the `plan-swallowed-error` STEP itself end `Error` (the
-/// materialize fails before any hunk is ever read) — before this fix,
-/// `src/mission_launch.rs::grow_phase` `bail!`ed the WHOLE launch the
-/// moment `unit-swallowed-error`'s grow tried to read that errored plan
-/// step's output, so `summarize`/`create-mods`/`deliver` never even
-/// minted and no `emit` file was ever written: "an errored run renders
-/// nothing", the exact defect DESIGN.md's own retirement finding names.
-/// After the fix: `unit-swallowed-error` grows ZERO copies (not an
-/// abort), the phase loop continues, and `deliver` — `run_on:
-/// ["complete","error"]`, no `depends_on` at all (naming a grow TEMPLATE
-/// in `depends_on` is refused at validation) — runs regardless, off
-/// phase-ordering alone (the same mechanism `crawl.json`'s `summarize`
-/// phase already relies on). Its scope line names the failed rule via
-/// `not_attempted`, and `mode` is `"degraded"` (MUST FIX D) since the
-/// plan step itself errored.
+/// Why: #2310.
 #[test]
 fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
     let workdir = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
-    // Deliberately a path that does not exist — `workspace_spec::
-    // materialize` fails on it, so `plan-swallowed-error-step` (a STATIC,
-    // always-minted task — not a grow template) ends `Error`.
     let missing_source = workdir.path().join("does-not-exist");
     let spec_path = workdir.path().join("workspace.json");
     fs::write(
@@ -9041,9 +7138,6 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
         .to_string(),
     )
     .unwrap();
-    // A diff naming the same (nonexistent) source — `plan.sites` reads
-    // `diff_file` before it ever needs the tree, but `materialize` runs
-    // first and is what actually fails.
     let diff_path = workdir.path().join("d.diff");
     fs::write(
         &diff_path,
@@ -9073,8 +7167,6 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
         .expect("mission launch review runs");
     let combined = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 
-    // MUST FIX C's own claim: the launch does NOT abort — `deliver` still
-    // mints and runs, and the emit file still exists.
     assert!(
         emit_path.exists(),
         "the deliver phase must still run and write its emit file even though the plan step errored:\n{combined}"
@@ -9088,12 +7180,6 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
         "the scope line must name the rule whose plan step failed: {payload}"
     );
 
-    // (#2310 P4c-2b PR #2357 round-2 review item 3) The `review` phase
-    // owns `unit-swallowed-error`'s grow template, whose producer
-    // (`plan-swallowed-error`) errored — the phase must close `Abandoned`,
-    // never `Complete` ("nothing failed" would be a lie here), and the
-    // `mission.grow` record for that template must carry the DISTINCT
-    // `producer_errored` reason, never the legit-zero `grew_nothing`.
     let mission_dir = one_mission_dir(&home);
     let mission_id = mission_dir.file_name().unwrap().to_string_lossy().to_string();
     let review_phase = phase_record(&mission_dir, &format!("{mission_id}-review"));
@@ -9113,10 +7199,7 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
             && r["payload"]["producer_step"].as_str().is_some_and(|s| s.contains("plan-swallowed-error"))),
         "expected a producer_errored mission.grow record naming the plan step: {grow_records:?}"
     );
-    // (#2310 swarm F / S2-2) `producer_status` is the STABLE lowercase
-    // `NodeStatus` vocabulary — the same strings a persisted `Step.status`
-    // carries — never a `Debug` rendering (`"Error"`), and `source` is the
-    // producing STEP's id, never an absolute host path on the fleet stream.
+    // `producer_status` is the `NodeStatus` wire vocabulary; `source` is a step id, never a host path. Why: #2310.
     let errored_grow = grow_records
         .iter()
         .find(|r| r["payload"]["reason"] == serde_json::json!("producer_errored"))
@@ -9140,10 +7223,7 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
 
 #[test]
 fn a_real_crawl_plan_step_grows_one_task_per_planned_unit() {
-    // (#2301) The whole plan→grow seam end to end through the CLI, with a
-    // REAL `crawl.plan` step over a real git fixture and a
-    // `procedural.noop` standing in for the unit dispatch (no model, no
-    // container — the live crawl is the operator's own proof).
+    // `procedural.noop` stands in for the unit dispatch, so no model runs. Why: #2301.
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
     let app = home.path().join("app");
@@ -9216,8 +7296,6 @@ fn a_real_crawl_plan_step_grows_one_task_per_planned_unit() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("grew"), "the plan's units grew into tasks:\n{stdout}");
 
-    // The plan landed under the run, WRAPPED, and the graph report says
-    // what grew from it.
     let mission_dir = one_mission_dir(&home);
     let plan_path = mission_dir.join("plan").join("swallowed-error.json");
     let plan: serde_json::Value =
@@ -9234,11 +7312,7 @@ fn a_real_crawl_plan_step_grows_one_task_per_planned_unit() {
     assert_eq!(grown[0]["minted"].as_array().unwrap().len(), units.len(), "one task per unit");
     assert_eq!(grown[0]["from"], serde_json::json!("plan-swallowed-error"));
 
-    // (#2310 P4c-2 review item 6 — proven) `--param no_fetch=true` must
-    // actually REACH the step now that this config declares it and wires
-    // it via `{{no_fetch}}` — before this fix the param was a silent
-    // no-op (undeclared, unreferenced), a regression the old
-    // `crawl_plan_step_overrides` masked by injecting it unconditionally.
+    // Unless the config declares and wires `no_fetch`, the param is a silent no-op. Why: #2310.
     let plan_step_path = fs::read_dir(mission_dir.join("steps"))
         .unwrap()
         .filter_map(|e| e.ok())
@@ -9255,9 +7329,7 @@ fn a_real_crawl_plan_step_grows_one_task_per_planned_unit() {
     );
 }
 
-/// (#2302) `mission config show crawl --json` says which tasks the mint
-/// would prune. The create-mod task ships OFF; every other task in the document
-/// declares no gate at all and runs.
+/// Why: #2302.
 #[test]
 fn mission_config_show_names_the_create_mod_task_as_disabled() {
     let home = TempDir::new().unwrap();
@@ -9288,17 +7360,7 @@ fn mission_config_show_names_the_create_mod_task_as_disabled() {
     }
 }
 
-/// (#2302) The FOLLOW-ON seam end to end through the CLI: a producer whose
-/// wrapped output names findings, and a template that grows one
-/// `dispatch.internal` step per finding carrying that finding's key in
-/// `config.brief_refs`.
-///
-/// The finding store is left EMPTY on purpose. `brief_refs` resolution
-/// refuses a key that addresses no stored record, and it refuses BEFORE any
-/// model or container work, so the refusal is both the proof that the
-/// substituted ref reached `dispatch.internal` and the proof of the
-/// readiness guard the create-mods phase leans on — with no docker, no model
-/// and no dispatch anywhere in this test.
+/// The finding store is empty on purpose: `brief_refs` refuses an unknown key before any model work. Why: #2302.
 #[test]
 #[serial_test::serial]
 fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
@@ -9306,8 +7368,7 @@ fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
     let flows = TempDir::new().unwrap();
     let findings = TempDir::new().unwrap();
 
-    // The producer's output: the SAME envelope `dispatch.summary` writes — a
-    // wrapped body whose top-level `finding_refs` is the array to map over.
+    // The envelope shape `dispatch.summary` writes.
     let summary_body = serde_json::json!({
         "findings": 2,
         "finding_refs": [
@@ -9326,9 +7387,7 @@ fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
     })
     .to_string();
 
-    // An ENDPOINT profile, so nothing here is a local placement and the
-    // scheduler never tries to make a model resident. Nothing is ever
-    // called at this URL: `brief_refs` resolution refuses first.
+    // Never called: an endpoint profile keeps the scheduler from making a model resident.
     let profiles = home.path().join("profiles.json");
     fs::write(
         &profiles,
@@ -9391,7 +7450,6 @@ fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
     let combined =
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
 
-    // Two tasks grew, from the summary, one per finding.
     let mission_dir = one_mission_dir(&home);
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(mission_dir.join("graph-report.json")).unwrap()).unwrap();
@@ -9405,7 +7463,6 @@ fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
     assert!(minted[1].ends_with("follow-on-sess-a-2"), "the id is `/`-free: {report}");
     assert!(minted.iter().all(|m| !m.contains('/')), "a task id is one segment: {report}");
 
-    // Each grown step config carries the SUBSTITUTED ref and its provenance.
     let steps_dir = mission_dir.join("steps");
     let phase_dir = fs::read_dir(&steps_dir)
         .unwrap()
@@ -9434,8 +7491,6 @@ fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
     seen.sort();
     assert_eq!(seen, vec!["sess-a/1".to_string(), "sess-a/2".to_string()], "one step per finding, keyed");
 
-    // And with nothing in the store, each step REFUSES BY NAME — before any
-    // container work, which is the readiness guard stated out loud.
     assert!(
         combined.contains("2 errored"),
         "both follow-on steps must refuse, and the run must say so:\n{combined}"
@@ -9449,25 +7504,11 @@ fn a_template_grows_one_dispatch_per_finding_carrying_its_key_in_brief_refs() {
     assert!(!lower.contains("docker"), "nothing downstream of resolution was reached:\n{all}");
 }
 
-// ─── `finding` family (#2265) ────────────────────────────────────────────
-//
-// The finding record is what was observed: an event, keyed `<execution>/<seq>`,
-// written once and never rewritten. `finding sync` is the SECOND producer —
-// it replays the flow stream for anything the live tailer missed (an older
-// binary, a killed process) and must be idempotent, because the tailer and it
-// race by design.
 
-/// One flow day file holding the three shapes `sync` has to tell apart: an
-/// accepted `create_finding` with an emission, the pre-2026-09-03
-/// `report_finding` name (historical records carry it; the stream is
-/// append-only), and an accepted call from a runtime that predates FLOW
-/// 1.33.0 and therefore carried no `emitted` at all.
+/// Three shapes: a call with an emission, the old `report_finding` name, one with no `emitted`. Why: #2265.
 fn write_finding_day_file(flows: &std::path::Path) {
     fs::create_dir_all(flows).unwrap();
-    // `mission_id` / `phase_id` are TOP-LEVEL on a flow record; the crawl's
-    // `context` is the launcher's blob (workspace / source / sha / rule / unit)
-    // and carries no mission. A fixture that put the mission inside `context`
-    // would test a shape the producer never emits.
+    // `mission_id` is top-level on a flow record, never inside `context`. Why: #2288.
     let rec = |ts: &str, sess: &str, tool: &str, seq: u64, mission: &str, emitted: Option<serde_json::Value>| {
         let mut payload = serde_json::json!({
             "tool_seq": 1, "tool_calls_so_far": 1, "tool_name": tool, "ok": true, "args": "{}",
@@ -9492,15 +7533,12 @@ fn write_finding_day_file(flows: &std::path::Path) {
             Some(serde_json::json!({"file": "a.ts", "line": 4, "why": "unnamed operands"}))),
         rec("2026-09-03T02:00:00Z", "sess-b", "report_finding", 2, "crawl-2",
             Some(serde_json::json!({"file": "b.ts", "line": 9}))),
-        // Pre-FLOW-1.33.0: no `emitted` key at all — in the stream, not a record.
+        // A runtime older than flow schema 1.33.0 wrote no `emitted` key.
         rec("2026-09-03T03:00:00Z", "sess-c", "create_finding", 3, "crawl-1", None),
     ];
     fs::write(flows.join("2026-09-03.jsonl"), lines.join("\n") + "\n").unwrap();
 }
 
-/// (F4) `finding list --execution` takes the minted `exec-...` id and narrows
-/// to that execution's findings. Unpinned, the filter could be
-/// `.filter(|_| true)` and nothing would notice.
 #[test]
 fn finding_list_execution_narrows_to_one_minted_execution() {
     let home = TempDir::new().unwrap();
@@ -9560,7 +7598,6 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
             .expect("darkmux runs")
     };
 
-    // First pass: two records made, one call that cannot become one.
     let out = dm(&["finding", "sync", "--json"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
@@ -9570,25 +7607,21 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
     assert_eq!(v["skipped_no_emission"], 1, "the pre-1.33.0 call cannot become a record: {v}");
     assert_eq!(v["scanned"], 3, "got: {v}");
 
-    // On disk where the key says, one file per finding.
     assert!(home.path().join("findings/sess-a/1/finding.json").exists());
     assert!(home.path().join("findings/sess-b/2/finding.json").exists());
     assert!(!home.path().join("findings/sess-c").exists());
 
-    // Second pass: idempotent. Nothing new, both already present.
+    // `sync` races the live tailer by design, so a second pass must add nothing. Why: #2265.
     let out = dm(&["finding", "sync", "--json"]);
     let v: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     assert_eq!(v["created"], 0, "a second sync must create nothing: {v}");
     assert_eq!(v["present"], 2, "got: {v}");
 
-    // The human output NAMES the calls that cannot become records, rather
-    // than dropping them silently.
     let out = dm(&["finding", "sync"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("no emission"), "human output must name the skip: {stdout}");
 
-    // `finding list` reads the STORE, one line per finding, ts-ascending.
     let out = dm(&["finding", "list"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9604,8 +7637,6 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
     assert_eq!(arr.len(), 2, "got: {v}");
     assert_eq!(arr[0]["emitted"]["file"], "a.ts", "the emission rides whole: {v}");
 
-    // The record carries the mission the dispatch ran under as its OWN field —
-    // never read out of the launcher's context blob, which has no mission in it.
     assert_eq!(arr[0]["mission_id"], "crawl-1", "got: {v}");
     assert_eq!(arr[0]["phase_id"], "crawl-1-crawl", "got: {v}");
     assert!(
@@ -9613,9 +7644,7 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
         "the launcher's context stays verbatim — no mission injected into it: {v}"
     );
 
-    // `--mission` selects on that field. THE #2288 live-proof gap: sync made
-    // every record, `--rule` matched them all, and `--mission` matched none,
-    // because the filter read a key `context` never holds.
+    // Why: #2288.
     let mission_ids = |args: &[&str]| -> Vec<String> {
         let out = dm(args);
         let v: serde_json::Value =
@@ -9641,15 +7670,11 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
         "an unknown mission returns none"
     );
 
-    // …and the three filters compose rather than replacing each other.
     assert!(
         mission_ids(&["finding", "list", "--mission", "crawl-1", "--rule", "no-such-rule", "--json"]).is_empty(),
         "filters compose: crawl-1 has no finding under that rule"
     );
 
-    // A filter that matches nothing must not read like an EMPTY STORE — the
-    // remedy for the two is different ("your filter matched nothing" vs "run
-    // sync").
     let out = dm(&["finding", "list", "--mission", "no-such-mission"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("no findings match"), "got:\n{stdout}");
@@ -9658,8 +7683,6 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
         "the store is NOT empty — do not tell the operator to sync: {stdout}"
     );
 
-    // A malformed --since would match no day file and exit clean, which reads
-    // exactly like "there are no findings". It must refuse instead.
     let out = dm(&["finding", "sync", "--since", "last-tuesday"]);
     assert_ne!(out.status.code(), Some(0), "a non-date --since must not exit clean");
     assert!(
@@ -9668,12 +7691,7 @@ fn finding_sync_materializes_then_is_idempotent_and_list_show_read_the_store() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // A key that would escape the store is refused, not resolved — proved
-    // against a record that DOES exist at the escaped path. The store is
-    // `<home>/findings`, so `../x/1` addresses `<home>/x/1`, the store's own
-    // parent. Without the key check this read would succeed and print a file
-    // from outside the store; an assertion that planted nothing there would
-    // have passed on the absence instead of on the refusal.
+    // Planted at the escaped path, so the refusal is what stops the read, not an absent file.
     fs::create_dir_all(home.path().join("x/1")).unwrap();
     fs::write(
         home.path().join("x/1/finding.json"),
@@ -9703,18 +7721,15 @@ the key was ACCEPTED and only the file happened to be absent: {escaped_stderr}"
     );
     assert!(!escaped_stderr.contains("ESCAPED-THE-STORE"), "got: {escaped_stderr}");
 
-    // The human list names the mission when the finding has one.
     let out = dm(&["finding", "list", "--mission", "crawl-1"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("crawl-1"), "the mission is shown: {stdout}");
 
-    // Filters otherwise read the record's own context — never the emission.
     let out = dm(&["finding", "list", "--rule", "nope", "--json"]);
     let v: serde_json::Value =
         serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
     assert!(v["findings"].as_array().unwrap().is_empty(), "got: {v}");
 
-    // `finding show` prints ONE record, addressed by its key.
     let out = dm(&["finding", "show", "sess-a/1"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9723,21 +7738,12 @@ the key was ACCEPTED and only the file happened to be absent: {escaped_stderr}"
     assert!(stdout.contains("crawl-1"), "show names the mission: {stdout}");
     assert!(!stdout.contains("sess-b"), "show is ONE record: {stdout}");
 
-    // A missing key is an error with a clear message, not an empty success.
     let out = dm(&["finding", "show", "sess-a/99"]);
     assert_eq!(out.status.code(), Some(1), "a missing finding exits 1");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("sess-a/99"), "the message names the key: {stderr}");
 }
 
-// ─── `mod` family (#2265) ────────────────────────────────────────────────
-//
-// A mod is how something COULD change: a KIT of instructions plus data, in
-// whatever form the proposer chose. darkmux never types a kit and never opens
-// it. The key is MINTED per mod, never derived from a finding, so two agents
-// proposing for one observation produce two records rather than one
-// overwriting the other. The view from a finding to its mods is DERIVED by
-// scanning mods — nothing is written back onto the finding.
 
 #[test]
 fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods() {
@@ -9754,7 +7760,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
             .output()
             .expect("darkmux runs")
     };
-    // Same invocation, with a kit piped on stdin.
     let dm_stdin = |args: &[&str], stdin: &str| {
         darkmux_cmd()
             .env("DARKMUX_HOME", home.path())
@@ -9766,19 +7771,14 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
             .expect("darkmux runs")
     };
 
-    // The findings the mods will name have to exist first.
     assert!(dm(&["finding", "sync"]).status.success());
 
-    // ── create, from stdin ────────────────────────────────────────────────
     let out = dm_stdin(
         &["mod", "create", "--by", "sonnet", "--for", "sess-a/1", "--kit", "-"],
         "rename the predicate, then add a test\n",
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    // stdout is the KEY, alone, on the last line — the orchestrator pipes it
-    // straight into `mod show <key>` / `--for`. Anything else it has to say
-    // (the path it wrote, a missing `for`) goes to stderr, so `$(...)` around
-    // this command captures a key and never a path.
+    // stdout is the key alone, so `$(...)` captures it; everything else goes to stderr. Why: #2265.
     let key_a = String::from_utf8_lossy(&out.stdout).lines().last().unwrap().trim().to_string();
     assert!(key_a.starts_with("mod-"), "create prints the minted key: {key_a}");
     assert_eq!(
@@ -9791,7 +7791,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         "the path it wrote is still reported, on stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    // The captured line is directly usable as an address.
     let out_show = dm(&["mod", "show", &key_a]);
     assert!(
         out_show.status.success(),
@@ -9809,18 +7808,13 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     assert!(rec.get("proposer").is_none(), "a CLI mod names no darkmux role");
     assert_eq!(rec["by"], "sonnet");
     assert_eq!(rec["for"], serde_json::json!(["sess-a/1"]));
-    // The kit is kept VERBATIM — prose stays the prose that was written.
     assert_eq!(rec["kit"], "rename the predicate, then add a test\n");
-    // The named finding's own provenance is copied on, so a reader of the mod
-    // never has to go find the finding.
     assert_eq!(rec["context"]["findings"][0]["mission_id"], "crawl-1");
     assert_eq!(rec["context"]["findings"][0]["emitted"]["file"], "a.ts");
 
-    // ── create, from a file, with two attachments ─────────────────────────
     let src = home.path().join("src");
     fs::create_dir_all(&src).unwrap();
-    // Duplicate keys and an integer past f64 — both survive a byte-exact
-    // store and neither survives a parse/re-serialize round trip.
+    // Duplicate keys and an integer past f64: neither survives a parse and re-serialize.
     let kit_text = "{\n  \"diff\": \"--- a\",\n  \"diff\": \"+++ b\",\n  \"n\": 12345678901234567890123\n}\n";
     fs::write(src.join("kit.json"), kit_text).unwrap();
     fs::write(src.join("patch.diff"), b"--- a\n+++ b\n").unwrap();
@@ -9840,9 +7834,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         "an attachment is copied byte for byte"
     );
     assert_eq!(fs::read(attach_dir.join("shot.png")).unwrap(), [0x89u8, 0x50, 0x4e, 0x47, 0x0d]);
-    // A JSON-looking kit is stored as the RAW TEXT, byte for byte — parsing
-    // and re-serializing it would collapse duplicate keys and round large
-    // integers, so a kit is never parsed on write.
     let rec_b: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(home.path().join("mods").join(&key_b).join("mod.json")).unwrap(),
     )
@@ -9855,7 +7846,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     assert_eq!(rec_b["kit_looks_json"], true, "a reader hint, computed once at write time");
     assert_eq!(rec_b["attachments"], serde_json::json!(["patch.diff", "shot.png"]));
 
-    // ── two creates for ONE finding are two mods ──────────────────────────
     let out = dm_stdin(
         &["mod", "create", "--by", "kain", "--for", "sess-a/1", "--kit", "-"],
         "just add a comment",
@@ -9865,9 +7855,7 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     assert!(home.path().join("mods").join(&key_a).join("mod.json").exists());
     assert!(home.path().join("mods").join(&key_a2).join("mod.json").exists());
 
-    // (#2386) A `for` key with no stored finding is REFUSED — it would be a
-    // link nothing can follow, and the usual cause is a typo or a copied
-    // example. The refusal names the key and the escape hatch.
+    // Why: #2386.
     let out = dm_stdin(
         &["mod", "create", "--by", "kain", "--for", "sess-z/9", "--kit", "-"],
         "for something not in the store",
@@ -9881,8 +7869,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         "and nothing goes to stdout, which is the key channel"
     );
 
-    // The hatch itself: the operator asked for the link anyway, so it is
-    // recorded — and still NAMED on stderr, so stdout stays pipeable.
     let out = dm_stdin(
         &["mod", "create", "--by", "kain", "--for", "sess-z/9", "--allow-missing-finding", "--kit", "-"],
         "for something not in the store",
@@ -9897,7 +7883,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // `--json` is where the path lives, beside the record itself.
     let out = dm_stdin(
         &["mod", "create", "--by", "kain", "--kit", "-", "--json"],
         "a standalone kit",
@@ -9908,17 +7893,11 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     let path_j = home.path().join("mods").join(&key_j).join("mod.json");
     assert_eq!(v["path"].as_str().expect("--json carries the path"), path_j.to_str().unwrap());
     assert_eq!(v["record"]["by"], "kain", "the whole record is there: {v}");
-    // `path` sits BESIDE the record, never inside it: the printed record has
-    // to carry exactly the stored record's fields and nothing darkmux added.
-    // Compared as VALUES (both parsed) — this pins the field set, not the
-    // formatting, which pretty-printing changes either way.
+    // Compared as values: this pins the field set, not the formatting.
     let on_disk: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path_j).unwrap()).unwrap();
     assert_eq!(v["record"], on_disk, "the printed record has the stored record's fields");
 
-    // A non-canonical finding key is CANONICALIZED on create, so one finding
-    // has one address: `sess-a/01` must be findable as `sess-a/1` by both the
-    // filter and the finding's own derived section.
     let out = dm_stdin(
         &["mod", "create", "--by", "zero-padded", "--for", "sess-a/01", "--kit", "-"],
         "same finding, padded key",
@@ -9931,8 +7910,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     .unwrap();
     assert_eq!(rec_pad["for"], serde_json::json!(["sess-a/1"]), "stored canonical");
 
-    // A key that can address no finding is refused loudly, not stored as a
-    // link nothing can follow.
     let out = dm_stdin(&["mod", "create", "--by", "kain", "--for", "no-slash", "--kit", "-"], "x");
     assert_ne!(out.status.code(), Some(0), "an unaddressable --for must not be stored");
     assert!(
@@ -9941,11 +7918,9 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // A mod with neither instructions nor data is not a kit.
     let out = dm(&["mod", "create", "--by", "kain"]);
     assert_ne!(out.status.code(), Some(0), "a mod needs a kit or an attachment");
 
-    // ── list ──────────────────────────────────────────────────────────────
     let keys = |args: &[&str]| -> Vec<String> {
         let out = dm(args);
         let v: serde_json::Value =
@@ -9959,16 +7934,11 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         for_a.contains(&key_pad),
         "the canonicalized `sess-a/01` mod is found under `sess-a/1`: {for_a:?}"
     );
-    // The QUERY is canonicalized too. Canonicalizing only on write left one
-    // finding with two addresses from the reader's side: the mod created with
-    // `--for sess-a/01` was invisible to `--for sess-a/01`.
     assert_eq!(
         keys(&["mod", "list", "--for", "sess-a/01", "--json"]),
         for_a,
         "a non-canonical query returns exactly what the canonical one does"
     );
-    // An unaddressable query is refused loudly — an empty result would read
-    // as "no mods for that finding" when the key names no finding at all.
     let out = dm(&["mod", "list", "--for", "no-slash", "--json"]);
     assert_ne!(out.status.code(), Some(0), "an unaddressable --for must not exit clean");
     assert!(
@@ -9977,7 +7947,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(keys(&["mod", "list", "--for", "sess-b/2", "--json"]), vec![key_b.clone()]);
-    // `--mission` matches through the `for` finding's OWN recorded mission.
     assert_eq!(keys(&["mod", "list", "--mission", "crawl-2", "--json"]), vec![key_b.clone()]);
     assert_eq!(keys(&["mod", "list", "--mission", "crawl-1", "--json"]).len(), 3);
     assert!(
@@ -9987,19 +7956,16 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     assert!(keys(&["mod", "list", "--mission", "no-such-mission", "--json"]).is_empty());
     assert!(keys(&["mod", "list", "--for", "sess-nope/1", "--json"]).is_empty());
 
-    // A filter that matches nothing must not read like an EMPTY STORE.
     let out = dm(&["mod", "list", "--for", "sess-nope/1"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("no mods match — 6 in the store"), "got:\n{stdout}");
     assert!(!stdout.contains("mod create"), "the store is NOT empty: {stdout}");
 
-    // The human list previews the RAW kit and names the mod's findings.
     let out = dm(&["mod", "list", "--for", "sess-a/1"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("rename the predicate"), "the raw kit is previewed: {stdout}");
     assert!(stdout.contains("sess-a/1"), "the `for` keys are shown: {stdout}");
 
-    // ── show ──────────────────────────────────────────────────────────────
     let out = dm(&["mod", "show", &key_b]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -10014,8 +7980,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         stdout.contains("12345678901234567890123"),
         "an integer past f64 survives, because nothing parsed it: {stdout}"
     );
-    // Nothing is appended to the kit. The fixture ends in a newline, so the
-    // output ends in exactly one — a second would be a byte darkmux invented.
     assert!(stdout.ends_with("}\n"), "the kit's own bytes end the output: {stdout:?}");
     assert!(!stdout.contains(&key_a), "show is ONE record: {stdout}");
 
@@ -10023,9 +7987,7 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     assert_eq!(out.status.code(), Some(1), "a missing mod exits 1");
     assert!(String::from_utf8_lossy(&out.stderr).contains("mod-nope"), "the message names the key");
 
-    // A key that would escape the store is refused, proved against a record
-    // that DOES exist at the escaped path — the store is `<home>/mods`, so
-    // `../x-mod` addresses `<home>/x-mod`, its parent.
+    // Planted at the escaped path, so the refusal is what stops the read, not an absent file.
     fs::create_dir_all(home.path().join("x-mod")).unwrap();
     fs::write(
         home.path().join("x-mod/mod.json"),
@@ -10047,7 +8009,6 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     );
     assert!(!stderr.contains("ESCAPED-THE-STORE"), "got: {stderr}");
 
-    // ── the derived view: `finding show` lists the mods that name it ──────
     let out = dm(&["finding", "show", "sess-a/1"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -10057,11 +8018,9 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
         "every mod naming this finding is listed, canonicalized one included: {stdout}"
     );
     assert!(!stdout.contains(&key_b), "only the mods naming THIS finding: {stdout}");
-    // Nothing is written back onto the finding — the view is derived.
     let on_disk = fs::read_to_string(home.path().join("findings/sess-a/1/finding.json")).unwrap();
     assert!(!on_disk.contains("mod-"), "the finding record is never rewritten: {on_disk}");
 
-    // A finding with no mods prints no section at all.
     let out = dm(&["finding", "show", "sess-b/2"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(&key_b), "sess-b/2's own mod is listed: {stdout}");
@@ -10069,10 +8028,7 @@ fn mod_create_mints_per_call_copies_attachments_and_finding_show_lists_the_mods(
     assert!(out.status.success(), "the finding verbs still read the store unchanged");
 }
 
-/// (#2265) A mod the host recorded PARTIALLY — a dropped attachment, an
-/// unaddressable `for` key — carries `warnings`. `mod show` must print them:
-/// the field exists so the record is honest about being partial, and a
-/// rendering that hides it makes the record look whole again.
+/// Why: #2265.
 #[test]
 fn mod_show_prints_the_warnings_of_a_partial_mod() {
     let home = TempDir::new().unwrap();
@@ -10095,23 +8051,16 @@ fn mod_show_prints_the_warnings_of_a_partial_mod() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("warnings"), "a partial mod says so: {stdout}");
     assert!(stdout.contains("dropped attachment \"mod.diff\""), "and names the part: {stdout}");
-    // The kit still ends the output byte-exact — the warnings print ABOVE it.
     assert!(stdout.ends_with("apply mod.diff\n"), "got: {stdout:?}");
 }
 
-/// (#2299) `enabled: false` is honored at mint: the disabled step never exists
-/// in the run, the config snapshot keeps the flag, `graph-report.json` names
-/// what was pruned and why, the `mission start` record carries the same
-/// report, and `mission status` counts it. No CLI override exists: the config
-/// is the only place the run's shape comes from.
+/// Why: #2299.
 #[test]
 fn mission_launch_prunes_disabled_steps_at_mint_and_reports_them() {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
     let config_dir = home.path().join("mission-configs");
     fs::create_dir_all(&config_dir).unwrap();
-    // 4 steps declared, 1 disabled; a task that depends only on the disabled
-    // task goes with it; the freeform phase stays.
     let config_json = r#"{
         "id": "enabled-test",
         "name": "Enabled Test",
@@ -10142,7 +8091,6 @@ fn mission_launch_prunes_disabled_steps_at_mint_and_reports_them() {
     assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(stdout.contains("graph: 1 of 4 steps minted (3 left out by config)"), "got:\n{stdout}");
 
-    // One mission on disk; its report and snapshot say what happened.
     let missions_dir = home.path().join("missions");
     let mission_dir = fs::read_dir(&missions_dir)
         .unwrap()
@@ -10168,8 +8116,6 @@ fn mission_launch_prunes_disabled_steps_at_mint_and_reports_them() {
         serde_json::from_str(&fs::read_to_string(mission_dir.join("config-snapshot.json")).unwrap()).unwrap();
     assert_eq!(snapshot["phases"][0]["tasks"][0]["enabled"], false, "the snapshot keeps the DECLARED config");
     assert_eq!(snapshot["phases"][0]["tasks"].as_array().unwrap().len(), 3);
-    // The pruned items left no task record behind — nothing gray on disk.
-    // Task records live under `tasks/<phase-id>/`; walk one level down.
     let task_files: Vec<String> = fs::read_dir(mission_dir.join("tasks"))
         .map(|d| {
             d.filter_map(|e| e.ok())
@@ -10184,7 +8130,6 @@ fn mission_launch_prunes_disabled_steps_at_mint_and_reports_them() {
     assert!(task_files.iter().any(|f| f.contains("t-on")), "{task_files:?}");
     assert!(!task_files.iter().any(|f| f.contains("t-off") || f.contains("t-orphan")), "{task_files:?}");
 
-    // The `mission start` record carries the same report.
     let mut day = String::new();
     for e in fs::read_dir(flows.path()).unwrap().filter_map(|e| e.ok()) {
         day.push_str(&fs::read_to_string(e.path()).unwrap());
@@ -10197,7 +8142,6 @@ fn mission_launch_prunes_disabled_steps_at_mint_and_reports_them() {
     assert_eq!(start["payload"]["graph"]["steps_minted"], 1, "{start}");
     assert_eq!(start["payload"]["graph"]["steps_in_config"], 4);
 
-    // `mission status` counts it, human and JSON.
     let status = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -10219,24 +8163,8 @@ fn mission_launch_prunes_disabled_steps_at_mint_and_reports_them() {
     assert!(human_out.contains("1 of 4 steps minted (3 left out by config)"), "got:\n{human_out}");
 }
 
-// ── (#2682 fix-pass MUST FIX 3) `running-phase-execution-dead` end-to-end ────
-//
-// The unit tests inside `src/mission_status.rs` (`detect_drift`,
-// `running_phase_session_drift`) all hand-type the `local_status`/
-// `local_evidence` values `run()` is supposed to compute — none of them go
-// through `run()` itself, and `tests/cli.rs` had NO `mission status`
-// invocation that touched this rule at all. Mutation-proven per the review:
-// replacing `run()`'s own `local_dispatch_status.get(&m.id)` lookup with a
-// constant `(None, None)` left `cargo test -p darkmux --bin darkmux
-// mission_status::` at 93/93 green — nothing proved the CLI's own wiring
-// was connected to the rule the unit tests were exercising. These two tests
-// go through the REAL `darkmux mission status --json` subprocess.
+// These run the real `mission status`: the unit tests hand-type the values `run()` computes. Why: #2682.
 
-/// Writes a bare-minimum `mission.json` + one `phases/<id>.json` directly
-/// (no `mission launch`, no dispatch, no container — pure static JSON, so
-/// this never touches a model or the network). `started_ts` is a caller-
-/// supplied Unix-seconds value so each test can place it however far in
-/// the past its scenario needs.
 fn write_running_mission(home: &std::path::Path, mission_id: &str, phase_id: &str, started_ts: u64) {
     let mission_dir = home.join("missions").join(mission_id);
     fs::create_dir_all(mission_dir.join("phases")).unwrap();
@@ -10278,27 +8206,8 @@ fn mission_drift<'a>(board: &'a serde_json::Value, mission_id: &str) -> &'a serd
         .unwrap_or_else(|| panic!("mission {mission_id} not on the board: {board}"))
 }
 
-/// (#2682 fix-pass MUST FIX 1) Probe A: an Active mission whose Running
-/// phase has NEVER dispatched anything at all — no flow records exist for
-/// it — but `started_ts` is old enough that `mission_run_status_and_evidence`
-/// reads it `Abandoned` on the mission's own AGE
-/// (`DispatchSessionEvidence::NoAttributableSession`).
-///
-/// (round 2, MUST FIX 1) The board must stay SILENT here. That shape is the
-/// ordinary state of a mission parked at a sign-off gate, and the permanent
-/// state of every Active mission whose dispatches aged out of
-/// `RUNS_FLOW_SCAN_WINDOW_DAYS` — round 1 fired a drift on it (re-worded,
-/// but still firing), which removed the board's clean checkmark forever.
-///
-/// Deliberately NOT vacuous: it first proves `darkmux run list` really does
-/// read this fixture `abandoned`, so the assertion below is measuring a
-/// KNOWN disagreement the board declines to render, not an empty board.
-///
-/// (MUST FIX 2) `DARKMUX_INACTIVITY_TIMEOUT_SECONDS` is pinned. The verdict
-/// is the mission's 25-minute age measured against `stale_after_ms()` —
-/// twice that knob — so without the pin an operator with the documented
-/// `7200` exported turns the budget into 4 hours and the fixture's own
-/// premise (that `run list` reads it `abandoned` at all) evaporates.
+/// A mission parked at a sign-off gate looks like this too, so the board stays silent
+/// although `run list` reads it as abandoned. Why: #2682.
 #[test]
 fn mission_status_running_phase_with_no_dispatch_ever_stays_silent() {
     let home = TempDir::new().unwrap();
@@ -10309,8 +8218,7 @@ fn mission_status_running_phase_with_no_dispatch_ever_stays_silent() {
         .as_secs();
     write_running_mission(home.path(), "never-dispatched-e2e", "p1", now - 25 * 60);
 
-    // 60s knob → a 120s staleness budget: 25 minutes is unambiguously past
-    // it, whatever the environment running this suite has exported.
+    // A 60s timeout makes the staleness budget 120s, whatever the environment sets.
     let run_list = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -10350,11 +8258,7 @@ fn mission_status_running_phase_with_no_dispatch_ever_stays_silent() {
     );
 }
 
-/// (#2682 fix-pass MUST FIX 5) darkmux POSITIVELY recorded this mission's
-/// one dispatch session ENDING (a `session.end` crash/kill/timeout
-/// close-edge, attributed via the record's own `mission_id` field). The
-/// board must describe that as an observation, never as "no evidence of
-/// life", and it may still offer `mission abort`.
+/// Why: #2682.
 #[test]
 fn mission_status_recorded_session_end_describes_an_observation_not_an_absence() {
     let home = TempDir::new().unwrap();
@@ -10410,26 +8314,7 @@ fn mission_status_recorded_session_end_describes_an_observation_not_an_absence()
     );
 }
 
-/// (#2682 fix-pass round 2, CONSIDER) The third evidence variant,
-/// `StaleNoTerminal` — a session that really did start and never announced
-/// an ending, past the staleness budget. It had unit coverage only; the
-/// other two were pinned end-to-end. This is also the ONE variant that is
-/// genuinely the "SIGKILLed mission still reads clean" shape #2682 was
-/// filed over, so its end-to-end absence was the least comfortable of the
-/// three.
-///
-/// Doubles as the HUMAN-RENDER assertion (round 2's second CONSIDER):
-/// every other assertion in this family reads `--json`, and mutating
-/// `src/mission_status.rs`'s drift-render loop to print nothing left the
-/// whole suite green. The second half of this test runs the same fixture
-/// WITHOUT `--json` and requires the warning line and the copy-pasteable
-/// command to actually reach stdout.
-///
-/// (MUST FIX 2) Budget pinned like its siblings, though this one would
-/// survive without it: the verdict is an idle distance measured against
-/// `stale_after_ms()`, and the pin says so — the 2024 stamp below happens
-/// to be past any budget a person would set, which is luck, not a property
-/// the fixture states.
+/// Why: #2682.
 #[test]
 fn mission_status_stale_session_with_no_terminal_drifts_and_renders_for_a_human() {
     let home = TempDir::new().unwrap();
@@ -10440,10 +8325,7 @@ fn mission_status_stale_session_with_no_terminal_drifts_and_renders_for_a_human(
         .as_secs();
     write_running_mission(home.path(), "stale-session-e2e", "p1", now - 25 * 60);
 
-    // A `dispatch start` bookend with NO terminal ever landing, stamped far
-    // enough back that it is stale under any budget — a fixed past stamp
-    // rather than arithmetic on `now`, so nothing here can land on the
-    // wrong side of a UTC midnight while the suite runs.
+    // A fixed past stamp, so no run lands on the wrong side of a UTC midnight.
     let day = darkmux_flow::day_utc_now();
     fs::write(
         flows.path().join(format!("{day}.jsonl")),
@@ -10486,7 +8368,6 @@ fn mission_status_stale_session_with_no_terminal_drifts_and_renders_for_a_human(
         "a genuinely stale session is a real abort case: {suggest:?}"
     );
 
-    // ── the human board, same fixture ──────────────────────────────────
     let human = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -10506,20 +8387,7 @@ fn mission_status_stale_session_with_no_terminal_drifts_and_renders_for_a_human(
     );
 }
 
-// ── (#2682 round 4) the three row-groups this round closed, end-to-end ───
-//
-// Same discipline as the block above, for the same reason: every rule here
-// is ALSO covered by unit tests inside `src/mission_status.rs` /
-// `crates/darkmux-serve/src/runs.rs` that hand-build their inputs, and
-// #2689 measured that disconnecting `run()`'s own lookup entirely left 93
-// of those green. These go through the REAL subprocess. Each one asserts
-// the OTHER surface's reading first, so what follows measures a known
-// disagreement rather than an empty board.
 
-/// Writes `mission.json` + one `phases/<id>.json` per entry, at any mission
-/// status and any phase statuses — the general form of
-/// `write_running_mission` above. Pure static JSON: no `mission launch`, no
-/// dispatch, no container, no model, no network.
 fn write_mission_with_phases(
     home: &std::path::Path,
     mission_id: &str,
@@ -10560,7 +8428,6 @@ fn write_mission_with_phases(
     }
 }
 
-/// The `status` field of `darkmux run list --json --all`'s row for `id`.
 fn run_list_status(home: &std::path::Path, flows: &std::path::Path, id: &str) -> String {
     let out = darkmux_cmd()
         .env("DARKMUX_HOME", home)
@@ -10582,7 +8449,6 @@ fn run_list_status(home: &std::path::Path, flows: &std::path::Path, id: &str) ->
         .to_string()
 }
 
-/// The drift `kind`s `darkmux mission status --json` renders for `id`.
 fn board_drift_kinds(home: &std::path::Path, flows: &std::path::Path, id: &str) -> Vec<String> {
     let out = darkmux_cmd()
         .env("DARKMUX_HOME", home)
@@ -10602,11 +8468,7 @@ fn board_drift_kinds(home: &std::path::Path, flows: &std::path::Path, id: &str) 
         .collect()
 }
 
-/// (#2682 round 4) A CLOSED mission still holding a `Running` phase — ten
-/// of the disagreement rows. `run list` reads it `abandoned`; the board used
-/// to say nothing, on #1463's "no longer a reachable state" claim, which is
-/// true of the happy path only (`reconcile_mission_phases_terminal` swallows
-/// every failure and the mission is saved `Finalized` regardless).
+/// Why: #2682.
 #[test]
 fn mission_status_names_a_closed_mission_that_still_holds_an_open_phase() {
     let home = TempDir::new().unwrap();
@@ -10634,8 +8496,6 @@ fn mission_status_names_a_closed_mission_that_still_holds_an_open_phase() {
         vec!["mission-terminal-open-phase"],
     );
 
-    // The human board, same fixture: the sentence AND the copy-pasteable
-    // per-phase reconcile command both have to reach it.
     let human = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -10654,8 +8514,7 @@ fn mission_status_names_a_closed_mission_that_still_holds_an_open_phase() {
         "the copy-pasteable reconcile command must reach the human board:\n{human_out}"
     );
 
-    // The healthy neighbor, one field away: the same closed mission with its
-    // phase reconciled draws nothing at all.
+    // Control: the same closed mission with its phase reconciled draws no drift.
     let ok = TempDir::new().unwrap();
     write_mission_with_phases(
         ok.path(),
@@ -10670,10 +8529,7 @@ fn mission_status_names_a_closed_mission_that_still_holds_an_open_phase() {
     );
 }
 
-/// (#2682 round 4) An ACTIVE mission whose phases are ALL terminal and none
-/// completed — three of the disagreement rows. `done-not-finalized`
-/// deliberately excludes it (its sentence is "the mission looks done", which
-/// this shape is not), so nothing said anything at all.
+/// Why: #2682.
 #[test]
 fn mission_status_names_an_open_mission_whose_phases_all_ended_without_completing() {
     let home = TempDir::new().unwrap();
@@ -10718,8 +8574,7 @@ fn mission_status_names_an_open_mission_whose_phases_all_ended_without_completin
         "and it must NOT borrow `done-not-finalized`'s wording:\n{human_out}"
     );
 
-    // The healthy neighbor: ONE completed phase moves the mission to the
-    // rule whose sentence actually fits it, and the two never both fire.
+    // Control: one completed phase moves the mission to the other rule, and the two never both fire.
     let mixed = TempDir::new().unwrap();
     write_mission_with_phases(
         mixed.path(),
@@ -10734,17 +8589,7 @@ fn mission_status_names_an_open_mission_whose_phases_all_ended_without_completin
     );
 }
 
-// ── (#2300) growth: a step's OUTPUT grows tasks into the graph ───────────
-//
-// The invariant under test is the SEAM, not any one mission: phase 1 writes
-// a JSON artifact and returns its path as the step's `output`; phase 2
-// declares a `grow` template naming phase 1's task; the launcher reads that
-// artifact at the phase boundary and mints one copy of the template per
-// item. Everything here is `procedural.shell`/`procedural.noop`, so no
-// model, no container and no network is involved.
 
-/// Writes a two-phase config where `plan-task` emits `units` and
-/// `unit-task` grows over them. Returns (home, flows) tempdirs.
 fn grow_fixture(units_json: &str, config_extra: &str) -> (TempDir, TempDir, std::path::PathBuf) {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
@@ -10753,10 +8598,7 @@ fn grow_fixture(units_json: &str, config_extra: &str) -> (TempDir, TempDir, std:
 
     let config_dir = home.path().join("mission-configs");
     fs::create_dir_all(&config_dir).unwrap();
-    // `procedural.shell`'s output is the command's stdout, so echoing the
-    // path IS "the step's output is a path to a JSON file" — the contract
-    // every producing step honors (`crawl.plan` writes `plan/<rule>.json`
-    // and returns that path).
+    // `procedural.shell`'s stdout is its output: here a path to a JSON file, the producer contract. Why: #2300.
     let config_json = format!(
         r#"{{
         "id": "grow-test",
@@ -10841,8 +8683,6 @@ fn flow_actions(flows: &TempDir) -> Vec<serde_json::Value> {
     out
 }
 
-/// The run's row as `darkmux run list --json` (and the runs board, the same
-/// `build_runs`) states it, over the run's own darkmux root and flows.
 fn run_list_row(home: &TempDir, flows: &TempDir, id: &str) -> serde_json::Value {
     let out = darkmux_cmd()
         .args(["run", "list", "--json", "--all"])
@@ -10862,7 +8702,6 @@ fn run_list_row(home: &TempDir, flows: &TempDir, id: &str) -> serde_json::Value 
         .unwrap_or_else(|| panic!("no run list row for {id}: {json}"))
 }
 
-/// The `stop_reason` each `action` record names (`Null` where none).
 fn stops_named(records: &[serde_json::Value], action: &str) -> Vec<serde_json::Value> {
     records.iter().filter(|r| r["action"] == action).map(|r| r["payload"]["stop_reason"].clone()).collect()
 }
@@ -10879,11 +8718,8 @@ fn mission_launch_grows_one_task_per_plan_unit_with_provenance() {
     assert!(out.status.success(), "launch failed\nstdout:\n{stdout}\nstderr:\n{stderr}");
 
     let dir = one_mission_dir(&home);
-    // Phase ids are composed from the real mission id at mint, so the
-    // grown phase's directory name is `<mission id>-units`, not `units`.
     let mission_id = dir.file_name().unwrap().to_string_lossy().to_string();
     let grown_phase = format!("{mission_id}-units");
-    // Two grown tasks on disk, in the GROWN phase, one per unit.
     for unit in ["u-1", "u-2"] {
         let task = dir.join("tasks").join(&grown_phase).join(format!("unit-task-{unit}.json"));
         assert!(task.is_file(), "missing grown task record {}\n{stdout}", task.display());
@@ -10895,20 +8731,16 @@ fn mission_launch_grows_one_task_per_plan_unit_with_provenance() {
         assert_eq!(step["config"]["grown_from"]["item"], serde_json::json!(unit));
         assert_eq!(step["status"], serde_json::json!("complete"), "the grown step must RUN: {step}");
     }
-    // The template itself is never minted.
     assert!(
         !dir.join("tasks").join(&grown_phase).join("unit-task.json").is_file(),
         "the `grow` template must not be minted as a task of its own"
     );
 
-    // (#2300) The phase record names the tasks it owns — the declared ids
-    // at mint, the grown ids appended at the boundary. `crawl_launch.rs`
-    // has always written this field; the generic launcher does now too.
+    // A phase record names its tasks: declared ids at mint, grown ids at the boundary. Why: #2300.
     let plan_phase = phase_record(&dir, &format!("{mission_id}-plan"));
     assert_eq!(
         plan_phase["task_ids"],
-        // The placeholder-prefix rule rewrites `plan-task` (prefixed by the
-        // document phase id `plan`) into `<real phase id>-task`.
+        // Mint rewrites the `plan` prefix of `plan-task` to the real phase id.
         serde_json::json!([format!("{mission_id}-plan-task")]),
         "the producing phase lists its declared task: {plan_phase}"
     );
@@ -10930,7 +8762,6 @@ fn mission_launch_grows_one_task_per_plan_unit_with_provenance() {
         "the `grow` template must never be listed as a task: {units_phase}"
     );
 
-    // graph-report.json carries the growth event.
     let report: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.join("graph-report.json")).unwrap()).unwrap();
     let grown = report["grown"].as_array().expect("graph-report has a `grown` section");
@@ -10938,11 +8769,7 @@ fn mission_launch_grows_one_task_per_plan_unit_with_provenance() {
     assert_eq!(grown[0]["from"], serde_json::json!("plan-task"));
     assert_eq!(grown[0]["task_template"], serde_json::json!("unit-task"));
     assert_eq!(grown[0]["items"], serde_json::json!(2));
-    // (#2310 swarm F / S2-2) `source` is the PRODUCING STEP's id — one
-    // meaning on every arm, and never the absolute host path #2301 put
-    // here (this same struct rides the fleet stream as
-    // `mission.grow.source`). `plan_path` is still reachable: it is that
-    // step's own `output`.
+    // `source` is the producing step's id, never a host path: it rides the fleet stream. Why: #2310.
     let grown_source = grown[0]["source"].as_str().expect("`source` is a string");
     assert!(
         !grown_source.starts_with('/') && grown_source != plan_path.display().to_string(),
@@ -10952,7 +8779,6 @@ fn mission_launch_grows_one_task_per_plan_unit_with_provenance() {
     assert!(grown[0]["source_path"].is_null(), "the old key is renamed, not aliased");
     assert_eq!(grown[0]["minted"].as_array().unwrap().len(), 2);
 
-    // One `mission.grow` flow record naming the same facts.
     let records = flow_actions(&flows);
     let grow_records: Vec<_> = records.iter().filter(|r| r["action"] == "mission.grow").collect();
     assert_eq!(grow_records.len(), 1, "records: {records:?}");
@@ -10965,7 +8791,6 @@ fn mission_launch_grows_one_task_per_plan_unit_with_provenance() {
         "`reason` is omitted, never null, when the growth minted something: {payload}"
     );
 
-    // `mission status` names the growth.
     let status = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -10996,11 +8821,7 @@ fn mission_launch_grows_nothing_from_an_empty_plan_and_still_completes() {
         !grown_dir.exists() || fs::read_dir(&grown_dir).unwrap().next().is_none(),
         "zero items must mint zero tasks"
     );
-    // (#2300) The phase must read `complete`, not `abandoned`. A phase with
-    // no steps is invisible to the step-driven lazy start/close, so without
-    // an explicit completion it sits Planned all run and the #1504 finalize
-    // backstop sweeps it to Abandoned — recording a failure where the plan
-    // simply planned nothing.
+    // A phase with no steps needs an explicit completion, or the finalize backstop abandons it. Why: #2300, #1504.
     let units_phase = phase_record(&dir, &format!("{mission_id}-units"));
     assert_eq!(
         units_phase["status"],
@@ -11023,10 +8844,7 @@ fn mission_launch_fails_loudly_when_the_producer_output_is_not_a_json_path() {
     let flows = TempDir::new().unwrap();
     let config_dir = home.path().join("mission-configs");
     fs::create_dir_all(&config_dir).unwrap();
-    // The producing step completes fine — it just echoes a path that does
-    // not exist. A silent zero-task growth here is exactly the failure the
-    // retired `expand` primitive shipped; this must be an error naming the
-    // task AND the path.
+    // Never a silent zero-task growth: the error names the task and the path. Why: #2300.
     let config_json = r#"{
         "id": "grow-test",
         "name": "Grow Test",
@@ -11055,9 +8873,7 @@ fn mission_launch_fails_loudly_when_the_producer_output_is_not_a_json_path() {
     );
 }
 
-/// (F10, 5.0 dogfood) Every planning step errored, so no unit grew and nothing
-/// was done, yet a later `deliver` step still completed. That ended `degraded`
-/// with exit 0; a run that did none of its work is an error.
+/// Why: #3039.
 #[test]
 fn a_run_whose_planning_errored_and_grew_nothing_is_an_error_not_degraded() {
     let home = TempDir::new().unwrap();
@@ -11093,7 +8909,6 @@ fn a_run_whose_planning_errored_and_grew_nothing_is_an_error_not_degraded() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let dir = one_mission_dir(&home);
     let steps = probe_steps(&dir);
-    // Step ids carry the minted mission id as a prefix.
     let status_of = |suffix: &str| {
         steps.iter().find(|(id, _)| id.ends_with(suffix)).map(|(_, v)| v.0.clone()).unwrap_or_default()
     };
@@ -11106,37 +8921,13 @@ fn a_run_whose_planning_errored_and_grew_nothing_is_an_error_not_degraded() {
     assert!(stdout.contains("finished error"), "the summary names the decided status:\n{stdout}");
 }
 
-// ── (#2310 fix-loop packet C) scheduler semantics under failure ─────────
-//
-// The probe config the #2310 backend review (findings S4-1/S4-2/S4-3,
-// C1/C4) reproduced its end state from, as a fixture. Three phases, a
-// deliberate failure in the first, and dependents in the SECOND that reach
-// back across the phase boundary into it — the shape every built-in config
-// (`review.json`, `crawl.json`) actually has, and the one the per-phase
-// scheduler split (#2300) broke. Everything is `procedural.shell` /
-// `procedural.noop`: no model, no container, no network.
-//
-//   p1  t-fail    s-fail (`exit 3`) → s-after            (two steps)
-//   p2  t-dep     depends_on t-fail                       (default run_on)
-//       t-chain   depends_on t-dep                        (default run_on)
-//       t-dep2    depends_on t-fail, run_on complete+error
-//       t-chain-err depends_on t-dep2 AND t-chain, run_on complete+error
-//   p3  t-deliver (no depends_on)
-//
-// Expected AFTER the packet: t-chain-err RUNS; s-dep/s-chain are Abandoned
-// naming s-fail; s-dep2 receives s-fail's reason as its input; no step is
-// left Planned/Running under a terminal mission; p1/p2 close Abandoned on
-// disk AND in the envelope.
 
-/// `deliver_command` is the shell body of p3's delivering step — `"true"`
-/// for the ordinary probe, `"exit 1"` for the C5 exit-code case.
+/// p1 fails, p2's tasks depend back on it across the phase boundary, p3 delivers. Why: #2310.
 fn fail_probe_fixture(deliver_command: &str) -> (TempDir, TempDir) {
     fail_probe_fixture_with(deliver_command, "")
 }
 
-/// `deliver_extra` is spliced into p3's `t-deliver` object — the
-/// review shape is `"depends_on": [...], "run_on": ["complete","error"],`
-/// naming a task in an EARLIER phase.
+/// `deliver_extra` is spliced into p3's `t-deliver` object, to add a `depends_on` on an earlier phase.
 fn fail_probe_fixture_with(deliver_command: &str, deliver_extra: &str) -> (TempDir, TempDir) {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
@@ -11201,8 +8992,6 @@ fn launch_fail_probe(home: &TempDir, flows: &TempDir) -> std::process::Output {
         .unwrap()
 }
 
-/// Every persisted step of the mission, keyed by step id (ids are unique
-/// across phases in this fixture), as `(status, output)`.
 fn probe_steps(dir: &std::path::Path) -> BTreeMap<String, (String, String)> {
     let mut out = BTreeMap::new();
     let steps_root = dir.join("steps");
@@ -11243,15 +9032,7 @@ fn probe_mission_and_phases(
     (dir, mission_id, mission, phases)
 }
 
-/// (#2310 swarm F, from the C2 post-merge review) A run whose declared
-/// work was ABANDONED — never ran, and never will — must not read
-/// "clean, 0 errored". `t-forward` sits in p1 and depends FORWARD on
-/// `t-late` in p2 with `run_on: ["error"]`; `t-late` completes, so
-/// `t-forward`'s condition can never be met and the phase-exit sweep
-/// abandons it. Nothing errors, so before this fix `build_envelope`
-/// reported `status: clean`, `errored_steps: []` and a summary line
-/// saying `1 step(s) complete, 0 errored` on a run that silently dropped
-/// half of what the config declared.
+/// `t-forward` waits on an error that `t-late` never has, so it is abandoned with nothing errored. Why: #2310.
 fn forward_edge_fixture() -> (TempDir, TempDir) {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
@@ -11302,8 +9083,6 @@ fn an_abandoned_declared_step_makes_the_run_degraded_never_clean() {
     let dir = one_mission_dir(&home);
     let steps = probe_steps(&dir);
 
-    // Precondition — the fixture must actually produce the shape under
-    // test: one completed step, one ABANDONED step, nothing errored.
     assert_eq!(steps["s-late"].0, "complete", "steps: {steps:#?}\n{stdout}");
     assert_eq!(
         steps["s-forward"].0, "abandoned",
@@ -11339,9 +9118,7 @@ fn an_abandoned_declared_step_makes_the_run_degraded_never_clean() {
     );
 }
 
-/// The fail probe's own envelope: it abandons three steps (`s-after`,
-/// `s-dep`, `s-chain`) alongside its errored one, and every one of them
-/// must be counted rather than silently dropped from the tally.
+/// Why: #2310.
 #[test]
 fn fail_probe_envelope_counts_its_abandoned_steps_too() {
     let (home, flows) = fail_probe_fixture("true");
@@ -11364,16 +9141,7 @@ fn fail_probe_envelope_counts_its_abandoned_steps_too() {
     assert_eq!(envelope["status"], serde_json::json!("degraded"), "{envelope}");
 }
 
-/// (#2310 fix-loop C1 / S4-2) A later phase's task that declares
-/// `run_on: ["complete","error"]` on a dependency that errored in an
-/// EARLIER phase RUNS, and its default-`run_on` siblings are
-/// cascade-abandoned with the originating step named. Before this packet
-/// `run_step_graph` ran once per phase over only the phases entered so
-/// far, so `cascade_abandon` never reached p2 and
-/// `dependency_satisfies_run_on` saw a still-`Planned` t-fail: s-dep,
-/// s-chain, s-dep2 and s-chain-err all sat `Planned` forever (s-dep2 ran
-/// only because its OWN readiness came from a Planned dependency it never
-/// waited on — and t-chain-err never ran at all).
+/// Why: #2310.
 #[test]
 fn fail_probe_cross_phase_cascade_and_run_on_error() {
     let (home, flows) = fail_probe_fixture("true");
@@ -11384,19 +9152,13 @@ fn fail_probe_cross_phase_cascade_and_run_on_error() {
     let steps = probe_steps(&one_mission_dir(&home));
 
     assert_eq!(steps["s-fail"].0, "error", "steps: {steps:#?}");
-    // The run_on-error chain gets a real chance to run, across the phase
-    // boundary, both hops.
     assert_eq!(steps["s-dep2"].0, "complete", "s-dep2 must run\n{stdout}\n{stderr}");
     assert_eq!(
         steps["s-chain-err"].0, "complete",
         "t-chain-err must run once its own run_on-error dependency reaches a terminal \
          status\nsteps: {steps:#?}\n{stdout}\n{stderr}"
     );
-    // The errored task's OWN later step is stranded, never abandoned by the
-    // cascade (that is deliberately outside its domain — see
-    // `cascade_abandon`'s doc) — the phase-exit sweep terminalizes it, and
-    // names the task's own failure so the operator reads the cause off the
-    // step itself rather than a bare "never started".
+    // Abandoned by the phase-exit sweep: the cascade never covers an errored task's own later steps. Why: #2310.
     assert_eq!(steps["s-after"].0, "abandoned", "steps: {steps:#?}");
     assert!(
         steps["s-after"].1.contains("s-fail"),
@@ -11404,7 +9166,6 @@ fn fail_probe_cross_phase_cascade_and_run_on_error() {
         steps["s-after"].1
     );
 
-    // The default-run_on chain is abandoned, naming the ORIGINATING step.
     for id in ["s-dep", "s-chain"] {
         assert_eq!(steps[id].0, "abandoned", "{id} must be Abandoned\nsteps: {steps:#?}");
         assert!(
@@ -11415,9 +9176,7 @@ fn fail_probe_cross_phase_cascade_and_run_on_error() {
     }
 }
 
-/// (#2310 fix-loop C3 / S4-3 / #2352 item 2) An errored MULTI-step task
-/// forwards the output of the step that made it terminal — not
-/// `step_ids.last()`, which for `t-fail` is the never-run `s-after`.
+/// Why: #2310, #2352.
 #[test]
 fn fail_probe_forwards_the_errored_steps_output_to_a_run_on_error_dependent() {
     let (home, flows) = fail_probe_fixture("true");
@@ -11432,9 +9191,7 @@ fn fail_probe_forwards_the_errored_steps_output_to_a_run_on_error_dependent() {
     );
 }
 
-/// (#2310 fix-loop C2 / S4-1) The whole-run invariant: a terminal mission
-/// never persists a non-terminal step, and the envelope's per-phase
-/// outcomes equal the phase records on disk.
+/// Why: #2310.
 #[test]
 fn fail_probe_terminal_mission_has_no_non_terminal_step_and_envelope_matches_disk() {
     let (home, flows) = fail_probe_fixture("true");
@@ -11454,15 +9211,7 @@ fn fail_probe_terminal_mission_has_no_non_terminal_step_and_envelope_matches_dis
     for phase in envelope["phases"].as_array().unwrap() {
         let real_id = phase["phase_id"].as_str().unwrap();
         let short = real_id.rsplit('-').next().unwrap().to_string();
-        // (#2406) `Degraded` drives the SAME lifecycle terminal `Complete`
-        // does — `PhaseStatus` has no third terminal to persist it as (see
-        // `crew::envelope::PhaseOutcomeKind`'s own doc). Before #2406 this
-        // match only knew Complete/else-Abandoned, which is exactly the
-        // over-collapse the fixture below caught: p2 has a genuine mix (2
-        // of 4 steps completed, 2 cascade-abandoned) that the pre-#2406
-        // rule read straight to Abandoned on disk — this real end-to-end
-        // fixture is independent proof the bug was reachable outside the
-        // review pipeline too.
+        // `Degraded` persists as `Complete`: `PhaseStatus` has no third terminal. Why: #2406.
         let want = match phase["outcome"].as_str().unwrap() {
             "Complete" | "complete" | "Degraded" | "degraded" => "complete",
             _ => "abandoned",
@@ -11474,17 +9223,8 @@ fn fail_probe_terminal_mission_has_no_non_terminal_step_and_envelope_matches_dis
             phases.get(&short)
         );
     }
-    // p1 errored with nothing else completing in it: Abandoned, unchanged
-    // by #2406 (the "nothing complete" case).
     assert_eq!(phases.get("p1").map(String::as_str), Some("abandoned"), "{phases:#?}");
-    // (#2406) p2's default `run_on` chain cascade-abandoned TWO steps, but
-    // TWO OTHER steps in the same phase completed for real
-    // (`s-chain-err`/`s-deliver` — see the envelope's own `payload.
-    // completed_steps`) — a genuine terminal mix. Before #2406 this read
-    // "abandoned" on disk, discarding the fact real work shipped; the
-    // envelope's own per-phase outcome is the more precise assertion (it
-    // must say `degraded`, not merely "not abandoned"), and the disk
-    // status is its lifecycle-terminal consequence.
+    // p2 is a real mix: two steps completed, the cascade abandoned two. Why: #2406.
     let p2_outcome = envelope["phases"]
         .as_array()
         .unwrap()
@@ -11495,11 +9235,7 @@ fn fail_probe_terminal_mission_has_no_non_terminal_step_and_envelope_matches_dis
     assert_eq!(p2_outcome, "degraded", "p2 has 2 complete + 2 abandoned steps — a mix, not a clean abandon");
     assert_eq!(phases.get("p2").map(String::as_str), Some("complete"), "{phases:#?}");
 
-    // …and the BOARD agrees. `mission status` reported "board is clean,
-    // drift: []" through the whole S4-1/S4-2 class because every rule
-    // stopped at the phase; now that the step-level rules exist (#2310
-    // fix-loop C4), a clean board is evidence rather than a blind spot —
-    // this assertion is red the moment either half regresses.
+    // The step-level drift rules are what make a clean board evidence here. Why: #2310.
     let board = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -11518,20 +9254,7 @@ fn fail_probe_terminal_mission_has_no_non_terminal_step_and_envelope_matches_dis
     );
 }
 
-/// (#2310 fix-loop C2 / C2-2) The two step-level drift kinds suggest
-/// `darkmux mission finalize <id>` — so that command has to be a REMEDY,
-/// not a no-op. `mission_terminal_*` bails "already Finalized" BEFORE its
-/// #1504 reconcile runs, so on an already-closed mission (which is every
-/// mission these two rules can fire on) the row was permanent: the board
-/// told the operator to run a command that changed nothing, forever.
-///
-/// Builds the exact shape by hand — a `Planned` step persisted under a
-/// Finalized mission's Complete phase, the residue a SIGKILLed run leaves —
-/// then asserts drift fires, `mission finalize` clears it, and the step is
-/// Abandoned on disk with a reason naming why.
-///
-/// This is also the disk→rule wiring pin for `live_steps_for` (C2-3):
-/// mutating it to return an empty map turns this test red.
+/// The residue a killed run leaves: a `Planned` step under a finalized mission. Why: #2310.
 #[test]
 fn finalize_reconciles_a_planned_step_under_an_already_terminal_phase() {
     let (home, flows) = forward_dep_fixture();
@@ -11547,7 +9270,6 @@ fn finalize_reconciles_a_planned_step_under_an_already_terminal_phase() {
     assert_eq!(mission["status"], serde_json::json!("finalized"));
     assert_eq!(phases.get("p1").map(String::as_str), Some("complete"));
 
-    // Seed the residue: one more step, `Planned`, under p1 (Complete).
     let p1_dir = fs::read_dir(dir.join("steps"))
         .unwrap()
         .filter_map(|e| e.ok())
@@ -11593,7 +9315,6 @@ fn finalize_reconciles_a_planned_step_under_an_already_terminal_phase() {
         .to_string();
     assert!(suggest.contains("mission finalize"), "got {suggest:?}");
 
-    // Run the command the board itself suggested.
     let fixed = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -11634,21 +9355,7 @@ fn finalize_reconciles_a_planned_step_under_an_already_terminal_phase() {
     );
 }
 
-/// (#2310 fix-loop, S4-4 — NOT this packet) The SIGKILL / hang shape: a
-/// `procedural.shell` step running `sleep` has no deadline and no child
-/// registration today, so SIGTERM/SIGINT do nothing until the command
-/// returns and a SIGKILL leaves the mission Active, the phase running, an
-/// orphan `sh`/`sleep`, and — before C4 — a board that called that clean.
-///
-/// `#[ignore]`d because the bounded-execution helper it asserts against
-/// belongs to fix-loop packet D (`mods.gate` + `procedural.shell` timeout +
-/// child registration) and has not merged. The assertions are written
-/// against the shape D will produce, so the test flips to live by deleting
-/// the attribute once D lands rather than being invented from scratch then
-/// — the "assertion written now and skipped, naming what is missing and who
-/// owns it" discipline. What THIS packet already guarantees, and what the
-/// test therefore also asserts, is the C4 half: whatever state the kill
-/// leaves behind, the board NAMES it instead of reporting clean.
+/// Why: #2310.
 #[test]
 #[ignore = "needs fix-loop packet D: procedural.shell bounded deadline + child registration (S4-4)"]
 fn hung_shell_step_is_bounded_and_the_board_names_what_the_kill_left() {
@@ -11657,7 +9364,6 @@ fn hung_shell_step_is_bounded_and_the_board_names_what_the_kill_left() {
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
         .env("DARKMUX_LMS_BIN", "/usr/bin/true")
-        // Packet D's knob: the per-step bounded-execution deadline.
         .env("DARKMUX_STEP_EXEC_TIMEOUT_SECONDS", "2")
         .args(["mission", "launch", "fail-probe"])
         .output()
@@ -11668,9 +9374,6 @@ fn hung_shell_step_is_bounded_and_the_board_names_what_the_kill_left() {
         "the hung step must be killed at its deadline and say so, got:\n{stderr}"
     );
 
-    // Whatever the kill left, no step stays non-terminal under a terminal
-    // mission — and if one somehow does, the board says so rather than
-    // reporting clean (#2310 fix-loop C4).
     let dir = one_mission_dir(&home);
     let steps = probe_steps(&dir);
     let live: Vec<_> = steps
@@ -11701,11 +9404,7 @@ fn hung_shell_step_is_bounded_and_the_board_names_what_the_kill_left() {
     }
 }
 
-/// (#2310 fix-loop C5 / S4-C1) A run whose DELIVERING task — the one
-/// `outcome_from` names — itself ended Error exits non-zero, even though
-/// earlier steps completed and the run-level status is therefore
-/// `Degraded`. Nothing was delivered; a workflow consumer must not read
-/// that as success.
+/// Why: #2310.
 #[test]
 fn fail_probe_errored_delivery_task_exits_non_zero() {
     let (home, flows) = fail_probe_fixture("exit 1");
@@ -11717,9 +9416,7 @@ fn fail_probe_errored_delivery_task_exits_non_zero() {
         Some(1),
         "a run whose delivery task errored must exit 1\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    // The status has ONE owner (`MissionOutcomeStatus::decide`): the exit code
-    // is derived from it, so the envelope (which `run list` and the runs board
-    // read) must agree and say `error`, never `degraded` over an exit 1.
+    // The exit code derives from the run status, so the envelope must say `error` too. Why: #3039.
     let envelope: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(one_mission_dir(&home).join("envelope.json")).unwrap()).unwrap();
     assert_eq!(
@@ -11729,16 +9426,7 @@ fn fail_probe_errored_delivery_task_exits_non_zero() {
     );
 }
 
-/// (#2310 fix-loop C1 / S4-2) The review / crawl shape specifically: a
-/// DELIVERY task in the last phase whose `depends_on` reaches back into an
-/// earlier phase (`deliver` ← `create-mod` / `records-gather`) and which
-/// declares `run_on: ["complete","error"]` so it survives an upstream
-/// failure. Every edge in both built-in configs crosses a phase boundary,
-/// which is exactly the set the per-phase scheduler split (#2300) made the
-/// `run_on` contract inert over: `deliver` works there today only because
-/// it happens to declare NO `depends_on`. Wire one up and, before this
-/// packet, it never ran at all — its dependency sat `Planned` forever
-/// instead of reaching the `Abandoned` its `run_on` accepts.
+/// Why: #2310.
 #[test]
 fn fail_probe_cross_phase_delivery_task_runs_on_an_upstream_error() {
     let (home, flows) = fail_probe_fixture_with(
@@ -11756,15 +9444,13 @@ fn fail_probe_cross_phase_delivery_task_runs_on_an_upstream_error() {
         "the delivery task must still run when its cross-phase dependency died\n\
          steps: {steps:#?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    // …and it delivers KNOWING WHY: the cascade's origin text reaches it
-    // through `t-dep`, two hops and two phase boundaries from `s-fail`.
+    // The cascade's origin text travels through `t-dep`, two hops and two phases from `s-fail`.
     assert!(
         steps["s-deliver"].1.contains("s-fail"),
         "the delivery task must receive the ORIGINATING failure's reason as its input, \
          got {:?}",
         steps["s-deliver"].1
     );
-    // And the whole-run invariant holds on this shape too.
     let live: Vec<_> = steps
         .iter()
         .filter(|(_, (status, _))| status == "planned" || status == "running")
@@ -11772,20 +9458,7 @@ fn fail_probe_cross_phase_delivery_task_runs_on_an_upstream_error() {
     assert!(live.is_empty(), "terminal mission still holds non-terminal steps: {live:#?}");
 }
 
-// ─── forward-dependency probe (#2310 fix-loop C2 / C2-1) ───────────────
-//
-// The A/B the post-merge review of #2368 proved. `depends_on` ids are
-// DOCUMENT-WIDE (see `TaskConfig::depends_on`), so a task in phase 1 may
-// legally name a task in phase 2 — the per-phase scheduler split (#2300)
-// runs every pass over the CUMULATIVE maps, so phase 2's pass runs it.
-//
-//   p1  t-early                                (no deps)
-//       t-forward  depends_on ["t-late"]       (a FORWARD edge)
-//   p2  t-late
-//
-// The first cut of the phase-exit sweep abandoned `t-forward` "not
-// started" at p1's exit: declared work dropped, p1 closed Abandoned, exit
-// 0, "0 errored". The whole shape must survive instead.
+// `depends_on` ids are document-wide, so a p1 task may name a p2 task. Why: #2310.
 fn forward_dep_fixture() -> (TempDir, TempDir) {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
@@ -11821,8 +9494,6 @@ fn forward_dep_fixture() -> (TempDir, TempDir) {
     (home, flows)
 }
 
-/// A forward `depends_on` still RUNS — and the phase that declared it
-/// closes `Complete`, on disk and in the envelope.
 #[test]
 fn forward_dep_task_runs_in_the_later_phases_pass() {
     let (home, flows) = forward_dep_fixture();
@@ -11857,8 +9528,6 @@ fn forward_dep_task_runs_in_the_later_phases_pass() {
     );
     assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
 
-    // The phase that DECLARED the forward edge earned Complete — it is not
-    // "abandoned" for having held a step its own pass could not run.
     assert_eq!(phases.get("p1").map(String::as_str), Some("complete"), "{phases:#?}");
     assert_eq!(phases.get("p2").map(String::as_str), Some("complete"), "{phases:#?}");
     assert_eq!(mission["status"], serde_json::json!("finalized"), "mission: {mission}");
@@ -11873,9 +9542,7 @@ fn forward_dep_task_runs_in_the_later_phases_pass() {
     }
 }
 
-/// (#2310 fix-loop C2 / S4-1) The same whole-run invariant on a CLEAN run:
-/// persisting every minted step at mint time must not leave a `Planned`
-/// file behind on a run where everything completed.
+/// Persisting every step at mint must not leave a `Planned` one behind. Why: #2310.
 #[test]
 fn clean_generic_run_leaves_no_non_terminal_step_behind() {
     let (home, flows, _plan) = grow_fixture(r#"{"units":[{"id":"u-1","rule":"r"}]}"#, "");
@@ -11889,30 +9556,7 @@ fn clean_generic_run_leaves_no_non_terminal_step_behind() {
     assert!(live.is_empty(), "a clean run must persist only Complete steps: {live:#?}");
 }
 
-/// (live proof 2026-09-05, frontier control) The create-mod message is the
-/// one lever left after the gate learned to absorb three kit shapes
-/// mechanically: local coder seats wrote kits in container coordinates, with
-/// miscounted hunk headers, in code fences, and without a terminating
-/// newline — a clean-context frontier seat given the SAME message wrote
-/// four of four kits that applied raw.
-///
-/// (#2310 P4e) This test used to assert the message was byte-identical in
-/// `crawl.json` and `review.json`. P4e made review's create-mods task a
-/// bounded WAIT with no local seat and no message at all, so for one packet
-/// the message was `crawl.json`'s alone.
-///
-/// (#2310 P4f) It is SHARED again, by a different task: review now also
-/// ships `create-mod-dispatch`, off by default, which staffs the same seat
-/// with a `coder` on a HOSTED ENDPOINT profile for the unattended runner.
-/// That template does read a message, and it must be the same one, because
-/// it is the same job — read the finding, write the smallest applying diff,
-/// call `create_mod`. Its kit-shape clauses are what the measurement found
-/// local seats failing and a frontier-class seat passing; a divergence
-/// between the two configs would mean two different specifications of the
-/// artifact `mods.gate` has to `git apply`, drifting silently.
-///
-/// The WAIT template still carries no message and must not grow one — that
-/// would mean a local seat came back into the attended path.
+/// Both seats do the same job, so a divergence would give `mods.gate` two kit specifications. Why: #2391, #2395.
 #[test]
 fn the_create_mod_message_names_the_kit_shape_and_is_shared_by_both_configs() {
     fn create_mod_messages(doc: &str) -> Vec<String> {
@@ -11938,9 +9582,7 @@ fn the_create_mod_message_names_the_kit_shape_and_is_shared_by_both_configs() {
     let mut crawl = create_mod_messages(include_str!("../templates/builtin/mission-configs/crawl.json"));
     assert_eq!(crawl.len(), 1, "exactly one create-mod message in crawl.json: {crawl:?}");
     let crawl = crawl.remove(0);
-    // (#2310 P4f) The review config carries EXACTLY ONE, and it is the
-    // `create-mod-dispatch` template's — the endpoint seat. The WAIT
-    // template must still carry none.
+    // Only the endpoint seat's template carries it; one on the wait would mean a local seat came back. Why: #2310.
     let mut review =
         create_mod_messages(include_str!("../templates/builtin/mission-configs/review.json"));
     assert_eq!(
@@ -11956,9 +9598,6 @@ fn the_create_mod_message_names_the_kit_shape_and_is_shared_by_both_configs() {
         "the create-mod message must be BYTE-IDENTICAL in crawl.json and review.json — same job, \
          same specification of the kit `mods.gate` has to `git apply`"
     );
-    // And it must hang off `create-mod-dispatch`, not off the wait
-    // template: the message reaching the wrong task would pass the
-    // byte-identity assertion above while meaning the opposite thing.
     let doc: serde_json::Value =
         serde_json::from_str(include_str!("../templates/builtin/mission-configs/review.json"))
             .expect("review.json parses");
@@ -11974,7 +9613,7 @@ fn the_create_mod_message_names_the_kit_shape_and_is_shared_by_both_configs() {
         .iter()
         .find(|t| t["id"] == serde_json::json!("create-mod-dispatch"))
         .expect("the create-mod-dispatch template");
-    // On the dispatch step itself: `grow.config` reaches the gate step too.
+    // On the step itself: `grow.config` also reaches the gate step.
     assert_eq!(dispatch["steps"][0]["config"]["message"], serde_json::json!(review));
     let wait = tasks
         .iter()
@@ -11990,7 +9629,7 @@ fn the_create_mod_message_names_the_kit_shape_and_is_shared_by_both_configs() {
         "exactly as they appear",
         "not inside a code fence",
         "end with a newline",
-        // (#3112) Expanded where the dispatch's sandbox sees the workdir.
+        // Expanded where the dispatch's sandbox sees the workdir. Why: #3112.
         "mounted at `${WORKSPACE_ROOT}/<source>`",
         "A diff written into your reply is not a mod",
     ] {
@@ -11998,19 +9637,7 @@ fn the_create_mod_message_names_the_kit_shape_and_is_shared_by_both_configs() {
     }
 }
 
-// ─── #2310 P4f: the unattended cloud seat, off by default ──────────────
-//
-// `create-mod-dispatch` is the SECOND way to staff the create-mods seat: a
-// `coder` on a hosted-endpoint profile, for the self-hosted runner where no
-// orchestrator session exists to receive the create_finding hook and a
-// bounded wait therefore waits for nothing. It ships `enabled: false` and
-// `excludes: ["create-mod"]`.
 
-/// The document as SHIPPED validates clean — the new input and the new
-/// template add no findings, including on the inputs path (`{{mod_seat_
-/// profile}}` is a declared, optional, whole-value placeholder, so neither
-/// the undeclared-placeholder check nor the embedded-optional warning has
-/// anything to say about it).
 #[test]
 fn review_ships_both_mod_seat_templates_and_validates_clean() {
     let cfg: darkmux_crew::mission_config::MissionConfig =
@@ -12019,7 +9646,6 @@ fn review_ships_both_mod_seat_templates_and_validates_clean() {
     let findings = cfg.validate(&[]);
     assert!(findings.is_empty(), "review as shipped must validate clean: {findings:?}");
 
-    // Defaults: the wait template is live, the endpoint template is not.
     let tasks: Vec<_> = cfg
         .phases
         .iter()
@@ -12037,11 +9663,7 @@ fn review_ships_both_mod_seat_templates_and_validates_clean() {
     assert!(!seat.is_enabled(), "the endpoint seat ships OFF");
     assert_eq!(seat.excludes, vec!["create-mod".to_string()]);
     assert_eq!(seat.role_id.as_deref(), Some("coder"));
-    // The seat is pinned by the step's own `profile_name` override — the
-    // key `dispatch.internal` reads (`builtins::task_or_config_str`) — fed
-    // from the `mod_seat_profile` input.
-    // It lives on that step, not in `grow.config`, which every step of the
-    // copy gets and the gate step would refuse.
+    // On the step, not in `grow.config`, which also reaches the gate step and would be refused there.
     let dispatch_step = seat.steps.iter().find(|s| s.kind == "dispatch.internal").expect("the dispatch step");
     assert_eq!(
         dispatch_step.config["profile_name"],
@@ -12052,9 +9674,6 @@ fn review_ships_both_mod_seat_templates_and_validates_clean() {
         cfg.inputs.iter().any(|i| i.name == "mod_seat_profile" && i.required != Some(true)),
         "and `mod_seat_profile` is a declared, optional input"
     );
-    // Mutation guard for the `default: 0` the P4e packet set: the endpoint
-    // seat must not have changed the wait's own default out from under an
-    // attended operator.
     let wait_default = cfg
         .inputs
         .iter()
@@ -12063,9 +9682,7 @@ fn review_ships_both_mod_seat_templates_and_validates_clean() {
     assert_eq!(wait_default, Some(serde_json::json!("0")), "the wait's `0 = skip` default is untouched");
 }
 
-/// Both seats enabled is a validate-time `Error` naming BOTH tasks — two
-/// mod-writing tasks per finding is not a degraded run, it is a duplicated
-/// seat, and the operator's fix is one `enabled` field.
+/// Why: #2395.
 #[test]
 fn enabling_both_mod_seat_templates_is_a_validate_error_naming_them() {
     let mut doc: serde_json::Value =
@@ -12098,17 +9715,6 @@ fn enabling_both_mod_seat_templates_is_a_validate_error_naming_them() {
     );
 }
 
-/// The shared fixture for the endpoint-seat tests: a `DARKMUX_HOME` holding
-/// a user-tier `review.json` with the two `enabled` fields flipped
-/// (exactly how a runner opts in), a workspace spec, an empty diff, and a
-/// profile registry defining `grok-endpoint`.
-///
-/// The registry is written to a temp file and reached through
-/// `DARKMUX_PROFILES` deliberately: `profiles::default_locations()` does
-/// NOT honor `DARKMUX_HOME` — it searches the cwd and the REAL `$HOME` —
-/// so a test that merely sets `DARKMUX_HOME` and names a profile would read
-/// whatever registry the developer happens to have, and pass or fail on
-/// their machine's contents.
 struct EndpointSeatFixture {
     _workdir: TempDir,
     home: TempDir,
@@ -12135,9 +9741,7 @@ fn endpoint_seat_fixture() -> EndpointSeatFixture {
     let diff_path = workdir.path().join("d.diff");
     fs::write(&diff_path, "").unwrap();
 
-    // An ENDPOINT profile, so nothing here is a local placement. Nothing is
-    // ever called at this URL — every test using this fixture stops at the
-    // dry run.
+    // Never called: every test using this fixture stops at the dry run.
     let profiles_path = workdir.path().join("profiles.json");
     fs::write(
         &profiles_path,
@@ -12156,8 +9760,6 @@ fn endpoint_seat_fixture() -> EndpointSeatFixture {
     )
     .unwrap();
 
-    // The built-in document, copied to the user tier with TWO fields
-    // flipped — the whole opt-in.
     let mut doc: serde_json::Value =
         serde_json::from_str(include_str!("../templates/builtin/mission-configs/review.json"))
             .expect("review.json parses");
@@ -12201,10 +9803,6 @@ fn endpoint_seat_dry_run(fx: &EndpointSeatFixture, seat: &str) -> std::process::
         .expect("mission launch review --dry-run runs")
 }
 
-/// A user-tier copy with the two `enabled` fields flipped — exactly how a
-/// runner opts in — mints the coder dispatch and NOT the wait. The
-/// dry-run graph is where the operator sees which seat is live: the other
-/// template is pruned at mint, never drawn gray.
 #[test]
 fn review_dry_run_shows_the_endpoint_seat_when_a_user_tier_copy_enables_it() {
     let fx = endpoint_seat_fixture();
@@ -12217,8 +9815,7 @@ fn review_dry_run_shows_the_endpoint_seat_when_a_user_tier_copy_enables_it() {
         stdout.contains("dispatch.internal"),
         "and its step is the coder dispatch:\n{stdout}"
     );
-    // `procedural.shell` appears exactly once in this document — the wait
-    // step — so its ABSENCE is the proof the wait template was pruned.
+    // Only the wait step uses `procedural.shell`, so its absence proves the wait was pruned.
     assert!(
         !stdout.contains("procedural.shell"),
         "the wait template is pruned at mint, so no wait step is drawn:\n{stdout}"
@@ -12226,19 +9823,7 @@ fn review_dry_run_shows_the_endpoint_seat_when_a_user_tier_copy_enables_it() {
     assert!(!fx.home.path().join("missions").exists(), "a dry run mints nothing");
 }
 
-/// (#2310 P4f review, CONSIDER 3) A typo'd `mod_seat_profile` is REFUSED,
-/// naming the value and pointing at `darkmux profile list`.
-///
-/// Without this the launch proceeded and the seat silently became the
-/// machine's local default: `ProfileRegistry::resolve_active` falls back to
-/// `default_profile` when the requested name is undefined — deliberately,
-/// and documented as such, so a machine-agnostic caller can name a profile
-/// each machine may or may not define. That contract's own doc says the
-/// caller "can detect a fallback (resolved name != requested name) and
-/// surface it"; nothing on this path did. The operator asked for a cloud
-/// seat, got a local model, and every flow record still read
-/// `handle: coder` — a substitution with no signal anywhere (#44: never
-/// silently substitute the operator's stated intent).
+/// Never a silent fallback to the default profile: the operator asked for a cloud seat. Why: #44.
 #[test]
 fn a_mod_seat_profile_naming_no_defined_profile_refuses_the_launch() {
     let fx = endpoint_seat_fixture();
@@ -12259,16 +9844,13 @@ fn a_mod_seat_profile_naming_no_defined_profile_refuses_the_launch() {
         stderr.contains("darkmux profile list"),
         "and points at the command that lists the real names: {stderr}"
     );
-    // The silent-substitution tell: the refusal must not read as if the
-    // default were an acceptable stand-in.
     assert!(
         !out.status.success() && !stderr.contains("falling back"),
         "a fallback is exactly what this refuses to do: {stderr}"
     );
 }
 
-/// The positive leg: a DEFINED name proceeds. Without it the test above
-/// would pass against a check that refused every launch.
+/// Control: the check above must not refuse every launch.
 #[test]
 fn a_mod_seat_profile_naming_a_defined_profile_proceeds() {
     let fx = endpoint_seat_fixture();
@@ -12284,19 +9866,8 @@ fn a_mod_seat_profile_naming_a_defined_profile_proceeds() {
     );
 }
 
-// ─── #2310 P4e: review's create-mods waits for a frontier mod ────────
-//
-// The seat that writes a mod moved off the local tier (see the config's own
-// `create-mods` phase description). What ships in `review.json` is
-// therefore not a coder dispatch but a shell command, and a shell command in
-// a JSON document is exactly the kind of artifact that rots silently. These
-// tests execute the SHIPPED BYTES: `create_mod_wait_command` pulls the
-// command out of the embedded config and sets the two variables the step's
-// `env` would have set, so a change to the command text is a change these
-// tests see.
 
-/// The `create-mod` task's wait command, as shipped, run with the finding key
-/// and bound in the environment the way the step's `env` provides them.
+/// The shipped command text, unchanged, so editing the config changes what these tests run. Why: #2310.
 fn create_mod_wait_command(finding_key: &str, bound: &str) -> String {
     let doc: serde_json::Value =
         serde_json::from_str(include_str!("../templates/builtin/mission-configs/review.json"))
@@ -12310,15 +9881,10 @@ fn create_mod_wait_command(finding_key: &str, bound: &str) -> String {
     let raw = phase["tasks"][0]["steps"][0]["config"]["command"]
         .as_str()
         .expect("the create-mod task's wait step carries a shell command");
-    // The shipped command reads both values from the environment the step's
-    // `env` sets (#3074), so the test sets them the same way: quoted, and
-    // exported ahead of the unchanged command text.
+    // Set as the step's `env` sets them: quoted, ahead of the unchanged command text. Why: #3074.
     format!("export DARKMUX_FINDING_KEY='{finding_key}' DARKMUX_MOD_WAIT_SECONDS='{bound}'\n{raw}")
 }
 
-/// Record a mod naming `finding_key` through the real `mod create` verb, in
-/// the store `home` roots — the same call the `darkmux-mod-create` skill's
-/// subagent makes.
 fn record_mod_for(home: &std::path::Path, workdir: &std::path::Path, finding_key: &str) {
     let kit = workdir.join(format!("kit-{}.diff", finding_key.replace('/', "-")));
     fs::write(&kit, "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n").unwrap();
@@ -12333,9 +9899,7 @@ fn record_mod_for(home: &std::path::Path, workdir: &std::path::Path, finding_key
             finding_key,
             "--kit-kind",
             "unified-diff",
-            // (#2386) These fixtures seed a mod for a finding key they never
-            // store — exactly the case the flag exists for. Without it the
-            // seed is refused, which is the new contract working.
+            // These fixtures never store the finding. Why: #2386.
             "--allow-missing-finding",
             "--kit",
             &kit.to_string_lossy(),
@@ -12350,41 +9914,14 @@ fn record_mod_for(home: &std::path::Path, workdir: &std::path::Path, finding_key
 }
 
 // ===== DARKMUX-SPAWN-HELPERS: BEGIN (#2710) ==========================
-//
-// (#2710) The `sh` spawns are fenced too. The child is a shell, but the
-// script it runs calls `$DARKMUX_BIN`, so the grandchild is a darkmux
-// process inheriting everything the shell inherited — and until this
-// fence the structural guard had no way to see either site.
+// The child is a shell, but its script runs darkmux, which inherits the shell's environment.
 
-/// Run the shipped wait command with a real store behind it.
 fn run_wait_command(home: &std::path::Path, command: &str) -> std::process::Output {
-    // (#2184) The child here is `sh`, not darkmux — but the shell script it
-    // runs invokes `$DARKMUX_BIN`, so the isolation still has to be applied,
-    // and the structural guard cannot see it (nothing on this line names the
-    // binary except through the helper). `DARKMUX_HOME` is the caller's on
-    // purpose: these tests seed a mod store there and the command must read
-    // the same one. `HOME` is a throwaway so the accessors that resolve
-    // through `dirs::home_dir()` instead (see `darkmux_std_cmd`'s doc) can't
-    // reach the operator either.
-    // (#2704 fix-pass) Same neutralization as `darkmux_std_cmd`. Measured
-    // before this line: with `DARKMUX_MODS_DIR` exported, the seeding side
-    // (`record_mod_for`, which goes through `darkmux_cmd()`) wrote to
-    // `<home>/mods` while THIS child inherited the ambient store and read
-    // somewhere else, so `the_wait_command_returns_at_once…` polled the
-    // full 60-second bound and failed. They agreed before only because
-    // BOTH inherited — agreement by coincidence, not isolation.
-    //
-    // (#2710) FIRST, not last. `neutralize_state_vars` now clears
-    // `DARKMUX_HOME` along with the rest, so the caller's pin below has to
-    // come after it. Measured while making that change: with the call left
-    // where it used to sit, the pin was erased, this child read a different
-    // mod store than `record_mod_for` wrote, and
-    // `the_wait_command_returns_at_once…` burned its full 60-second bound
-    // again — the identical symptom, from the opposite cause.
+    // Neutralize first: it clears the root the caller pins below. Why: #2710.
     let mut cmd = std::process::Command::new("sh");
     neutralize_state_vars(&mut cmd);
     let child_home = isolated_roots().0;
-    // (#2707) The grandchild is darkmux, so it builds darkmux temp paths.
+    // The grandchild is darkmux, so it builds darkmux temp paths. Why: #2707.
     pin_child_tmpdir(&mut cmd, &child_home);
     cmd.arg("-c")
         .arg(command)
@@ -12396,9 +9933,7 @@ fn run_wait_command(home: &std::path::Path, command: &str) -> std::process::Outp
 
 // ===== DARKMUX-SPAWN-HELPERS: END (#2710) ============================
 
-/// (#2310 P4e) The SHAPE of the change: no local seat is staffed for mod
-/// creation any more. Red-proved by restoring `dispatch.internal` as the
-/// first step — every assertion below fails.
+/// Why: #2393.
 #[test]
 fn review_create_mods_waits_for_a_mod_instead_of_dispatching_a_coder() {
     let doc: serde_json::Value =
@@ -12412,9 +9947,7 @@ fn review_create_mods_waits_for_a_mod_instead_of_dispatching_a_coder() {
         .find(|i| i["name"] == serde_json::json!("mod_wait_seconds"))
         .expect("review declares mod_wait_seconds");
     assert_eq!(input["required"], serde_json::json!(false));
-    // The unattended path (the self-hosted runner) has no orchestrator
-    // session to receive the hook and no frontier seat, so the DEFAULT must
-    // be "do not wait".
+    // An unattended run has no session to write the mod, so the default is not to wait. Why: #2310.
     assert_eq!(
         input["default"],
         serde_json::json!("0"),
@@ -12447,8 +9980,7 @@ fn review_create_mods_waits_for_a_mod_instead_of_dispatching_a_coder() {
         vec!["procedural.shell", "mods.gate"],
         "wait then gate: no dispatch step: {task}"
     );
-    // The wait's keys live on the wait step: `grow.config` reaches the gate
-    // step too, which refuses them.
+    // On the wait step: `grow.config` also reaches the gate step, which refuses these keys.
     let wait_config = &task["steps"][0]["config"];
     let command = wait_config["command"].as_str().unwrap();
     let env = &wait_config["env"];
@@ -12459,9 +9991,6 @@ fn review_create_mods_waits_for_a_mod_instead_of_dispatching_a_coder() {
     }
 }
 
-/// (#2310 P4e) A mod already in the store when the step starts: the wait
-/// returns at once. Red-proved by inverting `grep -q` to `grep -qv` — the
-/// command then runs the full bound and exits 1.
 #[test]
 fn the_wait_command_returns_at_once_when_a_mod_already_names_the_finding() {
     let home = TempDir::new().unwrap();
@@ -12481,10 +10010,6 @@ fn the_wait_command_returns_at_once_when_a_mod_already_names_the_finding() {
     );
 }
 
-/// (#2310 P4e) The real shape of the loop: the mod does not exist when the
-/// step starts and the frontier records it while the step is waiting.
-/// Red-proved by deleting the `while` loop's `sleep`/re-check (a single
-/// probe then exit) — the mod lands after the probe and the step errors.
 #[test]
 fn the_wait_command_completes_when_the_mod_appears_mid_wait() {
     let home = TempDir::new().unwrap();
@@ -12510,24 +10035,8 @@ fn the_wait_command_completes_when_the_mod_appears_mid_wait() {
     assert!(stdout.contains("sess-midwait/3"), "the output names the finding it waited for: {stdout}");
 }
 
-/// (#2310 P4e review, item 8) No mod inside the bound is a CLEAN outcome,
-/// not an error. A frontier that read the finding and declined to write a
-/// mod — because it is a search-form finding, or because the finding does
-/// not hold — is the correct behavior, and the skill instructs it
-/// explicitly. Exiting non-zero there made every decline an Error step and
-/// finalized the run Degraded, which reads as "darkmux broke" for the one
-/// path the design calls right. So the bound-exhausted branch exits 0 with
-/// `found: false`; the gate then records its ordinary no-mod skip and the
-/// deliverer renders the finding as a question. A non-numeric bound is
-/// still exit 2 (a real config defect), and an infra failure still errors.
-///
-/// The store is deliberately NOT empty: it holds a mod for a DIFFERENT
-/// finding, because the probe's whole job is `mod list --for <this key>`
-/// and an empty store would pass just as well with the filter dropped.
-/// Red-proved three ways: change the terminal `exit 1`/`exit 0` back to
-/// `exit 1` (the status assertion fails); delete `--for "$key"` from the
-/// command (the unrelated mod satisfies this finding's wait and `found`
-/// comes back true); flip the terminal `"found":false` to `"found":true`.
+/// Declining to write a mod is a correct outcome, so an expired wait is not an error. Why: #2393.
+/// The store holds a mod for another finding, so a dropped `--for` filter fails here.
 #[test]
 fn the_wait_command_completes_with_found_false_when_no_mod_appears_within_the_bound() {
     let home = TempDir::new().unwrap();
@@ -12556,19 +10065,16 @@ fn the_wait_command_completes_with_found_false_when_no_mod_appears_within_the_bo
 
 // ===== DARKMUX-SPAWN-HELPERS: BEGIN (#2710) ==========================
 
-/// Run the shipped wait command with `DARKMUX_BIN` overridden — for tests
-/// that need the `mod list` call itself to fail, rather than the real
-/// binary under test.
 fn run_wait_command_with_bin(
     home: &std::path::Path,
     command: &str,
     darkmux_bin: &str,
 ) -> std::process::Output {
-    // (#2710) Neutralize FIRST, pin SECOND — see `run_wait_command`.
+    // Neutralize first, then pin. Why: #2710.
     let mut cmd = std::process::Command::new("sh");
     neutralize_state_vars(&mut cmd);
     let child_home = isolated_roots().0;
-    // (#2707) See `run_wait_command`.
+    // Why: #2707.
     pin_child_tmpdir(&mut cmd, &child_home);
     cmd.arg("-c")
         .arg(command)
@@ -12580,20 +10086,7 @@ fn run_wait_command_with_bin(
 
 // ===== DARKMUX-SPAWN-HELPERS: END (#2710) ============================
 
-/// (#2552) `mod list` never runs at all — the binary the step calls back
-/// into does not exist (a worktree build not yet installed, a `PATH` a
-/// launcher forgot to carry). Before the fix, this poll's own `if ... |
-/// grep -q '"key"'` collapsed a 127 (command not found) into the same
-/// branch as "no mod yet" — silently discarded by `2>/dev/null` — and the
-/// step polled for the FULL bound before reporting `found: false`, naming
-/// no cause. Now it must fail on the FIRST probe, naming the exit code and
-/// what the shell said, so an operator debugging a stuck wait is pointed at
-/// the binary rather than at the mod-writing step.
-///
-/// Red-proved: reverting this poll to the shipped
-/// `... 2>/dev/null | grep -q '"key"'` shape turns this red — the step
-/// exits 0 with `found:false` after burning the whole bound instead of
-/// failing on the first probe.
+/// Why: #2552.
 #[test]
 fn the_wait_command_fails_fast_when_the_darkmux_binary_is_missing() {
     let home = TempDir::new().unwrap();
@@ -12619,9 +10112,7 @@ fn the_wait_command_fails_fast_when_the_darkmux_binary_is_missing() {
         stderr.contains("exit"),
         "and the exit status, so a missing binary (127) reads differently from a real error: {stderr}"
     );
-    // The word "exit" alone would still pass a regression to a flat
-    // `exit 1` with a generic message — assert the real shell "command not
-    // found" code the wait command's `exit "$rc"` actually propagates.
+    // 127 is the shell's "command not found", which a flattened `exit 1` would lose.
     assert_eq!(
         out.status.code(),
         Some(127),
@@ -12637,30 +10128,7 @@ fn the_wait_command_fails_fast_when_the_darkmux_binary_is_missing() {
     );
 }
 
-/// (#2552) `mod list` runs and errors (here: a `--for` key that cannot
-/// address any finding, refused by `canonical_finding_key` before the
-/// store is even read) — a real infra/config failure, distinct from both
-/// "no mod yet" and "the binary is missing". Same collapse as the test
-/// above: the shipped poll's `2>/dev/null | grep -q` swallowed this error
-/// and treated it exactly like "not found yet", polling for the full bound.
-///
-/// Uses a STUB rather than the real `mod list` invocation, on purpose: the
-/// real anyhow-based failure for an invalid key happens to exit 1 — the
-/// SAME number a hardcoded `exit "$rc"` -> `exit 1` regression would also
-/// produce, so pinning `Some(1)` against the real invocation cannot tell a
-/// genuinely propagated code from a flattened one; both read as 1 (a
-/// frontier review of this file found exactly that: mutating the
-/// propagation to a literal `exit 1` left this test green, because 1 == 1
-/// by coincidence — only the missing-binary test's 127 caught it). The
-/// stub exits 42, a number nothing in this command's normal operation
-/// produces, so the assertion below can only pass if `$rc` genuinely
-/// reaches `exit "$rc"` unmodified.
-///
-/// Red-proved two ways: (1) reverting to the shipped `2>/dev/null | grep
-/// -q` shape turns this red (burns the full 60s bound instead of failing
-/// fast); (2) flattening `exit "$rc"` to a literal `exit 1` ALSO turns this
-/// red now (`Some(42)` != `Some(1)`) — the coincidence-pass window this
-/// test used to have is closed.
+/// The stub exits 42 because the real failure is 1, which a hardcoded `exit 1` would match. Why: #2552.
 #[test]
 fn the_wait_command_fails_fast_when_mod_list_itself_errors() {
     let home = TempDir::new().unwrap();
@@ -12677,10 +10145,6 @@ fn the_wait_command_fails_fast_when_mod_list_itself_errors() {
     }
 
     let started = std::time::Instant::now();
-    // Not `<execution>/<seq>` — real `mods::canonical_finding_key` would
-    // refuse this before the store is even read; the stub mirrors that
-    // shape with a distinctive exit code instead of the real one (see doc
-    // comment above for why).
     let out = run_wait_command_with_bin(
         home.path(),
         &create_mod_wait_command("not-a-valid-key", "60"),
@@ -12719,19 +10183,7 @@ fn the_wait_command_fails_fast_when_mod_list_itself_errors() {
     );
 }
 
-/// A `mod list --for` that exits 0 with an empty `{"mods": []}` on stdout
-/// but happens to write a line containing the five bytes `"key"` to
-/// stderr (a wrapper's startup warning, loader noise — `DARKMUX_BIN` is
-/// not guaranteed to be darkmux itself, see `builtins.rs`'s
-/// `current_exe()` default) must NOT be reported as `found: true`. The
-/// probe now redirects `mod list`'s stderr to a temp file and greps only
-/// stdout — before that fix the probe merged stderr into the string it
-/// grepped (`2>&1`), so this exact stub produced `found: true` with
-/// nothing ever generated.
-///
-/// Red-proved: reverting the probe's `2>"$errf"` back to `2>&1` (and the
-/// grepped variable back to the merged one) turns this red — the stub's
-/// stderr line satisfies the `grep -q '"key"'` check on the FIRST probe.
+/// Only stdout is searched for the key: stderr can hold wrapper or loader noise. Why: #2581.
 #[test]
 fn the_wait_command_does_not_false_positive_on_key_text_in_mod_list_stderr() {
     let home = TempDir::new().unwrap();
@@ -12775,15 +10227,7 @@ fn the_wait_command_does_not_false_positive_on_key_text_in_mod_list_stderr() {
     );
 }
 
-/// (#2310 P4e, operator refinement) `mod_wait_seconds=0` — the DEFAULT, and
-/// the unattended path's behavior — is "do not wait", not "wait zero
-/// seconds and then check". It completes immediately with an honest output
-/// saying no frontier monitor was expected, so the gate finds no mod and
-/// the deliverer renders the finding as a question exactly as today.
-///
-/// Red-proved by deleting the `if [ "$bound" -eq 0 ]` early return: the loop
-/// then probes the store once, finds nothing, and exits 1, so a CI run's
-/// every finding would surface a step error instead of a detection.
+/// Zero means do not wait, not one probe without a sleep. Why: #2310.
 #[test]
 fn the_wait_command_does_not_wait_at_all_when_the_bound_is_zero() {
     let home = TempDir::new().unwrap();
@@ -12805,13 +10249,7 @@ fn the_wait_command_does_not_wait_at_all_when_the_bound_is_zero() {
     );
 }
 
-/// (#2310 P4e) The document default reaches a real launch. `--dry-run`
-/// prints the resolved inputs, which is the surface an operator reads to
-/// see what a launch will use — so this proves both the new
-/// `MissionInput::default` plumbing and that `review` ships `0`.
-/// Red-proved by removing `apply_input_defaults`'s call site: the line
-/// disappears from the dry-run output and a real launch is refused for an
-/// uncollected embedded placeholder.
+/// Why: #2310.
 #[test]
 fn review_dry_run_resolves_mod_wait_seconds_to_the_documents_default() {
     let workdir = TempDir::new().unwrap();
@@ -12855,8 +10293,6 @@ fn review_dry_run_resolves_mod_wait_seconds_to_the_documents_default() {
     );
 }
 
-/// (#2310 P4e) An operator-supplied value beats the document default —
-/// the launcher must never substitute its own judgment for a typed one.
 #[test]
 fn a_supplied_mod_wait_seconds_beats_the_documents_default() {
     let workdir = TempDir::new().unwrap();
@@ -12899,20 +10335,7 @@ fn a_supplied_mod_wait_seconds_beats_the_documents_default() {
     assert!(stdout.contains("mod_wait_seconds = 45"), "{stdout}");
 }
 
-/// (#2406) END-TO-END: a phase that ships some tasks and cascade-abandons
-/// others reaches the OPERATOR's board as `degraded`, not silently folded
-/// into `complete`.
-///
-/// The fail-probe's p2 is exactly the shape the finding names — `t-dep2`
-/// and `t-chain-err` run and complete (`run_on: ["complete","error"]`),
-/// while `t-dep` and `t-chain` cascade-abandon off the errored `t-fail`.
-/// Two completed tasks, two abandoned ones, all terminal.
-///
-/// This covers the wiring no unit test can: launcher → `envelope.json` →
-/// `mission_status::degraded_phase_ids`'s real disk read → the `--json`
-/// payload. `Degraded` drives `lifecycle::phase_complete` on purpose, so
-/// disk says `complete` for this phase and always will — the board can only
-/// tell the difference by reading the envelope back.
+/// Disk says `complete` for a degraded phase, so the board must read the envelope. Why: #2406.
 #[test]
 fn fail_probe_board_reports_the_mixed_phase_as_degraded_not_complete() {
     let (home, flows) = fail_probe_fixture("true");
@@ -12954,7 +10377,6 @@ fn fail_probe_board_reports_the_mixed_phase_as_degraded_not_complete() {
     assert_eq!(phases["abandoned"], 1, "{phases}");
     assert_eq!(phases["total"], 3, "{phases}");
 
-    // …and the human board says the word, not just the JSON.
     let human = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -12966,35 +10388,8 @@ fn fail_probe_board_reports_the_mixed_phase_as_degraded_not_complete() {
     assert!(text.contains("degraded"), "the board never says `degraded`:\n{text}");
 }
 
-// ─── #1711: `mission status` is no longer fleet-blind ──────────────────
-//
-// The daemon (#1705) fixed this by rolling missions up from the merged
-// flow record set — local day-files PLUS the shared Redis stream — rather
-// than from durable per-machine JSON alone. `mission status` reuses that
-// EXACT aggregation (`darkmux_serve::build_runs`, already `pub` and
-// already called by `darkmux run list` — #1905) rather than a second
-// implementation.
-//
-// These tests never touch Redis (no `DARKMUX_REDIS_URL` is set, so the
-// fleet half resolves to `SourceState::Off`) — they simulate "a peer's
-// mission" the same way `build_runs`'s own aggregation is source-agnostic:
-// a flow record naming a `mission_id` this machine has no durable JSON
-// for, stamped with a foreign `machine_id`. That is exactly the shape a
-// record arriving over the shared Redis stream would have once it reaches
-// `build_flow_mission_index` — the function does not care whether the
-// `Vec<serde_json::Value>` it folds came from a local day-file or a fleet
-// read. This is "test against fakes", never a real peer.
-//
-// `mission status` calls `darkmux_serve::peer_mission_runs` — the NARROW
-// half of #1705's aggregation (#1711 review finding: the full
-// `darkmux_serve::build_runs`, also used by `darkmux run list`, redundantly
-// reloads `Mission`/`Phase` JSON and rebuilds a `Run` for every local
-// mission this board never uses).
 
-/// One flow day-file with a mission this machine never launched — a
-/// `mission start`/`mission close` (or no terminal record at all) pair
-/// stamped with `machine_id: "peer-host"`, and zero corresponding
-/// `~/.darkmux/missions/<id>/mission.json` on this machine.
+/// A peer is faked as local flow records with a foreign machine id; no test contacts one. Why: #1711.
 fn write_peer_mission_day_file(
     flows: &std::path::Path,
     mission_id: &str,
@@ -13011,10 +10406,7 @@ fn write_peer_mission_day_file(
         })
         .to_string()
     };
-    // Dated one hour ago, not a fixed day: `mission status` reads only the
-    // last `RUNS_FLOW_SCAN_WINDOW_DAYS` (14) of flow days, so a fixed
-    // 2026-09-10 fixture silently fell out of the window on 2026-09-25 and
-    // both tests below went red on every branch at once.
+    // `mission status` reads only the last 14 days of flow, so a fixed date would age out. Why: #2894.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -13029,9 +10421,7 @@ fn write_peer_mission_day_file(
     fs::write(flows.join(format!("{day}.jsonl")), lines.join("\n") + "\n").unwrap();
 }
 
-/// `(YYYY-MM-DD, YYYY-MM-DDTHH:MM:SSZ)` for a Unix time in UTC, without a
-/// date crate: the days-to-civil-date conversion (Howard Hinnant's
-/// `civil_from_days`).
+/// Howard Hinnant's `civil_from_days`, to avoid a date crate.
 fn utc_day_and_ts(unix_secs: i64) -> (String, String) {
     let days = unix_secs.div_euclid(86_400);
     let secs = unix_secs.rem_euclid(86_400);
@@ -13052,9 +10442,7 @@ fn utc_day_and_ts(unix_secs: i64) -> (String, String) {
 #[test]
 fn utc_day_and_ts_matches_known_dates() {
     assert_eq!(utc_day_and_ts(0), ("1970-01-01".into(), "1970-01-01T00:00:00Z".into()));
-    // 2026-09-10T01:00:00Z, the fixture's old fixed date.
     assert_eq!(utc_day_and_ts(1_789_002_000), ("2026-09-10".into(), "2026-09-10T01:00:00Z".into()));
-    // A leap day.
     assert_eq!(utc_day_and_ts(1_709_208_000).0, "2024-02-29");
 }
 
@@ -13075,10 +10463,7 @@ fn mission_status_json_surfaces_a_peer_mission_seen_only_via_the_flow_stream() {
     let board: serde_json::Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("mission status --json must be JSON: {e}"));
 
-    // Never in the local `missions` array — this machine has no durable
-    // record for it, and #1711's whole point is that the OLD behavior
-    // (silently absent everywhere) must not be replaced by a NEW bug
-    // (silently merged into the local array as if it were owned here).
+    // A mission seen only on the fleet must never be merged in as if owned here. Why: #1711.
     assert_eq!(
         board["missions"].as_array().map(Vec::len),
         Some(0),
@@ -13098,10 +10483,7 @@ fn mission_status_json_surfaces_a_peer_mission_seen_only_via_the_flow_stream() {
 fn mission_status_text_shows_a_rostered_but_silent_peer_distinctly_from_a_running_one() {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
-    // No terminal record at all, and the one session is far in the past —
-    // this is the "rostered but silent" case: seen once, gone quiet, never
-    // torn down on purpose. Must NOT read as "abandoned" (a verdict this
-    // board cannot support) or "running" (it is not live).
+    // A silent peer is not abandoned, which this board cannot know, and not running. Why: #1711.
     write_peer_mission_day_file(flows.path(), "review-peer-silent", "peer-2", None);
 
     let out = darkmux_cmd()
@@ -13122,20 +10504,12 @@ fn mission_status_text_shows_a_rostered_but_silent_peer_distinctly_from_a_runnin
         text.contains("silent") && !text.contains("aborted"),
         "a mission with no terminal record must read as silent, never as an aborted verdict:\n{text}"
     );
-    // The board must not hang and must not crash — this is the exact
-    // "degraded case" the issue asks for: a peer that went quiet, not one
-    // that answered cleanly.
     assert!(out.status.success());
 }
 
 #[test]
 fn mission_status_degrades_legibly_when_the_fleet_stream_could_not_be_read() {
-    // (#1711 hard requirement) An unreachable-fleet simulation: point
-    // `DARKMUX_REDIS_URL` at a host that refuses the connection outright
-    // (loopback, a port nothing listens on) — bounded by
-    // `REDIS_CONNECT_TIMEOUT`, so this must return promptly, never hang.
-    // This is a fake unreachable service, never a real peer or a real
-    // operator credential.
+    // A refused loopback connection stands in for an unreachable fleet. Why: #1711.
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
 
@@ -13163,7 +10537,6 @@ fn mission_status_degrades_legibly_when_the_fleet_stream_could_not_be_read() {
         "no cached snapshot exists, so peer_missions must be empty, never fabricated: {board}"
     );
 
-    // …and the human board admits it, never a false "board is clean".
     let human = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
         .env("DARKMUX_FLOWS_DIR", flows.path())
@@ -13186,11 +10559,7 @@ fn mission_status_degrades_legibly_when_the_fleet_stream_could_not_be_read() {
 
 #[test]
 fn mission_status_is_byte_identical_on_a_standalone_machine_with_no_peers() {
-    // (#1711 hard requirement) The local-only case is UNCHANGED: a real
-    // mission, launched and finalized exactly as before #1711, with no
-    // flow records for any other mission and no Redis configured, must
-    // still print the exact pre-#1711 clean-board line — no new section,
-    // no new caveat.
+    // Why: #1711.
     let (home, flows) = forward_dep_fixture();
     let launched = darkmux_cmd()
         .env("DARKMUX_HOME", home.path())
@@ -13235,22 +10604,11 @@ fn mission_status_is_byte_identical_on_a_standalone_machine_with_no_peers() {
     assert_eq!(board["summary"]["fleet_complete"], true);
 }
 
-/// (#1711 review finding, PROVEN against real operator data) A mission with
-/// no durable `Mission` JSON here, but whose flow records carry THIS
-/// machine's OWN resolved id, is an ORPHAN — not a peer. Mislabeling it
-/// "OBSERVED ON THE FLEET ... not owned by this machine" is actively wrong
-/// when it IS this machine (a deleted mission dir, a malformed
-/// `mission.json` the loader silently skips, or a subsystem that stamped
-/// `mission_id` without minting under `missions_dir()`). This pins the
-/// fix end to end through the real binary, not just the unit-level
-/// aggregation.
+/// A mission with no local record but this machine's own id is an orphan, not a peer. Why: #1711.
 #[test]
 fn mission_status_never_labels_a_same_machine_orphan_as_observed_on_the_fleet() {
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
-    // Same shape `write_peer_mission_day_file` uses, but `machine_id`
-    // matches the child's OWN `DARKMUX_MACHINE_ID` below — that is the
-    // whole point of this test.
     write_peer_mission_day_file(flows.path(), "orphan-local-1711", "this-machine", Some("mission.close"));
 
     let out = darkmux_cmd()
@@ -13290,18 +10648,7 @@ fn mission_status_never_labels_a_same_machine_orphan_as_observed_on_the_fleet() 
     );
 }
 
-/// (#2678) A finished run records its own wall-clock in the envelope, so the
-/// number that decides whether a CI job's `timeout-minutes` needs raising is
-/// readable off the run's own artifact instead of inferred from workflow logs.
-///
-/// `procedural.noop` needs no model, network, or Docker — purely hermetic.
-///
-/// The assertion is that the field is PRESENT, which is the whole property:
-/// `wall_ms` is `skip_serializing_if = "Option::is_none"`, so a launcher that
-/// never stamps it writes no key at all and this goes red. A value assertion
-/// is not available — the real duration is whatever the machine took — so the
-/// bounds below only reject a value that could not be a measurement of this
-/// run (a stamped zero-that-means-unmeasured, or a clock-derived absurdity).
+/// Presence is the assertion: an unstamped run omits `wall_ms` from the envelope. Why: #2678.
 #[test]
 fn mission_launch_records_the_run_wall_clock_in_the_envelope() {
     let home = TempDir::new().unwrap();
@@ -13348,8 +10695,7 @@ fn mission_launch_records_the_run_wall_clock_in_the_envelope() {
         .as_u64()
         .unwrap_or_else(|| panic!("wall_ms must be a whole number of ms: {envelope}"));
 
-    // A real elapsed measurement of a process that started, loaded a config,
-    // ran a step and finalized. An hour would mean the clock, not the run.
+    // The bound rejects a clock reading stamped as a duration.
     assert!(
         wall_ms < 3_600_000,
         "wall_ms must be this run's duration, not a clock artifact: {wall_ms}"
@@ -13362,14 +10708,7 @@ fn mission_launch_records_the_run_wall_clock_in_the_envelope() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// (#2855) `lab run stats`: which view prints, and the exit code. The text
-// itself is tested in darkmux-lab (`stats_render_tests.rs`); these spawn the
-// real binary because routing and exit codes exist only in the CLI, and CI's
-// mutation job showed nothing else could catch them.
-// ---------------------------------------------------------------------------
 
-/// A minimal lab run directory: one billed 3 s stream of 300 tokens.
 fn stats_run_dir(parent: &std::path::Path, name: &str) -> std::path::PathBuf {
     let d = parent.join(name);
     std::fs::create_dir_all(&d).unwrap();
@@ -13439,9 +10778,7 @@ fn lab_run_stats_one_run_with_a_baseline_prints_the_comparison() {
     assert!(text.contains("candidate") && text.contains("moved"), "{text}");
 }
 
-/// (4.0) `--json` is a contract and the verb MOVED (`lab run stats` -> `run
-/// stats`): the whole document is pinned, not two fields of it. The goldens
-/// were captured from the moved code, which is the pre-move handler verbatim.
+/// `--json` is a contract, so the whole document is pinned, not single fields.
 #[test]
 fn run_stats_json_shapes_are_pinned_by_golden() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -13456,7 +10793,7 @@ fn run_stats_json_shapes_are_pinned_by_golden() {
         serde_json::from_slice(&c.assert().success().get_output().stdout).unwrap()
     };
     let golden = |g: &str| -> serde_json::Value { serde_json::from_str(g).unwrap() };
-    // `gather_ms` is pinned present and an integer; its reading is the runner's.
+    // `gather_ms` is a wall-clock reading, so only its presence and type are pinned.
     let clock_free = |mut v: serde_json::Value| {
         each_gather_ms(&mut v, &mut |x| {
             assert!(x.is_u64(), "gather_ms is a whole number of ms: {x}");
@@ -13464,7 +10801,7 @@ fn run_stats_json_shapes_are_pinned_by_golden() {
         });
         v
     };
-    // A slow runner's reading, made deterministic: the comparison must not see it.
+    // Stands in for a slow runner, whose reading the comparison must ignore.
     let slow = |mut v: serde_json::Value| {
         each_gather_ms(&mut v, &mut |x| *x = 7.into());
         v
@@ -13479,9 +10816,6 @@ fn run_stats_json_shapes_are_pinned_by_golden() {
     assert_eq!(clock_free(set), set_golden);
 }
 
-/// Every `gather_ms` in a `run stats` document: the flow scan's own
-/// wall-clock cost, so a slow runner reads 1 ms or more where a fast one
-/// reads 0.
 fn each_gather_ms(v: &mut serde_json::Value, f: &mut impl FnMut(&mut serde_json::Value)) {
     match v {
         serde_json::Value::Object(m) => {
@@ -13498,8 +10832,7 @@ fn each_gather_ms(v: &mut serde_json::Value, f: &mut impl FnMut(&mut serde_json:
     }
 }
 
-/// A lab run dir the scanner recognizes: a lifecycle record (the marker) and a
-/// manifest carrying the given `verify`.
+/// The lifecycle record is the marker the scanner looks for.
 fn lab_run_with_manifest(dir: &std::path::Path, workload: &str, verify: serde_json::Value) {
     fs::create_dir_all(dir).unwrap();
     let id = dir.file_name().unwrap().to_string_lossy().to_string();
@@ -13514,8 +10847,7 @@ fn lab_run_with_manifest(dir: &std::path::Path, workload: &str, verify: serde_js
     fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
 }
 
-/// (#2494) The verify outcome is visible in `run list` itself: a run that
-/// dispatched fine and failed its tests must not read as a clean one.
+/// Why: #2494.
 #[test]
 fn run_list_shows_a_failed_verify_beside_a_good_dispatch() {
     let home = tempfile::TempDir::new().unwrap();
@@ -13537,8 +10869,6 @@ fn run_list_shows_a_failed_verify_beside_a_good_dispatch() {
     assert!(!line("quick-q-1").contains("FAIL"), "{text}");
 }
 
-/// A set with a run that cannot be read fails, so a script cannot mistake a
-/// partial set for a whole one.
 #[test]
 fn lab_run_stats_a_set_with_an_unreadable_run_exits_1() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -13551,21 +10881,9 @@ fn lab_run_stats_a_set_with_an_unreadable_run_exits_1() {
         .code(1);
 }
 
-// ===== (#2947) bad enum config refuses at every entry point =============
 
-/// For every registered enum setting with an env var, and every CLI entry
-/// point its `scopes` names, spawn that entry point with an unregistered
-/// value and assert it refuses, naming the raw value, the env var, and
-/// every valid value. This is the half the in-process conformance test
-/// (`config_cmd::every_enum_setting_obeys_the_rule_on_every_surface`)
-/// cannot prove: that the entry point actually CALLS the preflight.
-///
-/// `PATH` is emptied for the child, so if a preflight were ever removed the
-/// command still cannot reach Docker, `lms` or any model: it fails for some
-/// other reason, and the assertions on the refusal text turn it red. The
-/// config-file tier is not exercised here: under `cargo test` the child's
-/// config tier is empty by construction (see the spawn helpers' doc), so
-/// that tier is covered in-process instead.
+/// The in-process conformance test cannot show that each entry point calls the preflight. Why: #2947.
+/// The child's search path is empty, so a missing preflight still reaches no model.
 #[test]
 fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
     use darkmux_types::config_enum::{Scope, ENUM_SETTINGS};
@@ -13575,37 +10893,25 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
         let Some(var) = s.env else { continue };
         for scope in s.scopes {
             let cases: &[&[&str]] = match scope {
-                // `--skip-preflight` too: it skips the Docker/daemon probe,
-                // never the bad-config refusal.
+                // `--skip-preflight` skips the daemon probe, never the bad-config refusal.
                 Scope::Dispatch => &[
                     &["dispatch", "code-reviewer", "hello"],
                     &["dispatch", "--skip-preflight", "code-reviewer", "hello"],
                 ],
                 Scope::MissionLaunch => &[&["mission", "launch", "review", "--dry-run"]],
                 Scope::LabRun => &[&["lab", "run", "quick-q"]],
-                // No CLI verb starts fleet submission on its own; covered
-                // by darkmux-fleet's `configured_provider` test.
+                // No CLI verb starts this on its own; darkmux-fleet's `configured_provider` test covers it.
                 Scope::FleetSubmission => continue,
-                // `serve` is not a spawnable no-model verb: it binds a
-                // port. Its enum refusals (`fleet.busy_policy`,
-                // `fleet.identity.provider`) are covered in-process by
-                // darkmux-types' `the_serve_preflight_refuses_a_bad_fleet_listener_enum`.
+                // Binds a port; covered in-process by
+                // `the_serve_preflight_refuses_a_bad_fleet_listener_enum`.
                 Scope::Serve => continue,
-                // `client serve` binds a port too, so a missing preflight
-                // would hang here rather than fail. Its enum refusals
-                // (`runtime.sandbox`, `clients.remote`) are covered
-                // in-process: `config_cmd::every_enum_setting_obeys_the_rule_on_every_surface`
-                // runs its preflight, and darkmux-serve's
-                // `clients_remote_is_read_at_the_start_and_a_bad_value_refuses`
-                // the read at its start.
+                // Binds a port; covered by `every_enum_setting_obeys_the_rule_on_every_surface`
+                // and `clients_remote_is_read_at_the_start_and_a_bad_value_refuses`.
                 Scope::ClientServe => continue,
             };
             for args in cases {
                 let mut cmd = darkmux_std_cmd();
                 cmd.env("PATH", empty_path.path()).env(var, "zz-bad-env").args(*args);
-                // The isolated roots the helper picked, read off the
-                // command it built, so what the refused run WROTE can be
-                // checked.
                 let roots: Vec<std::path::PathBuf> = cmd
                     .get_envs()
                     .filter(|(k, _)| *k == "HOME" || *k == "DARKMUX_HOME")
@@ -13615,9 +10921,7 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
                 let out = cmd.output().unwrap();
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 assert!(!out.status.success(), "{args:?} with {var}=zz-bad-env succeeded: {stderr}");
-                // The ENTRY POINT's own refusal, by its label: a refusal
-                // from a primitive further down (`dispatch:` under `lab
-                // run`) would mean the entry point minted first.
+                // The entry point's own label: a refusal from deeper down would mean it minted first.
                 let lead = format!("{}: refusing to start: bad config", scope.label());
                 assert!(
                     stderr.contains(&lead) && stderr.contains("`zz-bad-env`"),
@@ -13627,8 +10931,7 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
                 for (t, _) in s.values {
                     assert!(stderr.contains(t), "{args:?}: valid value `{t}` missing: {stderr}");
                 }
-                // Nothing minted: the only file a refused entry point may
-                // leave is its process-start liveness marker.
+                // A process-start liveness marker is the only file a refused run may leave.
                 let mut written = Vec::new();
                 for root in &roots {
                     collect_files(root, &mut written);
@@ -13642,12 +10945,7 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
     assert!(exercised >= 12, "only {exercised} (setting, entry point) pairs exercised");
 }
 
-/// (#2902 step 5) An unregistered endpoint budget `policy` in
-/// `profiles.json` is refused at preflight by every CLI entry point that
-/// dispatches, naming the raw value, where it was set (the profiles.json
-/// path) and the valid values, before anything is minted. `PATH` is empty,
-/// so a missing preflight fails for some other reason and the text
-/// assertions turn red.
+/// Why: #2902.
 #[test]
 fn an_unregistered_endpoint_budget_policy_is_refused_by_every_dispatching_entry_point() {
     let empty_path = TempDir::new().unwrap();
@@ -13682,9 +10980,7 @@ fn an_unregistered_endpoint_budget_policy_is_refused_by_every_dispatching_entry_
             assert!(stderr.contains(v), "{args:?}: valid value `{v}` missing: {stderr}");
         }
     }
-    // (review M2) A typo elsewhere in `limits` (here a quoted number) makes
-    // the whole value unreadable; it is refused by path, never run as no
-    // budget.
+    // A quoted number makes the whole value unreadable: refused, never run as no budget. Why: #2902.
     std::fs::write(
         &profiles,
         r#"{"profiles":{"p":{"models":[{"id":"m","n_ctx":4096}]}},
@@ -13701,8 +10997,7 @@ fn an_unregistered_endpoint_budget_policy_is_refused_by_every_dispatching_entry_
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("dispatch: refusing to start: bad config"), "{stderr}");
     assert!(stderr.contains("endpoints.azure.limits") && stderr.contains("2M"), "{stderr}");
-    // A registered policy passes the preflight (the command then fails for
-    // its own reasons, never with the bad-config refusal).
+    // Control: a registered policy passes the preflight; the command then fails for other reasons.
     std::fs::write(
         &profiles,
         r#"{"profiles":{"p":{"models":[{"id":"m","n_ctx":4096}]}},
@@ -13719,11 +11014,7 @@ fn an_unregistered_endpoint_budget_policy_is_refused_by_every_dispatching_entry_
     assert!(!String::from_utf8_lossy(&out.stderr).contains("refusing to start: bad config"));
 }
 
-/// (#3035) Endpoint limits that cannot work are refused at preflight by every
-/// dispatching entry point, naming the endpoint and the reason: a `wait`
-/// policy with no rolling window (a dispatch's own cap has nothing that frees
-/// room), and `concurrent_calls` on a managed endpoint (the scheduler owns
-/// its parallelism).
+/// Why: #3035.
 #[test]
 fn endpoint_limits_that_cannot_work_are_refused_at_preflight() {
     let empty_path = TempDir::new().unwrap();
@@ -13758,8 +11049,7 @@ fn endpoint_limits_that_cannot_work_are_refused_at_preflight() {
     }
 }
 
-/// (#3035) The retired `remote.*` keys are refused by `config set`, naming the
-/// `endpoints.<id>.limits` field that replaced each, through the real binary.
+/// Why: #3035.
 #[test]
 fn config_set_refuses_the_retired_remote_keys_naming_the_endpoint_limit() {
     for (key, field) in [
@@ -13775,14 +11065,11 @@ fn config_set_refuses_the_retired_remote_keys_naming_the_endpoint_limit() {
     }
 }
 
-/// A retired setting's env var whose silent loss would change behavior, still
-/// set, is refused at CLI entry like any other bad config: `DARKMUX_CREW_DIR`
-/// names its replacement.
 #[test]
 fn a_leftover_retired_env_var_is_refused_at_preflight_naming_the_replacement() {
     let cases = [
         ("DARKMUX_CREW_DIR", "env var DARKMUX_CREW_DIR (/x) is refused: removed in 5.0"),
-        // (#3035) Ignoring a spend cap would remove the cap, so these refuse.
+        // Ignoring a spend cap would remove the cap, so these refuse. Why: #3035.
         ("DARKMUX_REMOTE_MAX_TOKENS_PER_STEP", "env var DARKMUX_REMOTE_MAX_TOKENS_PER_STEP (/x) is refused: removed in 5.0"),
         (
             "DARKMUX_REMOTE_MAX_TOKENS_PER_EXECUTION",
@@ -13805,13 +11092,7 @@ fn a_leftover_retired_env_var_is_refused_at_preflight_naming_the_replacement() {
     }
 }
 
-/// (operator, 2026-10-01) A retired env var that nothing reads and whose
-/// absence loses nothing (`DARKMUX_NOTEBOOK_DIR`, `DARKMUX_RADIO_ROUTER_PROFILE`)
-/// is a warning, not a refusal: the command runs and says once, on stderr,
-/// that the variable is ignored and what to do (the `DARKMUX_REMOTE_*` limits
-/// 5.0 moved to each endpoint are among them, #3035). A leftover whose silent
-/// loss would change behavior (the state-location `DARKMUX_CREW_DIR`) still
-/// refuses (the tests above and below).
+/// Warned, not refused, because ignoring it loses nothing. Why: #3037.
 #[test]
 fn a_harmless_retired_env_var_warns_and_the_command_runs() {
     for var in [
@@ -13829,9 +11110,6 @@ fn a_harmless_retired_env_var_warns_and_the_command_runs() {
     }
 }
 
-/// A retired setting's env var is refused by EVERY command, through the one
-/// check at CLI entry: a read-only verb (`mission status`, `role list`, a
-/// lesson read) that uses the darkmux root refuses as loudly as a dispatch.
 #[test]
 fn a_retired_env_var_is_refused_by_read_only_commands_too() {
     let cases: [&[&str]; 4] =
@@ -13845,8 +11123,7 @@ fn a_retired_env_var_is_refused_by_read_only_commands_too() {
     }
 }
 
-/// `serve` refuses too, before it binds anything. Spawned with a deadline: a
-/// daemon that does start would otherwise hang this test.
+/// The deadline is there because a daemon that does start would hang this test.
 #[test]
 fn serve_refuses_a_retired_env_var_before_binding() {
     let mut cmd = darkmux_std_cmd();
@@ -13876,9 +11153,7 @@ fn serve_refuses_a_retired_env_var_before_binding() {
     assert!(stderr.contains("refusing to start") && stderr.contains("DARKMUX_CREW_DIR"), "{stderr}");
 }
 
-/// The exemptions: `doctor` and `config` still run with a retired env var
-/// set, because they are how the operator finds and fixes it. Doctor reports
-/// it; neither refuses to start.
+/// Exempt because they are how the operator finds and fixes it.
 #[test]
 fn doctor_and_config_run_with_a_retired_env_var_set() {
     for args in [&["config", "list"][..], &["doctor"][..]] {
@@ -13902,11 +11177,7 @@ fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// (#2947) `config set <key>` with no value prints that key's values with
-/// their meanings (and exits 2, review C7: a forgotten value still fails a
-/// script). `config list` prints its value help only to a terminal, so a
-/// captured run (a pipe, or the daemon's config-list console panel, which
-/// shows stderr as a warning; review C5) has EMPTY stderr.
+/// Captured stderr must stay empty: the daemon's console panel shows it as a warning. Why: #2947.
 #[test]
 fn bare_config_set_lists_every_enum_value_and_config_list_keeps_captured_stderr_empty() {
     use darkmux_types::config_enum::ENUM_SETTINGS;
@@ -13920,8 +11191,7 @@ fn bare_config_set_lists_every_enum_value_and_config_list_keeps_captured_stderr_
         assert!(out.status.success());
         assert!(out.stderr.is_empty(), "captured `config list` wrote stderr: {}", String::from_utf8_lossy(&out.stderr));
     }
-    // Scalar settings: a per-item one (`hooks.rules[].match.level`) has no
-    // `config set` key of its own.
+    // A per-item setting has no `config set` key of its own.
     for s in ENUM_SETTINGS.iter().filter(|s| !s.is_per_item()) {
         let out = darkmux_cmd().args(["config", "set", s.key]).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -13932,8 +11202,7 @@ fn bare_config_set_lists_every_enum_value_and_config_list_keeps_captured_stderr_
     }
 }
 
-/// (#2947 review C4) `darkmux radio` refuses bad enum config up front, under
-/// its own label, rather than degrading into an answering-seat fallback.
+/// Why: #2947.
 #[test]
 fn radio_refuses_bad_enum_config_before_routing() {
     let empty_path = TempDir::new().unwrap();
@@ -13950,21 +11219,10 @@ fn radio_refuses_bad_enum_config_before_routing() {
     assert!(!stdout.contains("falling back") && !stderr.contains("falling back"), "{stdout}{stderr}");
 }
 
-// ─── `darkmux lab` characterization (lab_cli split) ────────────────────
-//
-// These pin what `darkmux lab …` prints and exits with, end to end, for the
-// paths that need a dispatch: `lab loop` (every override flag, the A/B
-// arms), `lab run` and its recorded-run sub-verbs, `characterize`, `tune`.
-// No model and no Docker: each workload is a `prompt` workload bound to the
-// tool-less `pr-reviewer` role, staffed by a `RespondingStubServer`
-// endpoint, so the dispatch is a host `curl` to the stub.
 
-/// Marker a recorded lesson carries into the `--ab` treatment arm's prompt.
 const LAB_LESSON_MARKER: &str = "LABCHAR-LESSON-MARKER";
 
-/// One isolated lab root: a stub endpoint, a profiles registry staffing it,
-/// and three user-tier `prompt` workloads (no verify, a verify the stub's
-/// "ack" passes, a verify it fails).
+/// The stub endpoint answers every dispatch, so no model or sandbox is used.
 struct LabStub {
     home: TempDir,
     flows: TempDir,
@@ -14044,8 +11302,6 @@ fn out_text(out: &std::process::Output) -> (String, String) {
     )
 }
 
-/// Every `lab loop` override flag reaches the report's `loop_config`, in
-/// the documented order, with its own spelling and unit.
 #[test]
 fn lab_loop_every_flag_reaches_the_loop_config_in_order() {
     let stub = RespondingStubServer::start();
@@ -14077,16 +11333,13 @@ fn lab_loop_every_flag_reaches_the_loop_config_in_order() {
             "context-window=16000",
         ])
     );
-    // (#2982) A prompt workload with no verify spec checked nothing, so its
-    // verify is null and zero tool calls read as a failure, not a pass.
+    // A workload with no verify checked nothing: null, so zero tool calls read as a failure. Why: #2982.
     assert_eq!(report["verdict"], "failed", "{stdout}");
     assert_eq!(report["verify_passed"], serde_json::Value::Null, "{stdout}");
     assert!(report["run_id"].as_str().unwrap().starts_with("labchar-stub-"), "{stdout}");
     assert_eq!(out.status.code(), Some(1), "{stderr}");
 }
 
-/// No override at all reads as "profile defaults"; the profile then comes
-/// from the registry's default, not a flag.
 #[test]
 fn lab_loop_without_overrides_reports_profile_defaults() {
     let stub = RespondingStubServer::start();
@@ -14105,7 +11358,6 @@ fn lab_loop_without_overrides_reports_profile_defaults() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
 }
 
-/// The human report prints the verdict line and the joined loop config.
 #[test]
 fn lab_loop_human_report_renders_the_loop_config_line() {
     let stub = RespondingStubServer::start();
@@ -14127,8 +11379,6 @@ fn lab_loop_human_report_renders_the_loop_config_line() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
 }
 
-/// `--compact-strategy` is parsed before any dispatch; an unknown value is
-/// refused by name. The adaptive ratio is range-checked at both ends.
 #[test]
 fn lab_loop_refuses_bad_compaction_values_before_dispatch() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14164,8 +11414,6 @@ fn lab_loop_refuses_bad_compaction_values_before_dispatch() {
     }
 }
 
-/// `--ab` with nothing to inject refuses before dispatching, and names the
-/// remedy that fits whether a mission was given.
 #[test]
 fn lab_loop_ab_with_nothing_to_inject_names_the_remedy() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14191,13 +11439,10 @@ fn lab_loop_ab_with_nothing_to_inject_names_the_remedy() {
     assert!(lab.run_ids().is_empty(), "{:?}", lab.run_ids());
 }
 
-/// Replies "ack" only when the request carries the recorded lesson, so the
-/// WITH arm passes verify and the WITHOUT arm does not.
 fn ack_only_with_lesson(request: &str) -> String {
     if request.contains(LAB_LESSON_MARKER) { "ack" } else { "nope" }.to_string()
 }
 
-/// The inverse: the lesson makes the reply fail verify.
 fn ack_only_without_lesson(request: &str) -> String {
     if request.contains(LAB_LESSON_MARKER) { "nope" } else { "ack" }.to_string()
 }
@@ -14215,8 +11460,6 @@ fn run_ab(reply: fn(&str) -> String, json: bool) -> (std::process::Output, LabSt
     (cmd.output().unwrap(), lab)
 }
 
-/// `--ab --json`: one object with both arms, the injected size, and the
-/// verdict shift; the exit code follows the WITH arm; no progress lines.
 #[test]
 fn lab_loop_ab_json_reports_both_arms_and_an_improvement() {
     let (out, lab) = run_ab(ack_only_with_lesson, true);
@@ -14241,7 +11484,6 @@ fn lab_loop_ab_json_reports_both_arms_and_an_improvement() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
 }
 
-/// `--ab` human render: both progress lines on stderr, then the A/B block.
 #[test]
 fn lab_loop_ab_human_render_shows_a_regression() {
     let (out, _lab) = run_ab(ack_only_without_lesson, false);
@@ -14262,8 +11504,6 @@ fn lab_loop_ab_human_render_shows_a_regression() {
     assert_eq!(out.status.code(), Some(1), "{stderr}");
 }
 
-/// `lab run <w>`: the summary block, the exit code gated on verify, and
-/// `--quiet` suppressing the summary. No workload and no sub-verb refuses.
 #[test]
 fn lab_run_dispatch_summary_and_exit_code() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14293,7 +11533,6 @@ fn lab_run_dispatch_summary_and_exit_code() {
         .stderr(predicate::str::contains("required arguments were not provided").and(predicate::str::contains("<WORKLOAD>")));
 }
 
-/// `run inspect`/`list`/`compare` over runs this test recorded.
 #[test]
 fn lab_run_inspect_list_and_compare_render_recorded_runs() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14346,9 +11585,7 @@ fn lab_run_inspect_list_and_compare_render_recorded_runs() {
     assert!(!stdout.is_empty());
 }
 
-/// (#2986) A run whose provider errored is still inspectable: `lab run
-/// inspect` shows the error its lifecycle recorded, which is where the
-/// characterize and tune reports point.
+/// Why: #2986.
 #[test]
 fn lab_run_inspect_shows_an_errored_runs_error() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14373,8 +11610,6 @@ fn lab_run_inspect_shows_an_errored_runs_error() {
     assert!(stdout.contains("  - status: error\n  - error: unknown workload provider: \"no-such-provider\""), "{stdout}");
 }
 
-/// `lab characterize` and `lab tune` print their reports and exit on the
-/// dispatch outcome.
 #[test]
 fn lab_characterize_and_tune_run_and_report() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14394,12 +11629,11 @@ fn lab_characterize_and_tune_run_and_report() {
     let (stdout, stderr) = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{stdout} / {stderr}");
     assert!(stdout.contains("│  total:  ") && stdout.contains("across 2 run(s)\n"), "{stdout}");
-    // (#2981) Every run claims a dir of its own, even within one second.
+    // Each run claims its own directory, even within one second. Why: #2981.
     assert_eq!(lab.run_ids().len(), 3, "{:?}", lab.run_ids());
 }
 
-/// (#2982) `lab characterize` and `lab tune` exit 1 on a failed verify,
-/// through the same gate as `lab run`, even though every dispatch completed.
+/// Why: #2982.
 #[test]
 fn lab_characterize_and_tune_exit_1_on_a_failed_verify() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14418,9 +11652,7 @@ fn lab_characterize_and_tune_exit_1_on_a_failed_verify() {
     }
 }
 
-/// (#2462, #2982) Every lab verb that runs a workload exits 130 on SIGTERM
-/// mid-dispatch, like `lab run`, so a wrapper can tell "stopped" from
-/// "failed".
+/// Why: #2462, #2982.
 #[test]
 fn lab_verbs_exit_130_on_sigterm_mid_dispatch() {
     for verb in [
@@ -14477,7 +11709,6 @@ fn lab_verbs_exit_130_on_sigterm_mid_dispatch() {
     }
 }
 
-/// `lab workload list` prints one id per line, built-ins and user-tier.
 #[test]
 fn lab_workload_list_prints_ids_one_per_line() {
     let lab = LabStub::new(&RespondingStubServer::start());
@@ -14490,11 +11721,7 @@ fn lab_workload_list_prints_ids_one_per_line() {
     }
 }
 
-/// (#2463) SIGTERM mid-dispatch for a lab verb other than `lab run`: the
-/// verb must have armed the signal handlers, so the blocked `curl` is reaped,
-/// the process exits non-zero, and the run's `lifecycle.json` is finalized
-/// `interrupted` rather than left `running` (which is what an unarmed
-/// process, killed by the default disposition, leaves behind).
+/// Without armed signal handlers the default disposition leaves the lifecycle `running`. Why: #2463.
 fn assert_lab_verb_sigterm_finalizes_interrupted(verb_args: &[&str], label: &str) {
     let stub = HangingStubServer::start();
     let home = TempDir::new().unwrap();
@@ -14585,7 +11812,6 @@ fn lab_tune_sigterm_mid_dispatch_finalizes_lifecycle_interrupted() {
     assert_lab_verb_sigterm_finalizes_interrupted(&["lab", "tune"], "lab tune");
 }
 
-/// Where a spawn built by [`darkmux_std_cmd`] puts its darkmux root.
 fn darkmux_home_of(cmd: &std::process::Command) -> std::path::PathBuf {
     cmd.get_envs()
         .find(|(k, _)| *k == "DARKMUX_HOME")
@@ -14593,11 +11819,6 @@ fn darkmux_home_of(cmd: &std::process::Command) -> std::path::PathBuf {
         .expect("the spawn helper sets DARKMUX_HOME")
 }
 
-/// A command that runs no preflight (a read such as `mission status`, or
-/// `darkmux acp`'s idle timer) reads a numeric env var that does not parse
-/// as unset. It still starts, but says so on stderr, naming the variable
-/// and the accepted form and never the value, as it does for a bad
-/// `config.json`; a command that starts work refuses instead.
 #[test]
 fn a_command_with_no_preflight_warns_about_an_unreadable_numeric_env_var() {
     let out = darkmux_cmd().env("DARKMUX_MISSION_STALE_ACTIVE_DAYS", "2w").args(["mission", "status"]).output().unwrap();
@@ -14613,9 +11834,7 @@ fn a_command_with_no_preflight_warns_about_an_unreadable_numeric_env_var() {
     assert!(!String::from_utf8_lossy(&clean.stderr).contains("env var DARKMUX_"), "no warning when every var reads");
 }
 
-/// On a command that starts work the same warning precedes the refusal, so
-/// it must not claim the var is read as unset there: it says what each kind
-/// of command does, and the refusal follows. Never the value.
+/// The warning precedes the refusal, so it must not say the variable is read as unset. Why: #3655.
 #[test]
 fn a_command_that_starts_work_refuses_and_its_warning_agrees() {
     let out = darkmux_cmd().env("DARKMUX_RUNTIME_MAX_TOKENS", "secret50k").args(["dispatch", "coder", "hi"]).output().unwrap();
@@ -14627,24 +11846,18 @@ fn a_command_that_starts_work_refuses_and_its_warning_agrees() {
     assert!(!stderr.contains("secret50k"), "never the value: {stderr}");
 }
 
-/// (4.0) A user file with a key its schema does not know is refused at
-/// preflight by every CLI entry point that consumes it, naming the file,
-/// the key and the closest valid key, before anything is minted. `PATH` is
-/// empty, so an entry point that skipped the gate fails for some other
-/// reason and the text assertions turn red.
+/// The search path is empty, so an entry point that skips the gate fails without the refusal text.
 #[test]
 fn an_unknown_key_in_a_user_file_is_refused_by_every_consuming_entry_point() {
     let empty_path = TempDir::new().unwrap();
-    // (file under DARKMUX_HOME, its text, the key path, the closest key, the entry points that consume it)
+    // (file under the darkmux root, its text, the key path, the closest key, the entry points that consume it)
     let role = r#"{"id":"probe-role","description":"d","tool_palette":{"allow":[]},"escalation_contract":"bail-with-explanation","skils":[]}"#;
     let mission = r#"{"id":"probe-mc","name":"P","phase":[]}"#;
     let workload = r#"{"workload":{"id":"probe-wl","provider":"prompt","promt":"hi"}}"#;
     let dispatch: &[&str] = &["dispatch", "code-reviewer", "hello"];
     let launch: &[&str] = &["mission", "launch", "review", "--dry-run"];
     let lab: &[&str] = &["lab", "run", "quick-q"];
-    // `config.json` is not among them: this binary's test build reads an
-    // empty config tier by construction (#811), so its file is covered by
-    // `darkmux-types`' `user_files` tests against the same check.
+    // `config.json` is absent here: this test build reads an empty config tier. Why: #811.
     type EntryPoints<'a> = &'a [&'a [&'a str]];
     let cases: &[(&str, &str, &str, &str, EntryPoints)] = &[
         ("roles/probe-role.json", role, "skils", "skills", &[dispatch, launch, lab]),
@@ -14679,10 +11892,7 @@ fn an_unknown_key_in_a_user_file_is_refused_by_every_consuming_entry_point() {
     assert_eq!(exercised, 5);
 }
 
-/// `darkmux doctor` runs to completion against a user file that is not JSON
-/// and one with an unknown key, reporting each as a Fail row with the
-/// preflight's message. (A role manifest stands in for `config.json`, which
-/// this binary's test build does not read, #811.)
+/// A role manifest stands in for `config.json`, which this test build does not read. Why: #811.
 #[test]
 fn doctor_runs_to_completion_against_broken_user_files() {
     for (text, expect) in [
@@ -14698,7 +11908,7 @@ fn doctor_runs_to_completion_against_broken_user_files() {
         fs::create_dir_all(home.join("roles")).unwrap();
         fs::write(home.join("roles/probe-role.json"), text).unwrap();
         let out = cmd.output().unwrap();
-        // Rows wrap to the terminal width; compare with whitespace folded.
+        // Rows wrap to the terminal width, so whitespace is folded.
         let stdout = String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(stdout.contains("user file keys: probe-role.json"), "the row is present: {stdout}");
         assert!(stdout.contains(expect), "{expect}: {stdout}");
@@ -14706,10 +11916,7 @@ fn doctor_runs_to_completion_against_broken_user_files() {
     }
 }
 
-/// A user role with one mistyped value would be skipped by the loader and
-/// silently replaced by the builtin of the same id. Every consuming entry
-/// point refuses it instead, naming the file, the path, the expected type
-/// and what it got, before minting anything.
+/// The loader would skip the bad role, and the builtin of the same id would replace it silently. Why: #2993.
 #[test]
 fn a_mistyped_value_in_a_user_file_is_refused_by_every_consuming_entry_point() {
     let empty_path = TempDir::new().unwrap();
@@ -14737,9 +11944,7 @@ fn a_mistyped_value_in_a_user_file_is_refused_by_every_consuming_entry_point() {
     }
 }
 
-/// (review C5) The workspace spec a launch input names is read by the plan
-/// steps, after the mission is minted. The launch preflight checks it first,
-/// so a bad spec refuses before anything exists (a dry run too).
+/// The plan steps read the spec only after the mint, so the launch preflight checks it first. Why: #3953.
 #[test]
 fn a_bad_workspace_spec_is_refused_before_the_launch_mints() {
     let mut cmd = darkmux_std_cmd();
@@ -14759,8 +11964,7 @@ fn a_bad_workspace_spec_is_refused_before_the_launch_mints() {
     assert!(written.is_empty(), "wrote state before refusing: {written:?}");
 }
 
-/// (F7) A resume refusal carries ONE `darkmux dispatch:` prefix, not the
-/// flag's and the step's context stacked in front of it.
+/// Why: #3038.
 #[test]
 fn resume_refusal_carries_one_clear_prefix() {
     let home = TempDir::new().unwrap();
@@ -14778,9 +11982,7 @@ fn resume_refusal_carries_one_clear_prefix() {
     assert!(!stderr.contains("--resume-from: darkmux dispatch"), "{stderr}");
 }
 
-/// (#3035) A lessons store a newer darkmux wrote is refused by `list`, `export`
-/// and `recall` with the upgrade message. It must never read as "no lessons
-/// recorded yet" (and `export` must never write an empty envelope over it).
+/// Why: #3035.
 #[test]
 fn a_lessons_store_from_a_newer_darkmux_is_refused_not_read_as_empty() {
     let dir = tempfile::tempdir().unwrap();
@@ -14800,8 +12002,6 @@ fn a_lessons_store_from_a_newer_darkmux_is_refused_not_read_as_empty() {
     }
 }
 
-/// Run `cmd` with its stderr on a pseudo-terminal and return what it wrote
-/// there. The child sees an interactive stderr; stdin and stdout stay null.
 #[cfg(unix)]
 fn stderr_on_a_pty(mut cmd: std::process::Command) -> String {
     use std::io::Read;
@@ -14814,8 +12014,7 @@ fn stderr_on_a_pty(mut cmd: std::process::Command) -> String {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(slave));
-    // Drain the master while the child runs: macOS discards what a closed
-    // slave still holds, so reading after the exit would lose the output.
+    // Drain while the child runs: macOS discards what a closed slave still holds.
     let reader = std::thread::spawn(move || {
         let mut out = String::new();
         // EIO at hangup is the normal end of a pty read.
@@ -14828,11 +12027,7 @@ fn stderr_on_a_pty(mut cmd: std::process::Command) -> String {
     reader.join().unwrap()
 }
 
-/// (5.0) Diagnostic lines go quiet on an interactive terminal and stay in
-/// logs. One refused launch, three stderr kinds: a pipe (a CI log) keeps the
-/// `[darkmux-liveness]` marker, a terminal drops it but still prints the
-/// refusal, `--verbose` on a terminal brings it back, and the heartbeat file
-/// is written in every case.
+/// Why: #3060.
 #[cfg(unix)]
 #[test]
 fn liveness_markers_stay_out_of_a_terminal_but_not_out_of_logs() {
@@ -14872,14 +12067,11 @@ fn liveness_markers_stay_out_of_a_terminal_but_not_out_of_logs() {
     assert!(screen.contains("[darkmux-liveness]"), "DARKMUX_VERBOSE=1 brings the markers back: {screen}");
 }
 
-/// (5.0) A sink-enabled banner follows the same rule as the liveness marker:
-/// a pipe keeps it, a terminal does not, `--verbose` restores it.
+/// Why: #3060.
 #[cfg(unix)]
 #[test]
 fn sink_banners_stay_out_of_a_terminal_but_not_out_of_logs() {
-    // Under a fixed temp root, not `$TMPDIR`: a test build writes the audit
-    // trail only under one (#2730), and the mutation lanes point `$TMPDIR`
-    // at a runner scratch directory that is not.
+    // A test build writes the audit trail only under a fixed temp root, which a runner's is not. Why: #2730.
     let audit = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
     let args = ["flow", "note", "--text", "quiet-banner-probe", "--source", "orchestrator"];
     let build = |extra: &[&str]| {
@@ -14896,11 +12088,8 @@ fn sink_banners_stay_out_of_a_terminal_but_not_out_of_logs() {
     assert!(screen.contains("flow: AuditFileSink enabled"), "--verbose restores it: {screen}");
 }
 
-// ── (#3074) An interrupted launch never closes as a success ──────────────
 
-/// A real SIGINT lands while phase one's shell step runs. The run must end
-/// as an error (never `run.complete`), phase two must never start (its
-/// marker file stays absent), and the process exits 130.
+/// Why: #3074.
 #[test]
 #[cfg(unix)]
 fn mission_launch_sigint_closes_the_run_as_an_error_and_starts_no_later_phase() {
@@ -14931,7 +12120,6 @@ fn mission_launch_sigint_closes_the_run_as_an_error_and_starts_no_later_phase() 
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    // Wait until phase one's step is actually running before signaling.
     let started = std::time::Instant::now();
     while !flow_actions(&flows).iter().any(|r| r["action"] == "step.start") {
         assert!(started.elapsed() < std::time::Duration::from_secs(60), "the step never started");
@@ -14954,11 +12142,7 @@ fn mission_launch_sigint_closes_the_run_as_an_error_and_starts_no_later_phase() 
     assert!(!actions.iter().any(|a| a == "run.complete"), "an interrupted run must not complete: {actions:?}");
 }
 
-/// (#3074) A signal that lands just AFTER the only step exited 0 is still an
-/// interrupted run: it must close `run.error`, never `run.complete`. The
-/// launcher pauses at that window when `DARKMUX_TEST_SIGNAL_AFTER_STEPS`
-/// names a path, so the signal is delivered there rather than racing the
-/// process exit.
+/// The launcher pauses at this window through a test-only hook, so the signal cannot race the exit. Why: #3074.
 #[test]
 #[cfg(unix)]
 // The seam this drives is compiled out of a release binary (#3074).
@@ -15008,9 +12192,7 @@ fn mission_launch_signal_after_a_clean_step_closes_run_error_not_complete() {
     let signaled = std::time::Instant::now();
     let exit = child.wait().unwrap();
     assert_eq!(exit.code(), Some(130), "exit: {exit:?}");
-    // The seam releases the launch as soon as the signal is observed, not at
-    // its 30s bound: one that sat out the bound would still close run.error,
-    // but by timing out rather than by reacting to the signal.
+    // At its 30s bound it would still close `run.error`, but by timing out, not by seeing the signal.
     let closed_after = signaled.elapsed();
     assert!(closed_after < std::time::Duration::from_secs(20), "the run closed {closed_after:?} after the signal");
 
@@ -15037,17 +12219,7 @@ fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-// ─── (#3136) `darkmux init`: what it prints, run the way an operator runs it ──
-//
-// `src/init_tests.rs` drives `init::init` in-process; these read the
-// child's stdout, which is the only place `cmd_init`'s report exists.
-// Every spawn names its own `HOME` and `DARKMUX_HOME` (the pair
-// `isolated_roots` hands out, so a second spawn can see what the first
-// wrote) and a stub `lms`, so no run can reach the operator's home or a
-// real LM Studio.
 
-/// A stub `lms` in `dir` that answers `ls --json` with `catalog` and
-/// `ps --json` with nothing loaded.
 #[cfg(unix)]
 fn init_lms_stub(dir: &std::path::Path, catalog: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -15064,12 +12236,11 @@ fn init_lms_stub(dir: &std::path::Path, catalog: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
-/// `darkmux init <args>` against a fixed `(home, darkmux_home)` and `lms`.
 fn init_in(home: &std::path::Path, darkmux_home: &std::path::Path, lms: &std::path::Path, args: &[&str]) -> std::process::Output {
     init_with(home, darkmux_home, lms, args, &[])
 }
 
-/// [`init_in`] with extra environment for the spawn.
+/// A named home pair lets a second spawn see what the first wrote. Why: #3136.
 #[cfg(unix)]
 fn init_with(
     home: &std::path::Path,
@@ -15078,15 +12249,11 @@ fn init_with(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::process::Output {
-    // (#3020) `init` sizes the utility window from this machine's AI headroom.
-    // Pinned at 62 GiB (64 GiB reclaimable less doctor's 2 GiB margin) through
-    // the test hook, so these tests read the same on a 12 GB Linux CI runner
-    // as on a 128 GB laptop: a `vm_stat` stub on PATH covered macOS only.
+    // Headroom is pinned at 62 GiB, so `init` sizes the utility window alike on every host. Why: #3020.
     let mut cmd = darkmux_cmd();
     cmd.env("HOME", home).env("DARKMUX_HOME", darkmux_home).env("DARKMUX_LMS_BIN", lms);
     cmd.env("DARKMUX_TEST_AI_HEADROOM_BYTES", (62u64 << 30).to_string());
-    // (#316) `init` probes OpenAI-compatible servers on this machine; none
-    // answers here, so a server the host runs on 8080 cannot change a result.
+    // No server answers, so one the host runs on 8080 cannot change a result. Why: #316.
     cmd.env("DARKMUX_TEST_INIT_SERVERS", "").env_remove("DARKMUX_DEFAULT_ENGINE").env_remove("DARKMUX_PROFILES");
     cmd.envs(env.iter().copied());
     cmd.arg("init").args(args).output().unwrap()
@@ -15134,7 +12301,6 @@ fn init_first_run_reports_what_it_created_and_the_models_it_chose() {
     ] {
         assert!(out.contains(&want), "missing {want:?} in:\n{out}");
     }
-    // The worker was filled, so there is no "edit the registry" step.
     assert!(!out.contains("Edit ~/.darkmux/profiles.json"), "{out}");
     assert!(!out.contains("[DRY RUN"), "{out}");
     assert!(!out.contains("already"), "{out}");
@@ -15142,8 +12308,7 @@ fn init_first_run_reports_what_it_created_and_the_models_it_chose() {
     assert!(home.join(".claude").join("settings.json").is_file());
 }
 
-/// (#3112) Under Seatbelt, `init`'s next steps ask for no Docker: the first
-/// dispatch runs in macOS's own sandbox. (Seatbelt is refused off macOS.)
+/// Why: #3112.
 #[cfg(unix)]
 #[test]
 fn init_under_seatbelt_asks_for_no_docker() {
@@ -15159,8 +12324,7 @@ fn init_under_seatbelt_asks_for_no_docker() {
     assert!(!steps.contains("Docker running") && !steps.contains("image"), "{steps}");
 }
 
-/// (#3112) Under Landlock, `init`'s next steps ask for no Docker either:
-/// the first dispatch runs in the kernel's own sandbox.
+/// Why: #3112.
 #[cfg(unix)]
 #[test]
 fn init_under_landlock_asks_for_no_docker() {
@@ -15176,9 +12340,7 @@ fn init_under_landlock_asks_for_no_docker() {
     assert!(!steps.contains("Docker running") && !steps.contains("image"), "{steps}");
 }
 
-/// (#3112) Under a sandbox that cannot run here (Seatbelt off a Mac,
-/// Landlock on one), `init` offers no first dispatch in it: it says the
-/// setting cannot run here and names the way to Docker.
+/// Why: #3112.
 #[cfg(unix)]
 #[test]
 fn init_under_a_sandbox_that_cannot_run_here_offers_no_dispatch_in_it() {
@@ -15251,30 +12413,25 @@ fn init_dry_run_says_so_and_writes_nothing() {
 #[cfg(unix)]
 #[test]
 fn init_without_a_usable_model_says_why_and_tells_the_operator_to_edit_the_registry() {
-    // No `lms` at all: the worker reason, and the "edit the registry" step.
     let (home, dm) = isolated_roots();
     let out = stdout_of(&init_in(&home, &dm, &home.join("no-such-lms"), &[]));
     assert!(out.contains("worker model: not set. could not ask LM Studio what is downloaded"), "{out}");
     assert!(!out.contains("utility model:"), "the worker line already reported lms: {out}");
-    // (#3143 item 1) The step names the registry this run wrote, which
-    // DARKMUX_HOME moved, not a fixed `~/.darkmux`.
+    // The step names the registry this run wrote, not the default path. Why: #3143.
     let edit_step = format!("Next steps:\n  1. Edit {} to point at a downloaded model", dm.join("profiles.json").display());
     assert!(out.contains(&edit_step), "{out}");
     assert!(out.contains("  2. First answer, no Docker needed"), "{out}");
-    // (#3143 item 3) A re-run over the registry still holding the
-    // placeholder gives the same step, not just the reason.
+    // Why: #3143.
     let out = stdout_of(&init_in(&home, &dm, &home.join("no-such-lms"), &[]));
     assert!(out.contains("worker model: not set."), "{out}");
     assert!(out.contains(&edit_step), "{out}");
 
-    // The worker is set, but only a toy is downloaded for the utility seat.
     let (home, dm) = isolated_roots();
     let example = fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles.example.json")).unwrap();
     fs::write(dm.join("profiles.json"), example.replace("<your-worker-model-id>", "mine")).unwrap();
     let lms = init_lms_stub(&home.join("stub"), r#"[{"modelKey":"toy","sizeBytes":500000000,"type":"llm"}]"#);
     let out = stdout_of(&init_in(&home, &dm, &lms, &[]));
-    // (#3020) The shipped binding is removed, not left pointing at a model
-    // that is not there.
+    // Removed, not left pointing at a model that is not there. Why: #3020.
     assert!(out.contains("utility model: not registered. the registry's utility model `"), "{out}");
     assert!(out.contains("is not downloaded and no LLM of at least 1 GB is"), "{out}");
     assert!(!out.contains("worker model:"), "{out}");
@@ -15326,9 +12483,7 @@ fn init_force_over_a_malformed_block_fails_and_names_the_missing_marker() {
 fn init_lists_a_skill_that_is_not_darkmux_s_as_not_installed_and_leaves_it_alone() {
     let (home, dm) = isolated_roots();
     let lms = init_lms_stub(&home.join("stub"), "[]");
-    // A skills source holding one skill that is not a `darkmux-*` name, and the
-    // operator's own copy of it already installed. (#3795) Only `darkmux-*`
-    // names are installed from any source, so `init` names it as not installed.
+    // Only `darkmux-*` skills are installed, from any source. Why: #3795.
     let source = home.join("skills-src");
     fs::create_dir_all(source.join("my-skill")).unwrap();
     fs::write(source.join(".darkmux-skills"), "").unwrap();
@@ -15347,16 +12502,8 @@ fn init_lists_a_skill_that_is_not_darkmux_s_as_not_installed_and_leaves_it_alone
     assert_eq!(fs::read_to_string(&installed).unwrap(), "the operator's\n");
 }
 
-// ── (5.0) what a console panel shows a viewer that is not this machine ──
 
-/// Every fact in the console fixture that a viewer who is not this machine
-/// must not read through a console panel: addresses, a tailnet name, paths, an
-/// endpoint URL, credential pointers, and the fleet's execution surface (the
-/// listener's port, an allow-list entry's node id, images and repos). All
-/// fake. A test build of darkmux reads settings from the environment, never
-/// from `config.json` (#811), so the settings a verb resolves come in through
-/// [`console_env`], and `config.json` carries what readers of the raw file
-/// show (`config list`, the allow-list).
+/// All fake. A test build never reads `config.json`, so a verb's settings come from [`console_env`]. Why: #811.
 const CONSOLE_SECRETS: &[&str] = &[
     "100.64.77.9",
     "tailnet-example",
@@ -15377,8 +12524,6 @@ const CONSOLE_SECRETS: &[&str] = &[
     "hosted-secret",
 ];
 
-/// Write a config, a roster and a profile registry that name the fixture's
-/// secrets.
 fn write_console_fixture(darkmux_home: &std::path::Path) {
     fs::write(
         darkmux_home.join("config.json"),
@@ -15411,7 +12556,6 @@ fn write_console_fixture(darkmux_home: &std::path::Path) {
         r#"{"profiles":{"fast":{"description":"fast","models":[{"id":"qwen-fake","n_ctx":32768}]},"cloud":{"description":"cloud","models":[{"id":"gpt-fake","endpoint":"hosted"}]},"relayed":{"description":"relayed","models":[{"id":"gpt-fake","endpoint":"relay"}]}},"endpoints":{"azure":{"url":"https://myres-secret.openai.azure.com/v1","auth":{"type":"api-key","keychain":"azure-key-item"}},"hosted":{"url":"https://hosted-secret.example.com/v1","auth":{"type":"bearer","keychain":"hosted"}},"relay":{"url":"https://hosted-secret.example.com/relay","auth":{"type":"bearer","key_env":"laptop"}}}}"#,
     )
     .unwrap();
-    // Two registered lab fixtures, at absolute paths outside every home.
     fs::write(
         darkmux_home.join("lab-registry.json"),
         r#"{"fixtures":{"alpha":{"path":"/opt/fake-fixtures/alpha","content_hash":"h1","hashed_at":"2026-01-01T00:00:00Z","manifest_version":"1"},"beta":{"path":"/Volumes/FakeWork/beta","content_hash":"h2","hashed_at":"2026-01-01T00:00:00Z","manifest_version":"2"}}}"#,
@@ -15419,8 +12563,6 @@ fn write_console_fixture(darkmux_home: &std::path::Path) {
     .unwrap();
 }
 
-/// Settings that exist only in the environment (no `config.json` key, or a
-/// directory override), each pointing outside every home directory.
 const CONSOLE_ENV_ONLY: &[(&str, &str)] = &[
     ("DARKMUX_HOST_SOURCE_SCRIPT", "/opt/fake-hostsrc/scenario.json"),
     ("DARKMUX_FINDINGS_DIR", "/opt/fake-findings"),
@@ -15430,7 +12572,6 @@ const CONSOLE_ENV_ONLY: &[(&str, &str)] = &[
     ("DARKMUX_IDENTITY_PATH", "/opt/fake-identity/identity.md"),
 ];
 
-/// The value of `key` a built spawn sets.
 fn spawn_env(cmd: &std::process::Command, key: &str) -> std::path::PathBuf {
     cmd.get_envs()
         .find(|(k, _)| *k == std::ffi::OsStr::new(key))
@@ -15438,18 +12579,13 @@ fn spawn_env(cmd: &std::process::Command, key: &str) -> std::path::PathBuf {
         .unwrap_or_else(|| panic!("{key} is set on the spawn"))
 }
 
-/// Point `cmd` at the console fixture: its files, the settings it resolves
-/// from the environment, and a fake `tailscale` first on PATH that answers
-/// nothing, so no verb asks the host's real tailnet who it is (a test build
-/// cannot point `fleet.identity.bin` anywhere, and the default lookup would
-/// otherwise find the real tool).
+/// The fake `tailscale` shadows the host's real one, which a test build cannot be pointed away from.
 fn console_env(cmd: &mut std::process::Command) {
     let (home, darkmux_home) = (spawn_env(cmd, "HOME"), spawn_env(cmd, "DARKMUX_HOME"));
     write_console_fixture(&darkmux_home);
     let flows = home.parent().unwrap().join("srv-fakeflows");
     fs::create_dir_all(&flows).unwrap();
-    // Residue in the child's temp directory, so doctor's `temp residue` row
-    // prints that directory's path.
+    // Residue, so doctor's `temp residue` row prints the temp directory's path.
     fs::create_dir_all(spawn_env(cmd, "TMPDIR").join("darkmux-out-coder-1")).unwrap();
     let fake_bin = home.parent().unwrap().join("fake-bin");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -15459,7 +12595,7 @@ fn console_env(cmd: &mut std::process::Command) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    // (#2976) The first exec of a fresh executable can take seconds on macOS.
+    // Warm-up: the first exec of a fresh executable can take seconds on macOS. Why: #2976.
     let _ = std::process::Command::new(&tool).arg("warm-up").status();
     let path = format!("{}:{}", fake_bin.display(), spawn_env(cmd, "PATH").display());
     cmd.env("PATH", path)
@@ -15470,7 +12606,7 @@ fn console_env(cmd: &mut std::process::Command) {
         .envs(CONSOLE_ENV_ONLY.iter().copied());
 }
 
-/// Escape sequences out: a check for a fact must not be split by a color.
+/// A color escape could split the text a check looks for.
 fn strip_escapes(text: &str) -> String {
     let mut plain = String::new();
     let mut chars = text.chars();
@@ -15488,9 +12624,6 @@ fn strip_escapes(text: &str) -> String {
     plain
 }
 
-/// A console-panel run of `args` over the fixture: what a viewer on this
-/// machine sees (`remote = false`) or one elsewhere (`true`). `extra` adds
-/// environment settings.
 fn console_run(args: &[&str], remote: bool, extra: &[(&str, &str)]) -> String {
     let mut cmd = darkmux_std_cmd();
     console_env(&mut cmd);
@@ -15511,9 +12644,7 @@ fn assert_no_console_secret(what: &str, text: &str) {
     }
 }
 
-/// Whether `text` shows the fixture secret `s`. A number (the fixture's
-/// port) counts only as a whole number: doctor prints the daemon's pid, and
-/// a pid like 18766 is not the port 8766.
+/// A port counts only as a whole number: doctor prints pids, and 18766 is not port 8766. Why: #3673.
 fn shows_secret(text: &str, s: &str) -> bool {
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return text.contains(s);
@@ -15536,10 +12667,6 @@ fn a_numeric_console_secret_is_matched_only_as_a_whole_number() {
     assert!(shows_secret("a tailnet-example b", "tailnet-example"));
 }
 
-/// `config list` for a remote viewer: every value that names an address, a
-/// path, a URL or a credential pointer, and the fleet listener and allow-list
-/// entries, read "(shown on this machine only)"; the keys and the plain
-/// settings stay. This machine reads the file as it is.
 #[test]
 fn config_list_withholds_addresses_paths_and_the_execution_surface_from_a_remote_viewer() {
     let remote = console_run(&["config", "list"], true, &[]);
@@ -15555,19 +12682,13 @@ fn config_list_withholds_addresses_paths_and_the_execution_surface_from_a_remote
     }
 }
 
-/// `doctor` for a remote viewer runs every check and keeps every row and
-/// remedy, while the fleet listener, identity and allow-list rows withhold
-/// their detail and no row names a configured address, path, URL or
-/// credential pointer.
 #[test]
 fn doctor_keeps_its_rows_and_withholds_the_execution_surface_from_a_remote_viewer() {
     let listener = [("DARKMUX_FLEET_LISTENER_ENABLED", "true"), ("DARKMUX_FLEET_LISTENER_PORT", "8766"), ("DARKMUX_FLEET_BUSY_POLICY", "queue")];
-    // `-v` prints every row, passing ones included, so each row's remote form
-    // is on screen (the panel runs plain `doctor`, which prints a subset).
+    // `-v` prints every row; plain `doctor` prints a subset.
     let remote = console_run(&["doctor", "-v"], true, &listener);
     assert_no_console_secret("doctor", &remote);
-    // The temp directory (outside HOME here, as `/var/folders/...` is on
-    // macOS) is withheld; the residue row itself stays.
+    // The temp directory is outside the home here, as it is on macOS.
     let names_tmpdir = |t: &str| t.match_indices("spawn-").any(|(i, _)| t[i + "spawn-0000".len()..].starts_with("/tmp"));
     assert!(remote.contains("temp residue") && !names_tmpdir(&remote), "{remote}");
     for row in ["fleet listener", "fleet trust", "fleet identity"] {
@@ -15584,17 +12705,12 @@ fn doctor_keeps_its_rows_and_withholds_the_execution_surface_from_a_remote_viewe
     for s in ["8766", "/opt/fake"] {
         assert!(local.contains(s), "this machine reads `{s}` in doctor:\n{local}");
     }
-    // The fixture's wrong-typed `runtime.max_turns` makes config.json fail
-    // the typed load, and the `fleet trust` row names that parse error by
-    // type and position, never the value, on this machine too: a
-    // wrong-typed value may be a pasted credential.
+    // The parse error names type and position only: a wrong-typed value may be a pasted credential. Why: #3642.
     assert!(local.contains("does not parse"), "{local}");
     assert!(!local.contains("/opt/fake-wrongtype-path"), "the wrong-typed value is quoted nowhere:\n{local}");
     assert!(names_tmpdir(&local), "this machine reads its temp directory:\n{local}");
 }
 
-/// `flow status` for a remote viewer: its directories are withheld; the
-/// health lines stay.
 #[test]
 fn flow_status_withholds_its_directories_from_a_remote_viewer() {
     let remote = console_run(&["flow", "status"], true, &[]);
@@ -15606,15 +12722,7 @@ fn flow_status_withholds_its_directories_from_a_remote_viewer() {
     assert!(local.contains("srv-fakeflows"), "this machine reads its flows dir:\n{local}");
 }
 
-/// Through the real daemon and the real verbs: EVERY registered console panel
-/// (the list is the generated panel table, so a new panel is in it) answers a
-/// viewer that is not this machine with 200, never a refusal for being remote,
-/// and none of its output names a fixture secret, a tailnet name or a home
-/// path. Where something was withheld the response says so, calmly, in
-/// `withheld`. A panel's diagnostics on stderr reach the remote viewer
-/// redacted, so a failed panel still says why. The public names (machines,
-/// endpoints, profiles, fixtures) stay readable even where a credential
-/// pointer is spelled the same.
+/// The panel list is the generated table, so a new panel is covered. Why: #3157.
 #[test]
 fn every_console_panel_serves_a_remote_viewer_redacted_and_this_machine_in_full() {
     let port = daemon_port();
@@ -15674,8 +12782,7 @@ fn every_console_panel_serves_a_remote_viewer_redacted_and_this_machine_in_full(
         }
         remote_bodies.insert(id.clone(), body);
     }
-    // A failed panel still says why: its stderr reaches the remote viewer
-    // redacted, not dropped (`machine status` cannot run the fixture's `lms`).
+    // A failed panel still says why: its stderr is redacted, not dropped. Why: #3157.
     if let Some(body) = remote_bodies.get("machine-status") {
         let (_, local) = get("machine-status", false);
         let (local_err, remote_err) = (local["stderr_tail"].as_str().unwrap_or_default(), body["stderr_tail"].as_str().unwrap_or_default());
@@ -15683,9 +12790,7 @@ fn every_console_panel_serves_a_remote_viewer_redacted_and_this_machine_in_full(
             failures.push(format!("machine-status: the reason it failed is not shown to a remote viewer: local {local_err:?}, remote {remote_err:?}"));
         }
     }
-    // Public names stay readable, even where a credential pointer is spelled
-    // the same (`hosted`'s Keychain item is `hosted`; `relay`'s key variable
-    // is `laptop`, a roster machine's name).
+    // `hosted` and `laptop` also name credential pointers; as public names they stay readable. Why: #3157.
     for (id, names) in [("profile-list", &["cloud", "relayed", "hosted", "relay"][..]), ("machine-list", &["laptop", "peer2"][..]), ("lab-fixture-list", &["alpha", "beta"][..])] {
         let text = remote_bodies.get(id).map(text_of).unwrap_or_default();
         for name in names {
@@ -15694,7 +12799,6 @@ fn every_console_panel_serves_a_remote_viewer_redacted_and_this_machine_in_full(
             }
         }
     }
-    // This machine reads the fixtures' paths.
     let (_, local_fixtures) = get("lab-fixture-list", false);
     for s in ["/opt/fake-fixtures/alpha", "/Volumes/FakeWork/beta"] {
         if !text_of(&local_fixtures).contains(s) {
@@ -15702,11 +12806,9 @@ fn every_console_panel_serves_a_remote_viewer_redacted_and_this_machine_in_full(
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
-    // A panel that withheld something says so, calmly, naming the command.
     let (_, config) = get("config-list", true);
     let notice = config["withheld"].as_str().unwrap_or_default();
     assert!(notice.contains("shown on this machine only") && notice.contains("darkmux config list") && notice.contains("studio"), "{config}");
-    // This machine still reads everything.
     let (code, local) = get("config-list", false);
     assert_eq!(code, 200);
     let text = local["ansi_text"].as_str().unwrap();
@@ -15716,12 +12818,7 @@ fn every_console_panel_serves_a_remote_viewer_redacted_and_this_machine_in_full(
     assert_eq!(local["withheld"].as_str().unwrap_or_default(), "", "nothing is withheld from this machine");
 }
 
-/// (5.0 security re-review N1) `run list --usage` for a remote viewer: an
-/// endpoint darkmux called is an address whatever its value, so a usage row
-/// with no `endpoint_id` withholds its ENDPOINT cell, and a run's route
-/// (`kind:host/model`) is withheld; a named endpoint still reads as its
-/// registry id. The records come from a PEER, so no value here is in this
-/// machine's configuration: only the field's meaning can withhold it.
+/// The records come from a peer, so only the field's meaning can withhold the address. Why: #3157.
 #[test]
 fn run_list_usage_withholds_every_endpoint_address_from_a_remote_viewer() {
     let run = |remote: bool| {
@@ -15760,10 +12857,7 @@ fn run_list_usage_withholds_every_endpoint_address_from_a_remote_viewer() {
     assert!(local.contains("via openai:gpubox.corp-fake.example/fake-model"), "this machine reads the route: {local}");
 }
 
-/// (5.0 security re-review N1, the same shape elsewhere) `profile list`
-/// prints where each unmanaged endpoint's requests go, by host. For a remote
-/// viewer that host is withheld as an address whatever it is spelled like,
-/// even a public machine name the value scrub spares.
+/// An endpoint's host is an address even when it is spelled like a public machine name. Why: #3157.
 #[test]
 fn profile_list_withholds_an_endpoint_host_from_a_remote_viewer() {
     let run = |remote: bool| {
@@ -15786,16 +12880,8 @@ fn profile_list_withholds_an_endpoint_host_from_a_remote_viewer() {
     assert!(run(false).contains("onpeer: unmanaged @ peer2:1234"), "this machine reads the host");
 }
 
-// ===== `machine eject` and `profile` at the boundary (#3198) ===========
-//
-// Characterization tests for `cmd_model_eject` and `cmd_profile`, ahead of
-// the engine facade (docs/architecture/ENGINES.md, stage 0): each pins what
-// the operator sees and the exit code, through the real binary, against a
-// fake `lms` (`DARKMUX_LMS_BIN`). Nothing here reaches LM Studio.
 
-/// A fake `lms` with a state dir: `ps --json` lists `<state>/loaded/*`,
-/// `unload <id>` appends to `<state>/unload.log` and removes the load, except
-/// an identifier containing `stuck`, which fails with stderr `boom`.
+/// An identifier containing `stuck` fails to unload.
 fn fake_lms_with_loads(tmp: &TempDir, loads: &[(&str, u64)]) -> std::path::PathBuf {
     let state = tmp.path().join("lms-state");
     fs::create_dir_all(state.join("loaded")).unwrap();
@@ -15837,10 +12923,7 @@ fn unload_log(tmp: &TempDir) -> String {
     fs::read_to_string(tmp.path().join("lms-state").join("unload.log")).unwrap_or_default()
 }
 
-/// `(exit code, stdout, stderr)` of `darkmux <args>` against `lms`. The
-/// daemon address is a closed port and Redis is unset, so a verb that would
-/// ask a local daemon or the fleet stream for the fleet view (`profile list
-/// --remote`) gathers it from the child's own empty roster instead.
+/// The daemon address is a closed port, so `--remote` reads the child's own empty roster instead.
 fn run_with_lms(lms: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = darkmux_cmd()
         .env("DARKMUX_LMS_BIN", lms)
@@ -15930,8 +13013,7 @@ fn machine_eject_where_every_load_fails_is_not_nothing_to_eject() {
     assert_eq!(stdout, "ejected 0 model(s), 1 FAILED to eject\n");
 }
 
-/// `lms unload` can exit 0 and leave the model resident; the eject reads
-/// `lms ps` again afterward and reports that load as not ejected.
+/// `lms unload` can exit 0 with the model still resident, so the eject lists the loads again. Why: #3953.
 #[test]
 fn machine_eject_reports_a_load_still_resident_after_a_clean_unload() {
     let tmp = TempDir::new().unwrap();
@@ -15962,8 +13044,7 @@ fn machine_eject_fails_when_lms_cannot_say_what_is_loaded() {
     assert!(stderr.contains("cannot tell whether any models are loaded"), "{stderr}");
 }
 
-/// (#3450) A process standing in for a server darkmux started, leading its
-/// own group, killed with it when dropped.
+/// Leads its own process group, as a server darkmux started does. Why: #3450.
 struct StandInServer(std::process::Child);
 
 impl Drop for StandInServer {
@@ -15981,15 +13062,14 @@ impl StandInServer {
         StandInServer(cmd.spawn().unwrap())
     }
 
-    /// Whether it still runs (not a zombie).
+    /// A zombie counts as gone.
     fn alive(&self) -> bool {
         let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &self.0.id().to_string()]).output().unwrap();
         let stat = String::from_utf8_lossy(&out.stdout);
         !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
     }
 
-    /// darkmux's record of it on `endpoint` under `home`, with its real start
-    /// stamp, or `stamp` in its place (a record its process no longer matches).
+    /// `stamp` replaces the real start stamp, for a record its process no longer matches. Why: #3450.
     fn record(&self, home: &std::path::Path, endpoint: &str, stamp: Option<u64>) {
         let real = (0..50).find_map(|_| {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -16014,7 +13094,6 @@ impl StandInServer {
     }
 }
 
-/// `darkmux <args>` against `lms`, with `home` as darkmux's home.
 fn run_with_lms_at(home: &std::path::Path, lms: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = darkmux_cmd()
         .env("DARKMUX_HOME", home)
@@ -16028,8 +13107,7 @@ fn run_with_lms_at(home: &std::path::Path, lms: &std::path::Path, args: &[&str])
     (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
-/// (#3450) `machine eject` stops the servers darkmux started, before its
-/// LM Studio loads, and never a process its record no longer matches.
+/// Why: #3450.
 #[test]
 fn machine_eject_stops_darkmuxs_engine_servers_and_no_other_process() {
     let tmp = TempDir::new().unwrap();
@@ -16057,8 +13135,7 @@ fn machine_eject_stops_darkmuxs_engine_servers_and_no_other_process() {
     assert!(stranger.alive(), "a process its record does not match is never signaled");
 }
 
-/// (#3450) `machine status` lists darkmux's servers beside its LM Studio
-/// loads, in the table and in `--json`.
+/// Why: #3450.
 #[test]
 fn machine_status_lists_darkmuxs_engine_servers() {
     let tmp = TempDir::new().unwrap();
@@ -16080,8 +13157,6 @@ fn machine_status_lists_darkmuxs_engine_servers() {
     assert!(line.contains("endpoint `tf`") && line.contains(&format!("pid {}", ours.0.id())), "{line}");
 }
 
-/// `machine resources` reads the local engine's ledger: every resident
-/// `lms ps` reports is a row, and the JSON carries it.
 #[test]
 fn machine_resources_lists_each_resident_the_engine_reports() {
     let tmp = TempDir::new().unwrap();
@@ -16094,7 +13169,6 @@ fn machine_resources_lists_each_resident_the_engine_reports() {
     assert_eq!(ids, vec!["darkmux:a", "user-model"]);
 }
 
-/// A fake `lms` whose `ls --json` lists one 7B model with a 32K window.
 fn fake_lms_catalog(tmp: &TempDir) -> std::path::PathBuf {
     let fake = tmp.path().join("fake-lms");
     fs::write(
@@ -16113,7 +13187,6 @@ echo '[{"modelKey":"known-7b","type":"llm","paramsString":"7B","sizeBytes":40000
     fake
 }
 
-/// The draft's comment lines, from the JSON `profile draft` prints.
 fn draft_notes(stdout: &str, name: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     v[name]["_comment"].to_string()
@@ -16215,8 +13288,7 @@ fn profile_draft_refuses_an_unknown_task_class() {
 fn profile_list_remote_answers_from_the_roster_not_the_local_list() {
     let tmp = TempDir::new().unwrap();
     let lms = fake_lms_catalog(&tmp);
-    // An empty roster: `--remote` answers for the peers (there are none),
-    // never with this machine's own list, and exits 0.
+    // `--remote` answers for the peers only, never with this machine's own list.
     let (code, stdout, stderr) = run_with_lms(&lms, &["profile", "list", "--remote"]);
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains("no peers in the roster"), "{stdout}");
@@ -16232,11 +13304,7 @@ fn profile_list_machine_names_an_unknown_peer() {
     assert!(stderr.contains("no machine named `no-such-peer` in the roster"), "{stderr}");
 }
 
-/// `client serve` (launchd stops it with SIGTERM; a closed terminal sends
-/// SIGHUP) shuts down the way Ctrl-C does: it says which signal, runs its
-/// cleanup (every preview container stopped) and exits 0, rather than dying
-/// where it stood. Isolated HOME, its own
-/// port, a `docker` that refuses every call.
+/// launchd stops it with SIGTERM; a closed terminal sends SIGHUP. Why: #3496.
 #[test]
 fn client_serve_shuts_down_cleanly_on_sigterm_sighup_and_sigint() {
     for (signal, name) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGHUP, "SIGHUP"), (libc::SIGINT, "SIGINT")] {
@@ -16270,13 +13338,8 @@ fn client_serve_shuts_down_cleanly_on_sigterm_sighup_and_sigint() {
     }
 }
 
-/// (#3560) The fake `tailscale` for `client serve`'s tailnet tests
-/// (`crates/darkmux-serve/tests/fixtures/fake_tailscale.py`, whose `serve`
-/// changes follow Tailscale 1.102.4's own code), installed in `dir` as a
-/// running, logged-in machine with HTTPS whose serve configuration starts
-/// with the operator's own viewer entry on :80. A publish is refused unless
-/// darkmux's record for `port` under `home` is already on disk. Returns
-/// `dir` (put it first on `PATH`).
+/// `fake_tailscale.py` follows Tailscale 1.102.4's own `serve` code. Why: #3560.
+/// It refuses a publish unless darkmux's record for `port` is already on disk.
 fn fake_tailnet_tool(dir: &std::path::Path, home: &std::path::Path, port: u16) -> std::path::PathBuf {
     fs::create_dir_all(dir).unwrap();
     fs::write(dir.join("operator.json"), FAKE_TAILNET_OPERATOR).unwrap();
@@ -16288,7 +13351,7 @@ fn fake_tailnet_tool(dir: &std::path::Path, home: &std::path::Path, port: u16) -
     .unwrap();
     let record = home.join("client-remote").join(format!("{port}.json"));
     fs::write(dir.join("record_path"), record.to_string_lossy().as_bytes()).unwrap();
-    // (#3560) Sam's phone, at the address every forwarded request below comes from.
+    // Sam's phone, the source address of every forwarded request below.
     fs::write(
         dir.join("whois.json"),
         r#"{"100.64.1.2":{"Node":{"StableID":"nPHONE1CNTRL","Name":"peer.example.ts.net.","Addresses":["100.64.1.2/32"],"Hostinfo":{"Hostname":"Sam's iPhone"}},"UserProfile":{"LoginName":"sam@example.com","DisplayName":"Sam"}}}"#,
@@ -16301,17 +13364,10 @@ fn fake_tailnet_tool(dir: &std::path::Path, home: &std::path::Path, port: u16) -
     dir.to_path_buf()
 }
 
-/// The operator's own serve configuration the fake starts with.
 const FAKE_TAILNET_OPERATOR: &str =
     r#"{"TCP":{"80":{"HTTP":true}},"Web":{"studio.example.ts.net:80":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8765"}}}}}"#;
 
-/// (#3560) `client serve` with `clients.remote` = `tailscale` publishes its
-/// port on the tailnet through `tailscale serve` (a fake, first on `PATH`;
-/// nothing here reaches the real tool), removes exactly that entry on
-/// Ctrl-C, and the entry a SIGKILLed one left is reaped by the next start,
-/// with the setting off (which never publishes) or on. With the setting off
-/// and no record, the tool is never run. The operator's own entry is never
-/// changed.
+/// Why: #3560.
 #[test]
 fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed_ones() {
     let tmp = TempDir::new().unwrap();
@@ -16352,9 +13408,7 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     let publish = format!("serve --bg --https={port} http://127.0.0.1:{port}");
     let off = format!("serve --https={port} --set-path=/ off");
 
-    // (#3560) A paired device whose pairing recorded its tailnet user: a
-    // request as `tailscale serve` forwards it, sent straight to loopback
-    // (no real tool runs), with that device's token.
+    // A paired device whose pairing recorded its tailnet user. Why: #3560.
     let token = "ab".repeat(32);
     let clients = serde_json::json!({
         "schema_version": "1.3",
@@ -16386,7 +13440,6 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     };
     let reply_json = |reply: &str| serde_json::from_str::<serde_json::Value>(reply.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap_or_default();
 
-    // Off: the tool is never run, and the tailnet request is not this machine's.
     let (mut child, log) = spawn("off");
     let reply = whoami(Some(&token));
     assert!(reply.starts_with("HTTP/1.1 403") && reply.contains(r#""code":"not_local""#), "{reply}");
@@ -16395,8 +13448,6 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     assert_eq!(status.code(), Some(0), "{}", said(&log));
     assert_eq!(read("args.log"), "", "off ran the tool: {}", said(&log));
 
-    // On: published; the paired device is answered through it, never
-    // without its token; then removed on Ctrl-C.
     let (mut child, log) = spawn("tailscale");
     assert!(said(&log).contains(&format!("on the tailnet at {url}")), "{}", said(&log));
     assert_eq!(changes(), std::slice::from_ref(&publish), "{}", said(&log));
@@ -16404,9 +13455,6 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(r#""via":"tailnet""#), "{reply}\n{}", said(&log));
     let reply = whoami(None);
     assert!(reply.starts_with("HTTP/1.1 401") && reply.contains(r#""code":"unauthorized""#), "{reply}");
-    // (#3560) The phone pairs through the entry: it waits for the operator,
-    // who approves it with `client approve` on this machine; the token it
-    // then collects works through the entry.
     let secret = "phone-secret-0123456789";
     let body = format!(r#"{{"device_name":"Sam's iPhone","code":"R3M-0TE","pair_secret":"{secret}"}}"#);
     let reply = through("POST", "/client/pair", "", &body);
@@ -16427,7 +13475,6 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     let phone_token = collected["token"].as_str().unwrap_or_else(|| panic!("{collected}")).to_string();
     let reply = whoami(Some(&phone_token));
     assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(r#""via":"tailnet""#) && reply.contains("remote_requests"), "{reply}");
-    // Whois runs only for requests through the entry, never to change anything.
     assert!(read("args.log").lines().filter(|l| l.starts_with("whois")).all(|l| l == "whois --json 100.64.1.2"), "{}", read("args.log"));
     unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
     let (_, status) = exits_within(&mut child, std::time::Duration::from_secs(20)).expect("client serve exits");
@@ -16436,7 +13483,7 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     assert_eq!(changes(), [publish.clone(), off.clone()]);
     assert_eq!(config(), operator, "only darkmux's entry was removed");
 
-    // Killed: its entry stays, with its record; the next start reaps it.
+    // Killed: its entry and record stay for the next start to reap.
     let (mut child, _log) = spawn("tailscale");
     unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
     exits_within(&mut child, std::time::Duration::from_secs(20)).expect("killed");
@@ -16446,7 +13493,6 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
         "a killed client serve leaves its entry"
     );
     assert!(home.join("client-remote").join(format!("{port}.json")).is_file(), "and its record");
-    // Off reaps it: one status read, one removal, no publish.
     let (mut child, log) = spawn("off");
     assert!(said(&log).contains("removed the tailnet entry a stopped client serve left"), "{}", said(&log));
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
@@ -16454,7 +13500,6 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     assert_eq!(status.code(), Some(0), "{}", said(&log));
     assert_eq!(config(), operator, "off removed only its own leftover");
     assert_eq!(changes(), [publish.clone(), off.clone(), publish.clone(), off.clone()]);
-    // On reaps it too, then publishes again.
     let (mut child, _log) = spawn("tailscale");
     unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
     exits_within(&mut child, std::time::Duration::from_secs(20)).expect("killed");
@@ -16471,12 +13516,7 @@ fn client_serve_publishes_on_the_tailnet_removes_it_on_ctrl_c_and_reaps_a_killed
     assert!(!home.join("client-remote").join(format!("{port}.json")).exists(), "no record left");
 }
 
-/// (#3560) A signal that arrives while `client serve` is still starting
-/// (here, while `tailscale serve` is publishing its entry, held open by the
-/// fake) runs the normal stop once the start is done: exit 0, the entry
-/// removed, its record gone. The handlers are in place before `client
-/// serve` prints, reaps or publishes anything, so no point after its start
-/// is one where a signal kills it with its entry left up.
+/// The handlers are installed before anything is printed, reaped or published. Why: #3560.
 #[test]
 fn a_signal_while_client_serve_is_starting_still_runs_its_cleanup() {
     let tmp = TempDir::new().unwrap();
@@ -16520,8 +13560,6 @@ fn a_signal_while_client_serve_is_starting_still_runs_its_cleanup() {
     assert!(!home.join("client-remote").join(format!("{port}.json")).exists(), "and its record");
 }
 
-/// Spawns `client serve` on an isolated HOME and its own port; returns the
-/// child, its port and its stderr log once it listens.
 fn a_listening_client_serve() -> (DirectChildGuard, u16, tempfile::NamedTempFile) {
     let port = daemon_port();
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -16539,7 +13577,6 @@ fn a_listening_client_serve() -> (DirectChildGuard, u16, tempfile::NamedTempFile
     (child, port, log)
 }
 
-/// How long `child` took to exit after now, or `None` past `bound`.
 fn exits_within(child: &mut DirectChildGuard, bound: std::time::Duration) -> Option<(std::time::Duration, std::process::ExitStatus)> {
     let started = std::time::Instant::now();
     while started.elapsed() < bound {
@@ -16551,10 +13588,7 @@ fn exits_within(child: &mut DirectChildGuard, bound: std::time::Duration) -> Opt
     None
 }
 
-/// A connection holding half a request (one a container can open through
-/// `host.docker.internal`) does not hold `client serve`'s shutdown open: the
-/// drain is bounded, cleanup runs, and it exits 0 well inside launchd's
-/// own wait. A second signal stops it at once.
+/// A container can hold such a connection open, so the drain is bounded inside launchd's own wait. Why: #3496.
 #[test]
 fn client_serve_shutdown_is_bounded_by_a_half_open_request_and_a_second_signal_is_now() {
     use std::io::Write;
@@ -16588,12 +13622,7 @@ fn client_serve_shutdown_is_bounded_by_a_half_open_request_and_a_second_signal_i
     assert!(took < std::time::Duration::from_secs(3), "a second signal took {took:?}: {}", said());
 }
 
-/// A request whose body arrives after the stop began is refused, not acted
-/// on: here a pairing request (it writes the store) finished while the
-/// server drains. Before, it was handled as if nothing were stopping, and
-/// a preview start sent the same way could create a container the shutdown
-/// had already stopped looking for. The shutdown still stops every preview
-/// and says so.
+/// A preview start finished during the drain could leave a container nothing stops. Why: #3496.
 #[test]
 fn client_serve_refuses_a_request_finished_after_the_stop_began() {
     use std::io::{Read, Write};

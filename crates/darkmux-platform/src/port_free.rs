@@ -1,31 +1,21 @@
-//! Whether a TCP port is free for a server darkmux starts. Binding it is the
-//! authority: a listing of listeners leaves out what this user cannot see
-//! (another user's or root's, under `lsof` on macOS or `/proc/<pid>/fd` on
-//! Linux), and a port handed out on that word may already be served by
-//! someone else. The listeners this user can see still count.
+//! Binding is the authority: a listing of listeners leaves out another user's or root's, so a port handed out
+//! on its word may be served by someone else: #3659.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// What binding one address on a port came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BindOutcome {
-    /// darkmux bound it, and let it go.
     Bound,
-    /// A socket holds it, whoever's.
+    /// By a socket of any user.
     InUse,
-    /// This host has no such address (an IPv6 one on a host without IPv6).
+    /// This host has no such address (IPv6 on a host without it).
     Absent,
-    /// The bind failed some other way, so it says nothing.
+    /// Some other way, so it says nothing.
     Failed,
 }
 
-/// The addresses [`bind_probe`] binds, each one exactly. The probe sets
-/// `SO_REUSEADDR` (as std does on a Unix listener), and under it macOS
-/// refuses a bind only at the same address a socket of this user holds:
-/// a listener on the wildcard leaves `127.0.0.1` bindable, and the reverse.
-/// Linux refuses either way. Another user's listener is refused at any address that
-/// overlaps it, but only in its own family: an IPv6-only listener leaves
-/// every IPv4 address bindable, so both families are probed.
+/// Each probed exactly: under `SO_REUSEADDR` macOS refuses a bind only at the same address, and another
+/// user's listener is refused only in its own family: #3659.
 pub const PROBED: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::LOCALHOST),
     IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -33,9 +23,7 @@ pub const PROBED: [IpAddr; 4] = [
     IpAddr::V6(Ipv6Addr::UNSPECIFIED),
 ];
 
-/// What a bind of `addr` returned: in use when the host says so; any other
-/// failure is an absent address for IPv6 (a host without it) and no answer
-/// for IPv4, which every host has.
+/// Every host has IPv4, so another failure there says nothing; for IPv6 it is a host without it.
 pub fn bind_outcome(addr: IpAddr, result: &std::io::Result<()>) -> BindOutcome {
     match result {
         Ok(()) => BindOutcome::Bound,
@@ -45,23 +33,17 @@ pub fn bind_outcome(addr: IpAddr, result: &std::io::Result<()>) -> BindOutcome {
     }
 }
 
-/// Binds each of [`PROBED`] on `port` in turn, releasing each before the
-/// next.
 pub fn bind_probe(port: u16) -> Vec<BindOutcome> {
     bind_probe_holding(port, &|_, _| {})
 }
 
-/// [`bind_probe`], calling `held` with each address, and the probe's file
-/// descriptor, while its bind holds it.
+/// Calls `held` with each address, and the probe's file descriptor, while its bind holds it.
 pub(crate) fn bind_probe_holding(port: u16, held: &dyn Fn(SocketAddr, i32)) -> Vec<BindOutcome> {
     PROBED.iter().map(|&ip| bind_outcome(ip, &bind_only(SocketAddr::new(ip, port), held))).collect()
 }
 
-/// A TCP socket bound to `at` and closed, never listening: a listener on
-/// the wildcard can raise the application firewall's prompt on a Mac.
-/// `SO_REUSEADDR` is set as std sets it on a listener, so a connection of
-/// this port's left in `TIME_WAIT` does not read as a holder. The socket
-/// closes on every path, when its `OwnedFd` drops.
+/// Never listens: that can raise the firewall's prompt on a Mac. `SO_REUSEADDR`, as std sets it, so a
+/// port in `TIME_WAIT` reads as free: #3659.
 #[cfg(unix)]
 fn bind_only(at: SocketAddr, held: &dyn Fn(SocketAddr, i32)) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -75,11 +57,8 @@ fn bind_only(at: SocketAddr, held: &dyn Fn(SocketAddr, i32)) -> std::io::Result<
     Ok(())
 }
 
-/// A TCP socket of `family`, close-on-exec as std's are, so a child spawned
-/// on another thread while the probe holds a port does not inherit it and
-/// hold the port: set atomically at creation where the type takes
-/// [`SOCKET_CLOEXEC`], and by `fcntl` straight after in every case (a
-/// no-op where creation set it).
+/// Close-on-exec, atomically where the kernel can: a child spawned on another thread during the probe
+/// must not inherit the socket and hold the port: #3659.
 #[cfg(unix)]
 fn probe_socket(family: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -89,20 +68,18 @@ fn probe_socket(family: libc::c_int) -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(socket)
 }
 
-/// The socket type flag that makes a socket close-on-exec as it is created,
-/// on a kernel whose `socket(2)` takes one; macOS's does not.
+/// macOS's `socket(2)` takes no such flag.
 #[cfg(target_os = "linux")]
 const SOCKET_CLOEXEC: libc::c_int = libc::SOCK_CLOEXEC;
 #[cfg(all(unix, not(target_os = "linux")))]
 const SOCKET_CLOEXEC: libc::c_int = 0;
 
-/// No socket call of this kind where there is no libc: no answer, so busy.
+/// No answer, so the port reads as busy.
 #[cfg(not(unix))]
 fn bind_only(_at: SocketAddr, _held: &dyn Fn(SocketAddr, i32)) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// A socket call's return as a result: negative is the call's error.
 #[cfg(unix)]
 fn checked(rc: libc::c_int) -> std::io::Result<libc::c_int> {
     if rc < 0 {
@@ -112,9 +89,7 @@ fn checked(rc: libc::c_int) -> std::io::Result<libc::c_int> {
     }
 }
 
-/// `bind(2)` of `fd` to `at`. The address is built from zero with its
-/// family, port and address set; BSD's `sin_len` is left zero, since the
-/// kernel sets it from the length passed.
+/// BSD's `sin_len` stays zero: the kernel sets it from the length passed.
 #[cfg(unix)]
 fn bind_raw(fd: libc::c_int, at: SocketAddr) -> libc::c_int {
     match at {
@@ -140,18 +115,13 @@ fn bind_sockaddr<T>(fd: libc::c_int, sa: &T) -> libc::c_int {
     unsafe { libc::bind(fd, (sa as *const T).cast(), std::mem::size_of::<T>() as libc::socklen_t) }
 }
 
-/// The decision: free only when darkmux bound the port at some address,
-/// nothing refused or failed a bind, and no listener this user can see holds
-/// it (`visible`, [`crate::Platform::tcp_listeners`]: `None` when the host
-/// cannot list them, which leaves the binds to decide).
+/// `visible` is `None` when the host cannot list listeners, which leaves the binds to decide.
 pub fn port_free_from(binds: &[BindOutcome], visible: Option<&[u32]>) -> bool {
     let bound = binds.contains(&BindOutcome::Bound);
     let unrefused = binds.iter().all(|b| matches!(b, BindOutcome::Bound | BindOutcome::Absent));
     bound && unrefused && visible.is_none_or(|pids| pids.is_empty())
 }
 
-/// Whether a server darkmux starts can listen on `port` on this machine:
-/// [`port_free_from`] over [`bind_probe`] and this host's visible listeners.
 pub fn tcp_port_free(port: u16) -> bool {
     port_free_from(&bind_probe(port), crate::current().tcp_listeners(port).as_deref())
 }

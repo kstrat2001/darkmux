@@ -1,37 +1,5 @@
-//! Secure work submission between machines (#2916, stage 1).
-//!
-//! A machine takes work from another machine only when BOTH hold:
-//!
-//! 1. the request carries the **fleet token** (the serve token, #881: one
-//!    shared secret, Keychain item `darkmux-serve-token` or
-//!    `DARKMUX_SERVE_TOKEN`). The check is that the caller HOLDS the shared
-//!    token. That keeps out something on an allowed machine that cannot
-//!    read it (an agent container, which reaches overlay addresses but not
-//!    the Keychain); any process running as the operator's user can read it
-//!    (`security find-generic-password`), and `machine list` sends it
-//!    to every roster peer.
-//! 2. the connection comes from a **node on the receiver's allow-list**
-//!    (`fleet.accept_work`), as the overlay network itself reports it
-//!    ([`crate::identity`]). A leaked token is useless from a node that is not
-//!    on the list.
-//!
-//! and the job fits that node's **scope**: a work-class profile the entry
-//! lists (never one that resolves only to the machine's utility model,
-//! #2914), and a `workdir` only when the entry grants `workspace`, which
-//! grants a receiver PATH only: it never authorizes a fetch, a checkout or a
-//! push (git handoff, #755, gets its own grant).
-//! Deny by default; fail closed (no identity answer = refused); every refusal
-//! is answered at once, with the reason, never a silent timeout.
-//!
-//! The pure decision is two functions, [`admit`] (token + identity +
-//! allow-list, which needs no request body) and [`check_scope`] (the job
-//! against the admitted entry). The daemon's listener (`darkmux-serve`,
-//! `fleet_listener.rs`) wires them to a socket; the sender side is
-//! [`submit_work`].
-//!
-//! Work is never taken off Redis any more: the `darkmux:work` queue could not
-//! say who wrote an entry, and every peer could write it (#2916). Redis stays
-//! the shared observability stream.
+//! Work is taken only with the fleet token, from a node on the allow-list, within that node's scope. Deny
+//! by default, fail closed, and answer every refusal at once with its reason. Why: #2916.
 
 use crate::job::{Boundary, SubmissionMode, WorkJob, WorkVersion, WORK_JOB_SCHEMA_VERSION};
 use crate::identity::{IdentityProvider, NodeIdentity};
@@ -45,11 +13,8 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-/// The listener's work route.
 pub const SUBMISSION_PATH: &str = "/fleet/work";
 
-/// The listener's card route: this machine's card, with what it accepts from
-/// the verified caller.
 pub const CARD_PATH: &str = "/fleet/card";
 
 /// The request body: the wire version, whether the sender waits for the
@@ -70,21 +35,17 @@ impl WorkSubmission {
         Self { schema: job.wire_version().to_string(), wait, job }
     }
 
-    /// Parse a request body, checking the version before the job's shape.
+    /// Checks the version before the job's shape.
     pub fn parse(body: &[u8]) -> std::result::Result<Self, Refusal> {
         Self::parse_for(body, WorkVersion::current())
     }
 
-    /// [`parse`](Self::parse) for a receiver speaking `receiver`.
     fn parse_for(body: &[u8], receiver: WorkVersion) -> std::result::Result<Self, Refusal> {
         let v: serde_json::Value = serde_json::from_slice(body)
             .map_err(|e| Refusal::BadRequest(format!("the body is not JSON: {e}")))?;
         let Some(schema) = v.get("schema").and_then(|s| s.as_str()) else {
             return Err(Refusal::BadRequest("the body has no `schema`".into()));
         };
-        // The same major, and a minor at or below this receiver's own: an
-        // older minor is taken, a newer one (or another major, or a spelling
-        // that is not `major.minor`) is refused, naming both versions.
         if !WorkVersion::parse(schema).is_some_and(|sent| receiver.takes(&sent)) {
             return Err(Refusal::SchemaMismatch { got: schema.to_string() });
         }
@@ -252,14 +213,13 @@ pub enum SeatOutlook {
     Unknown,
 }
 
-/// A reply's `session_id`, kept only when it parses in the session grammar.
+/// Kept only when it parses in the session grammar.
 fn well_formed_session<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<SessionId>, D::Error> {
     let raw = Option::<String>::deserialize(d)?;
     Ok(raw.and_then(|wire| SessionId::parse(&wire).ok()))
 }
 
 impl SubmissionReply {
-    /// A reply with `status` and nothing else set.
     pub fn of(status: ReplyStatus) -> Self {
         Self {
             status,
@@ -277,7 +237,6 @@ impl SubmissionReply {
     }
 }
 
-/// How the presented token compared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenCheck {
     Match,
@@ -287,71 +246,48 @@ pub enum TokenCheck {
     NotConfigured,
 }
 
-/// Why a request was refused. Each variant maps to an HTTP status and a
-/// sentence the SENDER's operator can act on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     NoTokenConfigured,
     Token,
-    /// The provider could not answer (down, missing, timed out).
     IdentityUnavailable { provider: String, detail: String },
     /// No node on the overlay holds the connecting address.
     NotOnOverlay { provider: String, addr: String },
-    /// A node, but not one on the allow-list. `ask` says which
-    /// `darkmux machine trust` command admits it.
+    /// `ask` says which `darkmux machine trust` command admits it.
     NotAllowed { node_name: String, ask: TrustAsk },
     /// The allow-list names the same node under several machine names.
     AmbiguousEntry { names: Vec<String> },
-    /// Addressed to another machine name.
     Misaddressed { target: String },
-    /// The job names a hardware uid and this machine cannot read its own, so
-    /// it cannot confirm the job is its own; it does not fall back to the name.
+    /// This machine cannot read its own uid to compare, and never falls back to the name: #3065.
     UidUnconfirmable { target: String },
-    /// Resolving the job's profile on this machine failed unexpectedly (the
-    /// resolver panicked). Not a config problem the sender or operator can
-    /// name; the code is still `bad_config`, the receiver-side class.
+    /// The resolver panicked. The code is still `bad_config`, the receiver-side class.
     ResolutionFailed { detail: String },
-    /// Part of the job is outside the peer's allow-list entry.
     OutOfScope { peer: String, item: OutOfScope },
-    /// The connection came from THIS machine's own node.
+    /// The connection came from this machine's own node.
     FromSelf,
     UtilityProfile { profile: String },
     NoWorkProfile { role: String, detail: String },
     SchemaMismatch { got: String },
     BadRequest(String),
-    /// A waited-on job whose run does not fit one connection here
-    /// ([`crate::WaitBudget::fits`]): refused before it runs, since its
-    /// answer could not reach the sender. `detail` names the bound.
+    /// Refused before it runs, since its answer could not reach the sender: #3647.
     TooLongToWait { detail: String },
-    /// A request body over the listener's size limit: refused 413 before
-    /// the rest is read. `detail` is what the limit said.
+    /// Refused 413 before the rest of the body is read.
     BodyTooLarge { detail: String },
-    /// (#2916 stage 2) The job's seat is busy and this machine refuses
-    /// (`fleet.busy_policy = refuse`). `what` names what is running.
+    /// `fleet.busy_policy` is `refuse`; `what` names what is running.
     Busy { what: String },
-    /// (#2916 stage 2) The seat is busy, this machine queues, and the peer
-    /// already has as many jobs queued here as it may.
+    /// This machine queues, and the peer already has as many jobs queued here as it may.
     QueueFull { peer: String, what: String },
-    /// (#2916 stage 2 review M1) While the job was queued, the profile it
-    /// resolved to changed to one on a different seat than the one it
-    /// waited for.
+    /// The queued job's profile now resolves to a different seat than the one it waited for.
     SeatChanged { profile: String },
-    /// The job's boundary is `managed_only` and the profile it resolves to
-    /// runs on a hosted endpoint.
     BoundaryUnmanaged { profile: String },
-    /// The job names a boundary this receiver cannot enforce.
     BoundaryUnknown,
-    /// (#2916 round 3 C5) One node already has its cap of requests in flight.
+    /// One node already has its cap of requests in flight.
     TooManyAtOnce { peer: String },
-    /// (#2947) This machine's own config has an unregistered value in an
-    /// enum-valued setting a dispatch reads; the job would refuse at its
-    /// own preflight, so it is refused before it is accepted. `detail` is
-    /// the preflight refusal (setting key, the bad value, where it was
-    /// set, the valid values): config values, never secrets.
+    /// Refused before it is accepted, as the job's own preflight would. `detail` holds config values, never
+    /// secrets. Why: #2947.
     BadConfig { detail: String },
 }
 
-/// What of a job is outside a peer's allow-list entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutOfScope {
     Role { role: String, allowed: Vec<String> },
@@ -370,7 +306,6 @@ impl OutOfScope {
         }
     }
 
-    /// The sentence, for `peer` on `receiver`.
     fn reason(&self, receiver: &str, peer: &str) -> String {
         match self {
             OutOfScope::Role { role, allowed } => format!(
@@ -393,28 +328,18 @@ impl OutOfScope {
     }
 }
 
-/// What the receiver's `darkmux machine trust` needs to admit a sender that
-/// is on no allow-list entry. Resolved once by [`TrustAsk::for_sender`] and
-/// printed by [`TrustAsk::command`], so the sentence names an entry the
-/// receiver's own tools resolve.
+/// What the receiver's `darkmux machine trust` needs to admit an unlisted sender: #3009.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustAsk {
-    /// The NAME argument: the receiver's roster id for the verified node,
-    /// or the machine id the sender claimed. `None` names the node itself.
+    /// The receiver's roster id for the node, else the machine id the sender claimed. `None`: the node itself.
     pub name: Option<String>,
-    /// `--node`: needed when NAME is not the roster entry of the node
-    /// (a claimed id), because the lookup then has no roster address to use.
+    /// Set when `name` is a claimed id, which has no roster address to find the node by.
     pub node: Option<String>,
-    /// The role the job asked for.
     pub role: Option<String>,
 }
 
 impl TrustAsk {
-    /// The ask for `node`, refused with `body` (the job it posted, read
-    /// loosely: only its role and claimed machine id, each kept only when
-    /// well formed). When the receiver's `roster` has an entry for the node,
-    /// that entry's id is NAME and the roster address finds the node. Else
-    /// the sender's claimed id is NAME, with `--node` naming the node.
+    /// `body` is read loosely, for its role and claimed machine id only, each kept only when well formed.
     pub fn for_sender(node: &NodeIdentity, roster: &crate::roster::FleetRoster, body: &[u8]) -> Self {
         let job = serde_json::from_slice::<serde_json::Value>(body).ok().and_then(|v| v.get("job").cloned());
         let text = |field: &str| job.as_ref().and_then(|j| j.get(field)).and_then(|f| f.as_str()).map(str::to_string);
@@ -433,7 +358,6 @@ impl TrustAsk {
         }
     }
 
-    /// The command, for a node the network calls `node_name`.
     fn command(&self, node_name: &str) -> String {
         let name = self.name.as_deref().unwrap_or(node_name);
         let node = self.node.as_ref().map(|n| format!(" --node {n}")).unwrap_or_default();
@@ -443,8 +367,7 @@ impl TrustAsk {
 }
 
 impl Refusal {
-    /// This refusal with `ask` as the trust command, when it is a
-    /// [`Refusal::NotAllowed`]; any other refusal is returned unchanged.
+    /// Any refusal but [`Refusal::NotAllowed`] is returned unchanged.
     pub fn with_trust_ask(self, ask: TrustAsk) -> Self {
         match self {
             Refusal::NotAllowed { node_name, .. } => Refusal::NotAllowed { node_name, ask },
@@ -452,7 +375,6 @@ impl Refusal {
         }
     }
 
-    /// HTTP status for the reply.
     pub fn http_status(&self) -> u16 {
         match self {
             Refusal::Token => 401,
@@ -479,8 +401,7 @@ impl Refusal {
         }
     }
 
-    /// The kind of this refusal, for the reply's `refusal` field. The one
-    /// place a refusal is classified.
+    /// The one place a refusal is classified.
     pub fn code(&self) -> RefusalCode {
         match self {
             Refusal::NoTokenConfigured | Refusal::Token => RefusalCode::Token,
@@ -500,8 +421,7 @@ impl Refusal {
         }
     }
 
-    /// The sentence the sender prints. `receiver` is this machine's name.
-    /// Never contains a node id, a token, or a hardware id.
+    /// Never contains a node id, a token or a hardware id.
     pub fn reason(&self, receiver: &str) -> String {
         self.identity_reason(receiver)
             .or_else(|| self.address_reason(receiver))
@@ -510,7 +430,7 @@ impl Refusal {
             .expect("every refusal is worded by exactly one group")
     }
 
-    /// Why the connection or its sender was refused. `None` for a refusal of another group.
+    /// `None` for a refusal of another group.
     fn identity_reason(&self, receiver: &str) -> Option<String> {
         Some(match self {
             Refusal::NoTokenConfigured => format!(
@@ -548,7 +468,7 @@ impl Refusal {
         })
     }
 
-    /// Why the job was refused for where it is addressed or what it asks for. `None` for a refusal of another group.
+    /// `None` for a refusal of another group.
     fn address_reason(&self, receiver: &str) -> Option<String> {
         Some(match self {
             Refusal::Misaddressed { target } => format!(
@@ -581,7 +501,7 @@ impl Refusal {
         })
     }
 
-    /// Why the job was refused for want of a seat. `None` for a refusal of another group.
+    /// `None` for a refusal of another group.
     fn capacity_reason(&self, receiver: &str) -> Option<String> {
         Some(match self {
             Refusal::TooManyAtOnce { peer } => format!(
@@ -604,7 +524,7 @@ impl Refusal {
         })
     }
 
-    /// Why the request itself was refused. `None` for a refusal of another group.
+    /// `None` for a refusal of another group.
     fn request_reason(&self, receiver: &str) -> Option<String> {
         Some(match self {
             Refusal::SchemaMismatch { got } => format!(
@@ -637,14 +557,11 @@ impl Refusal {
     }
 }
 
-/// A peer that passed [`admit`]: its allow-list name and scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Admitted {
-    /// The allow-list key (the peer's machine name).
+    /// The allow-list key.
     pub peer_name: String,
-    /// (#2916 stage 2) The node the network named, so a queued job can
-    /// require the SAME node when it passes [`admit`] again as its seat
-    /// frees. Never printed.
+    /// A queued job must come from the same node when it is admitted again. Never printed.
     pub node_id: String,
     pub profiles: Vec<String>,
     pub roles: Vec<String>,
@@ -653,23 +570,13 @@ pub struct Admitted {
 }
 
 impl Admitted {
-    /// The refusal for something in a job outside this peer's entry.
     fn out_of_scope(&self, item: OutOfScope) -> Refusal {
         Refusal::OutOfScope { peer: self.peer_name.clone(), item }
     }
 }
 
-/// Who is calling: the token, then the network identity, then "not this
-/// machine". This is the whole of what a READ needs (a card): a caller that
-/// holds the fleet token from a node the overlay names is a verified fleet
-/// peer whether or not this machine lets it run anything. Checked in that
-/// order, and the order is deliberate: the token comparison is constant-time
-/// and free, while the identity lookup runs the provider's tool, so a caller
-/// without the token never makes this machine spawn anything.
-///
-/// `identity` is the provider's answer for the connecting address:
-/// `Ok(Some)` a node, `Ok(None)` no node holds it, `Err(detail)` the
-/// provider could not answer. The last two refuse (fail closed).
+/// All that a read (a card) needs. The token is compared first: the identity lookup runs the provider's
+/// tool, and a caller without the token must not make this machine spawn anything. Why: #2946.
 pub fn authenticate(
     token: TokenCheck,
     identity: impl FnOnce() -> std::result::Result<Option<NodeIdentity>, String>,
@@ -689,22 +596,15 @@ pub fn authenticate(
         }
         Err(detail) => return Err(Refusal::IdentityUnavailable { provider: provider.to_string(), detail }),
     };
-    // A machine never takes fleet work from its own node: an allow-list
-    // entry naming itself (by mistake) must not turn a local process into a
-    // "trusted peer" that skips the local dispatch path.
+    // An allow-list entry naming this machine must not turn a local process into a trusted peer.
     if local_node_id.is_some_and(|me| !me.is_empty() && me == node.node_id) {
         return Err(Refusal::FromSelf);
     }
     Ok(node)
 }
 
-/// What an authenticated node may do here: its entry on the allow-list
-/// (`fleet.accept_work`). Work needs it; a card read reports it as data.
-///
-/// `allow` reads the allow-list, and is called only when this runs, which is
-/// AFTER the identity lookup (which runs the provider's tool, up to its 3 s
-/// bound), so an `untrust` that lands while the provider answers is still
-/// seen. An allow-list that cannot be read refuses everything.
+/// `allow` is read only after the identity lookup, so an `untrust` that lands meanwhile is still seen. A
+/// list that cannot be read refuses everything.
 pub fn authorize(
     node: &NodeIdentity,
     allow: impl FnOnce() -> std::result::Result<BTreeMap<String, AcceptWorkEntry>, String>,
@@ -715,7 +615,7 @@ pub fn authorize(
     match_entry(&node.node_id, &node.name, &allow)
 }
 
-/// [`authenticate`], then [`authorize`]: the one admission path for work.
+/// The one admission path for work.
 pub fn admit(
     token: TokenCheck,
     identity: impl FnOnce() -> std::result::Result<Option<NodeIdentity>, String>,
@@ -728,9 +628,7 @@ pub fn admit(
     authorize(&node, allow)
 }
 
-/// The allow-list entry for the node `node_id` (named `node_name` on the
-/// network): exactly one entry must carry that node id. [`admit`]'s match
-/// rule.
+/// Exactly one entry must carry the node id.
 fn match_entry(
     node_id: &str,
     node_name: &str,
@@ -754,11 +652,8 @@ fn match_entry(
     }
 }
 
-/// The allow-list as the config.json at `path` holds it NOW (not the
-/// process-start snapshot every other setting uses), so trust changes apply
-/// at once. A missing file is an empty list; a file that exists but does
-/// not parse is an error, and the listener refuses everything on it: an
-/// unreadable allow-list is fail closed, never "empty by accident".
+/// Read from the file each time, so a trust change applies at once. A missing file is an empty list; one
+/// that does not parse is an error, never empty by accident.
 pub fn read_allow_list(path: &std::path::Path) -> std::result::Result<BTreeMap<String, AcceptWorkEntry>, String> {
     let raw = match std::fs::read_to_string(path) {
         Ok(r) => r,
@@ -770,33 +665,25 @@ pub fn read_allow_list(path: &std::path::Path) -> std::result::Result<BTreeMap<S
     Ok(cfg.fleet.and_then(|f| f.accept_work).unwrap_or_default())
 }
 
-/// [`read_allow_list`] at this machine's user-scope config.json.
 pub fn read_user_allow_list() -> std::result::Result<BTreeMap<String, AcceptWorkEntry>, String> {
     read_allow_list(&darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).config)
 }
 
-/// What the receiver's profile resolution made of a job's (role, profile).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileResolution {
-    /// A work profile, by the name it resolved to, and the seat it invokes
-    /// (#2916 stage 2: busy is decided per seat).
     Work { profile: String, seat: crate::seats::WorkSeat },
     /// The profile's only model is the machine's utility model.
     UtilityOnly(String),
-    /// Nothing runnable resolves; the detail says why.
     Unresolved(String),
 }
 
-/// What passed [`check_scope`]: the RESOLVED profile (so what runs is
-/// exactly what was checked) and the seat it invokes.
+/// The resolved profile, so what runs is exactly what was checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedJob {
     pub profile: String,
     pub seat: crate::seats::WorkSeat,
 }
 
-/// The job against the admitted peer's scope, then its boundary
-/// ([`check_boundary`]).
 pub fn check_scope(
     receiver: &str,
     receiver_uid: Option<&str>,
@@ -835,12 +722,7 @@ pub fn check_scope(
     Ok(scoped)
 }
 
-/// The job's boundary against the seat its profile RESOLVED to: the one
-/// enforcement, run by [`check_scope`] when a job arrives and again when a
-/// queued job gets its seat. The seat's kind comes from the same resolution
-/// every dispatch uses (`darkmux_crew::target::target_for`, through
-/// [`classify_profile`]), the resolution the machine card reports as a
-/// model's `endpoint_kind`.
+/// The one enforcement, on arrival and again when a queued job gets its seat. Why: #3009.
 fn check_boundary(job: &WorkJob, scoped: &ScopedJob) -> std::result::Result<(), Refusal> {
     match (job.boundary, &scoped.seat) {
         (None, _) | (Some(Boundary::ManagedOnly), crate::seats::WorkSeat::Local { .. }) => Ok(()),
@@ -851,11 +733,8 @@ fn check_boundary(job: &WorkJob, scoped: &ScopedJob) -> std::result::Result<(), 
     }
 }
 
-/// Resolve the profile a job would run on, against an already-loaded
-/// registry: an explicit profile must exist here (never the #1054 fall to
-/// `default_profile`, which would run something the sender did not ask
-/// for), then the same `resolve_in` every dispatch uses, with the utility
-/// model set aside. `mapped` is the role's `role_profiles` binding.
+/// An explicit profile must exist here: falling to `default_profile` would run something the sender did not
+/// ask for. `mapped` is the role's `role_profiles` binding.
 pub fn classify_profile(
     registry: &darkmux_types::ProfileRegistry,
     role: &darkmux_crew::types::Role,
@@ -891,8 +770,7 @@ pub fn classify_profile(
             let seat = if t.kind.is_managed() {
                 crate::seats::WorkSeat::Local { model }
             } else {
-                // (#3035) An unmanaged endpoint's own `limits.concurrent_calls`
-                // bounds the jobs that may hold it at once.
+                // Bounds the jobs that may hold the endpoint at once: #3035.
                 let slot = darkmux_crew::step_kinds::EndpointSlot::of(&t.endpoint);
                 crate::seats::WorkSeat::Unmanaged {
                     endpoint: slot.key().to_string(),
@@ -906,8 +784,6 @@ pub fn classify_profile(
     }
 }
 
-/// [`classify_profile`] against this machine's registry, role library and
-/// `role_profiles` binding.
 pub fn resolve_work_profile(role_id: &str, requested: Option<&str>, receiver: &str) -> ProfileResolution {
     let roles = match darkmux_crew::loader::load_roles() {
         Ok(r) => r,
@@ -924,12 +800,8 @@ pub fn resolve_work_profile(role_id: &str, requested: Option<&str>, receiver: &s
     classify_profile(&loaded.registry, role, requested, mapped, receiver)
 }
 
-// ─── Sender side ──────────────────────────────────────────────────────────
 
-/// The submission URL for a roster address: the roster entry names a HOST
-/// (#2924: the machine's tailnet DNS name), and the fleet listener is that
-/// host on the fleet's one submission port. Any port or scheme written in
-/// the roster address belongs to the viewer daemon and is dropped.
+/// Only the roster address's host is used: its port and scheme belong to the viewer daemon. Why: #2924.
 pub fn submission_url(roster_address: &str, port: u16) -> Result<String> {
     let host = crate::roster::address_host(roster_address)
         .ok_or_else(|| anyhow!("roster address `{roster_address}` names no host"))?;
@@ -937,13 +809,10 @@ pub fn submission_url(roster_address: &str, port: u16) -> Result<String> {
     Ok(format!("http://{host}:{port}{SUBMISSION_PATH}"))
 }
 
-/// The largest reply body a sender reads (a finished job's stdout and
-/// stderr ride in it).
+/// A finished job's stdout and stderr ride in the reply.
 const MAX_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// (#2916 stage 2 review C1) The connection failed after the request may
-/// have reached the receiver: the job may be running there, and the sender
-/// cannot tell. [`submit_work`] adds the session id to follow it by.
+/// The request may have arrived, so the job may be running there; the sender cannot tell.
 #[derive(Debug)]
 pub struct AnswerLost {
     pub detail: String,
@@ -970,10 +839,8 @@ fn read_reply(
     read_reply_lines(where_, code, std::io::Read::take(resp.into_reader(), MAX_REPLY_BYTES), on_progress)
 }
 
-/// (#2916 stage 2 review C6) A reply line this darkmux cannot read. A line
-/// with a `status` it does not know came from a darkmux listener, probably
-/// a newer one, which may have taken the job ([`AnswerLost`]); anything else
-/// is not a listener's reply.
+/// A line with a `status` came from a listener, probably a newer one, which may have taken the job.
+/// Anything else is not a listener's reply.
 fn unreadable_line(where_: &str, line: &str, not_a_listener: &dyn Fn(&str) -> anyhow::Error) -> anyhow::Error {
     let status = serde_json::from_str::<serde_json::Value>(line)
         .ok()
@@ -990,20 +857,16 @@ fn unreadable_line(where_: &str, line: &str, not_a_listener: &dyn Fn(&str) -> an
     }
 }
 
-/// Whether a transport failure means the peer's listener never accepted the
-/// connection (off, or its daemon is down): the ONE classifier for that case,
-/// used by the submission error below and by `/fleet/view`'s `listener_off`.
+/// The one classifier for a listener that is off or whose daemon is down; `/fleet/view` uses it too: #3009.
 pub fn is_listener_off(t: &ureq::Transport) -> bool {
     t.kind() == ureq::ErrorKind::ConnectionFailed
 }
 
-/// The one sentence for [`is_listener_off`], naming where it was dialed.
 pub fn listener_off_sentence(where_: &str) -> String {
     format!("the fleet listener at {where_} is not accepting connections (off, or the daemon is down); nothing was sent")
 }
 
-/// A transport failure: nothing was sent when the connection never opened;
-/// otherwise the answer was lost and the job may be running ([`AnswerLost`]).
+/// Nothing was sent when the connection never opened; otherwise the job may be running.
 fn transport_failure(where_: &str, t: &ureq::Transport) -> anyhow::Error {
     use ureq::ErrorKind;
     if is_listener_off(t) {
@@ -1017,9 +880,7 @@ fn transport_failure(where_: &str, t: &ureq::Transport) -> anyhow::Error {
     }
 }
 
-/// (#2916 stage 2) Read a newline-delimited reply body: every line before
-/// the last is a `queued` progress line, handed to `on_progress` as it
-/// arrives; the last line is the answer.
+/// Every line before the last is `queued` progress; the last is the answer.
 pub(crate) fn read_reply_lines(
     where_: &str,
     code: u16,
@@ -1042,9 +903,7 @@ pub(crate) fn read_reply_lines(
             continue;
         }
         let reply: SubmissionReply = serde_json::from_str(line).map_err(|_| unreadable_line(where_, line, &not_a_listener))?;
-        // A status this darkmux does not know parses as `Unknown`; the line
-        // still names it, and the job may be running, so it reports the same
-        // way an unparseable status does.
+        // The job may be running there, as with a status that does not parse.
         if reply.status == ReplyStatus::Unknown {
             return Err(unreadable_line(where_, line, &not_a_listener));
         }
@@ -1052,7 +911,6 @@ pub(crate) fn read_reply_lines(
         if last.take().is_some_and(|prev| prev.status != ReplyStatus::Queued) {
             return Err(not_a_listener(line));
         }
-        // Reported as it arrives: that is the point of sending it.
         if reply.status == ReplyStatus::Queued {
             on_progress(&reply);
         }
@@ -1061,11 +919,8 @@ pub(crate) fn read_reply_lines(
     last.map(|r| (code, r)).ok_or_else(|| not_a_listener(""))
 }
 
-/// One read of a reply body: `Some(line)`, or `None` once the answer is in.
-/// (#3130) A read that fails after a complete final line (only a `queued`
-/// line may be followed by another) is the connection's cleanup, not the
-/// answer: ureq clears the socket's timeouts after the last byte, which
-/// macOS refuses with EINVAL once the peer has reset the connection.
+/// `None` once the answer is in. A read that fails after a complete final line is the connection's cleanup,
+/// not a lost answer. Why: #3130.
 fn reply_line(where_: &str, line: std::io::Result<String>, last: Option<&SubmissionReply>) -> Result<Option<String>> {
     match line {
         Ok(line) => Ok(Some(line)),
@@ -1074,10 +929,7 @@ fn reply_line(where_: &str, line: std::io::Result<String>, last: Option<&Submiss
     }
 }
 
-/// Send one job to a VERIFIED target's fleet listener (the token is
-/// attached by `peer`, the only place that does). `Ok(reply)` for every
-/// answer the receiver gave (including a refusal); `Err` only when no
-/// answer came. `on_progress` hears each `queued` line as it arrives.
+/// A refusal is an `Ok` reply; `Err` only when no answer came.
 pub fn send_submission(
     target: &crate::peer::SettledTarget,
     submission: &WorkSubmission,
@@ -1089,7 +941,7 @@ pub fn send_submission(
     read_reply(&where_, crate::peer::fleet_post_json(target, SUBMISSION_PATH, &body, read_timeout), on_progress)
 }
 
-/// Tests only: send one job to `url` with an explicit token, unverified.
+/// Tests only: an explicit token, an unverified target.
 #[cfg(any(test, feature = "test-support"))]
 pub fn post_submission(
     url: &str,
@@ -1107,7 +959,7 @@ pub fn post_submission(
     )
 }
 
-/// Tests only: [`post_submission`], collecting every `queued` progress line.
+/// Tests only.
 #[cfg(any(test, feature = "test-support"))]
 pub fn post_submission_with_progress(
     url: &str,
@@ -1126,12 +978,8 @@ pub fn post_submission_with_progress(
     )
 }
 
-/// (#2916 review C1, re-review MUST 4) Text that came back from another
-/// machine, safe to print: every control character except newline and tab
-/// is dropped, so a reply cannot move the cursor, rewrite earlier lines or
-/// set the terminal title with escape sequences; and the bidirectional
-/// overrides and zero-width characters (U+202A-202E, U+2066-2069,
-/// U+200B-200F, U+FEFF) are dropped, so it cannot reorder or hide text.
+/// Drops control characters (but newline and tab), bidirectional overrides and zero-width characters, so a
+/// peer cannot move the cursor, or reorder or hide text. Why: #3952.
 pub fn sanitize_remote_text(s: &str) -> String {
     s.chars().filter(|c| !is_unsafe_remote_char(*c)).collect()
 }
@@ -1141,9 +989,7 @@ fn is_unsafe_remote_char(c: char) -> bool {
         || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{FEFF}')
 }
 
-/// Every string inside a JSON value another machine sent, through
-/// [`sanitize_remote_text`] (keys included), so no field of it can carry a
-/// terminal escape into anything that prints it.
+/// Keys included.
 pub fn sanitize_remote_json(v: &mut serde_json::Value) {
     match v {
         serde_json::Value::String(s) => *s = sanitize_remote_text(s),
@@ -1159,12 +1005,8 @@ pub fn sanitize_remote_json(v: &mut serde_json::Value) {
     }
 }
 
-/// (#2916 round 3 MUST) Every string inside a JSON value another machine
-/// sent, made SINGLE-LINE ([`sanitize_remote_line`]: no newline, no tab, no
-/// control, bidi or zero-width character) and cut to `max_chars` (keys
-/// included). For peer payloads whose fields are rendered as table cells or
-/// one-line fields: a peer can then neither start a forged line (a fake row,
-/// a fake warning) nor pad a field out into other columns.
+/// For table cells: with capped, single-line strings a peer can neither forge a row nor pad a field into
+/// another column. Keys included. Why: #3952.
 pub fn sanitize_remote_json_lines(v: &mut serde_json::Value, max_chars: usize) {
     match v {
         serde_json::Value::String(s) => *s = truncate_chars(&sanitize_remote_line(s), max_chars),
@@ -1180,7 +1022,7 @@ pub fn sanitize_remote_json_lines(v: &mut serde_json::Value, max_chars: usize) {
     }
 }
 
-/// At most `max` characters of `s`, the last one an ellipsis when cut.
+/// The last one is an ellipsis when cut.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -1190,14 +1032,12 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
-/// [`sanitize_remote_text`] for a one-line value (a table cell): newlines
-/// and tabs are dropped too.
+/// For a table cell: newlines and tabs are dropped too.
 pub fn sanitize_remote_line(s: &str) -> String {
     sanitize_remote_text(s).chars().filter(|c| *c != '\n' && *c != '\t').collect()
 }
 
-/// The provider the SENDER verifies a target with. Tests in this crate may
-/// substitute one; production always uses the configured provider.
+/// Tests in this crate may substitute one.
 fn sender_provider() -> Result<Box<dyn crate::identity::IdentityProvider>> {
     #[cfg(test)]
     if let Some(p) = test_sender_provider::take() {
@@ -1219,29 +1059,22 @@ pub(crate) mod test_sender_provider {
     }
 }
 
-/// Order resolver answers IPv4 first (stable otherwise): a fleet listener
-/// binds its node's IPv4 overlay address.
+/// A fleet listener binds its node's IPv4 address, so an IPv6-first answer must not decide what is dialed.
+/// Why: #3952.
 pub(crate) fn prefer_ipv4(ips: &mut [IpAddr]) {
     ips.sort_by_key(|ip| !ip.is_ipv4());
 }
 
-/// What the sender verified about the target before sending anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedTarget {
-    /// The overlay address to dial (the one that was verified; the name is
-    /// not re-resolved, so a DNS change between check and send cannot
-    /// redirect the request).
+    /// The address that was verified. The name is not resolved again, so a DNS change cannot redirect the send.
     pub ip: IpAddr,
     pub node: NodeIdentity,
-    /// True when this send pinned the node for the first time.
     pub newly_pinned: bool,
 }
 
-/// (#2916 review C1) Check the target BEFORE the fleet token or the prompt
-/// leaves this machine: the roster address must resolve to an address the
-/// overlay network says is a node, and that node must be the one pinned for
-/// the entry (pinned now, if the entry has no pin yet). Anything else is
-/// refused: a LAN host, a public address, a changed DNS answer.
+/// Runs before the token or the prompt leaves this machine. Anything but the pinned node (a LAN host, a
+/// changed DNS answer) is refused. Why: #2946.
 pub fn verify_target(
     target: &str,
     entry: &crate::MachineEntry,
@@ -1251,10 +1084,6 @@ pub fn verify_target(
     if ips.is_empty() {
         return Err(TargetError::DoesNotResolve { target: target.to_string(), address: entry.address.clone() });
     }
-    // (#2916 round 3) Try the answers IPv4 first: a fleet listener binds the
-    // node's IPv4 overlay address, so an IPv6-first resolver answer must not
-    // decide which address is dialed. The first answer the provider names as
-    // a node is the one verified and used.
     prefer_ipv4(&mut ips);
     let mut last_err = None;
     let mut found = None;
@@ -1294,17 +1123,14 @@ pub fn verify_target(
     }
 }
 
-/// Whether [`send_job`] may write a first-contact pin into the roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PinPolicy {
-    /// Pin the verified node on first contact (a send that is about to submit).
     PinOnFirstContact,
-    /// Never write the roster: an unpinned target is not contacted at all.
+    /// An unpinned target is not contacted at all.
     RequirePinned,
 }
 
-/// The target's node is not pinned in the roster yet, so a read-only send
-/// stopped before contacting it.
+/// A read-only send stopped before contacting it.
 #[derive(Debug)]
 struct NotPinned {
     machine: String,
@@ -1318,11 +1144,8 @@ impl std::fmt::Display for NotPinned {
 
 impl std::error::Error for NotPinned {}
 
-/// First contact with a verified node: pin it in the roster, or, for a
-/// read-only caller, stop before anything is sent to it. Every verified peer is
-/// checked against the SAVED roster entry, not the caller's snapshot: a first
-/// contact is written compare-and-set under the roster lock, an already-pinned
-/// peer is re-read. Only an `Ok` yields a [`crate::peer::SettledTarget`].
+/// Checked against the saved roster entry, never the caller's snapshot. Only an `Ok` yields a target the
+/// token may go to. Why: #3016.
 fn settle_pin(
     mut peer: crate::peer::PeerTarget,
     entry: &crate::MachineEntry,
@@ -1345,10 +1168,7 @@ fn settle_pin(
     Ok(crate::peer::SettledTarget::new(peer))
 }
 
-/// Pin a freshly verified peer's node in the roster before the fleet token is
-/// sent to it, exactly as a work submission does ([`send_job`]): the ONE
-/// first-contact pin, and the one way to a token-bearing target for a verified
-/// peer. `entry` is the roster entry the peer was verified from.
+/// The one first-contact pin, saved before the token is sent. Why: #3016.
 pub fn pin_on_first_contact(
     peer: crate::peer::PeerTarget,
     entry: &crate::MachineEntry,
@@ -1357,12 +1177,7 @@ pub fn pin_on_first_contact(
     settle_pin(peer, entry, &entry.id, PinPolicy::PinOnFirstContact, provider.provider_name())
 }
 
-/// Send `job` to the machine it is addressed to and return the receiver's
-/// final reply, whatever it says: look the machine up in this machine's
-/// roster (case-insensitively), verify the node at its address
-/// ([`verify_target`]), then dial that verified address's fleet listener with
-/// the fleet token. `Err` only when no answer came (or the target could not
-/// be verified, so nothing was sent).
+/// `Err` only when no answer came, or the target could not be verified and nothing was sent.
 fn send_job(mut job: WorkJob, wait: bool, pins: PinPolicy) -> Result<(u16, SubmissionReply)> {
     job.validate().context("validating the job before it leaves")?;
     let target = job.target_machine.clone();
@@ -1374,10 +1189,8 @@ fn send_job(mut job: WorkJob, wait: bool, pins: PinPolicy) -> Result<(u16, Submi
             crate::roster_path().display()
         )
     })?;
-    // (#3028) The job names the machine by the identity this roster learned
-    // from its card, so the receiver accepts it under whatever name the
-    // machine goes by now. An entry that has learned none (or holds a value
-    // that is not a uid) sends none, and the receiver checks the name.
+    // The receiver takes the job under whatever name it goes by now. With no uid learned, it checks the name:
+    // #3028.
     job.target_machine_uid =
         entry.machine_uid.clone().filter(|u| crate::job::validate_machine_uid(u).is_ok());
     if !darkmux_flow::serve_token_present() {
@@ -1389,21 +1202,17 @@ fn send_job(mut job: WorkJob, wait: bool, pins: PinPolicy) -> Result<(u16, Submi
     }
     let provider = sender_provider()?;
     let port = darkmux_types::config_access::fleet_listener_port();
-    // Every address is verified for work, loopback included (the listener
-    // never binds loopback, so a real provider refuses it).
+    // Loopback is verified too: the listener never binds it, so a real provider refuses it.
     let peer = crate::peer::peer_target(&target, &entry, None, port, false, provider.as_ref())?.at_listener(port);
     let peer = settle_pin(peer, &entry, &target, pins, provider.provider_name())?;
     deliver(&peer, job, wait, &target, &send_submission)
 }
 
-/// How [`deliver`] sends: [`send_submission`], or a test's recorder.
+/// [`send_submission`], or a test's recorder.
 type SendSubmission<'a> =
     &'a dyn Fn(&crate::peer::SettledTarget, &WorkSubmission, Duration, &mut dyn FnMut(&SubmissionReply)) -> Result<(u16, SubmissionReply)>;
 
-/// Send `job` to the settled `peer` (the machine `target`) with
-/// [`reply_wait`]'s read deadline, reporting a waited-on job's `queued`
-/// lines as they arrive, and naming the session to follow when the answer
-/// was lost.
+/// Names the session to follow when the answer was lost.
 fn deliver(
     peer: &crate::peer::SettledTarget,
     job: WorkJob,
@@ -1414,9 +1223,7 @@ fn deliver(
     let read_timeout = reply_wait(&job, wait);
     let session_id = job.session_id.clone();
     let submission = WorkSubmission::new(job, wait);
-    // (#2916 stage 2) A waited-on job the receiver queued says so as it
-    // happens, verbatim (control characters removed). Without `--wait` the
-    // one `queued` reply is the answer, reported by the caller.
+    // Without `wait`, the one `queued` reply is the answer, and the caller reports it.
     let mut on_progress = |r: &SubmissionReply| {
         if wait {
             if let Some(reason) = &r.reason {
@@ -1426,8 +1233,7 @@ fn deliver(
     };
     send(peer, &submission, read_timeout, &mut on_progress).map_err(|e| match e.downcast::<AnswerLost>() {
         Ok(lost) => {
-            // The receiver names the run after the allow-list entry it
-            // trusts this machine under, normally this machine_id.
+            // The receiver names the run after its allow-list entry for this machine, normally this `machine_id`.
             let me = darkmux_flow::resolve_machine_id().unwrap_or_else(|| "<this machine>".into());
             let theirs = SessionId::relay(session_id.clone(), me);
             anyhow!(
@@ -1439,21 +1245,18 @@ fn deliver(
     })
 }
 
-/// Submit `job` to the machine it is addressed to ([`send_job`]). A refusal
-/// comes back as `Err` carrying a [`SubmitRefused`] (the receiver's reason,
-/// control characters removed, and its typed code).
+/// A refusal is an `Err` carrying a [`SubmitRefused`].
 pub fn submit_work(job: WorkJob, wait: bool) -> Result<SubmissionReply> {
     let target = job.target_machine.clone();
     let (code, reply) = send_job(job, wait, PinPolicy::PinOnFirstContact)?;
     reply_outcome(&target, code, reply)
 }
 
-/// A receiver refused a job. Carried by [`submit_work`]'s `Err` so a caller
-/// reads the [`RefusalCode`], not the sentence.
+/// Carried by [`submit_work`]'s `Err`, so a caller reads the code, not the sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitRefused {
     pub code: RefusalCode,
-    /// The receiver's sentence, control characters removed. For a person.
+    /// For a person; control characters removed.
     pub reason: String,
 }
 
@@ -1465,13 +1268,11 @@ impl std::fmt::Display for SubmitRefused {
 
 impl std::error::Error for SubmitRefused {}
 
-/// (#3505) A receiver took the job and its dispatch failed. Carried by
-/// [`submit_work`]'s `Err` so a caller reads the dispatch's `code` (the
-/// receiver's refusal code, when it had one), not the sentence.
+/// Carried by [`submit_work`]'s `Err` when the job was taken and its dispatch failed: #3505.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchFailed {
     pub code: Option<String>,
-    /// The sentence for a person, control characters removed.
+    /// For a person; control characters removed.
     pub reason: String,
 }
 
@@ -1483,15 +1284,12 @@ impl std::fmt::Display for DispatchFailed {
 
 impl std::error::Error for DispatchFailed {}
 
-/// A code as darkmux spells one (`snake_case`, at most 64 bytes): anything
-/// else a receiver sends is dropped, never printed as a code.
+/// Anything else a receiver sends is dropped, never printed as a code.
 fn is_code_shaped(code: &str) -> bool {
     (1..=64).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// What a receiver's final reply means to the sender: the reply for a job it
-/// took, an error for one it did not, ran badly, or answered in a status this
-/// darkmux does not know (never read as taken).
+/// A status this darkmux does not know is an error, never read as taken.
 fn reply_outcome(target: &str, code: u16, reply: SubmissionReply) -> Result<SubmissionReply> {
     match reply.status {
         ReplyStatus::Completed | ReplyStatus::Accepted | ReplyStatus::Queued => Ok(reply),
@@ -1522,47 +1320,29 @@ fn reply_outcome(target: &str, code: u16, reply: SubmissionReply) -> Result<Subm
     }
 }
 
-/// What asking a peer "would this route work" found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckOutcome {
-    /// A run would be taken: the profile it would run on, and what it meets.
     Routable { profile: String, report: CheckReport },
-    /// A run would be refused, with the receiver's typed code and sentence.
     Refused { code: RefusalCode, reason: String },
-    /// No usable answer: the peer could not be reached or verified, or
-    /// answered something that is not a check's answer. `detail` says which.
+    /// Not reached, not verified, or not a check's answer; `detail` says which.
     Unanswered { detail: String },
 }
 
-/// The one authoritative "would this route work": ask the machine in
-/// `profile_address` (`profile@machine`) whether it would take a job for
-/// `role` on that profile under `boundary`, by submitting a check
-/// ([`SubmissionMode::Check`]). The receiver runs every gate a real job
-/// meets (its token, the network identity, the allow-list, role and profile
-/// scope, the boundary, the seat, the version) and answers without running
-/// anything, so the answer cannot drift from the decision a run would get.
-/// Radio calls this (its submit follows, so pinning on first contact is fine);
-/// doctor calls [`check_route_read_only`]. Neither re-derives it from
-/// allow-lists or cards.
+/// The receiver runs every gate a real job meets, so the answer cannot drift from a run's. May pin on first
+/// contact; doctor uses [`check_route_read_only`]. Why: #3009.
 pub fn check_route(profile_address: &str, role: &str, boundary: Option<Boundary>) -> CheckOutcome {
     run_check(profile_address, role, boundary, PinPolicy::PinOnFirstContact)
         .unwrap_or_else(|e| CheckOutcome::Unanswered { detail: format!("{e:#}") })
 }
 
-/// What a read-only route check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadOnlyCheck {
-    /// The machine's node is not pinned in the roster, so nothing was sent
-    /// (no token crossed) and the roster was not written. The first real
-    /// send to it pins the node.
+    /// Nothing was sent and the roster was not written; the first real send pins the node.
     NotPinned { machine: String },
-    /// The target was pinned and was asked.
     Asked(CheckOutcome),
 }
 
-/// [`check_route`] for a caller that must not mutate state (doctor): the same
-/// check, except that a target whose node is not pinned yet is not contacted
-/// and the roster is never written.
+/// For doctor: an unpinned node is not contacted, and the roster is never written. Why: #3009.
 pub fn check_route_read_only(profile_address: &str, role: &str, boundary: Option<Boundary>) -> ReadOnlyCheck {
     match run_check(profile_address, role, boundary, PinPolicy::RequirePinned) {
         Err(e) => match e.downcast::<NotPinned>() {
@@ -1585,8 +1365,7 @@ fn run_check(
     Ok(check_outcome(&target, code, reply))
 }
 
-/// The job a check submits: the route's role, profile and boundary, an empty
-/// message (a check sends no prompt text), and a session of its own.
+/// Sends no prompt text.
 fn check_job(profile_address: &str, role: &str, boundary: Option<Boundary>) -> Result<WorkJob> {
     let address = darkmux_types::profile_address::ProfileAddress::parse(profile_address)
         .map_err(|e| anyhow!("profile address `{profile_address}`: {e}"))?;
@@ -1611,11 +1390,9 @@ fn check_job(profile_address: &str, role: &str, boundary: Option<Boundary>) -> R
     Ok(job)
 }
 
-/// A check's `timeout_seconds`: it bounds nothing (nothing runs) and only has
-/// to pass the job's shape check.
+/// Bounds nothing, since nothing runs; it only has to pass the shape check.
 const CHECK_TIMEOUT_SECONDS: u32 = 60;
 
-/// A check's final reply, read into a [`CheckOutcome`].
 fn check_outcome(target: &str, code: u16, reply: SubmissionReply) -> CheckOutcome {
     let unanswered = |detail: String| CheckOutcome::Unanswered { detail };
     match reply.status {
@@ -1646,9 +1423,7 @@ mod tests {
     use crate::identity::test_node;
     use crate::wait_budget::{ANSWER_SLACK, SANDBOX_FIRST_USE};
 
-    /// (#2988 review) A machine whose Keychain item exists can still have no
-    /// token, because `serve.token_keychain` is the switch that reads it. The
-    /// no-token sentences name the switch, not only the item.
+    /// Why: #2988.
     #[test]
     fn the_no_token_sentence_names_the_switch_that_reads_the_keychain() {
         let said = Refusal::NoTokenConfigured.reason("studio");
@@ -1672,15 +1447,11 @@ mod tests {
     fn allow() -> BTreeMap<String, AcceptWorkEntry> {
         let mut m = BTreeMap::new();
         m.insert("macbook-pro".to_string(), entry(Some("nLAPTOP"), &["host", "coder-studio"], false));
-        // An entry that was never resolved matches nothing.
         m.insert("ghost".to_string(), entry(None, &["host"], true));
         m
     }
 
-    /// (#755) `repos` is reserved for the git workspace handoff and read by
-    /// nothing here: an allow-list entry carrying it loads from a real
-    /// config.json and is admitted and scoped exactly like the same entry
-    /// without it, `workspace: true` included.
+    /// Why: #755.
     #[test]
     fn a_repos_grant_changes_no_admission_decision() {
         let dir = tempfile::tempdir().unwrap();
@@ -1707,7 +1478,6 @@ mod tests {
         assert_eq!(scoped_with, check_scope("studio", None, &admit_without, &j, work("host")));
         assert!(scoped_with.is_ok(), "workspace still grants the path: {scoped_with:?}");
 
-        // And an entry with `repos` but no `workspace` still refuses a workdir.
         let mut no_ws = with.clone();
         no_ws.get_mut("macbook-pro").unwrap().workspace = None;
         let a = match_entry("nLAPTOP", "macbook-pro", &no_ws).unwrap();
@@ -1717,10 +1487,7 @@ mod tests {
         ));
     }
 
-    /// (#3429) A waited-on agentic job may first wait on its target getting
-    /// what its sandbox needs: a Docker target pulls the runtime image, a
-    /// sandbox on the host fetches its managed toolchain. The sender cannot
-    /// see which, so its wait outlasts either, with the answer's slack after.
+    /// Why: #3429.
     #[test]
     fn a_waited_job_outlasts_the_longest_first_use_on_any_sandbox() {
         use darkmux_crew::managed_toolchain::FIRST_USE_BOUND;
@@ -1736,8 +1503,7 @@ mod tests {
         }
     }
 
-    /// (#3429) The read deadline a job is actually sent with is
-    /// [`reply_wait`]'s, waited on or not.
+    /// Why: #3429.
     #[test]
     fn a_job_is_sent_with_reply_waits_deadline() {
         let peer = crate::peer::unverified_target_for_test("http://127.0.0.1:1");
@@ -1759,8 +1525,7 @@ mod tests {
         }
     }
 
-    /// (#3429) The one place the sender's allowance comes from: the longer
-    /// of the two first-use bounds, read from where each is enforced.
+    /// Why: #3429.
     #[test]
     fn the_first_use_allowance_is_the_longer_enforced_bound() {
         use darkmux_crew::managed_toolchain::FIRST_USE_BOUND;
@@ -1768,9 +1533,6 @@ mod tests {
         assert_eq!(SANDBOX_FIRST_USE, PULL_TIMEOUT.max(FIRST_USE_BOUND));
     }
 
-    /// (#3429) A single-shot job is one tool-less exchange: no sandbox
-    /// starts, so nothing is pulled or fetched, and its wait adds no
-    /// allowance for it.
     #[test]
     fn a_single_shot_job_waits_its_own_timeout_and_the_slack() {
         let single = crate::SingleShotJob {
@@ -1782,18 +1544,13 @@ mod tests {
         assert_eq!(reply_wait(&j, true), Duration::from_secs(300) + ANSWER_SLACK);
     }
 
-    /// An unwaited job's one reply is the receiver's acknowledgment: it
-    /// comes before anything runs, so its wait does not grow with the job.
     #[test]
     fn an_unwaited_job_waits_only_for_the_acknowledgment() {
         let j = WorkJob { timeout_seconds: 3600, ..job(None) };
         assert_eq!(reply_wait(&j, false), Duration::from_secs(60));
     }
 
-    /// What [`send_job`] reads from this machine, for one test: a roster
-    /// file holding `roster`, the fleet token (or none), a fleet port
-    /// nothing listens on, and the identity provider the sender verifies
-    /// with. Restored on drop.
+    /// Nothing listens on the fleet port. Restored on drop.
     struct SenderEnv {
         _dir: tempfile::TempDir,
         prev: Vec<(&'static str, Option<String>)>,
@@ -1840,17 +1597,12 @@ mod tests {
     const STUDIO_ROSTER: &str =
         r#"{"version":"2","machines":{"studio":{"id":"studio","address":"127.0.0.1","added_unix_ms":1}}}"#;
 
-    /// Why [`send_job`] sent `job` nowhere, every cause in the chain, with
-    /// [`SenderEnv`] holding `roster` and `token`.
+    /// Every cause in the error chain.
     fn unsent(roster: &str, token: Option<&str>, job: WorkJob) -> String {
         let _env = SenderEnv::new(roster, token);
         format!("{:#}", send_job(job, false, PinPolicy::RequirePinned).unwrap_err())
     }
 
-    /// Each reason a job cannot leave is named, and nothing is sent: an
-    /// invalid job, an unreadable roster, a machine the roster lacks or
-    /// holds twice, no fleet token, and a target whose address does not
-    /// verify.
     #[test]
     #[serial_test::serial]
     fn a_job_that_cannot_leave_names_why() {
@@ -1876,8 +1628,7 @@ mod tests {
         let said = unsent(STUDIO_ROSTER, None, job(None));
         assert!(said.starts_with("no fleet token on this machine: submitting work to studio"), "{said}");
 
-        // The token is there and the roster names the machine; the provider
-        // knows no node at its address, so it is never contacted.
+        // The provider knows no node at the address, so it is never contacted.
         let _env = SenderEnv::new(STUDIO_ROSTER, Some("t"));
         let err = send_job(job(None), false, PinPolicy::RequirePinned).unwrap_err();
         assert!(
@@ -1920,7 +1671,6 @@ mod tests {
         Utility,
     }
 
-    /// The whole decision: admit, then scope.
     fn decide(token: TokenCheck, node: Node, prof: Prof) -> std::result::Result<String, Refusal> {
         let peer: IpAddr = "100.64.0.7".parse().unwrap();
         let identity = move || match node {
@@ -1938,9 +1688,7 @@ mod tests {
         check_scope("studio", None, &admitted, &job(None), resolution).map(|s| s.profile)
     }
 
-    /// The auth matrix: token yes/no × node allowed/unknown/not-on-overlay/
-    /// unresolvable × profile in/out of scope/utility. Exactly one cell of
-    /// 48 runs work; every other cell names why not.
+    /// Exactly one of the 48 cells runs work.
     #[test]
     fn auth_matrix() {
         let tokens = [TokenCheck::Match, TokenCheck::Mismatch, TokenCheck::NotConfigured];
@@ -1975,10 +1723,7 @@ mod tests {
         assert_eq!(ran, 1, "exactly one cell may run work");
     }
 
-    /// The promise: a caller is AUTHENTICATED without being authorized. A node
-    /// that holds the token and that the network names is a verified fleet
-    /// peer, and the allow-list is not read to say so (a card read needs no
-    /// grant); authorizing it is a separate step that reads the allow-list.
+    /// Why: #3004.
     #[test]
     fn authenticating_needs_no_allow_list_and_authorizing_is_a_separate_step() {
         let peer: IpAddr = "100.64.0.7".parse().unwrap();
@@ -1993,8 +1738,6 @@ mod tests {
         assert!(matches!(unreadable, Err(Refusal::BadRequest(_))), "an unreadable allow-list refuses: {unreadable:?}");
     }
 
-    /// Authentication still refuses this machine's own node, a node the
-    /// network does not name, and a provider that cannot answer.
     #[test]
     fn authenticate_refuses_self_unplaced_and_unanswered_callers() {
         let peer: IpAddr = "100.64.0.7".parse().unwrap();
@@ -2007,8 +1750,6 @@ mod tests {
         ));
     }
 
-    /// A status this darkmux does not know is an error to the sender, whatever
-    /// else the reply carries: never a job that was taken.
     #[test]
     fn an_unrecognized_final_status_is_an_error_not_a_taken_job() {
         let reply = SubmissionReply { exit_code: Some(0), ..SubmissionReply::of(ReplyStatus::Unknown) };
@@ -2017,8 +1758,6 @@ mod tests {
         assert!(reply_outcome("studio", 200, SubmissionReply::of(ReplyStatus::Completed)).is_ok());
     }
 
-    /// A reply status a newer darkmux sends reads as `unknown`, not as a parse
-    /// failure that discards the reply.
     #[test]
     fn a_reply_status_this_darkmux_does_not_know_reads_as_unknown() {
         let r: SubmissionReply = serde_json::from_str(r#"{"status": "paused", "machine": "studio"}"#).unwrap();
@@ -2026,8 +1765,7 @@ mod tests {
         assert_eq!(r.machine.as_deref(), Some("studio"));
     }
 
-    /// The token is checked before the identity lookup runs, so a caller
-    /// without it never makes the receiver run the provider's tool.
+    /// Why: #2946.
     #[test]
     fn the_identity_lookup_never_runs_without_the_token() {
         let peer: IpAddr = "100.64.0.7".parse().unwrap();
@@ -2037,16 +1775,13 @@ mod tests {
         }
     }
 
-    /// An entry with no node id never matches, even a node the provider
-    /// reports with an empty id.
     #[test]
     fn an_unresolved_entry_matches_nothing() {
         let peer: IpAddr = "100.64.0.8".parse().unwrap();
         let mut n = test_node("", "ghost", "100.64.0.8");
         n.node_id = String::new();
         let mut a = allow();
-        // A hand-edited entry with an EMPTY id must not match a node the
-        // provider reports with an empty id either.
+        // Nor may an empty id match a node the provider reports with one.
         a.insert("blank".into(), entry(Some(""), &["host"], false));
         let r = admit(TokenCheck::Match, || Ok(Some(n)), "tailscale", peer, Some("nSTUDIO"), || Ok(a.clone()));
         assert!(matches!(r, Err(Refusal::NotAllowed { .. })), "{r:?}");
@@ -2061,9 +1796,6 @@ mod tests {
         assert!(matches!(r, Err(Refusal::AmbiguousEntry { ref names }) if names.len() == 2), "{r:?}");
     }
 
-    /// (#2916 review) A machine never admits its own node; the role must be
-    /// listed; a named image must be listed; machine names compare
-    /// case-insensitively; the receiver's session id always carries the peer.
     #[test]
     fn self_role_image_and_case_are_scoped() {
         let peer: IpAddr = "100.64.0.2".parse().unwrap();
@@ -2096,9 +1828,7 @@ mod tests {
         assert_eq!(check_scope("studio", None, &admitted, &j, work()).unwrap().profile, "host", "case-insensitive");
     }
 
-    /// (#3028) A submission is written at the lowest version that can say it:
-    /// a job with no target uid is an 8.0 submission an 8.0 receiver takes,
-    /// one carrying the uid is 8.1 and an 8.0 receiver refuses it by version.
+    /// Why: #3028.
     #[test]
     fn a_submission_is_written_at_the_lowest_version_that_expresses_it() {
         let plain = WorkSubmission::new(job(None), true);
@@ -2128,8 +1858,7 @@ mod tests {
         }
     }
 
-    /// (#3028) The headline: the receiver renamed itself `studio`; a job
-    /// addressed to its old name carries its uid and is taken.
+    /// Why: #3028.
     #[test]
     fn a_job_naming_the_receivers_uid_is_taken_under_any_name() {
         let mut j = job(None);
@@ -2139,8 +1868,7 @@ mod tests {
         assert_eq!(scoped.unwrap().profile, "host", "the uid decides, case-insensitively, whatever the name");
     }
 
-    /// (#3028) A different machine answering to the receiver's name is not
-    /// the machine the sender meant.
+    /// Why: #3028.
     #[test]
     fn a_job_naming_another_machines_uid_is_misaddressed_even_under_the_receivers_name() {
         let mut j = job(None);
@@ -2151,8 +1879,6 @@ mod tests {
         assert!(!sentence.contains("OTHER-UID") && !sentence.contains("MY-UID"), "no uid is printed: {sentence}");
     }
 
-    /// (#3028) No uid on the job (a sender that has not learned it): the name
-    /// check decides.
     #[test]
     fn without_a_uid_on_either_side_the_name_decides() {
         let mut j = job(None);
@@ -2167,9 +1893,7 @@ mod tests {
         assert!(check_scope("studio", None, &laptop_admitted(), &j, work("host")).is_ok());
     }
 
-    /// (5.0) A job that carries a uid never falls back to the name: a
-    /// receiver that cannot read its own uid refuses it, even under the
-    /// right name, and says so readably.
+    /// Why: #3065.
     #[test]
     fn a_uid_addressed_job_is_refused_by_a_receiver_with_no_uid_even_under_its_name() {
         let mut j = job(None);
@@ -2234,8 +1958,7 @@ mod tests {
         serde_json::to_vec(&serde_json::json!({ "job": j })).unwrap()
     }
 
-    /// The remedy names the receiver's roster entry for the verified node
-    /// (its id, not the network name) and the role that was asked for.
+    /// Why: #3009.
     #[test]
     fn the_trust_remedy_names_the_roster_entry_for_the_node() {
         let node = test_node("nLAPTOP", "laptop", "100.64.0.2");
@@ -2249,8 +1972,6 @@ mod tests {
         assert!(!said.contains("--node"), "the roster address already finds the node: {said}");
     }
 
-    /// No roster entry: the sender's claimed machine id is NAME, and `--node`
-    /// names the node. A claim that is not a machine name is ignored.
     #[test]
     fn the_trust_remedy_falls_back_to_the_claimed_id_then_the_node() {
         let node = test_node("nLAPTOP", "laptop", "100.64.0.2");
@@ -2268,7 +1989,6 @@ mod tests {
         assert_eq!(junk_role.role, None);
     }
 
-    /// The replies say what the operator needs, and never carry a node id.
     #[test]
     fn refusal_replies_name_the_reason() {
         let r = Refusal::NotAllowed { node_name: "macbook-pro".into(), ask: TrustAsk::default() };
@@ -2295,9 +2015,7 @@ mod tests {
         assert!(read_allow_list(&p).is_err());
     }
 
-    /// An allow-list read failure reaches doctor and the refusal a sender
-    /// gets back, so it never quotes the file: serde's own message for a
-    /// wrong value quotes the value, and a Redis URL carries its password.
+    /// serde's own message quotes a wrong value, and a Redis URL carries its password. Why: #3642.
     #[test]
     fn an_unreadable_allow_list_never_quotes_the_file() {
         let d = tempfile::TempDir::new().unwrap();
@@ -2309,8 +2027,6 @@ mod tests {
     }
 
     /// A 3.x sender speaks v6, whose `session_id` is a free-form string.
-    /// Its job must get the version remedy, never a field error from the
-    /// 4.0 session grammar it could not have known.
     #[test]
     fn a_v6_job_with_a_pre_4_0_session_gets_the_version_remedy() {
         let good = serde_json::to_vec(&WorkSubmission::new(job(Some("host")), true)).unwrap();
@@ -2340,9 +2056,6 @@ mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
-    /// The version rule: the same major with a minor at or below the
-    /// receiver's own is taken; a newer minor and another major are refused
-    /// naming both versions, and so is a schema that is not `major.minor`.
     #[test]
     fn the_receiver_takes_an_older_minor_and_refuses_a_newer_one_or_another_major() {
         let receiver = WorkVersion { major: 8, minor: 2 };
@@ -2356,13 +2069,11 @@ mod tests {
                 "{refused}"
             );
         }
-        // The current version parses through the public entry point.
         assert!(WorkSubmission::parse(&body_at(WORK_JOB_SCHEMA_VERSION)).is_ok());
         let newer = Refusal::SchemaMismatch { got: "8.9".into() }.reason("studio");
         assert!(newer.contains(&format!("v{WORK_JOB_SCHEMA_VERSION}")) && newer.contains("v8.9"), "both versions named: {newer}");
     }
 
-    /// Every refusal maps to exactly one code, and its reply carries it.
     #[test]
     fn every_refusal_carries_its_code_on_the_wire() {
         let s = || "x".to_string();
@@ -2403,8 +2114,6 @@ mod tests {
         }
     }
 
-    /// The wire spellings consumers match on, and a code from a newer darkmux
-    /// reads as `unknown`, never as a known kind.
     #[test]
     fn refusal_codes_are_snake_case_and_a_newer_code_is_unknown() {
         let spelled = |c: RefusalCode| serde_json::to_value(c).unwrap();
@@ -2433,10 +2142,7 @@ mod tests {
         ProfileResolution::Work { profile: profile.into(), seat: crate::seats::WorkSeat::Unmanaged { endpoint: "azure".into(), label: "azure".into(), model: "gpt".into(), concurrent_calls: None } }
     }
 
-    /// The boundary is checked against the profile the job RESOLVES to:
-    /// `managed_only` is met by a local model and refused on a hosted one; a
-    /// job with no boundary is unrestricted; a boundary this receiver cannot
-    /// enforce is refused whatever the profile is.
+    /// Why: #3009.
     #[test]
     fn scope_enforces_the_boundary_against_the_resolved_profile() {
         let admitted = admitted_for_boundary();
@@ -2454,7 +2160,7 @@ mod tests {
                 Refusal::BoundaryUnknown
             );
         }
-        // An out-of-scope profile is refused as such before its kind is told.
+        // Refused as out of scope before its kind is told.
         let narrow = Admitted { profiles: vec!["host".into()], ..admitted };
         assert!(matches!(
             check_scope("studio", None, &narrow, &with(managed), hosted("cloud")),
@@ -2462,10 +2168,7 @@ mod tests {
         ));
     }
 
-    /// The `managed`/`unmanaged` decision comes from the resolution every
-    /// dispatch uses: a registry's endpoint kinds decide the seat the
-    /// boundary reads, and the machine card's `endpoint_kind` reads the same
-    /// `target_for` kind.
+    /// Why: #3009.
     #[test]
     fn the_boundary_reads_the_kind_target_for_resolves() {
         let reg = registry(
@@ -2482,8 +2185,6 @@ mod tests {
         assert_eq!(scoped("cloud").unwrap_err(), Refusal::BoundaryUnmanaged { profile: "cloud".into() });
     }
 
-    /// A check's reply reads into a typed outcome; anything that is not a
-    /// check's answer is unanswered, never routable.
     #[test]
     fn a_checks_reply_reads_into_a_typed_outcome() {
         let checked = SubmissionReply {
@@ -2509,8 +2210,6 @@ mod tests {
         }
     }
 
-    /// A refused job's sender gets the code, not just the sentence; a
-    /// `checked` answer to a job is an error, never a success.
     #[test]
     fn a_refusal_reaches_the_sender_as_a_typed_error() {
         let err = reply_outcome("studio", 403, Refusal::BoundaryUnmanaged { profile: "cloud".into() }.reply("studio")).unwrap_err();
@@ -2523,9 +2222,7 @@ mod tests {
         assert!(reply_outcome("studio", 200, SubmissionReply::of(ReplyStatus::Checked)).is_err());
     }
 
-    /// (#3505) A dispatch the receiver refused reaches the sender as a typed
-    /// error carrying its code; one spelled unlike a darkmux code is dropped,
-    /// never passed on, and an older receiver's reply (no code) has none.
+    /// Why: #3505.
     #[test]
     fn a_refused_dispatchs_code_reaches_the_sender() {
         let reply = |code: Option<&str>| SubmissionReply {
@@ -2557,8 +2254,7 @@ mod tests {
         }
     }
 
-    /// (#2916 review C1) The sender verifies the node at the target's
-    /// address before anything is sent.
+    /// Why: #2946.
     #[test]
     fn the_sender_verifies_the_target_node_before_sending() {
         let provider = crate::identity::StaticIdentityProvider {
@@ -2566,22 +2262,17 @@ mod tests {
             peers: vec![test_node("nSTUDIO", "studio", "100.64.0.2")],
             down: None,
         };
-        // Pinned and matching.
         let v = verify_target("studio", &roster_entry("100.64.0.2", Some("nSTUDIO")), &provider).unwrap();
         assert_eq!((v.ip, v.newly_pinned), ("100.64.0.2".parse().unwrap(), false));
-        // First contact pins.
         assert!(verify_target("studio", &roster_entry("100.64.0.2", None), &provider).unwrap().newly_pinned);
-        // A different node at the address: refused.
         let err = verify_target("studio", &roster_entry("100.64.0.2", Some("nOTHER")), &provider).unwrap_err();
         assert!(err.to_string().contains("not the one this roster pinned"), "{err}");
-        // Not a node on the overlay (a LAN address): refused.
         let err = verify_target("studio", &roster_entry("192.168.1.20", None), &provider).unwrap_err();
         assert!(err.to_string().contains("not a node on the"), "{err}");
         assert!(err.to_string().contains("nothing was sent to it (not the fleet token, not the request)"), "{err}");
         let mut ips: Vec<IpAddr> = vec!["fd7a::2".parse().unwrap(), "100.64.0.2".parse().unwrap(), "fd7a::3".parse().unwrap()];
         prefer_ipv4(&mut ips);
         assert_eq!(ips[0], "100.64.0.2".parse::<IpAddr>().unwrap(), "IPv4 answers are tried first");
-        // Provider down: refused.
         let down = crate::identity::StaticIdentityProvider { down: Some("x".into()), ..provider };
         assert!(verify_target("studio", &roster_entry("100.64.0.2", None), &down).is_err());
     }
@@ -2633,7 +2324,6 @@ mod tests {
         assert_eq!(submission_url("fd7a::2", 8766).unwrap(), "http://[fd7a::2]:8766/fleet/work");
     }
 
-    /// A work resolution on a local model.
     fn work(profile: &str) -> ProfileResolution {
         ProfileResolution::Work { profile: profile.into(), seat: crate::seats::WorkSeat::Local { model: "big".into() } }
     }
@@ -2653,8 +2343,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A profile that lists only the utility model is utility work; an
-    /// undefined requested profile never falls to the default.
     #[test]
     fn classify_profile_sets_utility_and_undefined_apart() {
         let reg = registry(
@@ -2674,8 +2362,7 @@ mod tests {
         ));
     }
 
-    /// (#2916 stage 2) Busy is decided per seat, so the resolution says what
-    /// the job invokes: a managed (local) model, or a hosted endpoint.
+    /// Why: #2916.
     #[test]
     fn classify_profile_names_the_seat_a_job_invokes() {
         let reg = registry(
@@ -2694,7 +2381,7 @@ mod tests {
             classify_profile(&reg, &r, Some("cloud"), None, "studio"),
             ProfileResolution::Work { profile: "cloud".into(), seat: crate::seats::WorkSeat::Unmanaged { endpoint: "api".into(), label: "api".into(), model: "gpt-x".into(), concurrent_calls: None } }
         );
-        // (#3035) The endpoint's own `limits.concurrent_calls` rides the seat.
+        // Why: #3035.
         let limited = registry(
             r#"{"profiles":{"cloud":{"models":[{"id":"gpt-x","n_ctx":32000,"endpoint":"api"}]}},
               "endpoints":{"api":{"url":"https://api.example/v1","limits":{"concurrent_calls":3}}},
@@ -2706,9 +2393,6 @@ mod tests {
         );
     }
 
-    /// (#2916 stage 2) A reply body is newline-delimited: queued lines are
-    /// reported as they arrive, the last line is the answer, and anything
-    /// but a `queued` line followed by another is not a listener's reply.
     #[test]
     fn a_reply_body_reports_queued_lines_and_returns_the_last() {
         let body = "{\"status\":\"queued\",\"reason\":\"busy (a)\"}\n{\"status\":\"queued\",\"reason\":\"busy (b)\"}\n{\"status\":\"completed\",\"exit_code\":0}\n";
@@ -2716,23 +2400,20 @@ mod tests {
         let (code, r) = read_reply_lines("x", 200, body.as_bytes(), &mut |p| seen.push(p.reason.clone().unwrap())).unwrap();
         assert_eq!((code, r.status, r.exit_code), (200, ReplyStatus::Completed, Some(0)));
         assert_eq!(seen, vec!["busy (a)".to_string(), "busy (b)".to_string()]);
-        // One line: the answer, as before.
         let (_, r) = read_reply_lines("x", 202, "{\"status\":\"accepted\"}".as_bytes(), &mut |_| panic!("no progress")).unwrap();
         assert_eq!(r.status, ReplyStatus::Accepted);
-        // A final answer followed by more is not a listener's reply.
         let bad = "{\"status\":\"completed\"}\n{\"status\":\"completed\"}\n";
         assert!(read_reply_lines("x", 200, bad.as_bytes(), &mut |_| {}).is_err());
         assert!(read_reply_lines("x", 200, "".as_bytes(), &mut |_| {}).is_err(), "an empty body is not an answer");
         // drift-guard:allow darkmux fleet — noun use: the listener, not the retired verb
         assert!(read_reply_lines("x", 200, "<html>".as_bytes(), &mut |_| {}).unwrap_err().to_string().contains("not as a darkmux fleet listener"));
-        // (#2916 stage 2 review C6) A status this darkmux does not know is a
-        // newer listener's answer, not a stranger's: the job may be running.
+        // A newer listener's answer, not a stranger's: the job may be running.
         let newer = read_reply_lines("x", 200, "{\"status\":\"deferred\"}\n".as_bytes(), &mut |_| {}).unwrap_err();
         assert!(newer.downcast_ref::<AnswerLost>().is_some(), "{newer}");
         assert!(newer.to_string().contains("unknown reply status `deferred` from x (a newer darkmux?)"), "{newer}");
     }
 
-    /// (#3130) A body whose bytes all arrive, followed by a read error.
+    /// The whole body arrives, then a read fails.
     struct ThenFails(std::io::Cursor<&'static str>);
     impl std::io::Read for ThenFails {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -2743,11 +2424,7 @@ mod tests {
         }
     }
 
-    /// (#3130) After the last byte of a reply, ureq clears the socket's
-    /// timeouts with `setsockopt`; on macOS that fails with EINVAL when the
-    /// peer has reset the connection, so a complete 401 read as "broke off".
-    /// A complete final line is the answer, whatever the read after it says.
-    /// A line that is incomplete, or only `queued`, is still an answer lost.
+    /// Why: #3130.
     #[test]
     fn a_read_error_after_the_final_reply_line_keeps_the_answer() {
         let refused = ThenFails(std::io::Cursor::new("{\"status\":\"refused\",\"reason\":\"wrong token\"}\n"));

@@ -1,4 +1,4 @@
-//! Linux (first target: Omarchy on Apple Silicon, under Asahi).
+//! First target: Omarchy on Apple Silicon, under Asahi.
 
 use crate::{ContainerHostAccess, ContainerUser, DefaultSandbox, Platform};
 
@@ -9,29 +9,18 @@ impl Platform for LinuxPlatform {
         "linux"
     }
 
-    /// Docker Engine doesn't define `host.docker.internal`, so it is mapped
-    /// to the host gateway. Docker Desktop for Linux, which does define it,
-    /// accepts the same mapping, so no engine detection is needed.
+    /// Docker Engine doesn't define `host.docker.internal`; Docker Desktop for Linux does and accepts the same
+    /// mapping, so no engine detection is needed: #3276.
     fn container_host_access(&self) -> ContainerHostAccess {
         ContainerHostAccess::HostGateway
     }
 
-    /// Landlock where this kernel can confine a process as its backend
-    /// needs ([`crate::confine::ConfineSupport::refusal`] says nothing),
-    /// else Docker.
     fn default_sandbox(&self) -> DefaultSandbox {
         default_sandbox_given(self.confine_support().refusal().is_none())
     }
 
-    /// Docker Engine keeps the host's ownership on bind mounts, and darkmux
-    /// creates the workspace and out dirs private (0700) to the host user, so
-    /// the container runs as that user. The runtime image's own user (uid
-    /// 1000) only matches by chance. With no readable `/proc` (this module
-    /// compiled for another OS, in tests) the answer is the image's user.
-    ///
-    /// Assumes rootful Docker Engine. Under rootless Docker, rootless Podman
-    /// or Docker Desktop for Linux, the container's uid 0 is the host user, so
-    /// `runtime.container_user = "0:0"` is the setting there (#3276 review).
+    /// Bind mounts keep the host's ownership and darkmux's folders are 0700. Assumes rootful Docker Engine:
+    /// under rootless Docker or Podman, `runtime.container_user` is set to `0:0`: #3276.
     fn container_user(&self) -> ContainerUser {
         host_ids()
             .map(|(uid, gid)| ContainerUser::Host {
@@ -41,112 +30,86 @@ impl Platform for LinuxPlatform {
             .unwrap_or(ContainerUser::Image)
     }
 
-    /// The install's machine-id (`/etc/machine-id`, else D-Bus's copy). A dual-boot Mac's macOS side has a
-    /// different identity (its `IOPlatformUUID`): one install, one uid.
+    /// One install, one uid: a dual-boot Mac's macOS side has a different one: #3277.
     fn machine_uid(&self) -> Option<String> {
         machine_uid_from_disk()
     }
 
-    /// The machine-id, the kernel's host name and, on Apple Silicon, the
-    /// serial number the device tree carries.
+    /// With the serial number the device tree carries on Apple Silicon: #3346.
     fn identifying_strings(&self) -> Vec<String> {
         let read = ["/proc/sys/kernel/hostname", "/proc/device-tree/serial-number"].map(read_to_string);
         machine_uid_from_disk().into_iter().chain(read.into_iter().flatten().filter_map(|s| crate::trimmed(&s))).collect()
     }
 
-    /// On Apple Silicon (Asahi), the chip named from the device tree the way
-    /// macOS names it; otherwise `/proc/cpuinfo`'s `model name` (x86 has
-    /// one; most ARM boards don't, and get `None`).
+    /// On Apple Silicon, the chip as macOS names it; else `/proc/cpuinfo`, where most ARM boards name none.
     fn cpu_brand(&self) -> Option<String> {
         read_to_string("/proc/device-tree/compatible")
             .and_then(|c| apple_chip_from_compatible(&c))
             .or_else(|| model_name_from_cpuinfo(&read_to_string("/proc/cpuinfo")?))
     }
 
-    /// `MemTotal` rounded up to a whole GiB: the kernel reports what it can
-    /// use, after firmware and its own reservations (7.36 GiB on an 8 GB M2).
-    /// Display only. Close to the size as sold where the reserved share is
-    /// under a GiB; lower where firmware sets aside more (an integrated GPU's
-    /// carve-out, a large crashkernel).
+    /// `MemTotal` leaves out firmware's and the kernel's share, so it is rounded up to a whole GiB. Lower than
+    /// sold where firmware sets aside more than that. Display only: #3277.
     fn ram_installed_bytes(&self) -> Option<u64> {
         installed_ram_from_meminfo(&read_to_string("/proc/meminfo")?)
     }
 
-    /// `cpufreq` policies grouped into tiers by `cpu_capacity` (see
-    /// [`tiers_from_policies`]); one "CPU" tier of every online CPU where
-    /// there is no `cpufreq` (most VMs and containers).
+    /// One `CPU` tier of every online CPU where there is no `cpufreq` (most VMs and containers).
     fn cpu_clusters(&self) -> Vec<crate::CpuClusterInfo> {
         tiers_from_policies(read_policies_with_freq(), &online_cpus()).into_iter().map(|(info, _)| info).collect()
     }
 
-    /// `/proc/stat`'s per-CPU lines.
     fn cpu_ticks(&self) -> Option<Vec<crate::CpuTicks>> {
         cpu_ticks_from_stat(&read_to_string("/proc/stat")?)
     }
 
-    /// `/proc/meminfo`.
     fn memory_snapshot(&self) -> Option<crate::MemorySnapshot> {
         memory_from_meminfo(&read_to_string("/proc/meminfo")?)
     }
 
-    /// `/sys/class/power_supply`: the Battery supply, and whether a Mains
-    /// supply is online.
     fn battery(&self) -> Option<crate::BatteryReading> {
         read_battery()
     }
 
-    /// Each tier's mean `scaling_cur_freq`, aligned with [`Self::cpu_clusters`].
     fn cpu_cluster_mhz(&self) -> Vec<Option<u32>> {
         tiers_from_policies(read_policies_with_freq(), &online_cpus()).into_iter().map(|(_, mhz)| mhz).collect()
     }
 
-    /// One hwmon read (#3621). Power is the SMC's `Heatpipe Power` sensor
-    /// (Asahi's `macsmc_hwmon`): it follows SoC load, ~2.6 W idle to ~20 W
-    /// with every CPU busy on an M2 (#3331), and there is no CPU, GPU or ANE
-    /// split beside it. Sensors are every labeled hwmon temperature, and the
-    /// fastest fan.
+    /// One hwmon read: #3621. Power is the SMC's `Heatpipe Power` sensor, which follows SoC load; no CPU, GPU
+    /// or ANE split sits beside it: #3331.
     fn board_readings(&self) -> crate::BoardReadings {
         board_readings_from(read_hwmon)
     }
 
-    /// `/proc/<pid>/stat` field 22: the start time in clock ticks since
-    /// boot. World-readable unless `/proc` is mounted with `hidepid`.
+    /// In clock ticks since boot. World-readable unless `/proc` is mounted with `hidepid`.
     fn process_start_stamp(&self, pid: u32) -> Option<u64> {
         start_ticks_from_proc_stat(&read_to_string(&format!("/proc/{pid}/stat"))?)
     }
 
-    /// No reader yet: the residency ledger falls back to RSS here, as it
-    /// always has off macOS.
+    /// No reader yet: the residency ledger falls back to RSS here.
     fn process_footprint(&self, _pid: u32) -> Option<u64> {
         None
     }
 
-    /// The inode of `/proc/self/ns/pid` (its link reads `pid:[4026531836]`).
     /// Two processes see each other's pids only when this matches.
     fn pid_namespace(&self) -> Option<String> {
         pid_namespace_from_link(&read_link("/proc/self/ns/pid")?)
     }
 
-    /// (#3112) The kernel's Landlock ABI, and what a sandbox needs (the
-    /// namespaces, then a root built in them) tried in short-lived children.
     fn confine_support(&self) -> crate::confine::ConfineSupport {
         crate::confine::support()
     }
 
-    /// `/proc/meminfo`'s `MemAvailable`.
     fn reclaimable_memory_bytes(&self) -> Option<u64> {
         reclaimable_from_meminfo(&read_to_string("/proc/meminfo")?)
     }
 
-    /// `/proc/meminfo`'s swap figures. Linux gives no pressure level
-    /// darkmux reads yet and has no compressor limit, so those are `None`.
+    /// Swap only: Linux gives no pressure level darkmux reads, and has no compressor limit.
     fn memory_pressure(&self) -> Option<crate::MemoryPressure> {
         pressure_from_meminfo(&read_to_string("/proc/meminfo")?)
     }
 
-    /// `/etc/os-release`'s `PRETTY_NAME`, named Omarchy where Omarchy is
-    /// installed (`~/.local/share/omarchy`). A rolling release says no
-    /// install time, so none is claimed.
+    /// Named Omarchy where Omarchy is installed. A rolling release says no install time, so none is claimed.
     fn os_release(&self) -> Option<crate::OsRelease> {
         let omarchy = std::env::var_os("HOME")
             .is_some_and(|h| std::path::Path::new(&h).join(".local/share/omarchy").is_dir());
@@ -159,16 +122,10 @@ impl Platform for LinuxPlatform {
         read_to_string("/proc/device-tree/compatible").and_then(|c| apple_chip_from_compatible(&c)).map(|_| "Vulkan")
     }
 
-    /// Only for glibc: an official Node build does not run on musl.
     fn node_release_platform(&self) -> Option<&'static str> {
         crate::linux_node_release_platform(std::env::consts::ARCH, self.c_library()?)
     }
 
-    /// From `/bin/sh`'s ELF interpreter: musl where it is `ld-musl-*`
-    /// (Alpine's busybox, `gcompat` installed or not), glibc otherwise and
-    /// when it cannot be read ([`crate::c_library_of_program`]).
-    /// `ARG_MAX` (a quarter of the stack limit) bounds everything together,
-    /// and `MAX_ARG_STRLEN` (32 pages) bounds each string on its own.
     fn exec_env_limits(&self) -> crate::ExecEnvLimits {
         crate::ExecEnvLimits { per_string: crate::page_size().map(crate::linux_max_arg_strlen), total: crate::arg_max() }
     }
@@ -177,10 +134,8 @@ impl Platform for LinuxPlatform {
         Some(crate::c_library_of_program(&shell()))
     }
 
-    /// The CPU tiers [`Platform::cpu_clusters`] reads, one core per online
-    /// CPU (Apple Silicon has no SMT; an offlined core is not counted), on
-    /// Apple Silicon only. The GPU core count
-    /// and the Mac's model identifier have no source read here yet.
+    /// Apple Silicon only, which has no SMT, so an online CPU is a core. The GPU core count and the Mac's model
+    /// identifier have no source here yet.
     fn machine_config(&self) -> crate::MachineConfig {
         if self.gpu_api().is_none() {
             return crate::MachineConfig::default();
@@ -191,10 +146,7 @@ impl Platform for LinuxPlatform {
         }
     }
 
-    /// (#3453 review) The LISTEN sockets on `port` in `/proc/net/tcp` and
-    /// `tcp6`, matched to the processes whose fds hold them. A process this
-    /// user cannot read is not listed, so a foreign listener never reads as
-    /// darkmux's.
+    /// A process this user cannot read is not listed, so a foreign listener never reads as darkmux's: #3453.
     fn tcp_listeners(&self, port: u16) -> Option<Vec<u32>> {
         let mut inodes = listening_inodes(&read_to_string("/proc/net/tcp")?, port);
         inodes.extend(listening_inodes(&read_to_string("/proc/net/tcp6").unwrap_or_default(), port));
@@ -214,9 +166,6 @@ impl Platform for LinuxPlatform {
         Some(pids)
     }
 
-    /// (#3112) The LISTEN sockets on `port` in `/proc/net/tcp` and `tcp6`
-    /// (the kernel's table), each with the process holding it when this user
-    /// can read that process's fds.
     fn tcp_port_listeners(&self, port: u16) -> Option<Vec<crate::PortListener>> {
         let mut listening = listening_sockets(&read_to_string("/proc/net/tcp")?);
         listening.extend(listening_sockets(&read_to_string("/proc/net/tcp6").unwrap_or_default()));
@@ -236,7 +185,6 @@ impl Platform for LinuxPlatform {
         )
     }
 
-    /// The LISTEN sockets in `/proc/net/tcp` and `tcp6`, every owner's.
     fn tcp_listening_ports(&self) -> Option<Vec<u16>> {
         let mut listening = listening_sockets(&read_to_string("/proc/net/tcp")?);
         listening.extend(listening_sockets(&read_to_string("/proc/net/tcp6").unwrap_or_default()));
@@ -246,13 +194,6 @@ impl Platform for LinuxPlatform {
         Some(ports)
     }
 
-    /// The ESTABLISHED sockets in `/proc/net/tcp` and `tcp6` (where a
-    /// dual-stack client's socket shows its v4-mapped address) whose other
-    /// end is `local`, matched in one pass over every process's fds to the
-    /// process holding each. A process this user cannot read is left out (a
-    /// host-network container run as root, say).
-    /// (#3660) The ends connected to `local` in `/proc/net/tcp{,6}`, kept
-    /// when `pid`'s descriptors hold their inode.
     fn tcp_ends_held_by(&self, pid: u32, local: std::net::SocketAddr) -> Option<Vec<std::net::SocketAddr>> {
         let mut table = read_to_string("/proc/net/tcp")?;
         table.push_str(&read_to_string("/proc/net/tcp6").unwrap_or_default());
@@ -274,10 +215,7 @@ impl Platform for LinuxPlatform {
         Some(peers)
     }
 
-    /// (#3559) The LISTEN sockets of `/proc/net/tcp` and `tcp6` (this
-    /// process's network namespace, which a sandbox on the default network
-    /// shares) whose inode one of the members' `/proc/<pid>/fd` links names;
-    /// the process table from every `/proc/<pid>/stat`.
+    /// `/proc/net/tcp` is this process's network namespace, which a sandbox on the default network shares: #3559.
     fn tcp_listeners_held_by(&self, leader: u32) -> Option<Vec<(u16, crate::PortListener)>> {
         let mut listening = listening_sockets(&read_to_string("/proc/net/tcp")?);
         listening.extend(listening_sockets(&read_to_string("/proc/net/tcp6").unwrap_or_default()));
@@ -296,20 +234,17 @@ impl Platform for LinuxPlatform {
         crate::unix_process_group(pid)
     }
 
-    /// The process table from every `/proc/<pid>/stat`.
     fn in_sandbox_of(&self, pid: u32, leaders: &[u32]) -> Option<bool> {
         proc_table().map(|table| crate::in_sandbox_of_table(pid, leaders, &table))
     }
 
-    /// `/proc/<pid>/exe`'s file name, else `/proc/<pid>/comm` (which another
-    /// user's process, a root `docker-proxy` say, still shows).
+    /// `comm` still reads for another user's process (a root `docker-proxy`).
     fn process_name(&self, pid: u32) -> Option<String> {
         let exe = read_link(&format!("/proc/{pid}/exe"));
         let comm = || read_to_string(&format!("/proc/{pid}/comm"));
         name_from_exe_or_comm(exe, comm)
     }
 
-    /// (#3453) The XDG layout, read from this process's environment.
     fn xdg_data_home(&self) -> Option<std::path::PathBuf> {
         crate::xdg_data_home_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
     }
@@ -318,27 +253,23 @@ impl Platform for LinuxPlatform {
         crate::SecretStore::PrivateFile
     }
 
-    /// A Linux package installs the tool in `/usr/bin`, on every `PATH`
-    /// (a systemd unit's included), so there is nowhere else to look (#3560).
+    /// A package installs the tool on every `PATH`, a systemd unit's included: #3560.
     fn overlay_tool_locations(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// `MemTotal` is under the size sold (firmware's share): on the Apple
-    /// chips Asahi runs on, every size sold is a multiple of 8 GB.
+    /// `MemTotal` is under the size sold; every size sold of the Apple chips Asahi runs on is a multiple of 8 GB.
     fn ram_as_sold_gb(&self) -> Option<u64> {
         let gib = self.ram_installed_bytes()?.div_ceil(1 << 30);
         Some(if self.gpu_api().is_some() { sold_size_on_apple(gib) } else { gib })
     }
 
-    /// (#3544) Linux has no code signing, so no process is ever named by one.
+    /// Linux has no code signing.
     fn signed_app(&self, _pid: u32) -> Result<crate::SignedApp, String> {
         Err("this machine has no code signing to check".to_string())
     }
 
-    /// (#3544) `zenity --question` in the graphical session this process
-    /// was started in (`WAYLAND_DISPLAY` or `DISPLAY`); none without one, or
-    /// without `zenity` on `PATH`.
+    /// In the graphical session this process was started in.
     fn ask_allow(&self, message: &str, _icon: Option<&std::path::Path>, timeout_secs: u64) -> crate::AllowAnswer {
         let Some(zenity) = graphical_tool("zenity") else {
             return crate::AllowAnswer::NoDialog("no graphical session with zenity".to_string());
@@ -349,7 +280,6 @@ impl Platform for LinuxPlatform {
         zenity_run_answer(crate::output_within(cmd, deadline))
     }
 
-    /// (#3544) `notify-send` in the graphical session, when there is one.
     fn notify(&self, message: &str) {
         if let Some(tool) = graphical_tool("notify-send") {
             let mut cmd = std::process::Command::new(tool);
@@ -359,14 +289,12 @@ impl Platform for LinuxPlatform {
     }
 }
 
-/// `tool`'s path on `PATH`, when this process runs in a graphical session.
+/// `None` outside a graphical session.
 fn graphical_tool(tool: &str) -> Option<std::path::PathBuf> {
     let var = std::env::var_os;
     graphical_tool_in(tool, [var("WAYLAND_DISPLAY"), var("DISPLAY")], var("PATH"))
 }
 
-/// [`graphical_tool`] from `WAYLAND_DISPLAY`, `DISPLAY` and `PATH`: a
-/// session is either display variable set and not empty.
 pub(crate) fn graphical_tool_in(
     tool: &str,
     displays: [Option<std::ffi::OsString>; 2],
@@ -376,7 +304,6 @@ pub(crate) fn graphical_tool_in(
     on_path(tool, &path?)
 }
 
-/// The first executable file named `tool` in the directories of `path`.
 pub(crate) fn on_path(tool: &str, path: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path)
@@ -384,10 +311,8 @@ pub(crate) fn on_path(tool: &str, path: &std::ffi::OsStr) -> Option<std::path::P
         .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
-/// `zenity`'s arguments for the Allow dialog: OK is Allow and Cancel is
-/// Don't Allow, which is the default (`--default-cancel`), so Return, Esc and
-/// closing the window all mean Don't Allow, as on macOS; the message is
-/// plain text (`--no-markup`), in one argument of its own.
+/// Don't Allow is the default, so Return, Esc and closing the window all mean it, as on macOS. The message
+/// is plain text in one argument: #3547.
 pub(crate) fn zenity_allow_args(message: &str, timeout_secs: u64) -> Vec<String> {
     vec![
         "--question".to_string(),
@@ -401,7 +326,6 @@ pub(crate) fn zenity_allow_args(message: &str, timeout_secs: u64) -> Vec<String>
     ]
 }
 
-/// What the `zenity` run (`None`: it did not start or end) means.
 pub(crate) fn zenity_run_answer(out: Option<std::process::Output>) -> crate::AllowAnswer {
     match out {
         Some(out) => zenity_answer(out.status.code()),
@@ -409,9 +333,7 @@ pub(crate) fn zenity_run_answer(out: Option<std::process::Output>) -> crate::All
     }
 }
 
-/// What `zenity --question`'s exit means: `0` is Allow; `1` is Don't Allow,
-/// Esc or the window closed (all Don't Allow); `5` is its timeout (no
-/// answer). Any other exit showed nothing.
+/// 1 is also Esc or the window closed; 5 is its timeout. Any other exit showed nothing.
 pub(crate) fn zenity_answer(code: Option<i32>) -> crate::AllowAnswer {
     match code {
         Some(0) => crate::AllowAnswer::Allow,
@@ -421,10 +343,6 @@ pub(crate) fn zenity_answer(code: Option<i32>) -> crate::AllowAnswer {
     }
 }
 
-/// An M1 or M2 sold with 8, 16, 24, 32, 64, 96 or 128 GB: the next multiple of 8.
-/// The default sandbox on a Linux whose kernel can (`true`) or cannot
-/// confine a process as the Landlock backend needs: the answer's logic,
-/// apart from the probe.
 pub(crate) fn default_sandbox_given(confinable: bool) -> DefaultSandbox {
     if confinable {
         DefaultSandbox::Landlock
@@ -437,7 +355,6 @@ pub(crate) fn sold_size_on_apple(gib: u64) -> u64 {
     gib.div_ceil(8) * 8
 }
 
-/// `PRETTY_NAME` from an os-release file, as `Omarchy (<it>)` on Omarchy.
 pub(crate) fn os_name_from_release(os_release: &str, omarchy: bool) -> Option<String> {
     let pretty = os_release.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))
         .map(|v| v.trim().trim_matches('"').to_string())
@@ -448,7 +365,7 @@ pub(crate) fn os_name_from_release(os_release: &str, omarchy: bool) -> Option<St
     }
 }
 
-/// `/proc/meminfo`'s `MemTotal`, rounded up to a whole GiB.
+/// Rounded up to a whole GiB.
 pub(crate) fn installed_ram_from_meminfo(meminfo: &str) -> Option<u64> {
     const GIB: u64 = 1024 * 1024 * 1024;
     let kib: u64 = meminfo
@@ -461,23 +378,19 @@ pub(crate) fn installed_ram_from_meminfo(meminfo: &str) -> Option<u64> {
     Some((kib * 1024).div_ceil(GIB) * GIB)
 }
 
-/// `/proc/<pid>/stat`'s field 22 (start time). `comm` (field 2) is
-/// parenthesized and may contain spaces; fields after the LAST `)` are
-/// space-separated, starting at field 3.
+/// Field 22. `comm` (field 2) may hold spaces and parentheses, so fields are counted after the last `)`.
 pub(crate) fn start_ticks_from_proc_stat(stat: &str) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// `pid:[4026531836]` -> `pid:4026531836`; anything else is `None`.
+/// From `pid:[4026531836]`.
 pub(crate) fn pid_namespace_from_link(link: &str) -> Option<String> {
     let inode = link.trim().strip_prefix("pid:[")?.strip_suffix(']')?;
     (!inode.is_empty() && inode.bytes().all(|b| b.is_ascii_digit())).then(|| format!("pid:{inode}"))
 }
 
-/// (#3559) `/proc/<pid>/stat`'s pid, parent, process group and session. The name
-/// field is in parentheses and may hold either, so the fields are read
-/// after its last `)`.
+/// `(pid, ppid, pgid, sid)`. The name may hold parentheses, so fields are read after its last `)`.
 pub(crate) fn stat_ids(stat: &str) -> Option<(u32, u32, u32, u32)> {
     let pid = stat.split_whitespace().next()?.parse().ok()?;
     let mut after = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(1);
@@ -485,17 +398,13 @@ pub(crate) fn stat_ids(stat: &str) -> Option<(u32, u32, u32, u32)> {
     Some((pid, next()?, next()?, next()?))
 }
 
-/// (#3559) Whether `/proc/<pid>/stat` says the process has exited: a
-/// zombie (`Z`) or dead (`X`), which holds no open files. (Compiled on
-/// every OS for its test; only Linux reads `/proc`.)
+/// A zombie (`Z`) or dead (`X`) process holds no open files: #3559.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn stat_says_exited(stat: &str) -> bool {
     stat.rfind(')').and_then(|end| stat.get(end + 1..)).and_then(|rest| rest.split_whitespace().next()).is_some_and(|state| matches!(state, "Z" | "X"))
 }
 
-/// (#3559) `(pid, ppid, pgid, sid)` of every process in `/proc`; `None` when
-/// `/proc` lists none. A process that exited between the listing and the
-/// read is left out.
+/// `None` when `/proc` lists none. A process that exited since the listing is left out: #3559.
 fn proc_table() -> Option<Vec<(u32, u32, u32, u32)>> {
     let pids: Vec<u32> = list_dir("/proc").into_iter().filter_map(|name| name.parse().ok()).collect();
     if pids.is_empty() {
@@ -504,13 +413,8 @@ fn proc_table() -> Option<Vec<(u32, u32, u32, u32)>> {
     Some(pids.into_iter().filter_map(|pid| stat_ids(&read_to_string(&format!("/proc/{pid}/stat"))?)).collect())
 }
 
-/// (#3559) The socket inodes `pid`'s open files name, from reading its
-/// `fd` directory (`links`, or the error kind it failed with) and its
-/// `stat` (read only on a refusal): none when it has exited (gone, or a
-/// zombie, whose `fd` directory the kernel gives to root and so cannot be
-/// read), `None` when its `fd` directory was refused otherwise (another
-/// user's process, or one this user may not inspect). Compiled on every OS
-/// for its test; only Linux reads `/proc`.
+/// Empty when `pid` has exited, or is a zombie, whose `fd` directory the kernel gives to root. `None` on any
+/// other refusal, never "none": #3559.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn socket_inodes_in(links: Result<Vec<String>, std::io::ErrorKind>, stat: impl FnOnce() -> Option<String>) -> Option<Vec<u64>> {
     match links {
@@ -520,7 +424,6 @@ pub(crate) fn socket_inodes_in(links: Result<Vec<String>, std::io::ErrorKind>, s
     }
 }
 
-/// [`socket_inodes_in`] for `pid`, from `/proc`.
 #[cfg(target_os = "linux")]
 pub(crate) fn socket_inodes_held_by(pid: u32) -> Option<Vec<u64>> {
     let links = std::fs::read_dir(format!("/proc/{pid}/fd"))
@@ -534,10 +437,7 @@ pub(crate) fn socket_inodes_held_by(_pid: u32) -> Option<Vec<u64>> {
     None
 }
 
-/// (#3660) Every ESTABLISHED row of `/proc/net/tcp{,6}` text `table` whose
-/// other end is `local`: `(own end, inode)`, both ends read the same however
-/// they are spelled (a dual-stack listener's `[::ffff:127.0.0.1]` is
-/// `127.0.0.1`).
+/// `(own end, inode)`. A dual-stack listener's `[::ffff:127.0.0.1]` matches `127.0.0.1`: #3660.
 pub(crate) fn ends_to(table: &str, local: std::net::SocketAddr) -> Vec<(std::net::SocketAddr, u64)> {
     let canonical = |a: std::net::SocketAddr| std::net::SocketAddr::new(a.ip().to_canonical(), a.port());
     table
@@ -548,14 +448,11 @@ pub(crate) fn ends_to(table: &str, local: std::net::SocketAddr) -> Vec<(std::net
         .collect()
 }
 
-/// (#3660) The own ends among `ends` whose inode is in `held` (a process's
-/// socket inodes).
 pub(crate) fn ends_held(ends: &[(std::net::SocketAddr, u64)], held: &[u64]) -> Vec<std::net::SocketAddr> {
     ends.iter().filter(|(_, inode)| held.contains(inode)).map(|(own, _)| *own).collect()
 }
 
-/// (#3453 review) The inodes of `/proc/net/tcp{,6}`'s sockets in LISTEN
-/// (`0A`) on `port`, whatever address they bound.
+/// State `0A` is LISTEN. Whatever address they bound.
 pub(crate) fn listening_inodes(table: &str, port: u16) -> Vec<u64> {
     table
         .lines()
@@ -568,8 +465,7 @@ pub(crate) fn listening_inodes(table: &str, port: u16) -> Vec<u64> {
         .collect()
 }
 
-/// (#3112) Every LISTEN (`0A`) socket in a `/proc/net/tcp{,6}` table: its
-/// address and its inode.
+/// `(address, inode)` of each LISTEN (`0A`) row.
 pub(crate) fn listening_sockets(table: &str) -> Vec<(std::net::SocketAddr, u64)> {
     table
         .lines()
@@ -581,9 +477,7 @@ pub(crate) fn listening_sockets(table: &str) -> Vec<(std::net::SocketAddr, u64)>
         .collect()
 }
 
-/// Every ESTABLISHED (`01`) socket in a `/proc/net/tcp{,6}` table whose
-/// other end is `to`: its own end and its inode (a v4-mapped IPv6 address
-/// reads as its IPv4 one).
+/// `(own end, inode)` of each ESTABLISHED row whose other end is `to`.
 pub(crate) fn connected_to(table: &str, to: std::net::SocketAddr) -> Vec<(std::net::SocketAddr, u64)> {
     table
         .lines()
@@ -594,8 +488,7 @@ pub(crate) fn connected_to(table: &str, to: std::net::SocketAddr) -> Vec<(std::n
         .collect()
 }
 
-/// One `/proc/net/tcp{,6}` row, when it is an ESTABLISHED (`01`) socket
-/// that reads whole: its own end, its other end, its inode.
+/// `(own end, other end, inode)`; `None` unless ESTABLISHED (`01`) and whole.
 pub(crate) fn established(line: &str) -> Option<(std::net::SocketAddr, std::net::SocketAddr, u64)> {
     let f: Vec<&str> = line.split_whitespace().collect();
     if f.get(3) != Some(&"01") {
@@ -604,17 +497,14 @@ pub(crate) fn established(line: &str) -> Option<(std::net::SocketAddr, std::net:
     Some((proc_net_addr(f.get(1)?)?, proc_net_addr(f.get(2)?)?, f.get(9)?.parse().ok()?))
 }
 
-/// `/proc/net/tcp`'s `0100007F:1F90` (or `tcp6`'s 32 hex digits): the
-/// address as the kernel's in-memory bytes printed as native 32-bit words,
-/// then the port, in hex.
+/// `0100007F:1F90`, or 32 hex digits in `tcp6`: the address in native 32-bit words, then the port.
 pub(crate) fn proc_net_addr(s: &str) -> Option<std::net::SocketAddr> {
     let (ip, port) = s.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
     Some(std::net::SocketAddr::from((ip_of(proc_net_bytes(ip)?)?, port)))
 }
 
-/// An address from its 4 or 16 bytes; a v4-mapped IPv6 one reads as its
-/// IPv4 address.
+/// 4 or 16 bytes. A v4-mapped IPv6 address reads as its IPv4 one.
 fn ip_of(bytes: Vec<u8>) -> Option<std::net::IpAddr> {
     if let Ok(v4) = <[u8; 4]>::try_from(bytes.as_slice()) {
         return Some(std::net::Ipv4Addr::from(v4).into());
@@ -623,7 +513,7 @@ fn ip_of(bytes: Vec<u8>) -> Option<std::net::IpAddr> {
     Some(v6.to_ipv4_mapped().map_or(v6.into(), Into::into))
 }
 
-/// The address bytes `/proc/net/tcp{,6}` prints as native 32-bit words.
+/// Printed as native 32-bit words.
 fn proc_net_bytes(hex: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(16);
     for i in (0..hex.len()).step_by(8) {
@@ -633,7 +523,7 @@ fn proc_net_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The inode an fd's link names when it is a socket (`socket:[41231]`).
+/// From `socket:[41231]`.
 pub(crate) fn socket_inode(link: &str) -> Option<u64> {
     link.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
 }
@@ -648,10 +538,7 @@ fn list_dir(_path: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// A process's name from its `/proc/<pid>/exe` link (`exe`), else from
-/// `comm`: the link's file name, a deleted binary's ` (deleted)` mark
-/// dropped; the command name, trimmed, when there is no link to read.
-/// Compiled on every OS for its test.
+/// Drops the ` (deleted)` mark of a binary replaced while it runs.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn name_from_exe_or_comm(exe: Option<String>, comm: impl FnOnce() -> Option<String>) -> Option<String> {
     let from_exe = exe.as_deref().map(|l| l.trim_end_matches(" (deleted)")).and_then(|l| l.rsplit('/').next()).filter(|n| !n.is_empty());
@@ -681,8 +568,7 @@ fn read_to_string(_path: &str) -> Option<String> {
     None
 }
 
-/// Apple SoCs Asahi Linux runs on, by the device tree's `apple,tNNNN`, named
-/// as macOS's `machdep.cpu.brand_string` names them.
+/// The device tree's `apple,tNNNN`, named as macOS's `machdep.cpu.brand_string` names them.
 const APPLE_CHIPS: &[(&str, &str)] = &[
     ("apple,t8103", "Apple M1"),
     ("apple,t6000", "Apple M1 Pro"),
@@ -694,8 +580,7 @@ const APPLE_CHIPS: &[(&str, &str)] = &[
     ("apple,t6022", "Apple M2 Ultra"),
 ];
 
-/// The chip in a device tree `compatible` list (NUL-separated). An Apple SoC
-/// not in the table is `None`, never a guess.
+/// NUL-separated. An Apple SoC not in the table is `None`, never a guess.
 pub(crate) fn apple_chip_from_compatible(compatible: &str) -> Option<String> {
     compatible.split('\0').find_map(|c| {
         APPLE_CHIPS
@@ -705,7 +590,6 @@ pub(crate) fn apple_chip_from_compatible(compatible: &str) -> Option<String> {
     })
 }
 
-/// The first `model name` in `/proc/cpuinfo`.
 pub(crate) fn model_name_from_cpuinfo(cpuinfo: &str) -> Option<String> {
     cpuinfo.lines().find_map(|l| {
         let (key, value) = l.split_once(':')?;
@@ -713,8 +597,7 @@ pub(crate) fn model_name_from_cpuinfo(cpuinfo: &str) -> Option<String> {
     })
 }
 
-/// The machine-id (`/etc/machine-id`, else `/var/lib/dbus/machine-id`): the id for this install, stable across reboots
-/// and hostname changes, new on a reinstall. Readable by any user.
+/// Stable across reboots and hostname changes, new on a reinstall. Readable by any user.
 pub(crate) fn machine_uid_from_disk() -> Option<String> {
     read_machine_id()
 }
@@ -724,12 +607,10 @@ fn read_machine_id() -> Option<String> {
     first_machine_id(&MACHINE_ID_PATHS)
 }
 
-/// systemd's machine-id, then D-Bus's copy, which distributions without
-/// systemd keep (machine-id(5)).
+/// D-Bus's copy is for distributions without systemd (machine-id(5)).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const MACHINE_ID_PATHS: [&str; 2] = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
 
-/// The first of `paths` holding a valid machine-id.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn first_machine_id<P: AsRef<std::path::Path>>(paths: &[P]) -> Option<String> {
     paths.iter().find_map(|p| parse_machine_id(&std::fs::read_to_string(p).ok()?))
@@ -740,8 +621,7 @@ fn read_machine_id() -> Option<String> {
     None
 }
 
-/// A machine id is 32 lowercase hex characters (`machine-id(5)`); anything
-/// else (empty, `uninitialized` during first boot) is no identity.
+/// 32 lowercase hex characters. Anything else (`uninitialized` during first boot) is no identity.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_machine_id(contents: &str) -> Option<String> {
     let id = contents.trim();
@@ -762,9 +642,7 @@ fn host_ids() -> Option<(u32, u32)> {
     None
 }
 
-/// The effective uid and gid from `/proc/<pid>/status` (`Uid:` and `Gid:`
-/// list real, effective, saved and filesystem ids; the second is effective).
-/// Compiled everywhere and tested everywhere; only Linux calls it.
+/// `Uid:` and `Gid:` list real, effective, saved and filesystem ids; the second is taken.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn ids_from_status(status: &str) -> Option<(u32, u32)> {
     let effective = |key: &str| {
@@ -779,10 +657,7 @@ pub(crate) fn ids_from_status(status: &str) -> Option<(u32, u32)> {
     Some((effective("Uid:")?, effective("Gid:")?))
 }
 
-/// Per-CPU ticks from `/proc/stat` (`cpuN user nice system idle iowait irq
-/// softirq ...`, in USER_HZ). `system` folds in irq and softirq and `idle`
-/// folds in iowait, so busy = user + nice + system the way mach counts it.
-/// The aggregate `cpu` line is skipped. `None` with no per-CPU line.
+/// `system` folds in irq and softirq, and `idle` folds in iowait, so busy counts as mach counts it.
 pub(crate) fn cpu_ticks_from_stat(stat: &str) -> Option<Vec<crate::CpuTicks>> {
     let ticks: Vec<crate::CpuTicks> = stat
         .lines()
@@ -805,7 +680,7 @@ pub(crate) fn cpu_ticks_from_stat(stat: &str) -> Option<Vec<crate::CpuTicks>> {
     (!ticks.is_empty()).then_some(ticks)
 }
 
-/// Each `cpufreq` policy's CPUs and their `cpu_capacity`.
+/// Each policy's CPUs and their `cpu_capacity`.
 #[cfg(target_os = "linux")]
 fn read_policies() -> Vec<(Vec<usize>, Option<u64>)> {
     let Ok(dir) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") else {
@@ -815,8 +690,7 @@ fn read_policies() -> Vec<(Vec<usize>, Option<u64>)> {
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("policy"))
         .filter_map(|e| {
-            // `affected_cpus` lists the policy's ONLINE CPUs: `/proc/stat` has a
-            // line for each online CPU only, so an offline one must not count.
+            // `affected_cpus` lists only online CPUs, as `/proc/stat` does.
             let cpus: Vec<usize> = std::fs::read_to_string(e.path().join("affected_cpus"))
                 .ok()?
                 .split_whitespace()
@@ -835,16 +709,8 @@ fn read_policies() -> Vec<(Vec<usize>, Option<u64>)> {
 }
 
 
-/// Tiers from `(online cpus, capacity, current kHz)` policies, the shape
-/// macOS's `hw.perflevelN` reports: policies of equal capacity are one tier
-/// (two P-clusters on an M1 Pro, or the one-policy-per-CPU of x86's
-/// `intel_pstate`), its MHz the mean of its policies'. Fastest first; with
-/// more than one capacity the highest is "Performance" and the rest
-/// "Efficiency", one capacity is "CPU". Each tier names its CPUs' positions
-/// in `online` (the CPU numbers `/proc/stat` lists, ascending), so a tier
-/// whose CPUs are not one block (an M1 Ultra's two dies) still reads its own.
-/// With no policies at all (no `cpufreq`), one "CPU" tier of every online
-/// CPU, its MHz unknown.
+/// Policies of equal capacity are one tier, as in macOS's `hw.perflevelN`. Each tier names its CPUs'
+/// positions in `online`, since they need not be one block (an M1 Ultra's two dies): #3279.
 pub(crate) fn tiers_from_policies(
     policies: Vec<(Vec<usize>, Option<u64>, Option<u64>)>,
     online: &[usize],
@@ -884,25 +750,22 @@ pub(crate) fn tiers_from_policies(
             let mhz = (!khz.is_empty()).then(|| (khz.iter().sum::<u64>() / khz.len() as u64 / 1000) as u32);
             (info(name, positions), mhz)
         })
-        // A tier whose CPUs all left `/proc/stat` (a hotplug race) reads
-        // nothing; drop it, as macOS drops an empty perf level.
+        // Drops a tier whose CPUs all went offline between the two reads.
         .filter(|(i, _)| i.logical_cpus > 0)
         .collect()
 }
 
-/// The CPU numbers `/proc/stat` lists (the online ones), in its order.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn online_cpus_from_stat(stat: &str) -> Vec<usize> {
     stat.lines()
         .filter_map(|l| {
-            // `cpuN ...`; the aggregate `cpu  ...` line has no number.
+            // The aggregate `cpu` line has no number.
             let rest = l.strip_prefix("cpu").filter(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))?;
             rest.split_whitespace().next()?.parse().ok()
         })
         .collect()
 }
 
-/// This machine's online CPU numbers; empty when unreadable.
 #[cfg(target_os = "linux")]
 fn online_cpus() -> Vec<usize> {
     read_to_string("/proc/stat").map_or_else(Vec::new, |s| online_cpus_from_stat(&s))
@@ -914,7 +777,7 @@ fn online_cpus() -> Vec<usize> {
 }
 
 
-/// A memory snapshot from `/proc/meminfo`; `None` without `MemTotal`.
+/// `None` without `MemTotal`.
 pub(crate) fn memory_from_meminfo(meminfo: &str) -> Option<crate::MemorySnapshot> {
     let kib = |key: &str| -> Option<u64> {
         meminfo
@@ -936,7 +799,6 @@ pub(crate) fn memory_from_meminfo(meminfo: &str) -> Option<crate::MemorySnapshot
     })
 }
 
-/// The first present Battery supply, and whether any Mains supply is online.
 #[cfg(target_os = "linux")]
 fn read_battery() -> Option<crate::BatteryReading> {
     let supplies: Vec<Vec<(String, String)>> = std::fs::read_dir("/sys/class/power_supply")
@@ -967,10 +829,8 @@ fn read_battery() -> Option<crate::BatteryReading> {
     None
 }
 
-/// One power supply's sysfs fields to a battery reading: `None` unless it is
-/// a present Battery with a charge. `status` is `Charging`, `Discharging`,
-/// `Full` or `Not charging` (on AC, held below full); `current_now` is in
-/// microamps; `time_to_empty_now` in seconds, 0 meaning no estimate.
+/// `Not charging` is on AC, held below full. `current_now` is in microamps; `time_to_empty_now` is in
+/// seconds, 0 meaning no estimate.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn battery_from_supply(fields: &[(&str, &str)], on_ac: bool) -> Option<crate::BatteryReading> {
     let get = |k: &str| fields.iter().find(|(key, _)| *key == k).map(|(_, v)| *v);
@@ -992,7 +852,7 @@ pub(crate) fn battery_from_supply(fields: &[(&str, &str)], on_ac: bool) -> Optio
     })
 }
 
-/// [`read_policies`] plus each policy's current frequency (kHz).
+/// [`read_policies`] with each policy's current kHz.
 #[cfg(target_os = "linux")]
 fn read_policies_with_freq() -> Vec<(Vec<usize>, Option<u64>, Option<u64>)> {
     read_policies()
@@ -1013,8 +873,6 @@ fn read_policies_with_freq() -> Vec<(Vec<usize>, Option<u64>, Option<u64>)> {
 }
 
 
-/// `SwapTotal` and `SwapFree` from `/proc/meminfo` as a pressure reading:
-/// the swap in use and left. `None` when either line is missing.
 pub(crate) fn pressure_from_meminfo(meminfo: &str) -> Option<crate::MemoryPressure> {
     let kb = |key: &str| {
         meminfo.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.split_whitespace().next()).and_then(|n| n.parse::<u64>().ok())
@@ -1029,16 +887,12 @@ pub(crate) fn pressure_from_meminfo(meminfo: &str) -> Option<crate::MemoryPressu
     })
 }
 
-/// `MemAvailable` from `/proc/meminfo`: the kernel's estimate of what can be
-/// handed out without swapping, reclaimable cache included. `None` when the
-/// kernel doesn't report it; `MemFree` would understate it, so no stand-in.
+/// `None` on a kernel that does not report it: `MemFree` would understate it.
 pub(crate) fn reclaimable_from_meminfo(meminfo: &str) -> Option<u64> {
     memory_from_meminfo(meminfo)?.available_bytes
 }
 
-/// One hwmon input: the chip's `name`, the input's stem (`power4`), its
-/// `_label` when it has one, and the raw `_input` value in hwmon's units
-/// (microwatts, millidegrees Celsius, rpm).
+/// `value` is in hwmon's units: microwatts, millidegrees Celsius, rpm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HwmonInput {
     pub chip: String,
@@ -1047,12 +901,11 @@ pub(crate) struct HwmonInput {
     pub value: i64,
 }
 
-/// The label Apple's SMC gives the sensor that follows SoC power. Matched by
-/// label, never by index: the index is the device tree's ordering.
+/// What Apple's SMC calls the sensor that follows SoC power. Matched by label, never by index, which is the
+/// device tree's ordering: #3331.
 const PACKAGE_POWER_LABEL: &str = "Heatpipe Power";
 
-/// [`PACKAGE_POWER_LABEL`]'s reading in milliwatts. A negative reading is
-/// not a draw, so it is no reading.
+/// In milliwatts. A negative reading is not a draw, so it is no reading.
 pub(crate) fn package_mw_from_hwmon(inputs: &[HwmonInput]) -> Option<f64> {
     inputs
         .iter()
@@ -1061,10 +914,8 @@ pub(crate) fn package_mw_from_hwmon(inputs: &[HwmonInput]) -> Option<f64> {
         .map(|i| i.value as f64 / 1000.0)
 }
 
-/// Labeled temperatures (to 0.1 °C) and the fastest fan. A label that only
-/// names the kind (`temp`) says nothing about where the sensor sits, so it
-/// is skipped; so is an unlabeled one. A label two chips share is keyed
-/// `chip label`. `None` when there is neither a temperature nor a fan.
+/// A label that only names the kind (`temp`) says nothing about where the sensor sits, so it is skipped. A
+/// label two chips share is keyed `chip label`.
 pub(crate) fn board_sensors_from_hwmon(inputs: &[HwmonInput]) -> Option<crate::BoardSensors> {
     let temps: Vec<(&HwmonInput, &str)> = inputs
         .iter()
@@ -1085,24 +936,20 @@ pub(crate) fn board_sensors_from_hwmon(inputs: &[HwmonInput]) -> Option<crate::B
     (!temps_c.is_empty() || fan_rpm.is_some()).then_some(crate::BoardSensors { temps_c, fan_rpm })
 }
 
-/// Power and board sensors from ONE hwmon read (#3621): `read` runs once,
-/// so a host sample pays each sensor read once, not once per answer.
+/// `read` runs once, for power and sensors both: #3621.
 pub(crate) fn board_readings_from(read: impl FnOnce() -> Vec<HwmonInput>) -> crate::BoardReadings {
     let inputs = read();
     crate::BoardReadings { package_power_mw: package_mw_from_hwmon(&inputs), sensors: board_sensors_from_hwmon(&inputs) }
 }
 
-/// Whether an input is of a kind [`board_readings_from`]'s answers use:
-/// power, temperature or fan. Voltages, currents and the rest are never
-/// read: a sensor read can be a device round trip (an NVMe drive's
-/// temperature is a SMART log query), so a sample reads only what it keeps.
+/// A sensor read can be a device round trip (an NVMe drive's temperature is a SMART log query), so only the
+/// kinds an answer uses are read: #3621.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn hwmon_kind_is_read(sensor: &str) -> bool {
     ["power", "temp", "fan"].iter().any(|kind| sensor.starts_with(kind))
 }
 
-/// Every `*_input` under `/sys/class/hwmon`. An input that can't be read or
-/// parsed is left out; that is what an absent sensor reads as.
+/// An input that can't be read or parsed is left out, as an absent sensor is.
 #[cfg(target_os = "linux")]
 fn read_hwmon() -> Vec<HwmonInput> {
     let Ok(chips) = std::fs::read_dir("/sys/class/hwmon") else { return Vec::new() };
@@ -1127,7 +974,6 @@ fn read_hwmon() -> Vec<HwmonInput> {
     Vec::new()
 }
 
-/// The program whose ELF interpreter names a Linux machine's C library.
 const SHELL: &str = "/bin/sh";
 
 #[cfg(test)]
@@ -1135,7 +981,6 @@ thread_local! {
     static SHELL_FOR_TEST: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
-/// [`SHELL`], or a test's own file standing in for it.
 fn shell() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(path) = SHELL_FOR_TEST.with(|p| p.borrow().clone()) {
@@ -1144,7 +989,6 @@ fn shell() -> std::path::PathBuf {
     std::path::PathBuf::from(SHELL)
 }
 
-/// Run `f` with `path` as this thread's shell.
 #[cfg(test)]
 pub(crate) fn with_shell<T>(path: std::path::PathBuf, f: impl FnOnce() -> T) -> T {
     SHELL_FOR_TEST.with(|p| *p.borrow_mut() = Some(path));

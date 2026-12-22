@@ -1,30 +1,7 @@
-//! (#3210) Prompt-processing (prefill) progress, as an engine reports it in
-//! its response stream, normalized into one neutral fact.
-//!
-//! Recognized by the stream's SHAPE, never by configuration: an engine that
-//! sends nothing of the kind yields nothing, and the reading stays what it
-//! was (PROMPT with elapsed time). Both stream readers parse through this
-//! one function, the runtime's (`runtime/src/lmstudio.rs`, `ChunkStream`)
-//! and the host's direct path (`darkmux-crew`'s `direct_stream::SseTail`),
-//! so the two cannot recognize different shapes.
-//!
-//! Shapes recognized today:
-//!
-//! - **`mlx_lm.server`** (verified on 0.31.3 and in 0.32.1's source): before
-//!   the first `data:` event it writes one SSE comment line per prefill
-//!   step, `: keepalive <processed>/<total>`, in tokens. `total` is this
-//!   request's UNCACHED prompt: the server prefills only what its prompt
-//!   cache did not hold (`server.py` passes `prompt=rest`, and
-//!   `generate.py` reports `len(prompt)` of that), so with a cache hit it is
-//!   less than the whole prompt. Its first report is `0/<total>`. Nothing
-//!   has to be asked for.
-//!
-//! Every other comment line (OpenRouter's `: OPENROUTER PROCESSING`, a bare
-//! `: keepalive`) is not progress and reads as nothing, as before.
+//! Prefill progress, recognized by the stream's shape and never by configuration: #3210. `mlx_lm.server` sends
+//! `: keepalive <processed>/<total>`, where `total` is the uncached prompt, so a cache hit makes it smaller.
 
-/// One progress report: `processed` of the `total` uncached prompt tokens
-/// read so far.
-/// `processed <= total` and `total > 0`, or the report is not recognized.
+/// Uncached prompt tokens, recognized only when `processed <= total` and `total > 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromptProgressSample {
     pub processed: u64,
@@ -32,8 +9,6 @@ pub struct PromptProgressSample {
 }
 
 impl PromptProgressSample {
-    /// The progress one SSE line reports, or `None` when it reports none.
-    /// `line` is one line of the stream, its line ending optional.
     pub fn of_sse_line(line: &str) -> Option<Self> {
         let comment = line.trim_end_matches(['\r', '\n']).strip_prefix(':')?;
         let rest = comment.trim_start().strip_prefix("keepalive")?;
@@ -56,9 +31,7 @@ impl PromptProgressSample {
 mod tests {
     use super::*;
 
-    /// The issue's capture (#3210): `mlx_lm.server` 0.31.3, Qwen3-1.7B-4bit,
-    /// `--prefill-step-size 512`, a 2,516-token prompt, as the server writes
-    /// each line (`: keepalive {processed}/{total}\n\n`, its source).
+    /// As `mlx_lm.server` 0.31.3 writes it for a 2,516-token prompt at `--prefill-step-size 512`: #3210.
     const MLX_TRANSCRIPT: &str = ": keepalive 512/2516\n\n\
 : keepalive 1024/2516\n\n\
 : keepalive 1536/2516\n\n\

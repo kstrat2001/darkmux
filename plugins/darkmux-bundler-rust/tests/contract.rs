@@ -1,10 +1,5 @@
-//! Contract test: spawns the REAL compiled binary and validates its
-//! stdout directly against the documented `--bundler` JSON shape — no
-//! darkmux dependency of any kind, matching how a real consumer (or a
-//! real third-party plugin author checking their OWN output) would
-//! verify conformance: read the docs, check the JSON. This is the
-//! genuinely-standalone counterpart to the cross-project test this
-//! plugin used to have when it lived inside darkmux's own workspace.
+//! Runs the compiled binary and checks its stdout against the documented `--bundler` JSON shape,
+//! with no darkmux dependency, as a third-party author would. Why: #1319.
 
 use std::process::Command;
 
@@ -86,10 +81,7 @@ fn worktree_mode_emits_the_documented_contract_shape() {
 
 #[test]
 fn no_rust_files_fails_loudly_not_silently() {
-    // #1113 doctrine: never a silent pass. A diff with zero .rs content
-    // must exit non-zero with a clear stderr reason, never print an
-    // empty bundle array that a caller might mistake for "nothing to
-    // review."
+    // An empty bundle array could be taken for nothing to review. Why: #1113.
     let dir = tempfile::tempdir().unwrap();
     let diff_path = dir.path().join("d.diff");
     std::fs::write(&diff_path, "+++ b/README.md\n@@ -1,1 +1,1 @@\n-old\n+new\n").unwrap();
@@ -102,8 +94,6 @@ fn no_rust_files_fails_loudly_not_silently() {
 
 #[test]
 fn a_brand_new_file_resolves_every_function_not_just_one() {
-    // The multi-function-per-hunk case: unified diff has no old-side
-    // content for a new file, so the whole file lands in ONE hunk.
     let dir = tempfile::tempdir().unwrap();
     let diff_path = dir.path().join("d.diff");
     std::fs::write(

@@ -1,19 +1,4 @@
-//! (#2716) The regression test for the case the whole issue is about: a
-//! harness process that dies WITHOUT unwinding.
-//!
-//! A clean shutdown already worked — `FleetHarness::drop` and
-//! `FleetNode::drop` have always killed their children. What leaked was
-//! every other ending: `Ctrl-C` on `cargo test` (SIGINT terminates; no
-//! unwind, no `Drop`), a `SIGKILL`ed runner, an abort. 63 `redis-server`
-//! processes on one developer machine, 60 of them orphaned, the oldest 76
-//! days old, is what that produced. So the thing under test here is not
-//! teardown — it is a hard kill.
-//!
-//! The shape: this binary re-executes ITSELF with `--exact` on a second
-//! test that boots a one-node harness, reports its fixture pids, and then
-//! sleeps. The parent verifies those pids are live, `SIGKILL`s the child
-//! outright, and asserts that every fixture is gone shortly after. Nothing
-//! in the child gets a chance to clean up, which is the point.
+//! This binary re-executes itself and kills the child outright, so no `Drop` runs. Why: #2716.
 
 #[path = "e2e/mod.rs"]
 mod e2e;
@@ -24,20 +9,13 @@ use std::time::{Duration, Instant};
 use e2e::fixture_reaper::{identify, registry_entries};
 use e2e::harness::{FleetHarness, NodeSpec};
 
-/// Names the file the re-executed child writes its fixture pids into.
-/// Unset in an ordinary run, which is what makes the child-side test a
-/// no-op for everyone but the parent.
+/// Set only when the parent re-executes this binary; unset, the child-side test is a no-op.
 const REPORT_ENV: &str = "DARKMUX_E2E_HARD_KILL_REPORT";
 
-/// How long the child holds its harness up before giving in. Purely a
-/// backstop so a parent that died before delivering its `SIGKILL` cannot
-/// leave a harness running indefinitely — the parent normally kills the
-/// child within a couple of seconds of the pids landing.
+/// A backstop: a parent that died before its kill must not leave the harness up.
 const CHILD_MAX_LIFETIME: Duration = Duration::from_secs(120);
 
-/// See `e2e_harness_smoke.rs` for the full reasoning behind the
-/// `DARKMUX_E2E_REQUIRED` escalation (#1662): a skip is for a contributor
-/// without redis, never for the CI job that opted in.
+/// Why: #1662.
 fn redis_available() -> bool {
     let ok = std::process::Command::new("redis-server")
         .arg("--version")
@@ -53,9 +31,6 @@ fn redis_available() -> bool {
     ok
 }
 
-/// The CHILD half. A no-op unless the parent re-executed this binary with
-/// `REPORT_ENV` set, so an ordinary `cargo test` run sees it return
-/// immediately.
 #[test]
 fn hard_kill_child_harness() {
     let Ok(report_path) = std::env::var(REPORT_ENV) else {
@@ -73,17 +48,12 @@ fn hard_kill_child_harness() {
         .join(",");
     let mut f =
         std::fs::File::create(&report_path).expect("creating the hard-kill pid report");
-    // The trailing newline is the parent's completeness marker — it must
-    // never act on a partially-written line.
+    // The newline marks the line complete; the parent never acts on a partial one.
     writeln!(f, "{body}").expect("writing the hard-kill pid report");
     f.sync_all().expect("flushing the hard-kill pid report");
     drop(f);
 
-    // Hold the fixtures up and wait to be killed. `harness` is still owned
-    // here on purpose: the parent's SIGKILL has to land on a process that
-    // WOULD have cleaned up, so that what survives (or does not) is
-    // attributable to the die-with-parent guard rather than to a harness
-    // that had already let go.
+    // Still owned here: the kill must land on a process that would have cleaned up. Why: #2716.
     let deadline = Instant::now() + CHILD_MAX_LIFETIME;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
@@ -112,9 +82,7 @@ fn fixtures_die_when_the_harness_is_sigkilled() {
         .spawn()
         .expect("re-executing this test binary as the hard-kill child");
 
-    // The child pays a `cargo build --release` fingerprint check plus a
-    // redis and a daemon boot, and may block on the release-build flock
-    // behind a sibling e2e binary.
+    // The child may wait on the release-build lock behind a sibling e2e binary.
     let pids = wait_for_report(&report, Duration::from_secs(300))
         .unwrap_or_else(|e| {
             let _ = child.kill();
@@ -134,8 +102,6 @@ fn fixtures_die_when_the_harness_is_sigkilled() {
         );
     }
 
-    // The hard kill. SIGKILL, so the child gets no unwind, no `Drop`, no
-    // chance to tell the watchdog to stand down.
     child.kill().expect("SIGKILLing the hard-kill child");
     child.wait().expect("reaping the hard-kill child");
 
@@ -161,14 +127,8 @@ fn fixtures_die_when_the_harness_is_sigkilled() {
     );
 }
 
-/// (#2716) The OTHER half of the guard, wired to the real fixtures. The
-/// watchdog handles a killed harness; it cannot handle a killed WATCHDOG,
-/// a power cut, or a panic between spawn and teardown. For those the next
-/// run's startup sweep is the only recourse, and it can only reap what the
-/// registry names — so every process the harness spawns has to actually
-/// reach the file. Removing the `fixtures.register(...)` call in
-/// `harness.rs`'s `start_fixture` (every fixture goes through it, #2898)
-/// makes this fail.
+/// If the watchdog itself is killed, only the next run's sweep is left, and it reaps what the registry names.
+/// Why: #2716.
 #[test]
 fn every_fixture_reaches_this_run_s_registry_file() {
     if !redis_available() {
@@ -205,14 +165,8 @@ fn every_fixture_reaches_this_run_s_registry_file() {
          sibling e2e binary looks like an orphan (#2716)"
     );
 
-    // (#2716) The inverted case, and the one a synthetic stand-in cannot
-    // reach. `redis-server` REWRITES its own process title within a second
-    // of exec — `redis-server --port N --save …` at spawn becomes
-    // `redis-server 127.0.0.1:N`. An identity rule that compared command
-    // lines would therefore accept a `sleep` fixture in a unit test and
-    // reject the real redis here, which is a sweep that reaps everything
-    // except the thing it was built for. Wait past the rewrite and assert
-    // the sweep's OWN rule still matches every entry.
+    // `redis-server` rewrites its process title within a second; the sweep's rule must still match after that.
+    // Why: #2726.
     std::thread::sleep(Duration::from_secs(2));
     for (role, proc) in registry_entries(harness.registry_path()) {
         if role != "child" {
@@ -229,8 +183,6 @@ fn every_fixture_reaches_this_run_s_registry_file() {
     }
 }
 
-/// Poll for the child's pid report, returning only once the trailing
-/// newline proves the line is complete.
 fn wait_for_report(path: &std::path::Path, timeout: Duration) -> Result<Vec<u32>, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {

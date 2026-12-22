@@ -1,46 +1,19 @@
-//! (#2916 stage 2) Which submitted jobs may run at once on a receiver.
-//!
-//! Busy is decided by what a job INVOKES, not by the machine as a whole:
-//!
-//! - a job on a **local** model holds that model for its whole run. LM Studio
-//!   serves one request at a time per instance (measured 2026-09-26, #2914),
-//!   so a second job for the same model is busy, while a job for a different
-//!   local model is not;
-//! - a job on an endpoint darkmux does **not manage** runs beside other jobs
-//!   on that endpoint up to its `limits.concurrent_calls` (`0` = unbounded,
-//!   the darkmux bound convention), and one at a time when it declares none
-//!   (#3035). Jobs on different endpoints never wait on each other.
-//!
-//! Past either limit the receiver's `fleet.busy_policy` decides: `refuse`
-//! answers at once, naming what is running ([`SeatBook::try_claim`]'s
-//! [`Occupied`]); `queue` waits for the seat ([`SeatBook::claim_waiting`]),
-//! first come first served per seat. A newcomer never overtakes a job
-//! already waiting for the same seat.
-//!
-//! Scope, stated so it is not mistaken for more: the book counts the jobs
-//! OTHER machines submitted. This machine's own dispatches do not register
-//! here; they meet a busy model inside LM Studio as before.
+//! Busy is per seat, not per machine: a local model runs one job at a time (#2914), an unmanaged endpoint
+//! its `limits.concurrent_calls` (#3035). Counts only the jobs other machines submitted.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// What a submitted job invokes, as the receiver resolved it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkSeat {
-    /// A model this machine loads and serves itself (a managed endpoint).
+    /// A model this machine loads and serves itself.
     Local { model: String },
-    /// An endpoint this machine only sends requests to (an unmanaged one):
-    /// its seat key (an id, or the URL of an inline endpoint), the name that
-    /// may be shown to a peer, the model asked of it, and its declared
-    /// `limits.concurrent_calls`. The key is internal and may carry
-    /// credentials; only `label` ever reaches a peer.
+    /// `endpoint` is internal and may carry credentials; only `label` ever reaches a peer. Why: #3065.
     Unmanaged { endpoint: String, label: String, model: String, concurrent_calls: Option<u32> },
 }
 
 impl WorkSeat {
-    /// The key waiters queue on: one per local model, one per unmanaged
-    /// endpoint.
     fn key(&self) -> String {
         match self {
             WorkSeat::Local { model } => format!("local:{model}"),
@@ -48,7 +21,6 @@ impl WorkSeat {
         }
     }
 
-    /// How many jobs may hold this seat's key at once.
     fn width(&self) -> usize {
         match self {
             WorkSeat::Local { .. } => 1,
@@ -57,26 +29,21 @@ impl WorkSeat {
     }
 }
 
-/// How a wait for a seat ended.
 pub enum Waited {
-    /// The job holds its seat now.
     Seat(SeatGuard),
-    /// The sender stopped waiting; the job left the queue and never ran.
+    /// The sender stopped waiting; the job never ran.
     Cancelled,
-    /// The job waited as long as it may; it left the queue and never ran.
-    /// Carries what held the seat.
+    /// The job never ran. Carries what held the seat.
     TimedOut(Occupied),
 }
 
-/// Why a seat is not free: a sentence naming what is running.
+/// A sentence naming what is running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Occupied {
     pub what: String,
 }
 
-/// One claim on a seat: a unique ticket and the session that took it. A
-/// session id is not unique (the receiver derives it from the sender's, so a
-/// retry repeats it), so a guard frees by ticket.
+/// Freed by ticket: a session id is not unique, since a retry repeats it. Why: #3065.
 struct Held {
     ticket: u64,
     session: String,
@@ -86,32 +53,26 @@ struct Held {
 struct Book {
     /// Local model -> the session running on it.
     local: BTreeMap<String, Held>,
-    /// Endpoint -> the claims running on it.
     unmanaged: BTreeMap<String, Vec<Held>>,
-    /// Waiters in arrival order: (seat key, ticket).
+    /// In arrival order: `(seat key, ticket)`.
     waiting: VecDeque<(String, u64)>,
     next_ticket: u64,
 }
 
-/// The receiver's record of running submitted jobs.
 pub struct SeatBook {
     book: Mutex<Book>,
     freed: Condvar,
 }
 
-/// What the book holds right now, for a machine card: the seats taken and how
-/// many jobs wait, and nothing about who holds them.
+/// For a machine card, so it says nothing about who holds the seats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatSnapshot {
-    /// The local models a submitted job holds, sorted.
     pub local_held: Vec<String>,
-    /// Jobs running on unmanaged endpoints, all endpoints together.
     pub unmanaged_held: usize,
-    /// Jobs waiting for a seat.
     pub waiting: usize,
 }
 
-/// Holds a seat; dropping it frees the seat and wakes the waiters.
+/// Dropping it frees the seat and wakes the waiters.
 pub struct SeatGuard {
     owner: Arc<SeatBook>,
     seat: WorkSeat,
@@ -152,7 +113,6 @@ impl SeatBook {
         Self { book: Mutex::new(Book::default()), freed: Condvar::new() }
     }
 
-    /// Why `seat` cannot be taken now, or `None` when it can.
     fn occupied(&self, b: &Book, seat: &WorkSeat) -> Option<Occupied> {
         match seat {
             WorkSeat::Local { model } => b.local.get(model).map(|h| Occupied { what: format!("{} is running on {model}", h.session) }),
@@ -186,9 +146,7 @@ impl SeatBook {
         SeatGuard { owner: Arc::clone(self), seat: seat.clone(), ticket }
     }
 
-    /// Why a newcomer for `seat` cannot take it now: the seat is held, or an
-    /// earlier job is waiting for the same seat (a newcomer never overtakes
-    /// the queue). `None` when it can.
+    /// Held, or an earlier job is waiting for it: a newcomer never overtakes the queue.
     fn blocker(&self, b: &Book, seat: &WorkSeat) -> Option<Occupied> {
         self.occupied(b, seat).or_else(|| {
             let key = seat.key();
@@ -199,7 +157,6 @@ impl SeatBook {
         })
     }
 
-    /// Take `seat` now, or say what holds it.
     pub fn try_claim(self: &Arc<Self>, seat: &WorkSeat, session: &str) -> Result<SeatGuard, Occupied> {
         let mut b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         match self.blocker(&b, seat) {
@@ -208,22 +165,14 @@ impl SeatBook {
         }
     }
 
-    /// What [`try_claim`](Self::try_claim) would answer right now, without
-    /// taking the seat: `None` when it is free. For a check, which must not
-    /// hold a seat a real job could be refused for.
+    /// For a check, which must not hold a seat a real job could be refused for.
     pub fn peek(&self, seat: &WorkSeat) -> Option<Occupied> {
         let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         self.blocker(&b, seat)
     }
 
-    /// Wait for `seat`, first come first served, then take it.
-    ///
-    /// While it waits, `on_wait` hears what holds the seat right away and
-    /// again every `heartbeat`, so a waiting sender hears from this machine
-    /// before its read deadline. It stops waiting, leaving the queue and
-    /// taking nothing, when `cancelled()` turns true (the sender hung up) or
-    /// `deadline` passes (the job would outlive its connection or its
-    /// maximum queue age).
+    /// First come first served. `on_wait` hears at once and every `heartbeat`, so a waiting sender hears before
+    /// its read deadline; `cancelled` or `deadline` leaves the queue with nothing taken.
     pub fn claim_waiting(
         self: &Arc<Self>,
         seat: &WorkSeat,
@@ -250,7 +199,7 @@ impl SeatBook {
                 b.waiting.retain(|(_, t)| *t != ticket);
                 let guard = self.take(&mut b, seat, session);
                 drop(b);
-                // Wake the next waiter for another key that may now move.
+                // A waiter for another key may now be able to move.
                 self.freed.notify_all();
                 return Waited::Seat(guard);
             }
@@ -270,19 +219,16 @@ impl SeatBook {
             let (next, timeout) =
                 self.freed.wait_timeout(b, heartbeat.min(deadline - now)).unwrap_or_else(|p| p.into_inner());
             b = next;
-            // A heartbeat: say again what it waits for, if it still waits.
             announce = timeout.timed_out();
         }
     }
 
-    /// Take `ticket` out of the queue and wake the others: the one behind
-    /// it may now be first.
+    /// Wakes the others: the one behind it may now be first.
     fn leave(&self, b: &mut Book, ticket: u64) {
         b.waiting.retain(|(_, t)| *t != ticket);
         self.freed.notify_all();
     }
 
-    /// The seats taken and the jobs waiting, at this moment.
     pub fn snapshot(&self) -> SeatSnapshot {
         let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         SeatSnapshot {
@@ -292,7 +238,6 @@ impl SeatBook {
         }
     }
 
-    /// Sessions running now (for tests and logs).
     pub fn running(&self) -> Vec<String> {
         let b = self.book.lock().unwrap_or_else(|p| p.into_inner());
         b.local.values().map(|h| h.session.clone()).chain(b.unmanaged.values().flatten().map(|h| h.session.clone())).collect()
@@ -352,9 +297,7 @@ mod tests {
         assert!(book.try_claim(&local("qwen-35b"), "s4").is_ok(), "the seat frees when the job ends");
     }
 
-    /// (#3035) Jobs on one unmanaged endpoint run together up to its
-    /// `limits.concurrent_calls`, and the refusal names the endpoint, who holds
-    /// it and the field that bounds it.
+    /// Why: #3035.
     #[test]
     fn jobs_on_an_endpoint_run_together_up_to_its_concurrent_calls() {
         let book = Arc::new(SeatBook::new());
@@ -363,12 +306,10 @@ mod tests {
         let _b = book.try_claim(&azure, "h2").expect("second job fits the declared concurrency");
         let busy = book.try_claim(&azure, "h3").err().expect("past the limit");
         assert!(busy.what.contains("limits.concurrent_calls") && busy.what.contains("h1, h2") && busy.what.contains("azure"), "{busy:?}");
-        // An endpoint's jobs never block a local one, and the reverse.
         assert!(book.try_claim(&local("m"), "l1").is_ok());
     }
 
-    /// (#3035) An endpoint that declares no `limits.concurrent_calls` takes
-    /// one job at a time, and says why; another endpoint is not affected.
+    /// Why: #3035.
     #[test]
     fn an_endpoint_with_no_declared_concurrency_takes_one_job_at_a_time() {
         let book = Arc::new(SeatBook::new());
@@ -378,8 +319,7 @@ mod tests {
         assert!(book.try_claim(&endpoint("openai", None), "h3").is_ok(), "another endpoint is its own seat");
     }
 
-    /// (#3035) A queue is per endpoint: a job waiting for one endpoint's seat
-    /// holds a newcomer for THAT endpoint behind it, never one for another.
+    /// Why: #3035.
     #[test]
     fn a_waiter_for_one_endpoint_does_not_hold_another_endpoints_newcomers() {
         let book = Arc::new(SeatBook::new());
@@ -413,17 +353,13 @@ mod tests {
         });
         let first_note = rx.recv_timeout(Duration::from_secs(2)).expect("told at once that it waits");
         assert!(first_note.contains("s1"), "{first_note}");
-        // Heartbeats keep coming while it waits.
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok(), "no heartbeat while waiting");
-        // A newcomer does not overtake the waiter.
         assert!(book.try_claim(&local("m"), "s-late").is_err());
         drop(first);
         done_rx.recv_timeout(Duration::from_secs(5)).expect("the waiter never got the freed seat");
         assert!(book.running().is_empty(), "the waiter ran and released the seat");
     }
 
-    /// A newcomer never overtakes a job already waiting for the same seat,
-    /// even in the instant the seat is free but the waiter has not woken.
     #[test]
     fn a_newcomer_never_overtakes_a_waiter_for_a_free_seat() {
         let book = Arc::new(SeatBook::new());
@@ -433,8 +369,6 @@ mod tests {
         assert!(book.try_claim(&local("other"), "s-other").is_ok(), "another seat's queue is not this one's");
     }
 
-    /// A peek answers what a claim would, and never holds the seat: after
-    /// it, a real claim still succeeds.
     #[test]
     fn a_peek_reports_a_claims_answer_without_taking_the_seat() {
         let book = Arc::new(SeatBook::new());
@@ -445,12 +379,10 @@ mod tests {
         assert!(book.peek(&local("n")).is_some());
         drop(held);
         assert_eq!(book.peek(&local("n")), None);
-        // A waiter ahead counts, as it does for a claim.
         book.book.lock().unwrap().waiting.push_back((local("w").key(), 0));
         assert!(book.peek(&local("w")).is_some());
     }
 
-    /// A waiter takes a free seat only when it is first in line for it.
     #[test]
     fn a_waiter_behind_an_earlier_waiter_does_not_take_the_free_seat() {
         let book = Arc::new(SeatBook::new());
@@ -502,8 +434,6 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec![1, 2, 3]);
     }
 
-    /// (#2916 stage 2 review M2) A waiter whose sender hung up leaves the
-    /// queue without the seat, and the next waiter is not held behind it.
     #[test]
     fn a_cancelled_waiter_leaves_the_queue_and_never_takes_the_seat() {
         let book = Arc::new(SeatBook::new());
@@ -524,8 +454,6 @@ mod tests {
         assert!(book.try_claim(&local("m"), "s3").is_ok(), "nobody is left waiting for the seat");
     }
 
-    /// (#2916 stage 2 review C1) A waiter past its deadline leaves the queue
-    /// and says what held the seat.
     #[test]
     fn a_waiter_past_its_deadline_times_out_naming_what_held_the_seat() {
         let book = Arc::new(SeatBook::new());
@@ -539,15 +467,13 @@ mod tests {
                 Waited::Seat(_) | Waited::Cancelled => None,
             });
         });
-        // Well under the 5 s heartbeat: the deadline, not the heartbeat, ends it.
+        // Well under the 5 s heartbeat, which must not be what ends the wait.
         let what = rx.recv_timeout(Duration::from_secs(2)).expect("the wait outlived its deadline");
         assert!(what.as_deref().is_some_and(|w| w.contains("s1")), "{what:?}");
         assert!(book.book.lock().unwrap().waiting.is_empty(), "its ticket is gone");
     }
 
-    /// (5.0) Two claims under one session id (a retry, or a repeated sender
-    /// session: the receiver's id is deterministic) are two seats. Dropping
-    /// one frees one, so the cap still holds.
+    /// Why: #3065.
     #[test]
     fn two_claims_under_one_session_id_free_one_seat_at_a_time() {
         let book = Arc::new(SeatBook::new());
@@ -573,13 +499,12 @@ mod tests {
         assert!(book.try_claim(&azure, "s2").is_ok() && book.try_claim(&azure, "s3").is_ok());
     }
 
-    /// (5.0) A local seat frees by its own ticket: a guard whose seat was
-    /// already re-taken under the same session id never frees the new holder.
+    /// Why: #3065.
     #[test]
     fn a_local_guard_frees_only_its_own_claim() {
         let book = Arc::new(SeatBook::new());
         let a = book.try_claim(&local("m"), "s1").unwrap();
-        // Simulate the seat being re-taken under the same session id.
+        // The seat is re-taken under the same session id.
         let ghost = {
             let mut b = book.book.lock().unwrap();
             b.local.remove("m");
@@ -591,7 +516,7 @@ mod tests {
         assert!(book.running().is_empty());
     }
 
-    /// (5.0) A refusal for an inline endpoint names its label, never its URL.
+    /// Why: #3065.
     #[test]
     fn the_busy_text_names_the_label_not_the_endpoint_key() {
         let book = Arc::new(SeatBook::new());

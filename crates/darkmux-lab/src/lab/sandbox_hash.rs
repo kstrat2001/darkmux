@@ -1,43 +1,10 @@
-//! Content hash of a sandbox directory (#488).
-//!
-//! Phase 1 of the lab-reproducibility cluster (#487). Each per-run
-//! sandbox gets a `final_hash` recorded in its run manifest. Phase 2
-//! adds `baseline_hash` (the source fixture's hash at clone time) so
-//! `dm lab compare` can mechanically verify two runs were controlled
-//! experiments against the same fixture state.
-//!
-//! ## What's in the hash
-//!
-//! - Every regular file under the sandbox, EXCLUDING the canonical
-//!   run-artifact directories. The exclusion set is the single source of
-//!   truth in `artifact_dirs.rs` (`RUN_ARTIFACT_DIRS` ∪
-//!   `HASH_ONLY_EXCLUDES`) — see `default_excludes()` below. These are
-//!   the runtime's own bookkeeping plus derived/irrelevant build output
-//!   (including them makes the hash unstable across machines).
-//!
-//! Phase 2 layers fixture-manifest-driven include/exclude rules on top.
-//!
-//! ## Determinism
-//!
-//! Files are walked in sorted order by relative path. Hash inputs are
-//! `(rel_path, file_content)` pairs — `(rel_path)` is hashed first as
-//! a length-prefixed string, then the file's bytes. Same content +
-//! same layout → same hash regardless of mtimes, walk order, or
-//! filesystem inode order.
+//! BLAKE3 over a sandbox's sorted `(path, content)` pairs, so equal trees hash alike on any machine.
+//! Why: #488, #494.
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
-/// Default exclusion set for the content hash. Drawn from the single
-/// canonical source in `artifact_dirs.rs` so the hash, the COW clone,
-/// and the workspace-delta view can never drift (the drift across the
-/// hand-rolled copies was the recurring root cause of lab-run
-/// contamination). The set is `RUN_ARTIFACT_DIRS` (run/build droppings)
-/// ∪ `HASH_ONLY_EXCLUDES` (heavy-but-needed deps the clone keeps but the
-/// hash must drop). Built as an owned `Vec` per call — the two source
-/// slices are `const` and can't be concatenated in a `const` context;
-/// the per-call alloc is trivial. Phase 2 lets fixture manifests declare
-/// additional excludes on top.
+/// The same lists the clone and the delta view use, so the three cannot drift. Why: #609.
 fn default_excludes() -> Vec<&'static str> {
     use crate::lab::artifact_dirs::{HASH_ONLY_EXCLUDES, RUN_ARTIFACT_DIRS};
     RUN_ARTIFACT_DIRS
@@ -47,30 +14,21 @@ fn default_excludes() -> Vec<&'static str> {
         .collect()
 }
 
-/// Compute a content hash of `sandbox_dir`, applying default
-/// exclusions. Output is the BLAKE3 hash prefixed with `blake3:`.
-///
-/// Returns an error if `sandbox_dir` doesn't exist or can't be walked.
 pub(crate) fn hash_sandbox_dir(sandbox_dir: &Path) -> Result<String> {
     hash_sandbox_dir_with_excludes(sandbox_dir, &default_excludes())
 }
 
-/// Same as `hash_sandbox_dir` but with a caller-supplied exclusion
-/// set. Used by Phase 2 (fixture manifest) and tests.
 pub(crate) fn hash_sandbox_dir_with_excludes(sandbox_dir: &Path, excludes: &[&str]) -> Result<String> {
     hash_dir_skipping(sandbox_dir, excludes, None)
 }
 
-/// A fixture checkout hashed as its sandbox is: without the eval's own
-/// folder, which never reaches a sandbox (#3361), so a run's recorded
-/// `baseline_hash` matches the checkout it came from.
+/// Leaves out the eval's own folder, which never reaches a sandbox, so `baseline_hash` matches its checkout.
+/// Why: #3361.
 pub(crate) fn hash_fixture_dir(fixture_dir: &Path) -> Result<String> {
     let eval_dir = crate::lab::fixture::eval_dir_of(fixture_dir);
     hash_dir_skipping(fixture_dir, &default_excludes(), eval_dir.as_deref())
 }
 
-/// The hash walk, with the folder `skip` (a path relative to the root)
-/// left out when given.
 fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) -> Result<String> {
     if !sandbox_dir.exists() {
         return Err(anyhow::anyhow!(
@@ -94,11 +52,8 @@ fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) 
 
     let mut hasher = blake3::Hasher::new();
     for (rel_path, kind) in &files {
-        // Length-prefixed path to avoid collision between
-        // (foo, "bar") and (foob, "ar"). (#494) Path bytes come from the
-        // raw OsStr on Unix, not `to_string_lossy`, so a non-UTF8
-        // filename hashes deterministically instead of collapsing to
-        // U+FFFD (which two machines could disagree on).
+        // Length-prefixed so (foo, "bar") and (foob, "ar") differ; raw bytes so a non-UTF-8 name never collapses to
+        // U+FFFD. Why: #494.
         let path_bytes = os_path_bytes(rel_path);
         hasher.update(&(path_bytes.len() as u64).to_le_bytes());
         hasher.update(&path_bytes);
@@ -106,19 +61,13 @@ fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) 
         let abs = sandbox_dir.join(rel_path);
         match kind {
             EntryKind::File => {
-                // Unchanged from Phase 1: (content_len, content). A
-                // file-only sandbox with UTF-8 paths hashes byte-for-byte
-                // identically to before this change.
                 let content = std::fs::read(&abs)
                     .with_context(|| format!("reading {}", abs.display()))?;
                 hasher.update(&(content.len() as u64).to_le_bytes());
                 hasher.update(&content);
             }
             EntryKind::Symlink => {
-                // (#494) Symlinks were silently skipped, so two sandboxes
-                // differing only in a symlink hashed identically. Hash the
-                // link TARGET (length-prefixed) under a distinguishing
-                // marker; never follow it, so there's no loop risk.
+                // The link's target is hashed, never followed, so there is no loop. Why: #494.
                 let target = std::fs::read_link(&abs)
                     .with_context(|| format!("read_link {}", abs.display()))?;
                 hasher.update(SYMLINK_MARKER);
@@ -132,14 +81,10 @@ fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) 
     Ok(format!("blake3:{}", hasher.finalize().to_hex()))
 }
 
-/// Marker mixed into the hash for a symlink entry so its (target) block
-/// can't be confused with a regular file's content block. (#494)
+/// Keeps a symlink's target from reading as a file's content. Why: #494.
 const SYMLINK_MARKER: &[u8] = b"\0darkmux-symlink\0";
 
-/// Raw path bytes for hashing. On Unix this is the exact `OsStr` byte
-/// content (no lossy UTF-8 substitution); elsewhere it falls back to a
-/// lossy UTF-8 view (Windows paths are UTF-16 and rarely non-representable
-/// in practice, and the lab runs on POSIX). (#494)
+/// The exact bytes on Unix, never a lossy view. Why: #494.
 #[cfg(unix)]
 fn os_path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
     use std::os::unix::ffi::OsStrExt;
@@ -150,7 +95,6 @@ fn os_path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(p.to_string_lossy().into_owned().into_bytes())
 }
 
-/// What kind of filesystem entry contributes to the hash. (#494)
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryKind {
     File,
@@ -208,9 +152,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// (#3361) A fixture with an eval folder hashes as its sandbox does, so a
-    /// kept run still regrades against the unchanged checkout; only that
-    /// folder is left out, never a same-named directory elsewhere.
+    /// Why: #3361.
     #[test]
     fn a_fixture_hashes_without_its_eval_folder() {
         let tmp = TempDir::new().unwrap();
@@ -287,8 +229,6 @@ mod tests {
 
     #[test]
     fn excluded_dirs_dont_affect_hash() {
-        // Two sandboxes with identical real content but DIFFERENT
-        // content inside excluded dirs — hashes must match.
         let tmp = TempDir::new().unwrap();
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
@@ -318,7 +258,6 @@ mod tests {
         std::fs::write(tmp.path().join("f.txt"), "x").unwrap();
         let h = hash_sandbox_dir(tmp.path()).unwrap();
         assert!(h.starts_with("blake3:"), "hash should be prefixed: {h}");
-        // BLAKE3 hex is 64 chars; with prefix total = 71.
         assert_eq!(h.len(), 7 + 64, "unexpected hash length: {h}");
     }
 
@@ -341,14 +280,7 @@ mod tests {
 
     #[test]
     fn path_length_prefixing_prevents_collision() {
-        // Two sandboxes that, without length-prefixing, could produce
-        // the same hash because their byte streams concatenate to the
-        // same thing.
-        //
-        // Sandbox A: file "ab" containing "cd"
-        // Sandbox B: file "abc" containing "d"
-        // Without length-prefix: stream = "ab" + "cd" vs "abc" + "d" → same!
-        // With length-prefix: streams diverge.
+        // Without the length prefix both streams would read "abcd".
         let tmp = TempDir::new().unwrap();
         let a = tmp.path().join("a");
         let b = tmp.path().join("b");
@@ -362,7 +294,6 @@ mod tests {
         );
     }
 
-    // ─── (#494) symlinks + non-UTF8 path determinism (Unix) ──────────
 
     #[cfg(unix)]
     #[test]
@@ -375,8 +306,6 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("real.txt"), "content").unwrap();
         }
-        // `b` additionally has a symlink. Pre-#494 these hashed equal
-        // (symlink silently skipped); now the symlink contributes.
         symlink("real.txt", b.join("link.txt")).unwrap();
         assert_ne!(
             hash_sandbox_dir(&a).unwrap(),
@@ -397,7 +326,6 @@ mod tests {
             std::fs::write(dir.join("x.txt"), "content").unwrap();
             std::fs::write(dir.join("y.txt"), "content").unwrap();
         }
-        // Same content everywhere; only the symlink TARGET differs.
         symlink("x.txt", a.join("link")).unwrap();
         symlink("y.txt", b.join("link")).unwrap();
         assert_ne!(
@@ -428,13 +356,8 @@ mod tests {
 
     #[test]
     fn golden_hash_locks_file_only_algorithm_against_regression() {
-        // Frozen known-answer test: a fixed file-only UTF-8 sandbox must
-        // always hash to this exact value. This is what makes the
-        // "#494 doesn't change file-only hashes" claim enforceable — any
-        // future change to the File-branch hashing (path/content framing,
-        // sort order, exclude defaults) breaks this loudly. If you change
-        // the algorithm intentionally, update the constant AND note the
-        // baseline-hash compatibility impact in the commit.
+        // A frozen answer. Changing the algorithm on purpose means updating it and saying that recorded baseline hashes
+        // no longer match. Why: #494.
         let tmp = TempDir::new().unwrap();
         let s = tmp.path().join("s");
         std::fs::create_dir_all(s.join("sub")).unwrap();
@@ -454,9 +377,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = tmp.path().join("s");
         std::fs::create_dir_all(&s).unwrap();
-        // Target doesn't exist — read_link returns the target path
-        // without stat'ing, so this must hash cleanly (no error) and the
-        // dangling link still contributes.
+        // `read_link` does not stat the target, so a dangling link still hashes.
         symlink("nonexistent-target", s.join("dangling")).unwrap();
         let with = hash_sandbox_dir(&s).unwrap();
         let empty = tmp.path().join("empty");
@@ -472,8 +393,6 @@ mod tests {
         let s = tmp.path().join("s");
         std::fs::create_dir_all(s.join("realdir")).unwrap();
         std::fs::write(s.join("realdir/inner.txt"), "x").unwrap();
-        // A symlink pointing at the directory is recorded as a symlink
-        // (its target), NOT followed/traversed into.
         symlink("realdir", s.join("dirlink")).unwrap();
         let with_link = hash_sandbox_dir(&s).unwrap();
 
@@ -499,16 +418,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = tmp.path().join("s");
         std::fs::create_dir_all(&s).unwrap();
-        // 0xFF 0xFE is not valid UTF-8 — `to_string_lossy` would map both
-        // this and a different invalid sequence to U+FFFD, colliding.
+        // A lossy view would map this name and the next to the same U+FFFD bytes. Why: #494.
         let name1 = OsStr::from_bytes(b"bad\xff\xfe.txt");
         std::fs::write(s.join(name1), "data").unwrap();
-        // Stable across repeated hashing (no panic, no lossy nondeterminism).
         let h1 = hash_sandbox_dir(&s).unwrap();
         assert_eq!(h1, hash_sandbox_dir(&s).unwrap());
 
-        // A different non-UTF8 name with the same content must NOT collide
-        // (it would under to_string_lossy → both U+FFFD).
         let s2 = tmp.path().join("s2");
         std::fs::create_dir_all(&s2).unwrap();
         let name2 = OsStr::from_bytes(b"bad\xfe\xff.txt");
@@ -528,7 +443,6 @@ mod tests {
         std::fs::create_dir_all(s.join("a")).unwrap();
         std::fs::write(s.join("z/file.txt"), "z").unwrap();
         std::fs::write(s.join("a/file.txt"), "a").unwrap();
-        // Compute many times — same result every time (sorts internally).
         let first = hash_sandbox_dir(&s).unwrap();
         for _ in 0..5 {
             assert_eq!(hash_sandbox_dir(&s).unwrap(), first);
@@ -537,11 +451,7 @@ mod tests {
 
     #[test]
     fn coverage_and_darkmux_agent_dirs_dont_affect_hash() {
-        // Contamination-fix regression guard: `coverage` (jest/vitest
-        // no-dot dir) and `.darkmux-agent` (foreign-runtime dropping)
-        // were MISSING from the hash excludes before the canonical-list
-        // unification. A sandbox with these dirs must hash IDENTICALLY to
-        // the same sandbox without them.
+        // Why: #609.
         let tmp = TempDir::new().unwrap();
         let with = tmp.path().join("with");
         let without = tmp.path().join("without");

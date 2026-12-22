@@ -1,12 +1,4 @@
-//! The `differential` fact family (v1 scope — see `darkmux-lab`'s
-//! `facts.rs` for the full three-family design this is a Rust-syntax
-//! sibling of): calls present in a function's pre-image that were never
-//! re-added anywhere in the same region of the diff. This is the
-//! best-scoped starting family for a diff-only bundler — no repo-wide
-//! index required, and it's the mechanism class that has caught real
-//! bugs in the TypeScript bundler's measured history (an accidentally
-//! dropped validation/error-handling call survives structurally as "a
-//! call disappeared," independent of what replaced it).
+//! The differential facts: calls in a function's old text that the diff never adds back. Why: #1319.
 
 use crate::scan::sanitize_line;
 use std::collections::HashSet;
@@ -18,28 +10,16 @@ const RUST_KEYWORDS: &[&str] = &[
     "true", "false", "await",
 ];
 
-/// Extract call-site names from `text`: `foo(`, `x.foo(`, `Type::foo(`,
-/// `foo!(` — plain function calls, method calls, path-qualified calls,
-/// and macro invocations all resolve to the trailing identifier (the
-/// callee/macro name), which is what a reviewer reads as "the call."
-/// Keyword-shaped false positives (`if (`, the `fn foo(` declaration
-/// itself) are filtered by name.
+/// Function, method, path and macro calls all resolve to the trailing name.
 pub fn extract_calls(text: &str) -> HashSet<String> {
     let mut calls = HashSet::new();
-    // Threaded across every line — a `/* ... */` block comment can span
-    // multiple lines, and call-shaped text inside one (commented-out
-    // code) must not register on ANY line it spans, not just the first.
+    // A block comment can span lines, and call-shaped text on any of them must not count.
     let mut in_block_comment = false;
     for line in text.lines() {
         let sanitized = sanitize_line(line, &mut in_block_comment);
         let chars: Vec<char> = sanitized.chars().collect();
         let mut i = 0usize;
-        // Tracks the previous identifier seen (across intervening
-        // whitespace/punctuation) so `fn foo(` doesn't register `foo` as
-        // a call to itself — that would misfire as a false "dropped
-        // call" fact if a hunk renames a function (the old name vanishes
-        // from the pool, reads as a call disappearing rather than a
-        // rename).
+        // `fn foo(` is not a call: counting it would report a renamed function as a dropped call.
         let mut prev_ident: Option<String> = None;
         while i < chars.len() {
             if chars[i].is_alphabetic() || chars[i] == '_' {
@@ -67,11 +47,7 @@ pub fn extract_calls(text: &str) -> HashSet<String> {
     calls
 }
 
-/// Port of `darkmux-lab`'s `build_differential_facts`, Rust-syntax
-/// sibling: calls present in `old_text` that never appear anywhere in
-/// `new_text_pool` (the union of every hunk's additions in this diff —
-/// a call moved to a different hunk in the SAME function still counts as
-/// "not dropped").
+/// `new_text_pool` spans every hunk, so a call that moved to another hunk is not dropped.
 pub fn build_differential_facts(old_text: &str, new_text_pool: &HashSet<String>) -> Vec<String> {
     if old_text.trim().is_empty() {
         return Vec::new();

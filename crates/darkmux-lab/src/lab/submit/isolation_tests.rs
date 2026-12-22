@@ -1,4 +1,3 @@
-//! (#3832) A run's `isolation` as the bundle shares it.
 
 use super::*;
 use serde_json::json;
@@ -22,9 +21,7 @@ fn entry(name: &str, version: &str, series: &str, from: &str, used_by: &[&str]) 
     json!({"name": name, "version": version, "series": series, "from": from, "used_by": used_by})
 }
 
-/// The central claim: two runs of one eval that differ only in sandbox, or
-/// only in a runtime's series, differ in the bundle's `isolation`, and every
-/// runtime named is one the run measured or was given.
+/// Why: #3832.
 #[test]
 fn runs_differing_in_sandbox_or_runtime_series_differ_in_documented_fields() {
     let doc = workload(Some("node:24@sha256:aa"), json!({"node": "24"}));
@@ -63,10 +60,7 @@ fn runs_differing_in_sandbox_or_runtime_series_differ_in_documented_fields() {
     );
 }
 
-/// (#3832 review) A declaration is never published as a runtime: a Docker
-/// run that recorded no measurement (a run from before darkmux measured the
-/// image), and a run on the host's own toolchain, name none, whatever the
-/// workload declares. An empty list, never a guess.
+/// Why: #3860.
 #[test]
 fn a_declaration_is_never_a_runtime() {
     let doc = workload(Some("node:24"), json!({"node": "24"}));
@@ -86,8 +80,7 @@ fn a_declaration_is_never_a_runtime() {
     );
 }
 
-/// A run from before run manifest 1.4 recorded no `isolation`: the bundle
-/// says null (the site buckets it as not recorded), never a placement.
+/// Why: #3832.
 #[test]
 fn a_run_with_no_isolation_shares_null() {
     let mut why = Vec::new();
@@ -106,10 +99,7 @@ fn a_run_with_no_isolation_shares_null() {
     );
 }
 
-/// `runtime.tests_on_host`: under a sandbox on the host darkmux's build
-/// serves both the model's work and the tests. (#3832 review) Under Docker
-/// the image's measured runtime serves the model and darkmux's build the
-/// tests: both are listed, each saying which part of the run it describes.
+/// Why: #3860.
 #[test]
 fn each_runtime_says_which_part_of_the_run_used_it() {
     let doc = workload(Some("node:24"), json!({"node": "24"}));
@@ -186,10 +176,7 @@ fn each_runtime_says_which_part_of_the_run_used_it() {
     );
 }
 
-/// Under Docker the image is the one the tests ran in, else the workload's
-/// pinned image (a run whose only work is dispatches), else darkmux's own
-/// runtime image. An image the site would refuse is null, with the reason.
-/// Python's series is its major and minor.
+/// Why: #3860.
 #[test]
 fn the_image_is_the_one_the_work_ran_in() {
     let tests = shared(
@@ -229,8 +216,6 @@ fn the_image_is_the_one_the_work_ran_in() {
     assert!(why.iter().any(|w| w.contains("isolation.image")), "{why:?}");
 }
 
-/// A sandbox or tests placement this darkmux does not know is null, never
-/// passed through.
 #[test]
 fn an_unknown_placement_is_null() {
     let v = shared(
@@ -240,13 +225,7 @@ fn an_unknown_placement_is_null() {
     assert_eq!((&v["sandbox"], &v["tests"]), (&Value::Null, &Value::Null));
 }
 
-/// (#3832) A run whose recorded grade cannot be shown to be where its tests
-/// ran is not shared: a grade recorded elsewhere (a `lab grade --record`
-/// under other settings); one recorded for a run that recorded no placement
-/// (a run before run manifest 1.4, regraded since); and a grade whose
-/// placement an older darkmux's regrade dropped (coding-task schema 11 or
-/// later, its tests placed, its grade saying nowhere). A grade that ran where
-/// the tests did, or one from before darkmux recorded it, is no refusal.
+/// Why: #3832.
 #[test]
 fn a_grade_not_shown_to_be_where_the_tests_ran_is_refused() {
     let graded = |schema: u64, ran_in: Value, tests: Value| {

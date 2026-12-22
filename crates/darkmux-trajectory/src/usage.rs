@@ -1,41 +1,26 @@
-//! Token counts: the usage block a trajectory event carries, and the one
-//! reading of any reply's counts.
+//! The usage block a trajectory event carries, and the one reading of any reply's counts.
 
 use serde::{Deserialize, Serialize};
 
-/// `ceil(chars / 4)`: the one project-wide token ESTIMATE, for text no
-/// provider has counted (a crawl unit sized against a chunk budget, a
-/// prompt whose count a reply left out). Deliberately crude: real
-/// tokenization is model-specific.
+/// `ceil(chars / 4)`: a crude estimate, for text no provider has counted.
 pub const CHARS_PER_TOKEN: usize = 4;
 
-/// The estimated token count of `text` ([`CHARS_PER_TOKEN`]).
 pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(CHARS_PER_TOKEN)
 }
 
-/// The usage block of a `model.completed` or `compaction.call` event, as the
-/// runtime wrote it from the endpoint's reply. Read leniently per field: a
-/// count that is not a whole number reads as unreported and never costs the
-/// event its other counts.
+/// Read field by field: a count that is not a whole number is unreported and costs the event nothing else.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Usage {
-    /// `None` when the block did not carry the count (the runtime always
-    /// writes both; a null is read as unreported, never as zero).
+    /// `None` is unreported, never zero.
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
-    /// The provider's own total. It can exceed prompt + completion: some
-    /// providers bill a token class outside `completion_tokens`.
+    /// The provider's own; it can exceed prompt + completion. Why: #1444.
     pub total_tokens: Option<u64>,
-    /// `None` when the provider reported no such field (never a fabricated
-    /// zero). Whether it sits inside `completion_tokens` is provider-scoped.
+    /// `None` is unreported, never zero. Whether it is inside `completion_tokens` depends on the provider.
     pub reasoning_tokens: Option<u64>,
-    /// Same contract as `reasoning_tokens`.
     pub cached_tokens: Option<u64>,
-    /// (#3168) Prompt tokens written to the provider's cache, billed apart
-    /// from uncached input and from reads. Unlike the counts above it is
-    /// omitted, not `null`, when unreported: only a caching provider sends
-    /// it, so every other call's event reads exactly as before.
+    /// Omitted, not `null`, when unreported: only a caching provider sends it. Why: #3168.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_tokens: Option<u64>,
 }
@@ -56,7 +41,6 @@ impl<'de> Deserialize<'de> for Usage {
 }
 
 impl Usage {
-    /// The counts this block reported.
     pub fn counts(&self) -> UsageCounts {
         UsageCounts {
             prompt: self.prompt_tokens,
@@ -70,8 +54,6 @@ impl Usage {
 }
 
 impl From<&UsageCounts> for Usage {
-    /// The usage block the runtime records for a call: exactly the counts
-    /// the provider reported, each unreported one as `null`.
     fn from(c: &UsageCounts) -> Self {
         Self {
             prompt_tokens: c.prompt,
@@ -84,33 +66,18 @@ impl From<&UsageCounts> for Usage {
     }
 }
 
-/// The token counts one model call reported. Every field is tri-state:
-/// `None` means the provider did not say, never zero.
-///
-/// Deserializes from a provider's `usage` object (the OpenAI-compatible
-/// reply shape) through [`UsageCounts::from_provider`], the one parse the
-/// runtime client and the host's direct calls share.
+/// `None` is unreported, never zero. Deserializes through [`UsageCounts::from_provider`], the one parse.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageCounts {
     pub prompt: Option<u64>,
     pub completion: Option<u64>,
-    /// The provider's own total. Recorded replies from some OpenAI-compatible
-    /// layers (Gemini's and xAI's) report a total GREATER than prompt +
-    /// completion: a token class outside `completion_tokens`. So a total is
-    /// never reconstructed when the provider sent one ([`Self::total_tokens`]).
+    /// Never rebuilt when sent: Gemini and xAI report a total above prompt + completion. Why: #1444.
     pub total: Option<u64>,
-    /// `completion_tokens_details.reasoning_tokens`. OpenAI and Azure document
-    /// it as a breakdown INSIDE `completion_tokens`; that is provider-scoped,
-    /// not a universal rule, so nothing adds it to or subtracts it from the
-    /// completion count. LMStudio never sends it.
+    /// Inside `completion` at OpenAI and Azure, but not everywhere, so nothing adds or subtracts it. Why: #1444.
     pub reasoning: Option<u64>,
-    /// `prompt_tokens_details.cached_tokens`: prompt tokens served from the
-    /// provider's cache.
+    /// Served from the provider's cache; a part of `prompt`.
     pub cached: Option<u64>,
-    /// (#3168) Prompt tokens written to the provider's cache: the Messages
-    /// API's `cache_creation_input_tokens`, carried on the chat shape as
-    /// `prompt_tokens_details.cache_write_tokens` (the name OpenRouter's
-    /// OpenAI-compatible layer uses). Like `cached`, a part of `prompt`.
+    /// Written to the provider's cache; a part of `prompt`, as `cached` is. Why: #3168.
     pub cache_write: Option<u64>,
 }
 
@@ -121,10 +88,7 @@ impl<'de> Deserialize<'de> for UsageCounts {
 }
 
 impl UsageCounts {
-    /// THE parse of a provider's `usage` object. Lenient per field: a count
-    /// that is absent, null, negative, fractional or not a number reads as
-    /// unreported, and never sinks the rest of the block (or the reply it
-    /// arrived in).
+    /// Field by field: a bad count is unreported and never sinks the rest of the block or the reply.
     pub fn from_provider(usage: &serde_json::Value) -> Self {
         let count = |path: &str| usage.pointer(path).and_then(serde_json::Value::as_u64);
         Self {
@@ -137,12 +101,8 @@ impl UsageCounts {
         }
     }
 
-    /// (#3162) THE parse of a Messages-API `usage` object (Anthropic's native
-    /// dialect), onto the same counts: prompt is the uncached input plus the
-    /// cache writes plus the cache reads (every input token the endpoint
-    /// served, which is what a budget counts), `cached` is the cache reads
-    /// and `cache_write` the cache writes. A count the API did not send stays unreported; there is no
-    /// prompt figure without `input_tokens`.
+    /// The prompt is the uncached input plus the cache writes and reads: every input token a budget counts.
+    /// Without `input_tokens` there is no prompt figure. Why: #3162.
     pub fn from_messages_usage(usage: &serde_json::Value) -> Self {
         let count = |k: &str| usage.get(k).and_then(serde_json::Value::as_u64);
         let read = count("cache_read_input_tokens");
@@ -153,28 +113,20 @@ impl UsageCounts {
         Self { prompt, completion, total, reasoning: None, cached: read, cache_write: write }
     }
 
-    /// The counts of a whole chat-completion reply: its `usage` object, or
-    /// nothing reported when it has none.
     pub fn of_reply(reply: &serde_json::Value) -> Self {
         reply.get("usage").map(Self::from_provider).unwrap_or_default()
     }
 
-    /// The counts of an optional usage block: no block is nothing reported.
     pub fn of(usage: Option<&Usage>) -> Self {
         usage.map(Usage::counts).unwrap_or_default()
     }
 
-    /// True when the reply carried a usage block this call can count.
     pub fn reported(&self) -> bool {
         self.prompt.is_some() || self.completion.is_some() || self.total.is_some()
     }
 
-    /// THE total of one call: the provider's own total when it sent one,
-    /// (a total of 0 is unreported) else prompt + completion when it reported BOTH, else `None`: a split
-    /// missing a half is not a total, and the prompt half is usually most
-    /// of the spend. `None` means the call's spend is unknown, which a
-    /// budget must never read as small. The usage record, every token sum
-    /// and a step's budget settle all read this.
+    /// The provider's total, else prompt + completion when both are known. `None` is an unknown spend, which a
+    /// budget must never read as small. Why: #3067.
     pub fn total_tokens(&self) -> Option<u64> {
         let halves = match (self.prompt, self.completion) {
             (Some(p), Some(c)) => Some(p.saturating_add(c)),
@@ -182,36 +134,25 @@ impl UsageCounts {
         };
         match self.total {
             Some(t) if t > 0 => Some(t),
-            // A reported total of 0 is unreported (#3067): beside both halves it is their
-            // sum, beside one half it is no total at all (a split missing a half), so a
-            // budget charges it conservatively while the display still floors on the half.
+            // 0 is unreported: beside both halves it is their sum, beside one half it is no total. Why: #3067.
             Some(0) if self.prompt.is_some() != self.completion.is_some() => None,
             reported => halves.or(reported),
         }
     }
 
-    /// What every DISPLAY sum and every run total counts for one call: its
-    /// [`Self::total_tokens`] when known, else whatever halves it reported (a
-    /// floor: the unreported half is spend nobody measured). One rule on both
-    /// sides of the wire: a usage record's reader (`darkmux_crew::usage::amount_of`)
-    /// reads the same figure off the record's fields. A budget's own
-    /// conservative charge for an unknown spend is a different question, and
-    /// is answered by `darkmux_crew::budget::conservative_spend`.
+    /// The total when known, else the halves reported, a floor: what every display sum shows. A budget charges an
+    /// unknown spend through `darkmux_crew::budget::conservative_spend` instead. Why: #3067.
     pub fn floor_tokens(&self) -> u64 {
         let halves = self.prompt.unwrap_or(0).saturating_add(self.completion.unwrap_or(0));
         self.total_tokens().filter(|t| *t > 0).unwrap_or(halves)
     }
 }
 
-/// A running sum of [`UsageCounts`], one call at a time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct TokenSum {
     pub prompt: u64,
     pub completion: u64,
-    /// Each call's [`UsageCounts::floor_tokens`], summed: never recomputed
-    /// as prompt + completion over the whole run. A call that reported only
-    /// one half adds that half (a floor), the figure a usage record's display
-    /// sum shows.
+    /// Each call's [`UsageCounts::floor_tokens`], never prompt + completion over the whole run.
     pub total: u64,
     /// `None` until a call reports the field.
     pub reasoning: Option<u64>,
@@ -240,8 +181,6 @@ impl TokenSum {
 mod tests {
     use super::*;
 
-    /// `None` on a sum means no call reported the field: not zero. A reported
-    /// zero is a real reading and makes the sum `Some(0)`.
     #[test]
     fn a_sum_of_calls_that_never_reported_cached_or_reasoning_has_none_not_zero() {
         let mut sum = TokenSum::default();
@@ -256,10 +195,7 @@ mod tests {
         assert_eq!((sum.cached, sum.reasoning), (Some(6), Some(4)), "a later call that omits a field leaves it alone");
     }
 
-    /// (#3067) One rule for a half-reported call: the run's total counts what
-    /// the call DID report (its prompt half alone is a floor on the spend),
-    /// the same figure a usage record's display sum shows. A sum that dropped
-    /// the half would read a prompt-only call as free.
+    /// Why: #3067.
     #[test]
     fn a_call_reporting_one_half_adds_that_half_to_the_total() {
         let mut sum = TokenSum::default();
@@ -273,7 +209,7 @@ mod tests {
         let zero_total = UsageCounts { prompt: Some(900), completion: Some(40), total: Some(0), ..Default::default() };
         assert_eq!(zero_total.floor_tokens(), 940, "a total of 0 beside halves is unreported (#3067)");
         assert_eq!(zero_total.total_tokens(), Some(940));
-        // One half beside a reported 0: no total (a budget charges it conservatively); the display floors on the half.
+        // One half beside a reported 0: no total for a budget, and the display floors on the half.
         let one_half = UsageCounts { prompt: Some(900), total: Some(0), ..Default::default() };
         assert_eq!(one_half.total_tokens(), None, "a split missing a half is not a total, a zero beside it included");
         assert_eq!(one_half.floor_tokens(), 900);
@@ -293,8 +229,6 @@ mod tests {
         assert!(!UsageCounts::default().reported());
     }
 
-    /// The one parse of a provider's `usage` object: the runtime client and
-    /// the host's direct calls both read replies through it.
     #[test]
     fn a_provider_usage_block_reads_its_counts_and_details() {
         let v = serde_json::json!({
@@ -311,8 +245,7 @@ mod tests {
         assert_eq!(via_serde, c, "serde and the direct read are the same parse");
     }
 
-    /// (#1444) Details absent, present but empty, and a true zero are three
-    /// different answers: the first two are "the provider did not say".
+    /// Why: #1444.
     #[test]
     fn provider_details_distinguish_unsaid_from_zero() {
         let base = serde_json::json!({"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150});
@@ -330,8 +263,7 @@ mod tests {
         assert_eq!((zero.reasoning, zero.cached), (Some(0), Some(0)));
     }
 
-    /// (#1444 review) A recorded gemini-2.5-flash reply: the provider's total
-    /// exceeds prompt + completion by 1500 and must survive the parse as sent.
+    /// A recorded gemini-2.5-flash reply. Why: #1444.
     #[test]
     fn a_provider_total_above_the_split_survives_the_parse() {
         let c = UsageCounts::from_provider(&serde_json::json!({"prompt_tokens": 9970, "completion_tokens": 128, "total_tokens": 11598}));
@@ -352,8 +284,7 @@ mod tests {
         assert_eq!(UsageCounts::of_reply(&serde_json::json!({"choices": []})), UsageCounts::default());
     }
 
-    /// (#3168) Cache writes are billed apart from uncached input and from
-    /// reads, so they are their own count on both dialects.
+    /// Why: #3168.
     #[test]
     fn cache_writes_are_their_own_count_on_both_dialects() {
         let m = UsageCounts::from_messages_usage(&serde_json::json!({
