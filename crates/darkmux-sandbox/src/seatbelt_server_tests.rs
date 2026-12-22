@@ -332,7 +332,8 @@ fn a_tmpdir_too_long_for_a_socket_is_refused_by_name() {
 }
 
 /// A daemon in a session of its own, as `pg_ctl start` leaves one: `<cwd> <deaf>`, its pid on stdout.
-/// Asked to quit (`SIGQUIT`), it leaves `<its program>.asked`.
+/// Asked to quit (`SIGQUIT`), it leaves `<its program>.asked`. `<deaf>` 2 stays in the foreground, ignores
+/// `SIGTERM` and leaves `<its program>.ready`.
 const DAEMON: &str = r#"#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -343,6 +344,11 @@ int main(int c, char **v) {
   snprintf(asked, sizeof asked, "%s.asked", v[0]);
   if (chdir(v[1])) return 1;
   signal(SIGQUIT, v[2][0] == '1' ? SIG_IGN : quit);
+  if (v[2][0] == '2') {
+    char ready[2048]; snprintf(ready, sizeof ready, "%s.ready", v[0]);
+    signal(SIGTERM, SIG_IGN); creat(ready, 0600); alarm(60);
+    for (;;) pause();
+  }
   pid_t p = fork();
   if (p) { printf("daemon %d\n", p); return 0; }
   setsid(); close(0); close(1); close(2); alarm(60);
@@ -407,6 +413,43 @@ fn a_postgres_in_a_session_of_its_own_ends_with_its_sandbox() {
     }
 }
 
+/// (#3977) darkmux ending a running sandbox asks a server in its own process group too, before killing the group.
+#[test]
+#[serial_test::serial]
+fn ending_a_running_sandbox_asks_its_postgres_before_killing_it() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    type End = fn(&SandboxHandle) -> Command;
+    let ends: [(&str, End); 3] = [
+        ("stop", |h| SeatbeltBackend.stop(h, std::time::Duration::from_secs(1))),
+        ("kill", |h| SeatbeltBackend.kill(h)),
+        ("remove", |h| SeatbeltBackend.remove(h)),
+    ];
+    for (how, end) in ends {
+        let _state = StateDir::new();
+        let built = tempfile::TempDir::new().unwrap();
+        let program = canonical(&daemon_named(built.path(), "postgres"));
+        let mut p = server(&format!("darkmux-server-asked-by-{how}"), true);
+        p.mounts.push(crate::Mount { host: built.path().into(), at: "/unused".into(), access: crate::Access::ReadWrite });
+        p.entrypoint = Some("/bin/sh".into());
+        p.command = vec!["-c".into(), format!("'{}' \"$TMPDIR\" 2; true", program.display())];
+        let (mut create, handle) = SeatbeltBackend.create(&p);
+        assert!(create.status().unwrap().success(), "{how}");
+        let mut started = SeatbeltBackend.start(&handle).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !built.path().join("postgres.ready").exists() {
+            assert!(std::time::Instant::now() < until, "{how}: the server never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(end(&handle).status().unwrap().success(), "{how} failed against a running sandbox");
+        let _ = started.wait();
+        assert!(built.path().join("postgres.asked").exists(), "{how} killed the server unasked");
+        assert!(!dir_of(&p.name).unwrap().exists(), "{how} left its directory");
+    }
+}
+
 /// (#3977) Only a `postgres` working in the sandbox's own `tmp` is ended: never another program there,
 /// nor a `postgres` elsewhere, whatever pid the sandbox wrote in a `postmaster.pid`.
 #[test]
@@ -418,7 +461,7 @@ fn a_sandbox_ends_no_process_but_its_own_postgres() {
     let _one = SystemVLock::take();
     let root = tempfile::TempDir::new().unwrap();
     let postgres = daemon_named(root.path(), "postgres");
-    let other = daemon_named(root.path(), "tmux");
+    let other = daemon_named(root.path(), "postgres_exporter");
     let d = canonical(root.path()).join("box");
     let data = d.join("tmp/pg/data");
     let beside = d.join("tmp-of-another");
