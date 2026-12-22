@@ -101,6 +101,27 @@ enum EntryKind {
     Symlink,
 }
 
+fn is_excluded(name: &std::ffi::OsStr, excludes: &[&str]) -> bool {
+    let name = name.to_string_lossy();
+    excludes.iter().any(|e| name.as_ref() == *e)
+}
+
+/// `None` for what the hash leaves out: a socket, a fifo or a device.
+fn hashed_kind(file_type: std::fs::FileType) -> Option<EntryKind> {
+    if file_type.is_file() {
+        Some(EntryKind::File)
+    } else if file_type.is_symlink() {
+        Some(EntryKind::Symlink)
+    } else {
+        None
+    }
+}
+
+/// `path` as given when it is not under `root`.
+fn relative_to(path: &Path, root: &Path) -> PathBuf {
+    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
 fn collect_files(
     dir: &Path,
     root: &Path,
@@ -111,25 +132,16 @@ fn collect_files(
         .with_context(|| format!("read_dir {}", dir.display()))?
     {
         let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if excludes.iter().any(|e| name_str.as_ref() == *e) {
+        if is_excluded(&entry.file_name(), excludes) {
             continue;
         }
+        let path = entry.path();
         // `file_type()` does not follow links, so the walk never enters one. Why: #494.
         let file_type = entry.file_type()?;
-        let rel = || {
-            path.strip_prefix(root)
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|_| path.clone())
-        };
         if file_type.is_dir() {
             collect_files(&path, root, excludes, out)?;
-        } else if file_type.is_file() {
-            out.push((rel(), EntryKind::File));
-        } else if file_type.is_symlink() {
-            out.push((rel(), EntryKind::Symlink));
+        } else if let Some(kind) = hashed_kind(file_type) {
+            out.push((relative_to(&path, root), kind));
         }
     }
     Ok(())
@@ -456,5 +468,23 @@ mod tests {
             hash_sandbox_dir(&without).unwrap(),
             "coverage/ and .darkmux-agent/ must be excluded from the hash"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_left_out_of_the_hash() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
+        let before = hash_sandbox_dir(tmp.path()).unwrap();
+        let socket = tmp.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(hashed_kind(std::fs::symlink_metadata(&socket).unwrap().file_type()), None);
+        assert_eq!(hash_sandbox_dir(tmp.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn a_path_outside_the_root_keeps_its_own_spelling() {
+        assert_eq!(relative_to(Path::new("/r/a/b"), Path::new("/r")), Path::new("a/b"));
+        assert_eq!(relative_to(Path::new("/other/b"), Path::new("/r")), Path::new("/other/b"));
     }
 }

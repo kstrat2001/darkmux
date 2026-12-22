@@ -11,7 +11,7 @@ pub use source::FileSource;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A backstop against pathological input, not a judgment that a long function is unreviewable.
 /// Measure how often it fires before changing it. Why: #1764.
@@ -331,6 +331,176 @@ fn is_non_code_data_extension(rel: &str) -> bool {
     }
 }
 
+impl BundleSkipReport {
+    fn decline(&mut self, path: &str, reason: SkipReason, function: Option<String>) {
+        self.files_skipped.push(SkippedFile { path: path.to_string(), reason, function });
+    }
+}
+
+/// Why a file [`scan::ts_file`] refused is not bundled.
+fn non_ts_skip_reason(rel: &str) -> SkipReason {
+    if rel.ends_with(".ts") || rel.ends_with(".tsx") {
+        SkipReason::TestFileExcluded
+    } else if is_non_code_data_extension(rel) {
+        SkipReason::NonCodeExtension
+    } else {
+        SkipReason::SourceLanguageUnsupported
+    }
+}
+
+fn added_call_names(files: &[(String, Vec<diff::Hunk>)]) -> HashSet<String> {
+    files
+        .iter()
+        .flat_map(|(_path, hunks)| hunks)
+        .flat_map(|h| scan::extract_calls(&h.added.join("\n")))
+        .map(|(name, _display, _argc)| name)
+        .collect()
+}
+
+/// The functions a file's changed lines sit in, and its added lines outside every function.
+#[derive(Debug, Default)]
+struct ChangedCode<'a> {
+    fns: Vec<&'a scan::FnDef>,
+    unenclosed_lines: Vec<u32>,
+}
+
+fn changed_code<'a>(all_fns: &'a [scan::FnDef], hunks: &[diff::Hunk]) -> ChangedCode<'a> {
+    let changed: BTreeSet<u32> = hunks.iter().flat_map(|h| &h.new_lines).copied().collect();
+    // `new_lines` includes unchanged context; only an added line may form a top-level bundle. Why: #1761.
+    let added: HashSet<u32> = hunks.iter().flat_map(|h| &h.added_line_numbers).copied().collect();
+    let mut out = ChangedCode::default();
+    let mut found: HashSet<(usize, usize)> = HashSet::new();
+    for ln in changed {
+        match scan::enclosing_fn_for_line(all_fns, ln) {
+            Some(f) => {
+                if found.insert((f.start0, f.end0)) {
+                    out.fns.push(f);
+                }
+            }
+            None => {
+                if added.contains(&ln) {
+                    out.unenclosed_lines.push(ln);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The whole body of a short callee, only the signature line of a long one.
+fn callee_ref(callee: &facts::FnRecord) -> BundleRef {
+    let short = callee.end0 - callee.start0 < facts::MAX_CALLEE_BODY_LINES;
+    let end0 = if short { callee.end0 } else { callee.start0 };
+    BundleRef { path: callee.path.clone(), start: callee.start0 as u32 + 1, end: end0 as u32 + 1 }
+}
+
+/// The old side of the first hunk that touches the function; empty when none does.
+fn old_block_for<'a>(hunks: &'a [diff::Hunk], f: &scan::FnDef) -> &'a [String] {
+    let (first, last) = (f.start0 as u32 + 1, f.end0 as u32 + 1);
+    hunks
+        .iter()
+        .find(|h| h.new_start <= last && (h.new_start + h.new_block.len() as u32) >= first)
+        .map_or(&[], |h| h.old_block.as_slice())
+}
+
+/// One bundle per fact family that found something; `base` itself when none did.
+fn family_bundles(base: Bundle, families: [(&str, Vec<String>); 3]) -> Vec<Bundle> {
+    let mut out: Vec<Bundle> = families
+        .into_iter()
+        .filter(|(_family, facts)| !facts.is_empty())
+        .map(|(family, facts)| Bundle { facts, fact_family: family.to_string(), ..base.clone() })
+        .collect();
+    if out.is_empty() {
+        out.push(base);
+    }
+    out
+}
+
+fn any_truncated(source: &FileSource, refs: &[BundleRef]) -> Result<bool> {
+    for r in refs {
+        if truncated_extent(source, r)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What every bundle of one diff is built from.
+struct Bundler<'a> {
+    source: &'a FileSource,
+    candidate_files: &'a [String],
+    repo_index: &'a facts::RepoIndex,
+    added_calls: &'a HashSet<String>,
+}
+
+impl Bundler<'_> {
+    fn manifest(&self, code_refs: &[BundleRef], lines: &[String]) -> Result<Vec<String>> {
+        let mut manifest = build_manifest(self.source, code_refs, self.repo_index, &lines.join("\n"))?;
+        // An incomplete index can leave a symbol unresolved, so every bundle says so itself. Why: #1236.
+        let unscanned = self.source.unscanned_file_count();
+        if unscanned > 0 {
+            manifest.push(format!("file budget exceeded: {unscanned} files not scanned"));
+        }
+        Ok(manifest)
+    }
+
+    fn function_bundles(
+        &self,
+        rel: &str,
+        lines: &[String],
+        import_bindings: &HashMap<String, String>,
+        hunks: &[diff::Hunk],
+        f: &scan::FnDef,
+    ) -> Result<Vec<Bundle>> {
+        let fn_lines = &lines[f.start0..=f.end0];
+        let params = scan::extract_params(lines, f.start0);
+        let default_params = scan::extract_param_defaults(lines, f.start0);
+
+        let mut code = vec![BundleRef {
+            path: rel.to_string(),
+            start: f.start0 as u32 + 1,
+            end: f.end0 as u32 + 1,
+        }];
+        let callees = facts::resolve_callees(fn_lines, self.repo_index, rel, import_bindings);
+        code.extend(callees.iter().map(|(_name, callee)| callee_ref(callee)));
+        code.extend(find_caller_refs(self.source, self.candidate_files, &f.name, rel, (f.start0, f.end0))?);
+        let siblings = facts::find_siblings(&f.name, rel, self.repo_index);
+        code.extend(siblings.iter().map(|s| {
+            let line = s.start0 as u32 + 1;
+            BundleRef { path: s.path.clone(), start: line, end: line }
+        }));
+
+        let callee_index: HashMap<String, &facts::FnRecord> = callees.into_iter().collect();
+        let families = [
+            ("param-flow", facts::build_param_flow_facts(fn_lines, &params, &default_params, &callee_index)),
+            ("differential", facts::build_differential_facts(old_block_for(hunks, f), self.added_calls)),
+            ("siblings", facts::build_siblings_facts(&siblings)),
+        ];
+        let base = Bundle {
+            id: format!("{}@{rel}", f.name),
+            facts: Vec::new(),
+            fact_family: "hunk".to_string(),
+            manifest: self.manifest(&code, lines)?,
+            truncated: any_truncated(self.source, &code)?,
+            code,
+        };
+        Ok(family_bundles(base, families))
+    }
+
+    fn toplevel_bundle(&self, rel: &str, lines: &[String], (start, end): (u32, u32)) -> Result<Bundle> {
+        let code = vec![BundleRef { path: rel.to_string(), start, end }];
+        Ok(Bundle {
+            // A TS identifier cannot contain `:`, so this never collides with a function's id. Why: #3953.
+            id: format!("toplevel:{start}-{end}@{rel}"),
+            facts: Vec::new(),
+            fact_family: "toplevel".to_string(),
+            manifest: self.manifest(&code, lines)?,
+            truncated: false,
+            code,
+        })
+    }
+}
+
 pub fn build_bundles(source: &FileSource, diff_text: &str) -> Result<BundleSet> {
     let files = diff::parse_diff(diff_text);
     let mut skip = BundleSkipReport { files_considered: files.len(), files_skipped: Vec::new() };
@@ -339,246 +509,50 @@ pub fn build_bundles(source: &FileSource, diff_text: &str) -> Result<BundleSet> 
         .context("resolving candidate files for the repo-wide function index")?;
     let repo_index = facts::build_repo_index(source, &candidate_files)?;
 
-    let mut global_added_calls: HashSet<String> = HashSet::new();
-    for (_path, hunks) in &files {
-        for h in hunks {
-            let added_text = h.added.join("\n");
-            for (name, _display, _argc) in scan::extract_calls(&added_text) {
-                global_added_calls.insert(name);
-            }
-        }
-    }
+    let added_calls = added_call_names(&files);
+    let bundler =
+        Bundler { source, candidate_files: &candidate_files, repo_index: &repo_index, added_calls: &added_calls };
 
     let mut bundles: Vec<Bundle> = Vec::new();
-    let mut seen_fns: HashSet<(String, usize, usize)> = HashSet::new();
 
     for (rel, hunks) in &files {
         if !scan::ts_file(rel) {
-            let reason = if rel.ends_with(".ts") || rel.ends_with(".tsx") {
-                SkipReason::TestFileExcluded
-            } else if is_non_code_data_extension(rel) {
-                SkipReason::NonCodeExtension
-            } else {
-                SkipReason::SourceLanguageUnsupported
-            };
-            skip.files_skipped.push(SkippedFile { path: rel.clone(), reason, function: None });
+            skip.decline(rel, non_ts_skip_reason(rel), None);
             continue;
         }
         let Some(content) = source.read_file(rel)? else {
-            skip.files_skipped.push(SkippedFile {
-                path: rel.clone(),
-                reason: SkipReason::UnreadableInWorktree,
-                function: None,
-            });
+            skip.decline(rel, SkipReason::UnreadableInWorktree, None);
             continue;
         };
+        if hunks.iter().all(|h| h.new_lines.is_empty()) {
+            skip.decline(rel, SkipReason::NoSurvivingLines, None);
+            continue;
+        }
         let lines: Vec<String> = content.lines().map(str::to_string).collect();
         let import_bindings = source::parse_import_bindings(&content);
-
-        let mut changed_new_lines: HashSet<u32> = HashSet::new();
-        // `new_lines` includes unchanged context; only an added line may form a top-level bundle. Why: #1761.
-        let mut added_new_lines: HashSet<u32> = HashSet::new();
-        for h in hunks {
-            changed_new_lines.extend(h.new_lines.iter().copied());
-            added_new_lines.extend(h.added_line_numbers.iter().copied());
-        }
-        if changed_new_lines.is_empty() {
-            skip.files_skipped.push(SkippedFile {
-                path: rel.clone(),
-                reason: SkipReason::NoSurvivingLines,
-                function: None,
-            });
-            continue;
-        }
-
         let all_fns = scan::find_all_functions_in_text(&lines);
-        let mut sorted_lines: Vec<u32> = changed_new_lines.into_iter().collect();
-        sorted_lines.sort_unstable();
-        let mut found_fns: Vec<(usize, usize, String, String)> = Vec::new();
-        let mut found_keys: HashSet<(usize, usize)> = HashSet::new();
-        let mut unenclosed_lines: Vec<u32> = Vec::new();
-        for ln in sorted_lines {
-            let Some(fndef) = scan::enclosing_fn_for_line(&all_fns, ln) else {
-                if added_new_lines.contains(&ln) {
-                    unenclosed_lines.push(ln);
-                }
-                continue;
-            };
-            let key = (fndef.start0, fndef.end0);
-            if found_keys.insert(key) {
-                found_fns.push((fndef.start0, fndef.end0, fndef.header.clone(), fndef.name.clone()));
-            }
-        }
-        if found_fns.is_empty() && unenclosed_lines.is_empty() {
+        let changed = changed_code(&all_fns, hunks);
+        if changed.fns.is_empty() && changed.unenclosed_lines.is_empty() {
             // A hunk with no added lines whose context lies outside every function: no changed code to bundle. Why: #1761.
-            skip.files_skipped.push(SkippedFile {
-                path: rel.clone(),
-                reason: SkipReason::NoEnclosingFunction,
-                function: None,
-            });
+            skip.decline(rel, SkipReason::NoEnclosingFunction, None);
             continue;
         }
 
-        for (start0, end0, _header, name) in found_fns {
-            let seen_key = (rel.clone(), start0, end0);
-            if seen_fns.contains(&seen_key) {
+        for f in changed.fns {
+            if f.end0 - f.start0 > MAX_BUNDLE_LINES {
+                let dropped = format!("{} (lines {}-{})", f.name, f.start0 as u32 + 1, f.end0 as u32 + 1);
+                skip.decline(rel, SkipReason::OverSizeCap, Some(dropped));
                 continue;
             }
-            seen_fns.insert(seen_key);
-            if end0 - start0 > MAX_BUNDLE_LINES {
-                skip.files_skipped.push(SkippedFile {
-                    path: rel.clone(),
-                    reason: SkipReason::OverSizeCap,
-                    function: Some(format!("{name} (lines {}-{})", start0 as u32 + 1, end0 as u32 + 1)),
-                });
-                continue;
-            }
-
-            let fn_lines: Vec<String> = lines[start0..=end0].to_vec();
-            let params = scan::extract_params(&lines, start0);
-            let default_params = scan::extract_param_defaults(&lines, start0);
-            let bundle_id = format!("{name}@{rel}");
-
-            let mut code_refs = vec![BundleRef {
-                path: rel.clone(),
-                start: start0 as u32 + 1,
-                end: end0 as u32 + 1,
-            }];
-
-            let callees = facts::resolve_callees(&fn_lines, &repo_index, rel, &import_bindings);
-            for (_cname, cdef) in &callees {
-                let clen = cdef.end0 - cdef.start0 + 1;
-                if clen <= facts::MAX_CALLEE_BODY_LINES {
-                    code_refs.push(BundleRef {
-                        path: cdef.path.clone(),
-                        start: cdef.start0 as u32 + 1,
-                        end: cdef.end0 as u32 + 1,
-                    });
-                } else {
-                    code_refs.push(BundleRef {
-                        path: cdef.path.clone(),
-                        start: cdef.start0 as u32 + 1,
-                        end: cdef.start0 as u32 + 1,
-                    });
-                }
-            }
-
-            let caller_refs = find_caller_refs(source, &candidate_files, &name, rel, (start0, end0))?;
-            code_refs.extend(caller_refs);
-
-            let siblings = facts::find_siblings(&name, rel, &repo_index);
-            for s in &siblings {
-                code_refs.push(BundleRef {
-                    path: s.path.clone(),
-                    start: s.start0 as u32 + 1,
-                    end: s.start0 as u32 + 1,
-                });
-            }
-
-            let callee_index: std::collections::HashMap<String, &facts::FnRecord> =
-                callees.iter().map(|(n, d)| (n.clone(), *d)).collect();
-            let pf_facts =
-                facts::build_param_flow_facts(&fn_lines, &params, &default_params, &callee_index);
-
-            let mut fn_old_block: Option<&Vec<String>> = None;
-            for h in hunks {
-                if h.new_start <= (end0 as u32 + 1) && (h.new_start + h.new_block.len() as u32) >= (start0 as u32 + 1)
-                {
-                    fn_old_block = Some(&h.old_block);
-                    break;
-                }
-            }
-            let diff_facts = match fn_old_block {
-                Some(block) => facts::build_differential_facts(block, &global_added_calls),
-                None => Vec::new(),
-            };
-
-            let sib_facts = facts::build_siblings_facts(&siblings);
-
-            let own_file_content = lines.join("\n");
-            let mut manifest = build_manifest(source, &code_refs, &repo_index, &own_file_content)?;
-            // An incomplete index can leave a symbol unresolved, so every bundle says so itself. Why: #1236.
-            let unscanned = source.unscanned_file_count();
-            if unscanned > 0 {
-                manifest.push(format!("file budget exceeded: {unscanned} files not scanned"));
-            }
-            let mut truncated = false;
-            for r in &code_refs {
-                if truncated_extent(source, r)?.is_some() {
-                    truncated = true;
-                    break;
-                }
-            }
-
-            let (has_pf, has_diff, has_sib) =
-                (!pf_facts.is_empty(), !diff_facts.is_empty(), !sib_facts.is_empty());
-            if has_pf {
-                bundles.push(Bundle {
-                    id: bundle_id.clone(),
-                    code: code_refs.clone(),
-                    facts: pf_facts,
-                    fact_family: "param-flow".to_string(),
-                    manifest: manifest.clone(),
-                    truncated,
-                });
-            }
-            if has_diff {
-                bundles.push(Bundle {
-                    id: bundle_id.clone(),
-                    code: code_refs.clone(),
-                    facts: diff_facts,
-                    fact_family: "differential".to_string(),
-                    manifest: manifest.clone(),
-                    truncated,
-                });
-            }
-            if has_sib {
-                bundles.push(Bundle {
-                    id: bundle_id.clone(),
-                    code: code_refs.clone(),
-                    facts: sib_facts,
-                    fact_family: "siblings".to_string(),
-                    manifest: manifest.clone(),
-                    truncated,
-                });
-            }
-            if !(has_pf || has_diff || has_sib) {
-                bundles.push(Bundle {
-                    id: bundle_id,
-                    code: code_refs,
-                    facts: Vec::new(),
-                    fact_family: "hunk".to_string(),
-                    manifest,
-                    truncated,
-                });
-            }
+            bundles.extend(bundler.function_bundles(rel, &lines, &import_bindings, hunks, f)?);
         }
 
-        for (run_start, run_end) in contiguous_runs(&unenclosed_lines) {
-            if (run_end - run_start) as usize > MAX_BUNDLE_LINES {
-                skip.files_skipped.push(SkippedFile {
-                    path: rel.clone(),
-                    reason: SkipReason::TopLevelOverSizeCap,
-                    function: Some(format!("toplevel (lines {run_start}-{run_end})")),
-                });
+        for (start, end) in contiguous_runs(&changed.unenclosed_lines) {
+            if (end - start) as usize > MAX_BUNDLE_LINES {
+                skip.decline(rel, SkipReason::TopLevelOverSizeCap, Some(format!("toplevel (lines {start}-{end})")));
                 continue;
             }
-            let code_refs = vec![BundleRef { path: rel.clone(), start: run_start, end: run_end }];
-            let own_file_content = lines.join("\n");
-            let mut manifest = build_manifest(source, &code_refs, &repo_index, &own_file_content)?;
-            let unscanned = source.unscanned_file_count();
-            if unscanned > 0 {
-                manifest.push(format!("file budget exceeded: {unscanned} files not scanned"));
-            }
-            bundles.push(Bundle {
-                // A TS identifier cannot contain `:`, so this never collides with a function's id. Why: #3953.
-                id: format!("toplevel:{run_start}-{run_end}@{rel}"),
-                code: code_refs,
-                facts: Vec::new(),
-                fact_family: "toplevel".to_string(),
-                manifest,
-                truncated: false,
-            });
+            bundles.push(bundler.toplevel_bundle(rel, &lines, (start, end))?);
         }
     }
 
@@ -1543,6 +1517,115 @@ rename to src/new_name.ts\n\
             "every bundle must self-report the incomplete repo index: {:?}",
             set.bundles.iter().map(|b| &b.manifest).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_file_that_is_not_bundled_says_why() {
+        for (rel, reason) in [
+            ("src/a.test.ts", SkipReason::TestFileExcluded),
+            ("src/a.spec.tsx", SkipReason::TestFileExcluded),
+            ("package.json", SkipReason::NonCodeExtension),
+            ("src/lib.rs", SkipReason::SourceLanguageUnsupported),
+            ("Makefile", SkipReason::SourceLanguageUnsupported),
+        ] {
+            assert_eq!(non_ts_skip_reason(rel), reason, "{rel}");
+        }
+    }
+
+    fn fn_def(start0: usize, end0: usize, name: &str) -> scan::FnDef {
+        scan::FnDef { start0, end0, header: format!("function {name}() {{"), name: name.to_string() }
+    }
+
+    fn hunk(new_start: u32, new_lines: &[u32], added: &[u32], old_block: &[&str]) -> diff::Hunk {
+        diff::Hunk {
+            new_start,
+            new_lines: new_lines.iter().copied().collect(),
+            added_line_numbers: added.iter().copied().collect(),
+            old_block: old_block.iter().map(|l| l.to_string()).collect(),
+            new_block: new_lines.iter().map(|_| String::new()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn changed_lines_name_each_function_once_and_only_added_lines_outside_one() {
+        // Lines 1-3 are function `a`, 5-7 function `b`; 4 and 8-9 are top level.
+        let fns = [fn_def(0, 2, "a"), fn_def(4, 6, "b")];
+        let hunks = [hunk(5, &[5, 6, 7, 8, 9], &[6, 9], &[]), hunk(1, &[1, 2, 4], &[2], &[])];
+        let changed = changed_code(&fns, &hunks);
+        let names: Vec<&str> = changed.fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"], "in line order, whatever order the hunks came in");
+        assert_eq!(changed.unenclosed_lines, [9], "4 and 8 are unchanged context");
+    }
+
+    fn fn_record(start0: usize, end0: usize) -> facts::FnRecord {
+        facts::FnRecord {
+            path: "src/b.ts".to_string(),
+            start0,
+            end0,
+            header: String::new(),
+            params: Vec::new(),
+            body_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_callee_over_the_body_cap_is_shown_by_its_signature_line() {
+        let cap = facts::MAX_CALLEE_BODY_LINES;
+        let at_cap = callee_ref(&fn_record(9, 9 + cap - 1));
+        assert_eq!((at_cap.path.as_str(), at_cap.start, at_cap.end), ("src/b.ts", 10, 9 + cap as u32));
+        let over = callee_ref(&fn_record(9, 9 + cap));
+        assert_eq!((over.start, over.end), (10, 10));
+    }
+
+    #[test]
+    fn the_old_block_is_the_first_hunk_that_touches_the_function() {
+        // The function is lines 10-20.
+        let f = fn_def(9, 19, "f");
+        let above = hunk(1, &[1, 2], &[], &["above"]);
+        let first = hunk(20, &[20], &[], &["first"]);
+        let second = hunk(12, &[12], &[], &["second"]);
+        let below = hunk(21, &[21], &[], &["below"]);
+        assert_eq!(old_block_for(&[above.clone(), first, second], &f), ["first".to_string()]);
+        assert!(old_block_for(&[above, below], &f).is_empty());
+    }
+
+    #[test]
+    fn a_function_gets_one_bundle_per_family_with_facts_else_one_plain_bundle() {
+        let base = || Bundle {
+            id: "f@src/a.ts".to_string(),
+            code: vec![BundleRef { path: "src/a.ts".to_string(), start: 1, end: 3 }],
+            facts: Vec::new(),
+            fact_family: "hunk".to_string(),
+            manifest: vec!["m".to_string()],
+            truncated: true,
+        };
+        let some = || vec!["fact".to_string()];
+        let got = family_bundles(base(), [("param-flow", some()), ("differential", vec![]), ("siblings", some())]);
+        let families: Vec<&str> = got.iter().map(|b| b.fact_family.as_str()).collect();
+        assert_eq!(families, ["param-flow", "siblings"]);
+        assert!(got.iter().all(|b| b.id == "f@src/a.ts" && b.facts == some() && b.manifest == ["m"] && b.truncated));
+
+        let plain = family_bundles(base(), [("param-flow", vec![]), ("differential", vec![]), ("siblings", vec![])]);
+        assert_eq!(plain.len(), 1);
+        assert_eq!((plain[0].fact_family.as_str(), plain[0].facts.len()), ("hunk", 0));
+    }
+
+    #[test]
+    fn a_function_two_sections_of_one_diff_touch_is_bundled_once() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "src/a.ts", "function f(x) {\n  one(x);\n  two(x);\n}\n");
+        let source = FileSource::Worktree(dir.path().to_path_buf());
+        let section = |line: u32, text: &str| {
+            format!("diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -{line},0 +{line},1 @@\n+{text}\n")
+        };
+        let ids = |diff: &str| -> Vec<(String, String)> {
+            let set = build_bundles(&source, diff).unwrap();
+            set.bundles.into_iter().map(|b| (b.id, b.fact_family)).collect()
+        };
+        let once = ids(&section(2, "  one(x);"));
+        assert!(!once.is_empty());
+        assert_eq!(ids(&format!("{}{}", section(2, "  one(x);"), section(3, "  two(x);"))), once);
     }
 }
 
