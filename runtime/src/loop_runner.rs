@@ -314,7 +314,7 @@ fn as_deliverable_text(s: &str) -> String {
 }
 
 /// Why one type owns the prefill and its regions: #1221, #3833.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TurnAccum {
     thought: String,
     answer: String,
@@ -326,6 +326,11 @@ struct TurnAccum {
     superseded: bool,
     /// Why: #3833.
     continues_by_note: bool,
+    /// Why one call's worth: #3866.
+    note_tail_bytes: Option<usize>,
+    /// Unmarked text banked as thought because it requoted the thought: #3866.
+    unmarked: String,
+    rereads_in_a_row: u32,
 }
 
 impl TurnAccum {
@@ -334,24 +339,121 @@ impl TurnAccum {
         self.abandon(messages);
     }
 
-    /// Why: #3833.
+    /// Why: #3833, #3866.
     fn absorb_reply(&mut self, reasoning: &str, content: &str) {
         let stitched = self.stitch(reasoning, content);
+        if stitched.closes_thought {
+            self.close_thought();
+            self.bank_closing(&stitched.reasoning, &stitched.content);
+            return;
+        }
+        if self.requotes_unmarked(content) {
+            let new = crate::cut_turn::trim_overlap(&self.unmarked, content).to_string();
+            self.unmarked.push_str(&new);
+        }
         self.absorb(&stitched.reasoning, &stitched.content);
+        if self.think_closed {
+            self.unmarked.clear();
+        }
+    }
+
+    fn requotes_unmarked(&self, content: &str) -> bool {
+        self.replies_to_a_note()
+            && crate::cut_turn::leading_think(content).is_none()
+            && self.requotes_inline_thought(content)
+    }
+
+    fn bank_closing(&mut self, reasoning: &str, answer: &str) {
+        self.is_reasoning = true;
+        self.think_closed = true;
+        self.thought.push_str(reasoning);
+        self.answer.push_str(answer);
+    }
+
+    fn replies_to_a_note(&self) -> bool {
+        self.continues_by_note && self.prefill_at.is_some()
+    }
+
+    fn concludes_by_note(&self) -> bool {
+        self.replies_to_a_note() && self.think_closed
     }
 
     fn stitch(&self, reasoning: &str, content: &str) -> Stitched {
-        if !(self.continues_by_note && self.prefill_at.is_some()) {
-            return Stitched { reasoning: reasoning.to_string(), content: content.to_string(), repeated: false };
+        if !self.replies_to_a_note() {
+            return Stitched {
+                reasoning: reasoning.to_string(),
+                content: content.to_string(),
+                ..Stitched::default()
+            };
         }
-        let (opened, rest) = crate::cut_turn::split_leading_think(content);
-        let joined = format!("{reasoning}{opened}");
+        let opened = crate::cut_turn::leading_think(content);
+        let (inline, closed, rest) = opened.map_or(("", false, content), |t| (t.reasoning, t.closed, t.rest));
+        let joined = crate::cut_turn::join_reasoning(reasoning, inline);
         let new_reasoning = crate::cut_turn::trim_overlap(&self.thought, &joined);
-        let into_thought = !self.think_closed && self.is_reasoning && new_reasoning.trim().is_empty();
-        let banked = if into_thought { &self.thought } else { &self.answer };
+        let banked = if self.requotes_inline_thought(rest) { &self.thought } else { &self.answer };
         let new_content = crate::cut_turn::trim_overlap(banked, rest);
-        let repeated = new_reasoning.len() < joined.len() || new_content.len() < rest.len();
-        Stitched { reasoning: new_reasoning.to_string(), content: new_content.to_string(), repeated }
+        Stitched {
+            repeated: new_reasoning.len() < joined.len() || new_content.len() < rest.len(),
+            closes_thought: closed || self.starts_answer(reasoning, rest),
+            reasoning: new_reasoning.to_string(),
+            content: new_content.to_string(),
+        }
+    }
+
+    /// Why text outside a think block is the answer once the turn marked its thought: #3866.
+    fn starts_answer(&self, reasoning: &str, rest: &str) -> bool {
+        let marked = !reasoning.trim().is_empty() || (self.writing_thought() && !self.goes_on_inline(rest));
+        marked && !rest.trim().is_empty()
+    }
+
+    /// Why an inline thought can go on with no new opener: #3833.
+    fn goes_on_inline(&self, rest: &str) -> bool {
+        self.requotes_inline_thought(rest)
+            || (self.carries_own_opener && rest.contains(crate::budget_request::THINK_CLOSE.trim()))
+    }
+
+    fn requotes_inline_thought(&self, rest: &str) -> bool {
+        self.writing_thought()
+            && self.carries_own_opener
+            && crate::cut_turn::trim_overlap(&self.thought, rest).len() < rest.len()
+    }
+
+    fn slice_kind(&self, reasoning: &str, content: &str, has_calls: bool) -> SliceKind {
+        if self.adds_nothing(reasoning, content) {
+            SliceKind::Nothing
+        } else if !has_calls && self.only_rereads_the_note(reasoning, content) {
+            SliceKind::Reread
+        } else {
+            SliceKind::Progress
+        }
+    }
+
+    /// Why: #3866.
+    fn only_rereads_the_note(&self, reasoning: &str, content: &str) -> bool {
+        if !self.replies_to_a_note() {
+            return false;
+        }
+        let mut after = self.clone();
+        after.absorb_reply(reasoning, content);
+        after.answer.trim() == self.answer.trim()
+            && crate::cut_turn::mostly_repeats(self.handed_thought(), &format!("{reasoning} {content}"))
+    }
+
+    /// Why the operator's stall budget is also how many rereads close a thought: #3866.
+    fn stalls(&self, slice: SliceKind, stall_recovery_budget: u32) -> bool {
+        match slice {
+            SliceKind::Nothing => true,
+            SliceKind::Reread => self.rereads_in_a_row.saturating_add(1) >= stall_recovery_budget,
+            SliceKind::Progress => false,
+        }
+    }
+
+    fn count(&mut self, slice: SliceKind) {
+        match slice {
+            SliceKind::Nothing => {}
+            SliceKind::Reread => self.rereads_in_a_row = self.rereads_in_a_row.saturating_add(1),
+            SliceKind::Progress => self.rereads_in_a_row = 0,
+        }
     }
 
     /// Why a repeat of the banked tail also adds nothing: #3833.
@@ -363,53 +465,45 @@ impl TurnAccum {
 
     /// The only place the regions grow: #3894.
     fn absorb(&mut self, reasoning: &str, content: &str) {
-        // After the close everything is answer, and the model may close the block
-        // itself; the slice splits at the first close and keeps both halves: #1221.
-        if !self.think_closed {
-            if let Some(at) = content.find(crate::budget_request::THINK_CLOSE.trim()) {
-                let (before, after) = content.split_at(at);
-                let after = &after[crate::budget_request::THINK_CLOSE.trim().len()..];
-                self.is_reasoning = true;
-                if self.thought.is_empty() && before.trim_start().starts_with(crate::budget_request::THINK_OPEN.trim()) {
-                    self.carries_own_opener = true;
-                }
-                self.thought.push_str(reasoning);
-                self.thought.push_str(before);
-                self.think_closed = true;
-                self.answer.push_str(after);
-                return;
-            }
-        }
         if self.think_closed {
             // Reasoning after the close stays in the thought, never the deliverable: #1221.
             self.thought.push_str(reasoning);
             self.answer.push_str(content);
-            return;
-        }
-        // Why detect an unclosed inline `<think>`, anchored at the start: #1221.
-        let trimmed = content.trim_start();
-        let opener = crate::budget_request::THINK_OPEN.trim();
-        let closer = crate::budget_request::THINK_CLOSE.trim();
-        if trimmed.starts_with(opener) && trimmed.matches(opener).count() > trimmed.matches(closer).count() {
-            self.is_reasoning = true;
-            // Only the first slice decides the opener: #1221.
-            if self.thought.is_empty() {
-                self.carries_own_opener = true;
-            }
-            self.thought.push_str(content);
-            return;
-        }
-        if !reasoning.trim().is_empty() {
+        } else if let Some(opened) = crate::cut_turn::leading_think(content) {
+            self.absorb_opened(reasoning, content, opened);
+        } else if !reasoning.trim().is_empty() {
             self.is_reasoning = true;
             self.thought.push_str(reasoning);
             if !content.is_empty() {
                 self.think_closed = true;
                 self.answer.push_str(content);
             }
+        } else {
+            self.absorb_unmarked(content);
+        }
+    }
+
+    fn absorb_opened(&mut self, reasoning: &str, content: &str, opened: crate::cut_turn::LeadingThink<'_>) {
+        let joined = crate::cut_turn::join_reasoning(reasoning, opened.reasoning);
+        if opened.closed {
+            self.bank_closing(&joined, opened.rest);
             return;
         }
-        if self.is_reasoning {
-            // After a prefill the continuation arrives as plain content: #1221.
+        self.is_reasoning = true;
+        if joined != opened.reasoning {
+            self.thought.push_str(&joined);
+            return;
+        }
+        // Only the first slice decides the opener: #1221.
+        self.carries_own_opener |= self.thought.is_empty();
+        self.thought.push_str(content);
+    }
+
+    /// Why a bare close ends a thought whose opener the template or the prefill wrote: #1221.
+    fn absorb_unmarked(&mut self, content: &str) {
+        if let Some((before, after)) = content.split_once(crate::budget_request::THINK_CLOSE.trim()) {
+            self.bank_closing(before, after);
+        } else if self.is_reasoning {
             self.thought.push_str(content);
         } else {
             self.answer.push_str(content);
@@ -444,13 +538,16 @@ impl TurnAccum {
         }
     }
 
+    /// Why unmarked text is the answer when no close ever marked it as thought: #3866.
     fn close_thought(&mut self) {
         self.think_closed = true;
+        self.answer.push_str(&std::mem::take(&mut self.unmarked));
     }
 
     fn prefill_body(&self) -> String {
         let mut body = String::new();
-        if !self.thought.is_empty() {
+        // Why an empty closed thought is still written: #1221.
+        if self.think_closed || !self.thought.is_empty() {
             body.push_str(&if self.carries_own_opener {
                 let mut t = self.thought.clone();
                 if self.think_closed {
@@ -475,7 +572,7 @@ impl TurnAccum {
         self.prefill_at = Some(messages.len() - 1);
     }
 
-    /// Why: #3833.
+    /// Why: #3833, #3866.
     fn as_sent(&self, messages: &[Message]) -> Vec<Message> {
         let mut sent = messages.to_vec();
         let is_prefill = |i: usize| sent.get(i).is_some_and(|m| m.role == "assistant");
@@ -484,9 +581,42 @@ impl TurnAccum {
         if written.trim().is_empty() {
             sent.remove(i);
         } else {
-            sent[i] = Message::system(crate::cut_turn::note(&written, self.think_closed));
+            sent[i] = Message::system(self.note_carrying(&written));
         }
         sent
+    }
+
+    /// Why: #3866.
+    fn note_carrying(&self, written: &str) -> String {
+        let handed = self.handed_thought();
+        if handed.len() == self.bare_thought().len() {
+            return crate::cut_turn::note(written, self.think_closed);
+        }
+        let thought = if self.think_closed {
+            crate::budget_request::conclude_now_prefill(handed)
+        } else {
+            crate::budget_request::continue_thinking_prefill(handed)
+        };
+        crate::cut_turn::tail_note(&format!("{thought}{}", self.answer), self.think_closed)
+    }
+
+    fn handed_thought(&self) -> &str {
+        crate::cut_turn::tail(self.bare_thought(), self.note_tail_bytes.unwrap_or(usize::MAX))
+    }
+
+    fn bare_thought(&self) -> &str {
+        let inline = self.carries_own_opener.then(|| crate::cut_turn::without_opener(&self.thought));
+        inline.flatten().unwrap_or(&self.thought)
+    }
+
+    /// Why the size of what goes out, not of the thought held here: #3866.
+    fn sent_chars(&self, messages: &[Message]) -> usize {
+        let (system, prompt) = if self.replies_to_a_note() {
+            measure_request_context(&self.as_sent(messages))
+        } else {
+            measure_request_context(messages)
+        };
+        system + prompt
     }
 
     /// Why ahead of the prefill: #3833.
@@ -506,10 +636,21 @@ impl TurnAccum {
             return;
         }
         let tail = message.content.clone().unwrap_or_default();
+        if self.is_final_answer(&tail) {
+            self.close_thought();
+        }
         self.absorb_reply("", &tail);
         message.content = Some(self.deliverable(""));
         self.remove_prefill(messages);
         self.clear();
+    }
+
+    /// Why a finished reply's unmarked text is the answer, not more thought: #3866.
+    fn is_final_answer(&self, tail: &str) -> bool {
+        self.continues_by_note
+            && !tail.trim().is_empty()
+            && crate::cut_turn::leading_think(tail).is_none()
+            && !(self.carries_own_opener && tail.contains(crate::budget_request::THINK_CLOSE.trim()))
     }
 
     /// Why the message goes and the regions stay: #1221, #3614.
@@ -533,6 +674,11 @@ impl TurnAccum {
         } else {
             Some(d)
         }
+    }
+
+    /// Why the answer of a call never handed back counts too: #3866.
+    fn answer_at_escalation(&self) -> Option<String> {
+        self.pending_answer().or_else(|| Some(self.answer.clone()).filter(|a| !a.trim().is_empty()))
     }
 
     /// Why one rule for `fold` and `pending_answer`, and the whole thought when
@@ -568,6 +714,8 @@ impl TurnAccum {
         self.carries_own_opener = false;
         self.prefill_at = None;
         self.superseded = false;
+        self.unmarked.clear();
+        self.rereads_in_a_row = 0;
     }
 }
 
@@ -582,10 +730,20 @@ fn seat_resumed_prefill(messages: &mut [Message]) -> Option<usize> {
     Some(messages.len() - 1)
 }
 
+/// What a cut-off call added to its turn: #3833, #3866.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliceKind {
+    Nothing,
+    Reread,
+    Progress,
+}
+
+#[derive(Default)]
 struct Stitched {
     reasoning: String,
     content: String,
     repeated: bool,
+    closes_thought: bool,
 }
 
 /// Why three bounds, checked in this order: #2171. Why it can differ from
@@ -632,16 +790,15 @@ fn recover_intra_turn_stall(
     trajectory: &mut Trajectory,
     turns: u32,
     completion_tokens: Option<u32>,
-    stall_recoveries_used: &mut u32,
+    stall_recoveries_used: u32,
     stall_recovery_budget: u32,
     bound: BoundRef,
 ) {
     messages.pop();
-    *stall_recoveries_used = stall_recoveries_used.saturating_add(1);
     trajectory.append_intra_turn_stall_recovered(
         turns,
         completion_tokens,
-        *stall_recoveries_used,
+        stall_recoveries_used,
         stall_recovery_budget,
         bound,
     );
