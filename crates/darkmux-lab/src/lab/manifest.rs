@@ -98,6 +98,9 @@ pub struct RunManifest {
 /// Recorded by name; the run's own log names the tag.
 pub const RUNTIME_IMAGE_TESTS: &str = "darkmux-runtime";
 
+/// (#3861) Each runtime's exact versions: more than one when a run's starts picked different builds.
+pub type Builds = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RunIsolation {
     /// Absent when the setting was refused (#3112).
@@ -116,6 +119,9 @@ pub struct RunIsolation {
     /// uses both this and `runtimes`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub image_runtimes: std::collections::BTreeMap<String, String>,
+    /// (#3861) Builds a host sandbox got that the workload does not declare, under the part that ran them: `model`, `tests`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub default_runtimes: std::collections::BTreeMap<String, Builds>,
     /// (#3831) Kept, so an older darkmux rewriting the manifest never drops a newer field.
     #[serde(flatten)]
     pub extras: Map<String, Value>,
@@ -535,7 +541,7 @@ mod tests {
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();

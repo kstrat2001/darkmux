@@ -83,7 +83,7 @@ fn a_listener_beyond_the_loopback_is_exposed_and_named() {
     assert_eq!(exposed, all[4..].to_vec(), "every address, a LAN address, a link-local one off the loopback interface, a cut one");
     let found = vec![(4200, all[4].clone()), (4100, all[5].clone()), (4100, PortListener { pid: None, ..all[6].clone() }), (4100, cut)];
     let why = on_host::exposure_reason(BackendKind::Seatbelt, &found, 4100, 4200);
-    for part in ["[::]:4200 (the HMR port, pid 2)", "0.0.0.0:4100 (the app port, pid 3)", "192.168.1.5:4100 (the app port)", "[::1:2:3:4:5:6:7…]:4100 (an IPv6 address netstat cut short", "seatbelt", "127.0.0.1", "#3559", "server.hmr.host"] {
+    for part in ["[::]:4200 (the HMR port, pid 2)", "0.0.0.0:4100 (the app port, pid 3)", "192.168.1.5:4100 (the app port)", "[::1:2:3:4:5:6:7…]:4100 (an IPv6 address netstat cut short", "seatbelt", "beyond this machine's loopback", "127.0.0.1", "#3559", "server.hmr.host"] {
         assert!(why.contains(part), "missing `{part}` in: {why}");
     }
 }
@@ -157,7 +157,7 @@ fn a_preview_on_the_host_that_listens_beyond_the_loopback_is_stopped() {
     let v = until_status(&previews, "w", &["failed", "ready"], Duration::from_secs(20));
     assert_eq!(v["status"], "failed", "{v}");
     let why = v["error"].as_str().unwrap();
-    assert!(why.contains(&format!("0.0.0.0:{}", v["port"])) && why.contains("beyond this Mac's loopback"), "{why}");
+    assert!(why.contains(&format!("0.0.0.0:{}", v["port"])) && why.contains("beyond this machine's loopback"), "{why}");
     assert!(!seatbelt.removed.lock().unwrap().is_empty(), "its sandbox is removed");
     let wt = a_workspace(dir.path(), serde_json::json!({"schema_version": "1.1", "command": serve_on(HOST_ENV), "env": {"PORT": "{port}", "HOST": "{host}"}}));
     previews.start_in(BackendKind::Seatbelt, "w", &wt, &RecipeSource::Checkout(wt.clone())).unwrap();
@@ -191,7 +191,7 @@ fn a_listener_that_appears_after_ready_stops_the_preview() {
     std::fs::write(wt.join("listen"), "").unwrap();
     let v = until_status(&previews, "w", &["failed"], Duration::from_secs(20));
     assert_eq!(v["status"], "failed", "{v}");
-    assert!(v["error"].as_str().unwrap().contains("beyond this Mac's loopback"), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("beyond this machine's loopback"), "{v}");
 }
 
 /// Why: #3112.

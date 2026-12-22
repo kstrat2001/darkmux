@@ -203,6 +203,8 @@ fn pipe_into_own_group(cmd: &mut Command) {
         // own group; darkmux's own group is never touched.
         unsafe {
             cmd.pre_exec(|| {
+                // Unchecked, and never `CommandExt::process_group`: `EPERM` when the command leads its own session.
+                // Why: #3849.
                 libc::setpgid(0, 0);
                 Ok(())
             });
@@ -387,6 +389,18 @@ mod tests {
                 assert_eq!(code, Some(3));
                 assert_eq!(String::from_utf8_lossy(&stdout), "hi");
             }
+            other => panic!("expected Finished, got {other:?}"),
+        }
+    }
+
+    /// Why: #3849.
+    #[test]
+    #[serial_test::serial]
+    fn a_command_that_leads_its_own_session_still_runs() {
+        let mut cmd = sh("printf ok");
+        darkmux_platform::in_a_session_of_its_own(&mut cmd);
+        match run_bounded(cmd, Duration::from_secs(20)) {
+            Bounded::Finished { success, stdout, .. } => assert!(success && stdout == b"ok"),
             other => panic!("expected Finished, got {other:?}"),
         }
     }

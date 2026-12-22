@@ -176,6 +176,48 @@ fn each_runtime_says_which_part_of_the_run_used_it() {
     );
 }
 
+/// Why: #3861.
+#[test]
+fn a_default_runtime_is_shared_for_the_parts_that_got_it() {
+    let doc = workload(None, json!({}));
+    let run = |sandbox: &str, tests: &str, builds: Value| {
+        manifest(json!({"sandbox": sandbox, "tests": tests, "default_runtimes": builds}))
+    };
+    let both = json!({"model": {"node": ["24.22.3"]}, "tests": {"node": ["24.22.3"]}});
+    let model = json!({"model": {"node": ["22.23.5"]}});
+    for (m, want) in [
+        (run("seatbelt", "seatbelt", both.clone()), json!([entry("node", "24.22.3", "24", "darkmux", &["model", "tests"])])),
+        (run("landlock", "host", model.clone()), json!([entry("node", "22.23.5", "22", "darkmux", &["model"])])),
+        (run("seatbelt", "seatbelt", json!({"tests": {"node": ["26.13.1"]}})), json!([entry("node", "26.13.1", "26", "darkmux", &["tests"])])),
+        (run("docker", "docker:x", both), json!([])),
+        (run("seatbelt", "seatbelt", json!({"model": {"node": "24.22.3"}})), json!([])),
+    ] {
+        assert_eq!(shared(&m, &doc)["runtimes"], want, "{m}");
+    }
+    let beside = manifest(json!({"sandbox": "seatbelt", "tests": "seatbelt", "runtimes": {"python": "3.13.18"}, "default_runtimes": model}));
+    assert_eq!(
+        shared(&beside, &workload(None, json!({"python": "3.13"})))["runtimes"],
+        json!([
+            entry("python", "3.13.18", "3.13", "darkmux", &["model", "tests"]),
+            entry("node", "22.23.5", "22", "darkmux", &["model"])
+        ])
+    );
+}
+
+/// The site refuses a bundle that names one runtime from one source twice. Why: #3861.
+#[test]
+fn a_run_that_got_two_builds_of_a_runtime_names_neither_and_says_why() {
+    for builds in [
+        json!({"model": {"node": ["24.22.3"]}, "tests": {"node": ["22.23.5"]}}),
+        json!({"model": {"node": ["22.23.5", "24.22.3"]}}),
+    ] {
+        let mut why = Vec::new();
+        let m = manifest(json!({"sandbox": "seatbelt", "tests": "seatbelt", "default_runtimes": builds}));
+        assert_eq!(isolation_from(&m, None, &mut why)["runtimes"], json!([]));
+        assert!(why.len() == 1 && why[0].contains("node") && why[0].contains("22.23.5, 24.22.3"), "{why:?}");
+    }
+}
+
 /// Why: #3860.
 #[test]
 fn the_image_is_the_one_the_work_ran_in() {

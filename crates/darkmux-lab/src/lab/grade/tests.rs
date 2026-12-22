@@ -1440,6 +1440,7 @@ fn the_grader_in_a_container_reaches_the_hosts_verdicts() {
     write(&weak, "test/b.t", "other=2");
     let contained = Runner {
         runtimes: Default::default(),
+        builds: Default::default(),
         placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker),
         user: None,
         sandbox: Some(darkmux_sandbox::BackendKind::Docker),
@@ -1952,6 +1953,73 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
     assert!(matches!(ran.outcome, SuiteOutcome::Exited { code: Some(0) }), "the suite command failed");
     let seen = fs::read_to_string(root.join("copy/result/seen.txt")).unwrap();
     assert_eq!(seen.lines().next(), Some("v24.22.3"), "{seen}");
+    assert_eq!(serde_json::json!(*runner.builds.borrow()), serde_json::json!({"node": ["24.22.3"]}), "kept (#3861)");
+}
+
+/// Why: #3861.
+#[test]
+fn the_suites_undeclared_builds_join_what_the_run_recorded() {
+    let tmp = TempDir::new().unwrap();
+    let loaded = |runtimes: serde_json::Value| crate::workloads::types::LoadedWorkload {
+        manifest: serde_json::from_value(serde_json::json!({
+            "workload": {"id": "w", "provider": "coding-task", "runtimes": runtimes}
+        }))
+        .unwrap(),
+        base_dir: tmp.path().to_path_buf(),
+        source: crate::workloads::types::WorkloadSource::User,
+        lab_inputs: None,
+        image_runtimes: Default::default(),
+        placement: None,
+    };
+    let write_run = |isolation: serde_json::Value| {
+        fs::write(tmp.path().join("manifest.json"), serde_json::json!({"isolation": isolation}).to_string()).unwrap();
+    };
+    let recorded = || serde_json::json!(RunManifest::read(tmp.path()).unwrap().isolation.unwrap().default_runtimes);
+    let runner = Runner::host();
+    let got = |version: &str| {
+        crate::lab::runtimes::keep(&mut runner.builds.borrow_mut(), &[("node".to_string(), version.to_string())].into());
+    };
+    let before = serde_json::json!({"model": {"node": ["24.22.3"]}});
+    let run = serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "default_runtimes": before.clone()});
+
+    write_run(run.clone());
+    record_suite_builds(tmp.path(), &loaded(serde_json::json!({})), &runner).unwrap();
+    assert_eq!(recorded(), before, "a suite that got none adds none");
+    got("24.22.3");
+    record_suite_builds(tmp.path(), &loaded(serde_json::json!({"node": "24"})), &runner).unwrap();
+    assert_eq!(recorded(), before, "a declared runtime is in `runtimes`");
+    note_suite_builds(tmp.path(), &loaded(serde_json::json!({})), Some(&runner));
+    assert_eq!(recorded(), serde_json::json!({"model": {"node": ["24.22.3"]}, "tests": {"node": ["24.22.3"]}}));
+    got("22.23.5");
+    record_suite_builds(tmp.path(), &loaded(serde_json::json!({})), &runner).unwrap();
+    assert_eq!(recorded()["tests"], serde_json::json!({"node": ["22.23.5", "24.22.3"]}), "both, never the last alone");
+}
+
+/// Why: #3861.
+#[test]
+#[serial_test::serial]
+fn a_graded_seatbelt_run_records_the_undeclared_node_its_suite_got() {
+    darkmux_types::run_in_own_process!();
+    if !darkmux_sandbox::SeatbeltBackend::available() || darkmux_platform::current().node_release_platform().is_none() {
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    // SAFETY: this test runs in a process of its own.
+    unsafe {
+        std::env::set_var("DARKMUX_SANDBOX", "seatbelt");
+        std::env::set_var("DARKMUX_TESTS_ON_HOST", "false");
+        std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path());
+    }
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt"});
+    });
+    regrade_at(&run_dir, None, false).unwrap();
+    let recorded = || RunManifest::read(&run_dir).unwrap().isolation.unwrap().default_runtimes;
+    assert!(recorded().is_empty(), "nothing recorded without --record");
+    regrade_at(&run_dir, None, true).unwrap();
+    assert_eq!(serde_json::json!(recorded()), serde_json::json!({"tests": {"node": ["26.13.1"]}}), "the default line");
 }
 
 /// Why: #3831.

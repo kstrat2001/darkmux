@@ -264,6 +264,7 @@ impl WorkloadProvider for CodingTaskProvider {
                 final_hash,
                 refused_artifacts: &refused_artifacts,
                 verify: verify_outcome,
+                test_builds: verify.as_ref().map(VerifyPlan::builds).unwrap_or_default(),
                 placement,
             },
             &dispatched,
@@ -526,8 +527,7 @@ fn dispatch_opts(
 
 fn dispatch_via_internal(opts: darkmux_crew::dispatch::DispatchOpts) -> Result<(Dispatched, Option<PathBuf>)> {
     let result = darkmux_crew::dispatch::dispatch(opts).context("internal-runtime dispatch via lab harness")?;
-    let dispatched = Dispatched { exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr };
-    Ok((dispatched, result.out_dir))
+    Ok(Dispatched::of(result))
 }
 
 /// Named like a dispatch's own out dir, so `darkmux doctor`'s temp-residue check finds it. Why: #3014.
@@ -767,6 +767,8 @@ pub(crate) struct TestRunner {
     /// Says why Docker was needed when a contained run could not start; `None` on the host. Why: #3112.
     pub read: Option<darkmux_sandbox::Selection>,
     pub runtimes: darkmux_crew::managed_toolchain::Declarations,
+    /// What its commands got, over every start. Why: #3861.
+    pub builds: std::cell::RefCell<crate::lab::manifest::Builds>,
 }
 
 /// Read once per run, so the prompt, verify, dispatch, manifest and grader agree by construction.
@@ -814,11 +816,23 @@ impl TestRunner {
             sandbox: Some(sandbox),
             read,
             runtimes,
+            builds: Default::default(),
         })
     }
 
     pub(crate) fn host() -> Self {
-        Self { placement: Placement::Host, user: None, sandbox: None, read: None, runtimes: Default::default() }
+        Self { placement: Placement::Host, user: None, sandbox: None, read: None, runtimes: Default::default(), builds: Default::default() }
+    }
+
+    /// The one way a verify or suite command starts, so none goes unrecorded. Why: #3861.
+    pub(crate) fn run(
+        &self,
+        run: &contained_command::Run<'_>,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<Bounded, contained_command::NotRun> {
+        let (ran, got) = contained_command::run_supplied(&self.placement, run, timeout)?;
+        crate::lab::runtimes::keep(&mut self.builds.borrow_mut(), &got);
+        Ok(ran)
     }
 
     /// Where the run's sandbox places `tree`, which is `/workspace` only under Docker. Why: #3112.
@@ -841,6 +855,12 @@ pub(crate) struct VerifyPlan {
     command: String,
     workdir: String,
     env: Vec<(String, String)>,
+}
+
+impl VerifyPlan {
+    fn builds(&self) -> crate::lab::manifest::Builds {
+        self.runner.builds.borrow().clone()
+    }
 }
 
 fn prompt_and_verify_plan(
@@ -893,7 +913,7 @@ fn run_verify_command(
         name_prefix: "darkmux-verify",
         env: &plan.env,
     };
-    let ran = contained_command::run(&plan.runner.placement, &run, darkmux_crew::bounded_command::configured_timeout());
+    let ran = plan.runner.run(&run, darkmux_crew::bounded_command::configured_timeout());
     let (passed, details, output) = verify_result(ran, &plan.command, &plan.runner)?;
     fs::write(run_dir.join("verify-output.txt"), &output)?;
     Ok(Some(crate::workloads::types::VerifyOutcome { passed, details }))
@@ -1022,6 +1042,7 @@ pub(crate) fn run_isolation(
         image_not_used: declared.filter(|_| !image_used).map(str::to_string),
         runtimes: Default::default(),
         image_runtimes: Default::default(),
+        default_runtimes: Default::default(),
     }
 }
 
@@ -1038,12 +1059,13 @@ pub(crate) fn dispatch_isolation(
         image_not_used: declared.filter(|_| kind != Some(darkmux_sandbox::BackendKind::Docker)).map(str::to_string),
         runtimes: Default::default(),
         image_runtimes: Default::default(),
+        default_runtimes: Default::default(),
     }
 }
 
-pub(crate) fn announce_image_not_used(isolation: &crate::lab::manifest::RunIsolation) {
-    if let Some(image) = isolation.image_not_used.as_deref() {
-        eprintln!("{}", contained_command::image_not_used_note(image));
+pub(crate) fn announce_image_not_used(isolation: &crate::lab::manifest::RunIsolation, sandbox: Option<darkmux_sandbox::BackendKind>) {
+    if let Some((image, kind)) = isolation.image_not_used.as_deref().zip(sandbox) {
+        eprintln!("{}", contained_command::image_not_used_note(image, kind));
     }
 }
 
@@ -1058,6 +1080,8 @@ pub(crate) struct FinishInputs<'a> {
     pub final_hash: Option<String>,
     pub refused_artifacts: &'a [RefusedArtifact],
     pub verify: Option<crate::workloads::types::VerifyOutcome>,
+    /// What the verify command got; the grader adds its suite's. Why: #3861.
+    pub test_builds: crate::lab::manifest::Builds,
     pub placement: RunPlacement,
 }
 
@@ -1065,6 +1089,8 @@ pub(crate) struct FinishInputs<'a> {
 /// Why: #3953.
 pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResult> {
     let end = d.end();
+    let mut model_builds = crate::lab::manifest::Builds::new();
+    crate::lab::runtimes::keep(&mut model_builds, &d.runtimes);
     let recorded_verify =
         f.verify.as_ref().map(|v| VerifyReport { passed: v.passed, details: v.details.clone() });
     write_manifest(
@@ -1086,6 +1112,11 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
                     crate::lab::runtimes::supplied_here(&f.placement),
                 ),
                 image_runtimes: crate::lab::runtimes::measured(f.loaded, crate::lab::runtimes::in_docker(&f.placement)),
+                default_runtimes: crate::lab::runtimes::undeclared(
+                    &f.loaded.manifest.workload.runtimes,
+                    &model_builds,
+                    &f.test_builds,
+                ),
                 ..run_isolation(
                     f.loaded.manifest.workload.image.as_deref(),
                     f.placement.tests_on_host,
@@ -1321,8 +1352,8 @@ mod tests {
         for (i, (exit_code, stdout, ok, escalation, errored)) in cases.into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into() };
-            let r = finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, placement: placed(darkmux_sandbox::BackendKind::Docker) }, &d).unwrap();
+            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default() };
+            let r = finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement: placed(darkmux_sandbox::BackendKind::Docker) }, &d).unwrap();
             assert_eq!(r.ok, ok, "case {i}");
             assert_eq!(r.escalation.as_deref(), escalation, "case {i}");
             assert_eq!(r.error.is_some(), errored, "case {i}: an escalation is not an error");
@@ -1379,13 +1410,61 @@ mod tests {
         for (i, (placement, want)) in [(placed(BackendKind::Seatbelt), true), (on_host, true), (placed(BackendKind::Docker), false)].into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new() };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, placement }, &d).unwrap();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             let recorded = manifest["isolation"].get("runtimes").cloned();
             let expected = want.then(|| serde_json::json!({"node": "24.22.3"}));
             assert_eq!(recorded, expected, "case {i} on {platform}: {manifest}");
         }
+    }
+
+    fn builds(name: &str, versions: &[&str]) -> crate::lab::manifest::Builds {
+        [(name.to_string(), versions.iter().map(|v| v.to_string()).collect())].into()
+    }
+
+    /// Why: #3861.
+    #[test]
+    fn the_manifest_records_the_undeclared_builds_each_part_got() {
+        let tmp = TempDir::new().unwrap();
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let each = serde_json::json!({"model": {"node": ["24.22.3"]}, "tests": {"node": ["22.23.5"]}});
+        for (declared, want) in [(None, Some(each)), (Some("24"), None)] {
+            let mut spec = basic_spec();
+            spec.runtimes = declared.iter().map(|v| ("node".to_string(), v.to_string())).collect();
+            let loaded = make_loaded(spec, tmp.path().to_path_buf());
+            let run_dir = tmp.path().join(format!("run-{}", declared.unwrap_or("none")));
+            fs::create_dir_all(&run_dir).unwrap();
+            let node = [("node".to_string(), "24.22.3".to_string())].into();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: node };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: builds("node", &["22.23.5"]), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest["isolation"].get("default_runtimes").cloned(), want, "declared {declared:?}: {manifest}");
+        }
+    }
+
+    /// Why: #3861.
+    #[test]
+    #[serial_test::serial]
+    fn a_seatbelt_verify_run_keeps_the_undeclared_node_it_got() {
+        darkmux_types::run_in_own_process!();
+        if !darkmux_sandbox::SeatbeltBackend::available() || darkmux_platform::current().node_release_platform().is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let sandbox = tmp.path().join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join(".nvmrc"), "22\n").unwrap();
+        let state = TempDir::new().unwrap();
+        let _state = SettingsGuard::set(&[(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path().to_str().unwrap())]);
+        let loaded = make_loaded(verify_spec("node"), tmp.path().to_path_buf());
+        let seatbelt = placed(darkmux_sandbox::BackendKind::Seatbelt);
+        let plan = verify_plan(&loaded, &sandbox, |l| TestRunner::for_workload(l, &seatbelt)).unwrap().unwrap();
+        run_verify_command(Some(&plan), tmp.path(), &sandbox).unwrap();
+        let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap();
+        assert!(out.contains("v22.23.5"), "{out}");
+        assert_eq!(plan.builds(), builds("node", &["22.23.5"]));
     }
 
     /// Why: #3832.
@@ -1438,8 +1517,8 @@ mod tests {
         for (i, (placement, want)) in [(placed(BackendKind::Docker), true), (on_host, true), (placed(BackendKind::Seatbelt), false)].into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("img{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new() };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, placement }, &d).unwrap();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             let recorded = manifest["isolation"].get("image_runtimes").cloned();
             assert_eq!(recorded, want.then(|| serde_json::json!({"node": "22.21.1"})), "case {i}: {manifest}");
@@ -1467,6 +1546,7 @@ mod tests {
         let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
         assert!(outcome.passed, "{out}");
         assert!(out.contains("v24.22.3") && out.contains(node.to_str().unwrap()), "{out}");
+        assert_eq!(plan.unwrap().builds(), builds("node", &["24.22.3"]), "a start's build is kept (#3861)");
     }
 
     /// Why: #3831.
@@ -1566,7 +1646,7 @@ mod tests {
         let runtime_image = run_isolation(None, false, Ok(BackendKind::Docker));
         assert_eq!(runtime_image.tests.as_deref(), Some("docker:darkmux-runtime"));
         assert_eq!(run_isolation(None, false, Err("bad".into())).sandbox, None);
-        let note = contained_command::image_not_used_note("node:22");
+        let note = contained_command::image_not_used_note("node:22", BackendKind::Seatbelt);
         for part in ["`node:22`", "seatbelt", "isolation.image_not_used", "darkmux config set runtime.sandbox docker"] {
             assert!(note.contains(part), "missing `{part}` in: {note}");
         }
@@ -2808,6 +2888,7 @@ mod tests {
                 extras: Default::default(),
                 runtimes: Default::default(),
                 image_runtimes: Default::default(),
+                default_runtimes: Default::default(),
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),
                 image_not_used: None,
@@ -2892,11 +2973,11 @@ mod tests {
     #[test]
     fn verify_paths_name_the_sandbox_as_the_placement_sees_it() {
         let sandbox = Path::new("/tmp/sb");
-        let contained = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() };
+        let contained = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default(), builds: Default::default() };
         assert_eq!(contained.view(sandbox), "/workspace");
         // A Seatbelt sandbox sees the tree at its own canonical path. Why: #3112.
         let real = tempfile::TempDir::new().unwrap();
-        let seatbelt = TestRunner { placement: Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Seatbelt), read: None, runtimes: Default::default() };
+        let seatbelt = TestRunner { placement: Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Seatbelt), read: None, runtimes: Default::default(), builds: Default::default() };
         assert_eq!(seatbelt.view(real.path()), real.path().canonicalize().unwrap().display().to_string());
         assert_eq!(TestRunner::host().view(sandbox), "/tmp/sb");
         assert_eq!(verify_workdir(Some("${SANDBOX_DIR}/app"), "/workspace").unwrap(), "app");
@@ -2912,7 +2993,7 @@ mod tests {
     /// Why: #3355.
     #[test]
     fn a_verify_that_never_ran_fails_and_says_why() {
-        let docker_runner = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() };
+        let docker_runner = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default(), builds: Default::default() };
         let never = contained_command::NotRun("Unable to find image".into());
         let (passed, details, output) = verify_result(Err(never), "npm test", &docker_runner).unwrap();
         assert!(!passed && details.contains("Unable to find image") && details.contains("runtime.tests_on_host"), "{details}");
@@ -2969,7 +3050,7 @@ mod tests {
         );
         spec.verify.as_mut().unwrap().cwd = Some("app".into());
         let loaded = make_loaded(spec, tmp.path().to_path_buf());
-        let contained = |_: &LoadedWorkload| Ok(TestRunner { placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() });
+        let contained = |_: &LoadedWorkload| Ok(TestRunner { placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default(), builds: Default::default() });
         let plan = verify_plan(&loaded, &sandbox, contained).unwrap();
         let outcome = run_verify_command(plan.as_ref(), &run_dir, &sandbox).unwrap().unwrap();
         let output = fs::read_to_string(run_dir.join("verify-output.txt")).unwrap();

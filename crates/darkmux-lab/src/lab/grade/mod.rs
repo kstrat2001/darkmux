@@ -523,7 +523,7 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
         name_prefix: "darkmux-grade",
         env: &[],
     };
-    let ran = contained_command::run(&runner.placement, &run, Duration::from_secs(seconds));
+    let ran = runner.run(&run, Duration::from_secs(seconds));
     // A child that dies in the same instant reads as `Finished`, which would grade a red suite. Why: #3774.
     if darkmux_types::interrupt::is_set() {
         return Err(Interrupted.into());
@@ -1091,16 +1091,18 @@ pub(crate) fn apply(
         .and_then(|v| v.coverage_min_pct);
     let (ungraded, tests_added) = ungraded_verdict(spec, coverage, raw, gate);
     let placement = placement.unwrap_or_else(crate::providers::coding_task::RunPlacement::read);
-    let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), Runner::for_workload(loaded, &placement)) {
-        (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, &runner),
+    let runner = Runner::for_workload(loaded, &placement);
+    let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
+        (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
         (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
-        (_, Err(e)) => (cannot_grade(&e), None),
+        (_, Err(e)) => (cannot_grade(e), None),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     let tests_added = tests_added.or_else(|| {
         let baseline = baseline_test_count(fixture)?;
         Some(graded.tests_passed? as i64 - baseline as i64)
     });
+    note_suite_builds(run_dir, loaded, runner.as_ref().ok());
     let record = record_or_stop(run_dir, graded, &ungraded, stopped)?;
     let passed = ungraded.passed && record.passed;
     let details = RunManifest::read(run_dir)
@@ -1112,6 +1114,27 @@ pub(crate) fn apply(
         details,
         tests_added,
     }))
+}
+
+/// Best effort: provenance never fails a run. Why: #489, #3861.
+fn note_suite_builds(run_dir: &Path, loaded: &crate::workloads::types::LoadedWorkload, runner: Option<&Runner>) {
+    if let Some(Err(e)) = runner.map(|r| record_suite_builds(run_dir, loaded, r)) {
+        eprintln!("darkmux: warn: could not record the runtimes the grader's suite got: {e:#}");
+    }
+}
+
+fn record_suite_builds(run_dir: &Path, loaded: &crate::workloads::types::LoadedWorkload, runner: &Runner) -> Result<()> {
+    use crate::lab::runtimes::{add_builds, undeclared};
+    let got = undeclared(&loaded.manifest.workload.runtimes, &Default::default(), &runner.builds.borrow());
+    if got.is_empty() {
+        return Ok(());
+    }
+    let mut manifest = RunManifest::read(run_dir)?;
+    let Some(isolation) = manifest.isolation.as_mut() else {
+        return Ok(());
+    };
+    add_builds(&mut isolation.default_runtimes, got);
+    manifest.write(run_dir)
 }
 
 /// Recorded first, then the stop is passed on, whether or not the record could be written. Why: #3774.
@@ -1218,6 +1241,7 @@ fn grade_kept(
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
     let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
+    record.then(|| record_suite_builds(run_dir, &loaded, &runner)).transpose()?;
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     Ok(graded)
 }

@@ -2,6 +2,7 @@
 //! sandbox. [`Placement::Host`] runs it as the darkmux user, only by the operator's explicit choice.
 
 use crate::bounded_command::{run_bounded, Bounded};
+use crate::managed_toolchain::Supplied;
 use darkmux_sandbox::{Access, DockerBackend, Limits, Mount, Network, Query, SandboxBackend, SandboxHandle, SandboxPolicy};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -137,9 +138,9 @@ pub fn toolchain_mounts(toolchain: &darkmux_sandbox::toolchain::Toolchain) -> im
 }
 
 /// (#3561) The tree's working directory's declaration, then the tree's; a container keeps its image's.
-fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<darkmux_sandbox::toolchain::Toolchain, NotRun> {
+fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<(darkmux_sandbox::toolchain::Toolchain, Supplied), NotRun> {
     if !backend.kind().on_host() {
-        return Ok(darkmux_sandbox::toolchain::Toolchain::default());
+        return Ok(Default::default());
     }
     let workdir = run.tree.join(run.workdir.trim_matches('/'));
     let installed = crate::managed_toolchain::for_sandbox(&[&workdir, run.tree], run.runtimes, darkmux_flow::payload::ToolchainUse::Command, None, &mut |n| {
@@ -149,13 +150,14 @@ fn toolchain_for(backend: &dyn SandboxBackend, run: &Run) -> Result<darkmux_sand
     })
     .map_err(NotRun)?;
     let managed = crate::managed_toolchain::managed(&installed);
-    Ok(darkmux_sandbox::toolchain::with_managed(&managed, backend.default_path().unwrap_or_default()))
+    let toolchain = darkmux_sandbox::toolchain::with_managed(&managed, backend.default_path().unwrap_or_default());
+    Ok((toolchain, crate::managed_toolchain::supplied(&installed)))
 }
 
 /// (#3831) `None` when the workload declares none: the host's PATH as it is.
-fn host_path_with(declared: &crate::managed_toolchain::Declarations) -> Result<Option<String>, NotRun> {
+fn host_path_with(declared: &crate::managed_toolchain::Declarations) -> Result<(Option<String>, Supplied), NotRun> {
     if declared.is_empty() {
-        return Ok(None);
+        return Ok(Default::default());
     }
     let installed = crate::managed_toolchain::declared_on_host(declared, darkmux_flow::payload::ToolchainUse::Command, &mut |n| {
         if let Some(line) = crate::managed_toolchain::said(n) {
@@ -165,7 +167,7 @@ fn host_path_with(declared: &crate::managed_toolchain::Declarations) -> Result<O
     .map_err(NotRun)?;
     let bins: Vec<PathBuf> = installed.iter().map(|i| i.bin()).collect();
     let host = std::env::var("PATH").unwrap_or_default();
-    Ok(Some(darkmux_sandbox::toolchain::search_path(&bins, &host)))
+    Ok((Some(darkmux_sandbox::toolchain::search_path(&bins, &host)), crate::managed_toolchain::supplied(&installed)))
 }
 
 /// (#3112) Docker's likely cause only under Docker.
@@ -182,26 +184,27 @@ pub fn container_args(image: &str, name: &str, run: &Run) -> Vec<String> {
 
 /// The caller read the setting once for the whole unit of work and placed this command with it, so everything that
 /// unit does agrees by construction.
-pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<SandboxHandle>), NotRun> {
+pub fn command(placement: &Placement, run: &Run) -> Result<(Command, Option<SandboxHandle>, Supplied), NotRun> {
     refuse_darkmux_names(run.env)?;
     match placement {
         Placement::Host => {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(run.command).current_dir(run.tree.join(run.workdir));
             cmd.envs(run.env.iter().map(|(k, v)| (k, v)));
-            if let Some(path) = host_path_with(run.runtimes)? {
+            let (path, supplied) = host_path_with(run.runtimes)?;
+            if let Some(path) = path {
                 cmd.env("PATH", path);
             }
-            Ok((cmd, None))
+            Ok((cmd, None, supplied))
         }
         Placement::Container(image, kind) => {
             let backend = darkmux_sandbox::backend_of(*kind);
             static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let name = format!("{}-{}-{n}", run.name_prefix, std::process::id());
-            let toolchain = toolchain_for(backend, run)?;
+            let (toolchain, supplied) = toolchain_for(backend, run)?;
             let (cmd, handle) = backend.run(&policy_with(image, &name, run, backend, &toolchain));
-            Ok((cmd, Some(handle)))
+            Ok((cmd, Some(handle), supplied))
         }
     }
 }
@@ -225,9 +228,14 @@ fn sentinel_dir_for(name: &str, tree: &Path) -> Option<PathBuf> {
 
 /// `Err` is a container that never ran the command; `Finished` is always the command's own exit.
 pub fn run(placement: &Placement, run: &Run, timeout: Duration) -> Result<Bounded, NotRun> {
-    let (cmd, container) = command(placement, run)?;
+    run_supplied(placement, run, timeout).map(|(ran, _)| ran)
+}
+
+/// (#3861) [`run`], with the builds darkmux supplied to the command.
+pub fn run_supplied(placement: &Placement, run: &Run, timeout: Duration) -> Result<(Bounded, Supplied), NotRun> {
+    let (cmd, container, supplied) = command(placement, run)?;
     let Some(handle) = container else {
-        return Ok(run_bounded(cmd, timeout));
+        return Ok(with_supplied(run_bounded(cmd, timeout), supplied));
     };
     reap_orphaned_containers_in(darkmux_sandbox::for_handle(&handle));
     let sentinel_dir = sentinel_dir_for(&handle.id, run.tree)
@@ -241,7 +249,15 @@ pub fn run(placement: &Placement, run: &Run, timeout: Duration) -> Result<Bounde
         remove_container(&handle);
     }
     let _ = std::fs::remove_dir_all(&sentinel_dir);
-    started(ran, handle.backend)
+    started(ran, handle.backend).map(|ran| with_supplied(ran, supplied))
+}
+
+/// A command that never started used no build. Why: #3861.
+fn with_supplied(ran: Bounded, supplied: Supplied) -> (Bounded, Supplied) {
+    match ran {
+        Bounded::SpawnFailed(_) => (ran, Supplied::new()),
+        _ => (ran, supplied),
+    }
 }
 
 /// `create_dir` and `create_new` refuse anything already there, a link included, so nothing is followed.
@@ -312,7 +328,7 @@ pub fn lab_test_image_in(
         // (#3112) Noted and recorded (`isolation.image_not_used`), not refused, which would make Docker a requirement for
         // every pinned workload on a Mac.
         if let Some(image) = workload_image {
-            eprintln!("{}", image_not_used_note(image));
+            eprintln!("{}", image_not_used_note(image, sandbox));
         }
         return Ok("host".to_string());
     }
@@ -334,11 +350,12 @@ fn tests_need_docker(needs: Option<String>) -> String {
     )
 }
 
-pub fn image_not_used_note(image: &str) -> String {
+pub fn image_not_used_note(image: &str, sandbox: darkmux_sandbox::BackendKind) -> String {
     format!(
-        "darkmux lab: the workload pins image `{image}`, but the seatbelt sandbox runs this machine's own \
+        "darkmux lab: the workload pins image `{image}`, but {} runs this machine's own \
          toolchain, so the image is not used (recorded as isolation.image_not_used in the run's manifest); \
-         to run the tests in it, `darkmux config set runtime.sandbox docker`"
+         to run the tests in it, `darkmux config set runtime.sandbox docker`",
+        darkmux_sandbox::placed_in(sandbox),
     )
 }
 
@@ -357,6 +374,16 @@ mod tests {
 
     fn a_run<'a>(mounts: &'a [(PathBuf, String)], user: Option<String>) -> Run<'a> {
         Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "npm test", tree: Path::new("/tmp/s/tree"), workdir: "pkg", mounts, user, name_prefix: "darkmux-test", env: &[] }
+    }
+
+    /// Why: #3849.
+    #[test]
+    fn an_unused_image_note_names_the_sandbox_that_ran() {
+        use darkmux_sandbox::BackendKind;
+        for (kind, other) in [(BackendKind::Landlock, "seatbelt"), (BackendKind::Seatbelt, "landlock")] {
+            let note = image_not_used_note("node:22", kind);
+            assert!(note.contains(&darkmux_sandbox::placed_in(kind)) && !note.contains(other), "{note}");
+        }
     }
 
     #[test]
@@ -460,7 +487,7 @@ mod tests {
 
     #[test]
     fn a_contained_command_spawns_docker_with_the_pinned_argv() {
-        let (cmd, handle) = command(&Placement::Container("node:22".into(), darkmux_sandbox::BackendKind::Docker), &a_run(&[], None)).unwrap();
+        let (cmd, handle, _) = command(&Placement::Container("node:22".into(), darkmux_sandbox::BackendKind::Docker), &a_run(&[], None)).unwrap();
         let name = handle.expect("a container run is named").id;
         let prefix = format!("darkmux-test-{}-", std::process::id());
         assert!(name.strip_prefix(&prefix).is_some_and(|n| n.parse::<u64>().is_ok()), "{name}");
@@ -572,12 +599,48 @@ mod tests {
         std::fs::create_dir_all(&tree).unwrap();
         let r = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: &tree, workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", env: &[] };
         let program = |placement: &Placement, setting: &str| {
-            under_sandbox(setting, || command(placement, &r).map(|(cmd, _)| cmd.get_program().to_string_lossy().into_owned()))
+            under_sandbox(setting, || command(placement, &r).map(|(cmd, ..)| cmd.get_program().to_string_lossy().into_owned()))
         };
         let on_host = program(&Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), "docker").unwrap();
         assert_ne!(on_host, "docker", "a Seatbelt placement ran `docker run ... host`");
         let in_docker = program(&Placement::Container("node:22".into(), darkmux_sandbox::BackendKind::Docker), "seatbelt").unwrap();
         assert_eq!(in_docker, "docker");
+    }
+
+    /// Builds the start without running it, so it needs no sandbox of its own. Why: #3861.
+    #[test]
+    #[serial_test::serial]
+    fn a_start_reports_the_node_it_picked_from_the_projects_own_files() {
+        darkmux_types::run_in_own_process!();
+        if darkmux_platform::current().node_release_platform().is_none() {
+            return;
+        }
+        let root = tempfile::TempDir::new().unwrap();
+        let tree = root.path().join("tree");
+        std::fs::create_dir_all(tree.join("pkg")).unwrap();
+        std::fs::write(tree.join(".nvmrc"), "22\n").unwrap();
+        let state = tempfile::TempDir::new().unwrap();
+        let env = [(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path().as_os_str())];
+        let supplied = |placement: &Placement, workdir: &str| {
+            let r = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "true", tree: &tree, workdir, mounts: &[], user: None, name_prefix: "darkmux-test", env: &[] };
+            with_env(&env, || command(placement, &r)).unwrap().2
+        };
+        let node = |version: &str| Supplied::from([("node".to_string(), version.to_string())]);
+        let seatbelt = Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt);
+        assert_eq!(supplied(&seatbelt, ""), node("22.23.5"));
+        std::fs::write(tree.join("pkg/.nvmrc"), "24\n").unwrap();
+        assert_eq!(supplied(&seatbelt, "pkg"), node("24.22.3"), "the working directory's own file");
+        let docker = Placement::Container("node:22".into(), darkmux_sandbox::BackendKind::Docker);
+        assert_eq!(supplied(&docker, ""), Supplied::new(), "the image's, which darkmux did not supply");
+        assert_eq!(supplied(&Placement::Host, ""), Supplied::new(), "the host's own");
+    }
+
+    #[test]
+    fn a_command_that_never_started_used_no_build() {
+        let supplied = Supplied::from([("node".to_string(), "24.22.3".to_string())]);
+        let failed = Bounded::SpawnFailed(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        assert!(with_supplied(failed, supplied.clone()).1.is_empty());
+        assert_eq!(with_supplied(Bounded::TimedOut { seconds: 1 }, supplied.clone()).1, supplied);
     }
 
     #[test]
@@ -774,13 +837,13 @@ mod tests {
         let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
         assert_eq!(out.lines().next(), Some("v24.22.3"), "{out}");
         assert_eq!(out.lines().last(), Some(node.to_str().unwrap()), "{out}");
-        let (cmd, _) = command(&Placement::Host, &a_run(&[], None)).unwrap();
+        let (cmd, ..) = command(&Placement::Host, &a_run(&[], None)).unwrap();
         assert!(cmd.get_envs().all(|(k, _)| k != "PATH"), "a run that declares nothing keeps the host's PATH");
     }
 
     #[test]
     fn a_host_run_is_sh_in_the_workdir() {
-        let (cmd, name) = command(&Placement::Host, &a_run(&[], None)).unwrap();
+        let (cmd, name, _) = command(&Placement::Host, &a_run(&[], None)).unwrap();
         assert!(name.is_none());
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp/s/tree/pkg")));
     }
@@ -948,7 +1011,7 @@ mod tests {
         let tree = tempfile::TempDir::new().unwrap();
         let env = [("SANDBOX_DIR".to_string(), "/a b/it's".to_string())];
         let run = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command: "printf %s \"$SANDBOX_DIR\"", tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", env: &env };
-        let (mut host, _) = command(&Placement::Host, &run).unwrap();
+        let (mut host, ..) = command(&Placement::Host, &run).unwrap();
         assert_eq!(String::from_utf8_lossy(&host.output().unwrap().stdout), "/a b/it's", "on the host");
         let docker = container_args("node:22", "darkmux-test-1", &run);
         assert!(docker.windows(2).any(|w| w[0] == "-e" && w[1] == "SANDBOX_DIR=/a b/it's"), "in a container: {docker:?}");

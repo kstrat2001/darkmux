@@ -245,6 +245,8 @@ pub struct DispatchResult {
     pub session_id: SessionId,
     /// The id every record of this execution names. `None` only for a result routed to a peer.
     pub execution: Option<ExecutionId>,
+    /// (#3861) The builds darkmux supplied to this execution's host sandbox. Empty with none, and through a mission or a peer.
+    pub runtimes: crate::managed_toolchain::Supplied,
     /// The host dir mounted at `/darkmux-out`; `None` for paths with no bookkeeping (the single-shot path).
     pub out_dir: Option<PathBuf>,
     /// The live tailer's fold, the one reading of the trajectory: never re-read from `out_dir`, which the model can

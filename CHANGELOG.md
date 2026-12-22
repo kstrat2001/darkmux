@@ -38,6 +38,13 @@ darkmux release.
   A run from before run manifest 1.4 carries `isolation: null`. The bundle is format 8 when any
   run recorded its isolation; a bundle of older runs only is the format it was, byte for byte. A
   site that reads up to 7 refuses an 8.
+- **A lab run records the Node darkmux picked for it (#3861).** Under Seatbelt or Landlock a workload
+  that declares no Node still runs darkmux's default managed Node, chosen from the project's own
+  `.nvmrc`, `.node-version` or `engines.node`. The run's manifest now records the exact build each
+  part got, as `isolation.default_runtimes` (`model` for the dispatch, `tests` for the verify command
+  and the grader's suite, a recorded regrade included), and `lab submit` shares it in `runtimes`, so
+  a Node 22 run and a Node 24 run no longer land in the same unknown bucket. A run that got two
+  builds of it shares neither, and `lab submit` says so.
 - **A Docker lab run measures its declared runtimes in its image (#3832).** At `lab run`'s
   preflight, before any model loads, each runtime the workload declares is read in the image the
   run's work runs in (`node --version`, `python3 --version`, in a contained run). A version the
@@ -84,6 +91,13 @@ darkmux release.
 
 ### Fixed
 
+- **A sandbox that fails while it is being made leaves nothing behind (#3854).** Under Seatbelt and
+  Landlock, a write that failed partway (a full disk, a quota) could leave a state directory that
+  darkmux neither listed nor removed, and the name was refused as "exists" until it was deleted by
+  hand. The directory is now removed on such a failure.
+- **Sandbox messages name the sandbox and machine they are about (#3849).** The note that a workload's
+  pinned image is not used named Seatbelt under Landlock too, and a preview stopped for listening
+  beyond the loopback said "this Mac" on every machine.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
   event and ends the stream ("The model called 'read_file' which is not among the offered

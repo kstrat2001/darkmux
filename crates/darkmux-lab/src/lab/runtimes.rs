@@ -1,10 +1,12 @@
 //! A workload's declared runtimes, settled before any model loads: supplied by darkmux on the host, measured in the
 //! image under Docker. The manifest never records a declaration as a version. Why: #3831, #3832.
 
+use crate::lab::manifest::Builds;
+use crate::lab::submit::isolation::{USED_BY_MODEL, USED_BY_TESTS};
 use crate::providers::coding_task::RunPlacement;
 use crate::workloads::types::LoadedWorkload;
 use anyhow::{bail, Result};
-use darkmux_crew::managed_toolchain::{self, declared, Declarations};
+use darkmux_crew::managed_toolchain::{self, declared, Declarations, Supplied};
 use std::collections::BTreeMap;
 
 /// [`in_image`] in a run; a test passes its own.
@@ -207,6 +209,44 @@ pub(crate) fn measured(loaded: &LoadedWorkload, docker: bool) -> BTreeMap<String
         return BTreeMap::new();
     }
     loaded.image_runtimes.clone()
+}
+
+pub(crate) fn keep(into: &mut Builds, got: &Supplied) {
+    for (name, version) in got {
+        into.entry(name.clone()).or_default().insert(version.clone());
+    }
+}
+
+/// `isolation.default_runtimes`: what each part got beyond what the workload declares. Why: #3861.
+pub(crate) fn undeclared(declared: &Declarations, model: &Builds, tests: &Builds) -> BTreeMap<String, Builds> {
+    [(USED_BY_MODEL, model), (USED_BY_TESTS, tests)]
+        .into_iter()
+        .map(|(part, got)| (part.to_string(), without(declared, got)))
+        .filter(|(_, got)| !got.is_empty())
+        .collect()
+}
+
+fn without(declared: &Declarations, got: &Builds) -> Builds {
+    got.iter()
+        .filter(|(name, _)| !declared.contains_key(*name))
+        .map(|(name, versions)| (name.clone(), versions.clone()))
+        .collect()
+}
+
+pub(crate) fn undeclared_by_model(declared: &Declarations, got: &Supplied) -> BTreeMap<String, Builds> {
+    let mut model = Builds::new();
+    keep(&mut model, got);
+    undeclared(declared, &model, &Builds::new())
+}
+
+/// Added to what the run recorded, never over it: a suite on another build shows as two. Why: #3861.
+pub(crate) fn add_builds(into: &mut BTreeMap<String, Builds>, more: BTreeMap<String, Builds>) {
+    for (part, builds) in more {
+        let known = into.entry(part).or_default();
+        for (name, versions) in builds {
+            known.entry(name).or_default().extend(versions);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -969,6 +969,7 @@ mod tests {
                 stdout: "QA-REVIEW-SIGNOFF\nNo findings. PR is mergeable.\nSummary: 0 blockers, 0 flags, 0 nits".to_string(),
                 stderr: String::new(),
                 session_id: opts.session.clone(),
+                runtimes: Default::default(),
                 execution: None,
                 out_dir: None,
                 trajectory: None,

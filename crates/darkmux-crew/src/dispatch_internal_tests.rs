@@ -5750,8 +5750,9 @@ S(("127.0.0.1", port), H).serve_forever()
         unsafe {
             match prev { Some(v) => std::env::set_var("DARKMUX_HOME", v), None => std::env::remove_var("DARKMUX_HOME") }
         }
-        assert_eq!(docker.unwrap(), darkmux_sandbox::toolchain::Toolchain::default());
-        let got = seatbelt.unwrap();
+        assert_eq!(docker.unwrap(), Default::default(), "a container's image supplies its own");
+        let (got, supplied) = seatbelt.unwrap();
+        assert_eq!(supplied, [("node".to_string(), "24.22.3".to_string())].into(), "#3861: the build it picked, undeclared");
         let platform = darkmux_platform::current().node_release_platform().unwrap();
         let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}"));
         assert_eq!(got.read_only, vec![node.clone()]);
@@ -5774,8 +5775,10 @@ S(("127.0.0.1", port), H).serve_forever()
         let session = darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::standalone("n3831").unwrap(), "coder", "1");
         let declared: crate::managed_toolchain::Declarations =
             [("node", "22"), ("python", "3.13")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        assert_eq!(dispatch_toolchain(BackendKind::Docker, ws.path(), &declared, &session).unwrap(), darkmux_sandbox::toolchain::Toolchain::default());
-        let got = dispatch_toolchain(BackendKind::Seatbelt, ws.path(), &declared, &session).unwrap();
+        assert_eq!(dispatch_toolchain(BackendKind::Docker, ws.path(), &declared, &session).unwrap(), Default::default());
+        let (got, supplied) = dispatch_toolchain(BackendKind::Seatbelt, ws.path(), &declared, &session).unwrap();
+        assert_eq!(supplied.get("node").map(String::as_str), Some("22.23.5"), "{supplied:?}");
+        assert_eq!(supplied.get("python").map(String::as_str), Some("3.13.18"), "{supplied:?}");
         let toolchains = darkmux_types::config_access::toolchains_dir();
         let (node, python) = (toolchains.join(format!("node-22.23.5-{platform}")), toolchains.join(format!("python-3.13.18-{platform}")));
         assert_eq!(got.read_only, vec![node.clone(), python.clone()]);
@@ -5804,7 +5807,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let mut sink = |_: darkmux_flow::FlowRecord| {};
         let mut bookend = DispatchBookendGuard::new(&mut sink, opts.role_id.clone(), opts.session.clone(), execution.clone(), "m".into(), None, None);
         let ask = ToolchainFor { kind: Ok(BackendKind::Seatbelt), workspace: &ws, model: "m", endpoint: None };
-        let toolchain = container_toolchain(&opts, &execution, ask, &mut bookend, std::time::Instant::now()).unwrap();
+        let (toolchain, _) = container_toolchain(&opts, &execution, ask, &mut bookend, std::time::Instant::now()).unwrap();
         drop(bookend);
         let mut cfg = base_argv_config();
         cfg.workspace = ws.clone();

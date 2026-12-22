@@ -3575,6 +3575,7 @@ fn dispatch_unmanaged(
         stdout,
         stderr: String::new(),
         session_id: session.clone(),
+        runtimes: Default::default(),
         execution: Some(execution.clone()),
         out_dir: None,
         trajectory: None,
@@ -3808,6 +3809,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
         stdout: reply.content,
         stderr: String::new(),
         session_id: session.clone(),
+        runtimes: Default::default(),
         execution: Some(execution.clone()),
         out_dir: None,
         trajectory: None,
@@ -4796,6 +4798,8 @@ struct ContainerRun {
     leased_job: Option<String>,
     /// (#3561) Set once `dispatch.start` is written, since a first use fetches it; empty in a container.
     toolchain: darkmux_sandbox::toolchain::Toolchain,
+    /// (#3861) What `toolchain` holds, for the caller to record.
+    runtimes: crate::managed_toolchain::Supplied,
     sandbox: darkmux_sandbox::Selection,
     /// (#3236) The workspace right before the sandbox started, what the run's changes are measured against.
     workspace_baseline: Option<crate::workspace_changes::WorkspaceBaseline>,
@@ -4873,6 +4877,7 @@ fn prepare_container_run(
         lease,
         leased_job,
         toolchain: Default::default(),
+        runtimes: Default::default(),
         sandbox,
         workspace_baseline: None,
     })
@@ -5157,9 +5162,9 @@ pub(crate) fn dispatch_toolchain(
     workspace: &Path,
     declared: &crate::managed_toolchain::Declarations,
     session: &darkmux_types::session_id::SessionId,
-) -> Result<darkmux_sandbox::toolchain::Toolchain> {
+) -> Result<(darkmux_sandbox::toolchain::Toolchain, crate::managed_toolchain::Supplied)> {
     if !kind.on_host() {
-        return Ok(darkmux_sandbox::toolchain::Toolchain::default());
+        return Ok(Default::default());
     }
     let installed = crate::managed_toolchain::for_sandbox(&[workspace], declared, darkmux_flow::payload::ToolchainUse::Dispatch, Some(session), &mut |n| {
         if let Some(line) = crate::managed_toolchain::said(n) {
@@ -5168,7 +5173,8 @@ pub(crate) fn dispatch_toolchain(
     })
     .map_err(|why| anyhow!("darkmux dispatch: {why}"))?;
     let base = darkmux_sandbox::backend_of(kind).default_path().unwrap_or_default();
-    Ok(darkmux_sandbox::toolchain::with_managed(&crate::managed_toolchain::managed(&installed), base))
+    let toolchain = darkmux_sandbox::toolchain::with_managed(&crate::managed_toolchain::managed(&installed), base);
+    Ok((toolchain, crate::managed_toolchain::supplied(&installed)))
 }
 
 /// (#3112) A host sandbox has no image, so `--image` is refused, naming the setting and the way back.
@@ -5571,9 +5577,9 @@ fn container_toolchain(
     ask: ToolchainFor<'_>,
     bookend: &mut DispatchBookendGuard<'_>,
     started: std::time::Instant,
-) -> Result<darkmux_sandbox::toolchain::Toolchain> {
+) -> Result<(darkmux_sandbox::toolchain::Toolchain, crate::managed_toolchain::Supplied)> {
     let refused = match ask.kind.map_err(|why| anyhow!(why)).and_then(|kind| dispatch_toolchain(kind, ask.workspace, &opts.declared_runtimes, &opts.session)) {
-        Ok(toolchain) => return Ok(toolchain),
+        Ok(supplied) => return Ok(supplied),
         Err(e) => e,
     };
     let (mut payload, level) = ended_mid_run_terminal(
@@ -5630,7 +5636,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     let dispatch_start_instant = std::time::Instant::now();
     // (#3561) Settled before the model is made resident.
     let ask = ToolchainFor { kind: Ok(run.image.kind), workspace: &run.workspace, model: &run.model, endpoint: run.unmanaged_endpoint_raw_label.as_deref() };
-    run.toolchain = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
+    (run.toolchain, run.runtimes) = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
     let _engine = container_model_resident(
         opts,
         execution,
@@ -6527,6 +6533,7 @@ fn close_container_run(
         stdout,
         stderr,
         session_id: session.clone(),
+        runtimes: run.runtimes.clone(),
         execution: Some(execution.clone()),
         out_dir: Some(host_out.clone()),
         trajectory: Some(trajectory_summary.fold),

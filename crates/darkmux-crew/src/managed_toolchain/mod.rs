@@ -329,6 +329,13 @@ pub fn said(note: &Note) -> Option<String> {
     }
 }
 
+/// (#3861) The builds one start got, by runtime name and exact version.
+pub type Supplied = std::collections::BTreeMap<String, String>;
+
+pub fn supplied(installed: &[Installed]) -> Supplied {
+    installed.iter().map(|i| (i.pin.runtime.to_string(), i.pin.version.to_string())).collect()
+}
+
 pub fn managed(installed: &[Installed]) -> Vec<darkmux_sandbox::toolchain::Managed> {
     installed.iter().map(Installed::managed).collect()
 }
