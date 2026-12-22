@@ -12411,12 +12411,23 @@ fn init_on_a_terminal(
     args: &[&str],
     typed: &[u8],
 ) -> String {
+    on_a_terminal(init_std_cmd(home, darkmux_home, lms, args, &[]), typed, |cmd, terminal| {
+        cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
+    })
+}
+
+/// `wire` says which of the child's streams are the terminal; the terminal's text comes back. Why: #3962.
+#[cfg(unix)]
+fn on_a_terminal(
+    mut cmd: std::process::Command,
+    typed: &[u8],
+    wire: impl FnOnce(&mut std::process::Command, &dyn Fn() -> fs::File),
+) -> String {
     use std::io::{Read, Write};
     let (mut master, slave) = open_pty();
-    let mut cmd = init_std_cmd(home, darkmux_home, lms, args, &[]);
-    cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+    wire(&mut cmd, &|| slave.try_clone().unwrap());
     let mut child = cmd.spawn().unwrap();
-    drop(cmd);
+    drop((cmd, slave));
     master.write_all(typed).unwrap();
     let mut shown = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -12450,6 +12461,25 @@ impl PartialInstall {
 
     fn config(&self) -> String {
         fs::read_to_string(self.dm.join("config.json")).unwrap()
+    }
+
+    fn cmd(&self, args: &[&str], servers: &str) -> std::process::Command {
+        init_std_cmd(&self.home, &self.dm, &self.lms, args, &[("DARKMUX_TEST_INIT_SERVERS", servers)])
+    }
+
+    fn typing(&self, args: &[&str], servers: &str, typed: &[u8]) -> String {
+        on_a_terminal(self.cmd(args, servers), typed, |cmd, terminal| {
+            cmd.stdin(terminal()).stdout(terminal()).stderr(terminal());
+        })
+    }
+
+    fn without_lm_studio(mut self) -> Self {
+        self.lms = self.home.join("no-such-lms");
+        self
+    }
+
+    fn engine(&self) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&self.config()).unwrap()["default_engine"].clone()
     }
 
     fn assert_skills_installed(&self, out: &str) {
@@ -12521,6 +12551,169 @@ fn init_on_a_terminal_writes_a_new_config_without_a_question() {
     let cfg: serde_json::Value = serde_json::from_str(&at.config()).unwrap();
     assert_eq!(cfg["redis"]["enabled"], false);
     at.assert_skills_installed(&out);
+}
+
+/// An OpenAI-compatible server listing one model, for as long as the test runs; its `/v1` root.
+#[cfg(unix)]
+fn serve_one_model() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let body = r#"{"object":"list","data":[{"id":"m/one","object":"model"}]}"#;
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+#[cfg(unix)]
+fn config_line(out: &str) -> &str {
+    out.lines().find(|l| l.starts_with("config: ")).unwrap_or_else(|| panic!("{out}"))
+}
+
+#[cfg(unix)]
+fn first_step(out: &str) -> &str {
+    out.lines().find(|l| l.starts_with("  1. ")).unwrap_or_else(|| panic!("{out}"))
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_that_set_only_the_engine_says_so_and_not_that_the_config_is_as_it_was() {
+    let url = serve_one_model();
+    let at = PartialInstall::new();
+    let out = stdout_of(&at.cmd(&["--engine-url", &url], &url).output().unwrap());
+    assert!(at.engine().as_str().is_some_and(|e| e.starts_with("local-")), "{out}");
+    let line = config_line(&out);
+    assert!(line.contains("set only `default_engine`") && line.contains("lacks 17 default settings"), "{line}");
+    assert!(!line.contains("left as it is"), "{line}");
+
+    let at = PartialInstall::new().without_lm_studio();
+    let out = at.typing(&[], &url, b"n\ny\n");
+    assert_eq!(out.matches("[y/N]").count(), 2, "{out}");
+    assert!(at.engine().as_str().is_some_and(|e| e.starts_with("local-")), "{out}");
+    let line = config_line(&out);
+    assert!(line.contains("set only `default_engine`") && line.contains("17 default settings not added"), "{line}");
+    assert!(!line.contains("left as it is"), "{line}");
+
+    fs::write(at.dm.join("config.json"), PARTIAL_CONFIG).unwrap();
+    let out = at.typing(&["--engine-url", &url], &url, b"y\n");
+    let line = config_line(&out);
+    assert!(line.contains("added 17 default settings") && line.contains("set `default_engine`"), "{line}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_without_a_terminal_sends_a_machine_without_lm_studio_to_the_engine_it_found() {
+    let url = serve_one_model();
+    let at = PartialInstall::new().without_lm_studio();
+    let out = stdout_of(&at.cmd(&[], &url).output().unwrap());
+    assert_eq!(at.config(), PARTIAL_CONFIG, "{out}");
+    let command = format!("`darkmux init --engine-url {url}`");
+    assert!(out.contains(&format!("{command} records it without asking")), "{out}");
+    assert!(first_step(&out).contains(&command), "{out}");
+    assert!(!out.contains("lms"), "no LM Studio advice: {out}");
+
+    let (one, two) = (serve_one_model(), serve_one_model());
+    let at = PartialInstall::new().without_lm_studio();
+    let out = stdout_of(&at.cmd(&[], &format!("{one},{two}")).output().unwrap());
+    for url in [&one, &two] {
+        assert!(first_step(&out).contains(&format!("`darkmux init --engine-url {url}`")), "{out}");
+    }
+    assert!(!out.contains("lms bootstrap") && !out.contains("lms ls"), "{out}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_without_a_terminal_points_at_the_dry_run_that_lists_the_missing_settings() {
+    let at = PartialInstall::new();
+    let out = stdout_of(&at.cmd(&[], "").output().unwrap());
+    assert!(config_line(&out).contains("`darkmux init --dry-run` lists them"), "{out}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_asks_only_when_both_the_question_and_the_answer_are_on_a_terminal() {
+    use std::process::Stdio;
+    let left_alone = |at: &PartialInstall, shown: &str, stdout: &str| {
+        assert!(!shown.contains("[y/N]"), "{shown}");
+        assert!(config_line(stdout).contains("no terminal to ask on"), "{stdout}");
+        assert_eq!(at.config(), PARTIAL_CONFIG);
+    };
+
+    let at = PartialInstall::new();
+    let (yes, log) = (at.home.join("yes"), at.home.join("log"));
+    fs::write(&yes, "y\n").unwrap();
+    let shown = on_a_terminal(at.cmd(&[], ""), b"", |cmd, terminal| {
+        cmd.stdin(fs::File::open(&yes).unwrap()).stdout(terminal()).stderr(terminal());
+    });
+    left_alone(&at, &shown, &shown);
+
+    let shown = on_a_terminal(at.cmd(&[], ""), b"y\n", |cmd, terminal| {
+        cmd.stdin(terminal()).stdout(terminal()).stderr(fs::File::create(&log).unwrap());
+    });
+    left_alone(&at, &shown, &shown);
+    assert!(!fs::read_to_string(&log).unwrap().contains("[y/N]"));
+
+    let shown = on_a_terminal(at.cmd(&[], ""), b"y\n", |cmd, terminal| {
+        cmd.stdin(terminal()).stdout(Stdio::from(fs::File::create(&log).unwrap())).stderr(terminal());
+    });
+    assert!(shown.contains("[y/N]"), "`init | tee` still asks: {shown}");
+    assert!(config_line(&fs::read_to_string(&log).unwrap()).contains("added 18 default settings"));
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_reads_an_answer_that_is_not_text_as_a_no() {
+    let at = PartialInstall::new();
+    let out = at.typing(&[], "", b"\xff\n");
+    assert_eq!(at.config(), PARTIAL_CONFIG);
+    let line = config_line(&out);
+    assert!(line.contains("18 default settings not added") && !line.contains("no terminal"), "{line}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_takes_a_pick_from_the_engine_menu_as_the_yes_and_enter_as_no_engine() {
+    let url = serve_one_model();
+    let id = format!("local-{}", url.rsplit(':').next().unwrap().trim_end_matches("/v1"));
+    let at = PartialInstall::new();
+    let out = at.typing(&[], &url, b"n\n2\n");
+    assert_eq!(out.matches("[y/N]").count(), 1, "only the settings question: {out}");
+    let menu = &out[out.find("more than one engine answers").unwrap_or_else(|| panic!("{out}"))..];
+    for named in [&format!("set `default_engine` to `{id}`"), "add that endpoint", "`m/one`", "config.json", "profiles.json"] {
+        assert!(menu.contains(named), "{named} not in {menu}");
+    }
+    assert_eq!(at.engine(), id.as_str(), "{out}");
+
+    let (one, two) = (serve_one_model(), serve_one_model());
+    let at = PartialInstall::new().without_lm_studio();
+    let out = at.typing(&[], &format!("{one},{two}"), b"n\n\n");
+    assert!(out.contains("more than one engine answers"), "{out}");
+    assert_eq!(at.config(), PARTIAL_CONFIG, "{out}");
+    assert!(!fs::read_to_string(at.dm.join("profiles.json")).unwrap().contains("\"local-"), "{out}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_dry_run_with_two_engines_answering_says_a_real_run_asks_which() {
+    let url = serve_one_model();
+    let at = PartialInstall::new();
+    let out = stdout_of(&at.cmd(&["--dry-run"], &url).output().unwrap());
+    assert!(out.contains("A run on a terminal asks which"), "{out}");
 }
 
 #[cfg(unix)]

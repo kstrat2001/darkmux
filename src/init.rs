@@ -41,6 +41,8 @@ pub struct InitReport {
     pub models_engine: Option<String>,
     pub engine: Option<Outcome>,
     pub engine_unrecorded: Option<String>,
+    pub engine_set: Option<String>,
+    pub engine_offer: Vec<String>,
     /// The engines darkmux starts servers for that are installed here. Why: #3569.
     pub detected: Option<darkmux_profiles::engine::detect::Detected>,
     pub engine_add: Option<(crate::init_detect::AddOutcome, PathBuf)>,
@@ -74,6 +76,13 @@ pub struct ConfigGap {
     pub outcome: GapOutcome,
 }
 
+impl ConfigGap {
+    fn without_the_engine(mut self) -> Option<Self> {
+        self.missing.retain(|k| k != darkmux_types::default_engine::KEY);
+        (!self.missing.is_empty()).then_some(self)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GapOutcome {
     Added,
@@ -101,6 +110,9 @@ fn init_asking(opts: &InitOptions, confirm: &mut dyn Confirm) -> Result<InitRepo
 
     let registry_path = bootstrap_registry(opts.dry_run, &mut report)?;
 
+    // Before any question, so a Ctrl-C there leaves them refreshed. Why: #3962.
+    install_integrations(opts, &mut report)?;
+
     // An existing config changes only after a yes. Why: #661, #3962.
     let (config_path, config_created, config_gap) = bootstrap_config(opts.dry_run, confirm)?;
     report.config_already_present = !config_created;
@@ -115,11 +127,10 @@ fn init_asking(opts: &InitOptions, confirm: &mut dyn Confirm) -> Result<InitRepo
     if !opts.dry_run && registry_path.exists() {
         let engine = models_engine(&report, &registry_path, &config_path);
         fill_models(&registry_path, &engine, &mut report);
+        prefer_the_engine_found(&mut report);
     }
 
     detect_and_add(opts, &registry_path, &mut report, confirm);
-
-    install_integrations(opts, &mut report)?;
 
     Ok(report)
 }
@@ -144,9 +155,7 @@ fn preflight(opts: &InitOptions) -> Result<()> {
 }
 
 fn preflight_engine_flags(opts: &InitOptions) -> Result<()> {
-    if let Some(url) = opts.engine_url.as_deref() {
-        init_engine::engine_url(url).map_err(|e| anyhow!("--engine-url: {e}"))?;
-    }
+    named_engine_url(opts)?;
     if let Some(word) = opts.add_engine.as_deref() {
         crate::init_detect::parse_engine(word)?;
     }
@@ -218,6 +227,10 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
     Ok(())
 }
 
+fn named_engine_url(opts: &InitOptions) -> Result<Option<String>> {
+    opts.engine_url.as_deref().map(init_engine::engine_url).transpose().map_err(|e| anyhow!("--engine-url: {e}"))
+}
+
 /// An engine already chosen is kept unless the operator passed `--engine-url`. Why: #316.
 fn settle_engine(
     opts: &InitOptions,
@@ -226,75 +239,191 @@ fn settle_engine(
     report: &mut InitReport,
     confirm: &mut dyn Confirm,
 ) -> Result<()> {
-    let explicit = opts
-        .engine_url
-        .as_deref()
-        .map(init_engine::engine_url)
-        .transpose()
-        .map_err(|e| anyhow!("--engine-url: {e}"))?;
-    let text = fs::read_to_string(registry_path).unwrap_or_else(|_| EXAMPLE_PROFILES_JSON.to_string());
+    let explicit = named_engine_url(opts)?;
+    let files = EngineFiles::read(registry_path, config_path);
     let (engine, from) = init_engine::configured(config_path);
-    if explicit.is_none() && !init_engine::may_detect(&text, &engine, from) {
+    if explicit.is_none() && !init_engine::may_detect(files.registry_text(), &engine, from) {
         report.engine = Some(Outcome::Kept { engine, from });
         return Ok(());
     }
-    let (answering, probed, error) = init_engine::detect(&init_engine::LiveProbe, &text, explicit.as_deref());
-    let mut terminal = init_engine::TerminalAsk;
+    let (answering, probed, error) = init_engine::detect(&init_engine::LiveProbe, files.registry_text(), explicit.as_deref());
+    let mut terminal = init_engine::TerminalAsk { writes: &|found| writes_if_picked(found, &files) };
     let ask: Option<&mut dyn init_engine::Ask> = if opts.dry_run { None } else { Some(&mut terminal) };
     let mut outcome = init_engine::decide(answering, probed, explicit.as_deref(), error, ask);
-    let unasked = report.config_already_present && explicit.is_none();
-    let mut consent = |id: &str| if unasked { ask_to_record(id, config_path, opts.dry_run, confirm) } else { Ok(()) };
-    if let Err(reason) = record_engine(&mut outcome, &text, registry_path, config_path, opts.dry_run, &mut consent) {
-        report.engine_unrecorded = Some(reason);
-    }
-    report.engine = Some(outcome);
+    let given = !report.config_already_present || explicit.is_some() || outcome.was_picked();
+    let mut consent = |outcome: &Outcome, planned: &str| {
+        if given { Ok(()) } else { ask_to_record(outcome, planned, config_path, opts.dry_run, confirm) }
+    };
+    let recorded = record_engine(&mut outcome, &files, opts.dry_run, &mut consent);
+    report_engine(report, outcome, recorded);
     Ok(())
 }
 
-fn ask_to_record(id: &str, config_path: &Path, dry_run: bool, confirm: &mut dyn Confirm) -> std::result::Result<(), String> {
-    let path = config_path.display();
-    if dry_run {
-        return Err(format!("a run on a terminal would ask before setting `default_engine` in {path}."));
+fn report_engine(report: &mut InitReport, outcome: Outcome, recorded: std::result::Result<Option<String>, NotRecorded>) {
+    let offered = recorded.as_ref().is_err_and(|e| e.url_records_it);
+    report.engine_offer = outcome.unrecorded_urls(offered);
+    report.engine = Some(outcome);
+    match recorded {
+        Ok(None) => {}
+        Ok(Some(id)) => {
+            report.engine_set = Some(id);
+            report.config_gap = report.config_gap.take().and_then(ConfigGap::without_the_engine);
+        }
+        Err(e) => report.engine_unrecorded = Some(e.why),
     }
-    let question = format!("darkmux init: set `default_engine` to `{id}` in {path}?");
-    let why = match confirm.confirm(&darkmux_types::user_files::escape_text_strict(&question)) {
+}
+
+#[derive(Debug)]
+struct NotRecorded {
+    why: String,
+    url_records_it: bool,
+}
+
+impl From<String> for NotRecorded {
+    fn from(why: String) -> Self {
+        Self { why, url_records_it: false }
+    }
+}
+
+/// Both files as they were before any engine question. Why: #3962.
+struct EngineFiles<'a> {
+    registry: &'a Path,
+    config: &'a Path,
+    registry_read: Option<String>,
+    config_read: Option<Vec<u8>>,
+}
+
+impl<'a> EngineFiles<'a> {
+    fn read(registry: &'a Path, config: &'a Path) -> Self {
+        Self { registry, config, registry_read: fs::read_to_string(registry).ok(), config_read: fs::read(config).ok() }
+    }
+
+    fn registry_text(&self) -> &str {
+        self.registry_read.as_deref().unwrap_or(EXAMPLE_PROFILES_JSON)
+    }
+
+    fn refuse_a_change(&self) -> std::result::Result<(), NotRecorded> {
+        let config_changed = fs::read(self.config).ok() != self.config_read;
+        if !config_changed && fs::read_to_string(self.registry).ok() == self.registry_read {
+            return Ok(());
+        }
+        let changed = if config_changed { "config.json" } else { "profiles.json" };
+        let why = format!("{changed} changed while `init` ran, so nothing was written. Run `darkmux init` again.");
+        // A changed config.json may name the operator's own engine. Why: #3962.
+        Err(NotRecorded { why, url_records_it: !config_changed })
+    }
+}
+
+fn writes_if_picked(found: &init_engine::Found, files: &EngineFiles) -> Option<String> {
+    let mut picked = Outcome::picked(found.clone());
+    let planned = init_engine::plan_record(&mut picked, files.registry_text()).ok()?;
+    engine_writes(&picked, planned.as_deref().unwrap_or(files.registry_text()), files.config)
+}
+
+/// Planned by the same fills that then run, so the question cannot name less. Why: #3962.
+fn engine_writes(outcome: &Outcome, planned: &str, config_path: &Path) -> Option<String> {
+    let Outcome::Chosen { endpoint: Some(id), added, .. } = outcome else { return None };
+    let (_, models) = outcome.server()?;
+    let mut plan = InitReport::default();
+    let filled = fill_server_worker(planned.to_string(), id, models, &mut plan);
+    fill_server_utility(filled, id, models, &mut plan);
+    let in_registry: Vec<String> = [
+        added.then(|| "add that endpoint".to_string()),
+        plan.worker_model_filled.map(|m| format!("set every worker profile's model to `{m}`")),
+        plan.utility_model_filled.map(|m| format!("set the utility model to `{m}`")),
+        plan.utility_model_unregistered_reason
+            .map(|_| "remove the utility model binding (it does not list that model; compaction is then off)".to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let config = format!("set `default_engine` to `{id}` in {}", config_path.display());
+    Some(match in_registry.split_last() {
+        None => config,
+        Some((only, [])) => format!("{config}, and in profiles.json {only}"),
+        Some((last, rest)) => format!("{config}, and in profiles.json {} and {last}", rest.join(", ")),
+    })
+}
+
+fn engine_question(url: &str, writes: &str) -> String {
+    darkmux_types::user_files::escape_text_strict(&format!("an engine answers at {url}. Should init {writes}?"))
+}
+
+fn ask_to_record(
+    outcome: &Outcome,
+    planned: &str,
+    config_path: &Path,
+    dry_run: bool,
+    confirm: &mut dyn Confirm,
+) -> std::result::Result<(), NotRecorded> {
+    let (Some(url), Some(writes)) = (outcome.url(), engine_writes(outcome, planned, config_path)) else {
+        return Ok(());
+    };
+    let question = engine_question(url, &writes);
+    let refused = |why| Err(NotRecorded { why, url_records_it: true });
+    if dry_run {
+        return refused(format!("a run on a terminal would ask first: {question}"));
+    }
+    let why = match confirm.confirm(&format!("darkmux init: {question}")) {
         Some(true) => return Ok(()),
         Some(false) => "not confirmed",
         None => "it changes an existing config.json, and there is no terminal to ask on",
     };
-    Err(format!("{why}. `darkmux init --engine-url <url>` records it without asking."))
+    refused(format!("{why}. `darkmux init --engine-url {url}` records it without asking."))
 }
 
 /// Everything that could refuse is checked first, and a failed config write puts the registry back,
 /// so a refusal never leaves half a record.
 fn record_engine(
     outcome: &mut Outcome,
-    text: &str,
-    registry_path: &Path,
-    config_path: &Path,
+    files: &EngineFiles,
     dry_run: bool,
-    consent: &mut dyn FnMut(&str) -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
-    let new_text = init_engine::plan_record(outcome, text)?;
+    consent: &mut dyn FnMut(&Outcome, &str) -> std::result::Result<(), NotRecorded>,
+) -> std::result::Result<Option<String>, NotRecorded> {
+    let new_text = init_engine::plan_record(outcome, files.registry_text())?;
+    let planned = new_text.as_deref().unwrap_or(files.registry_text());
     let Outcome::Chosen { endpoint: Some(id), .. } = &*outcome else {
-        return Ok(());
+        return Ok(None);
     };
-    if let Some(blocker) = init_engine::record_blocker(new_text.as_deref().unwrap_or(text), id, registry_path) {
-        return Err(blocker);
+    if let Some(blocker) = init_engine::record_blocker(planned, id, files.registry) {
+        return Err(blocker.into());
     }
-    consent(id)?;
+    consent(outcome, planned)?;
     if dry_run {
-        return Ok(());
+        return Ok(None);
     }
-    let previous = fs::read_to_string(registry_path).ok();
+    files.refuse_a_change()?;
+    let previous = files.registry_read.as_deref();
     if let Some(t) = new_text.as_deref() {
-        write_registry(registry_path, previous.as_deref(), t)?;
+        write_registry(files.registry, previous, t)?;
     }
-    let set = crate::config_cmd::set_at(config_path, darkmux_types::default_engine::KEY, id);
+    let set = crate::config_cmd::set_at(files.config, darkmux_types::default_engine::KEY, id);
     if let (Err(e), Some(written)) = (&set, new_text.as_deref()) {
-        return Err(format!("{e:#} ({})", put_back(registry_path, previous.as_deref(), written)));
+        return Err(format!("{e:#} ({})", put_back(files.registry, previous, written)).into());
     }
-    set.map(|_| ()).map_err(|e| format!("{e:#}"))
+    set.map(|_| Some(id.clone())).map_err(|e| format!("{e:#}").into())
+}
+
+/// LM Studio's reason would send a machine without it to install it. Why: #3962.
+fn prefer_the_engine_found(report: &mut InitReport) {
+    if !report.engine_offer.is_empty() && report.worker_model_unfilled_reason.is_some() {
+        report.worker_model_unfilled_reason =
+            Some("an engine answers but is not recorded, so no model was chosen from it.".to_string());
+    }
+}
+
+pub fn first_fix(report: &InitReport) -> Option<String> {
+    if !report.engine_offer.is_empty() {
+        let commands: Vec<String> =
+            report.engine_offer.iter().map(|url| format!("`darkmux init --engine-url {url}`")).collect();
+        return Some(format!("Record this machine's engine: {}", commands.join(" or ")));
+    }
+    report.worker_model_unfilled_reason.as_ref()?;
+    let path = report.profile_registry_path.as_deref().map(|p| p.display().to_string());
+    Some(format!(
+        "Edit {} to point at a downloaded model (`lms ls` lists them)",
+        path.unwrap_or_else(|| "the profile registry".to_string())
+    ))
 }
 
 /// Plans against the registry dispatch reads (`DARKMUX_PROFILES`, else `init`'s own). Why: #3569.
@@ -933,16 +1062,34 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
     fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
-pub fn config_gap_line(path: &Path, gap: &ConfigGap) -> String {
+pub fn config_line(report: &InitReport) -> Option<String> {
+    let path = report.config_path.as_deref()?;
+    let set = report.engine_set.is_some();
+    let shown = path.display();
+    Some(match &report.config_gap {
+        Some(gap) => config_gap_line(path, gap, set),
+        None if report.config_created => {
+            format!("config: created at {shown} (machine_id seeded — edit to set Redis, dirs, runtime knobs)")
+        }
+        None if set => format!("config: set `default_engine` at {shown}; your other values were kept"),
+        None => format!("config: already present at {shown}"),
+    })
+}
+
+fn config_gap_line(path: &Path, gap: &ConfigGap, engine_set: bool) -> String {
     let path = path.display();
     let count = count_settings(gap.missing.len());
+    let kept = if engine_set { format!("set only `default_engine` at {path}") } else { format!("left as it is at {path}") };
     match gap.outcome {
+        GapOutcome::Added if engine_set => format!(
+            "config: completed at {path}: added {count} it was missing and set `default_engine`; your other values were kept"
+        ),
         GapOutcome::Added => {
             format!("config: completed at {path}: added {count} it was missing; your own values were kept")
         }
-        GapOutcome::Declined => format!("config: left as it is at {path}; {count} not added"),
+        GapOutcome::Declined => format!("config: {kept}; {count} not added"),
         GapOutcome::NoTerminal => format!(
-            "config: left as it is at {path}. It lacks {count}, and there is no terminal to ask on. \
+            "config: {kept}. It lacks {count}, and there is no terminal to ask on; `darkmux init --dry-run` lists them. \
              Run `darkmux init` on a terminal to add them, or `darkmux config set <key> <value>` for one"
         ),
         GapOutcome::DryRun => format!(
@@ -950,8 +1097,7 @@ pub fn config_gap_line(path: &Path, gap: &ConfigGap) -> String {
             name_settings(&gap.missing)
         ),
         GapOutcome::ChangedMeanwhile => format!(
-            "config: left as it is at {path}: it changed while the question was open, so {count} not added. \
-             Run `darkmux init` again"
+            "config: {kept}: the file changed while the question was open, so {count} not added. Run `darkmux init` again"
         ),
     }
 }
@@ -1389,7 +1535,7 @@ mod tests {
     fn the_config_gap_line_says_what_happened_and_what_to_do() {
         let line = |outcome, missing: &[&str]| {
             let missing = missing.iter().map(|k| k.to_string()).collect();
-            config_gap_line(Path::new("/c.json"), &ConfigGap { missing, outcome })
+            config_gap_line(Path::new("/c.json"), &ConfigGap { missing, outcome }, false)
         };
         let two = ["redis.*", "d"];
         assert_eq!(
@@ -1399,8 +1545,9 @@ mod tests {
         assert_eq!(line(GapOutcome::Declined, &["d"]), "config: left as it is at /c.json; 1 default setting not added");
         assert_eq!(
             line(GapOutcome::NoTerminal, &two),
-            "config: left as it is at /c.json. It lacks 2 default settings, and there is no terminal to ask on. \
-             Run `darkmux init` on a terminal to add them, or `darkmux config set <key> <value>` for one"
+            "config: left as it is at /c.json. It lacks 2 default settings, and there is no terminal to ask on; \
+             `darkmux init --dry-run` lists them. Run `darkmux init` on a terminal to add them, or `darkmux config set \
+             <key> <value>` for one"
         );
         assert_eq!(
             line(GapOutcome::DryRun, &two),
@@ -1409,9 +1556,27 @@ mod tests {
         );
         assert_eq!(
             line(GapOutcome::ChangedMeanwhile, &two),
-            "config: left as it is at /c.json: it changed while the question was open, so 2 default settings not \
+            "config: left as it is at /c.json: the file changed while the question was open, so 2 default settings not \
              added. Run `darkmux init` again"
         );
+        let report = |gap: Option<ConfigGap>| InitReport {
+            config_path: Some("/c.json".into()),
+            config_already_present: true,
+            engine_set: Some("local-8080".into()),
+            config_gap: gap.and_then(ConfigGap::without_the_engine),
+            ..Default::default()
+        };
+        let only_the_engine = ConfigGap { missing: vec!["default_engine".into()], outcome: GapOutcome::Declined };
+        for gap in [None, Some(only_the_engine)] {
+            assert_eq!(
+                config_line(&report(gap)).unwrap(),
+                "config: set `default_engine` at /c.json; your other values were kept"
+            );
+        }
+        let changed = ConfigGap { missing: vec!["default_engine".into(), "d".into()], outcome: GapOutcome::ChangedMeanwhile };
+        let line = config_line(&report(Some(changed))).unwrap();
+        assert!(line.starts_with("config: set only `default_engine` at /c.json: the file changed"), "{line}");
+        assert!(line.contains("so 1 default setting not added"), "{line}");
     }
 
     #[test]
@@ -1420,6 +1585,14 @@ mod tests {
         assert_eq!(
             missing_settings_question(Path::new("/p/\u{200f}c.json"), &missing),
             "darkmux init: /p/\\u{200f}c.json lacks 2 default settings: `redis.*`, `d`. Add them, keeping your own values?"
+        );
+    }
+
+    #[test]
+    fn the_engine_question_shows_a_mark_in_what_it_names_as_text() {
+        assert_eq!(
+            engine_question("http://h/\u{200f}v1", "set `m\u{200f}`"),
+            "an engine answers at http://h/\\u{200f}v1. Should init set `m\\u{200f}`?"
         );
     }
 

@@ -89,8 +89,9 @@ darkmux release.
   the terminal; a no, or an empty answer, leaves the file byte-identical. With no terminal to ask on
   (a script, an agent, a pipe) the file is left alone, and the output says how many settings are
   missing and how to add them. `--dry-run` says what it would ask, and `--force` is not a yes. The
-  engine `init` finds answering is likewise recorded in an existing `config.json` only after a yes;
-  `--engine-url` still records without a question. A first `init` still writes the full file, and
+  engine `init` finds answering is likewise recorded in an existing `config.json` only after a yes,
+  to a question that names everything it writes; `--engine-url` still records without one. With
+  several engines answering, Enter at the menu now records none instead of the first. A first `init` still writes the full file, and
   skills refresh whatever the answer.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error

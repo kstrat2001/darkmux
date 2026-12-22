@@ -1476,9 +1476,9 @@ fn an_answering_server_is_recorded_in_an_existing_config_only_after_a_yes() {
     let (base, server) = serve_models(&["m/one"], 4);
     let id = format!("local-{}", port_of(&base));
     for (answer, dry_run, why) in [
-        (Some(true), true, "would ask before setting `default_engine`"),
-        (None, false, "no terminal to ask on. `darkmux init --engine-url <url>` records it"),
-        (Some(false), false, "not confirmed. `darkmux init --engine-url <url>` records it"),
+        (Some(true), true, "would ask first: an engine answers at "),
+        (None, false, "no terminal to ask on. `darkmux init --engine-url http://127.0.0.1:"),
+        (Some(false), false, "not confirmed. `darkmux init --engine-url http://127.0.0.1:"),
     ] {
         env.write_registry(EXAMPLE_PROFILES_JSON);
         fs::write(env.config(), &full).unwrap();
@@ -1493,8 +1493,117 @@ fn an_answering_server_is_recorded_in_an_existing_config_only_after_a_yes() {
     let mut yes = Says::new(Some(true));
     let r = init_asking(&opts(), &mut yes).unwrap();
     server.join().unwrap();
-    assert_eq!(yes.asked, [format!("darkmux init: set `default_engine` to `{id}` in {}?", env.config().display())]);
+    assert_eq!(yes.asked.len(), 1, "{:?}", yes.asked);
     assert_eq!((r.engine_unrecorded, config_engine(&env)), (None, Some(id)));
+}
+
+/// A yes to the engine question, with `edit` made while it is open.
+fn yes_to_the_engine_with(edit: impl Fn(&InitEnv, &str)) -> (InitEnv, InitReport, String) {
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let full = serde_json::to_string(&default_config().unwrap()).unwrap();
+    fs::write(env.config(), &full).unwrap();
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    let (_base, server) = serve_models(&["m/one"], 1);
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| edit(&env, &full));
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    server.join().unwrap();
+    assert_eq!(yes.asked.len(), 1, "{:?}", yes.asked);
+    drop(yes);
+    (env, r, full)
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_registry_edited_while_the_engine_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let mine = format!("{EXAMPLE_PROFILES_JSON}\n\n");
+    let (env, r, full) = yes_to_the_engine_with(|env, _| env.write_registry(&mine));
+    let why = r.engine_unrecorded.unwrap_or_default();
+    assert!(why.contains("profiles.json changed") && why.contains("nothing was written"), "{why}");
+    assert_eq!(env.read_registry(), mine);
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), full, "no half record");
+    let reason = r.worker_model_unfilled_reason.unwrap_or_default();
+    assert!(reason.contains("an engine answers but is not recorded"), "no LM Studio advice: {reason}");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_engine_set_while_the_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let theirs = |full: &str| full.replace("\"default_engine\":\"lmstudio\"", "\"default_engine\":\"theirs\"");
+    let (env, r, full) = yes_to_the_engine_with(|env, full| fs::write(env.config(), theirs(full)).unwrap());
+    let why = r.engine_unrecorded.unwrap_or_default();
+    assert!(why.contains("config.json changed") && why.contains("nothing was written"), "{why}");
+    assert_eq!(config_engine(&env).as_deref(), Some("theirs"));
+    assert!(r.engine_offer.is_empty(), "theirs is not offered a replacement: {:?}", r.engine_offer);
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), theirs(&full));
+    assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "no half record");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_config_deleted_while_the_engine_question_is_open_is_not_recreated() {
+    darkmux_types::run_in_own_process!();
+    let (env, r, _) = yes_to_the_engine_with(|env, _| fs::remove_file(env.config()).unwrap());
+    assert!(r.engine_unrecorded.is_some_and(|why| why.contains("config.json changed")));
+    assert!(!env.config().exists());
+    assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "no half record");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn the_engine_question_names_everything_a_yes_writes() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let full = serde_json::to_string(&default_config().unwrap()).unwrap();
+    fs::write(env.config(), &full).unwrap();
+    let (base, server) = serve_models(&["m/one"], 2);
+    let id = format!("local-{}", port_of(&base));
+    let mut no = Says::new(Some(false));
+    init_asking(&opts(), &mut no).unwrap();
+    let asked = no.asked.concat();
+    let config = env.config().display().to_string();
+    for named in [base.as_str(), &format!("`{id}`"), "`default_engine`", &config, "add that endpoint", "`m/one`", "remove the utility model binding"] {
+        assert!(asked.contains(named), "{named} not in {asked}");
+    }
+
+    let known = format!("\"endpoints\": {{ \"mine\": {{ \"url\": \"{base}\" }},");
+    env.write_registry(&EXAMPLE_PROFILES_JSON.replacen("\"endpoints\": {", &known, 1).replace(shipped_utility(), "m/one"));
+    let mut no = Says::new(Some(false));
+    init_asking(&opts(), &mut no).unwrap();
+    server.join().unwrap();
+    let asked = no.asked.concat();
+    assert!(asked.contains("`mine`") && asked.contains("`m/one`"), "{asked}");
+    assert!(!asked.contains("add that endpoint") && !asked.contains("utility"), "names only what it will write: {asked}");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn the_skills_are_installed_before_the_question_is_asked() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    fs::write(env.config(), "{}\n").unwrap();
+    let mut seen = false;
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| {
+        seen = env.skills_dir().join("darkmux-status/SKILL.md").is_file();
+        let mut p = fs::metadata(env.config()).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(env.config(), p).unwrap();
+    });
+    let failed = init_asking(&opts(), &mut yes);
+    drop(yes);
+    assert!(failed.is_err(), "the config could not be written: {failed:?}");
+    assert!(seen, "a Ctrl-C at the question leaves the skills refreshed");
 }
 
 /// Why: #3287.

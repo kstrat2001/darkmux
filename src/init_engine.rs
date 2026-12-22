@@ -5,7 +5,6 @@ use anyhow::Result;
 use darkmux_profiles::engine::{self, Engine};
 use darkmux_types::default_engine::{self as default_engine_setting, LMSTUDIO};
 use darkmux_types::endpoint::{Dialect, EndpointKind, url_names_this_machine};
-use std::io::IsTerminal;
 use std::path::Path;
 
 /// `mlx_lm.server`'s default address (port 8080, confirmed on mlx-lm 0.32.1).
@@ -26,6 +25,13 @@ pub enum Found {
 }
 
 impl Found {
+    fn url(&self) -> Option<&str> {
+        match self {
+            Found::Lmstudio => None,
+            Found::Server { url, .. } => Some(url),
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Found::Lmstudio => "LM Studio (`lms ps` answers)".to_string(),
@@ -79,8 +85,9 @@ impl Outcome {
             Outcome::Chosen { found, endpoint, added, others, how } => {
                 let mut lines = vec![chosen_line(found, endpoint.as_deref(), *added, *how, written)];
                 if !others.is_empty() {
+                    let asks = if *how == How::Default && !written { " A run on a terminal asks which." } else { "" };
                     lines.push(format!(
-                        "  also answering: {}. `darkmux init --engine-url <url>` records one of these instead.",
+                        "  also answering: {}. `darkmux init --engine-url <url>` records one of these instead.{asks}",
                         others.iter().map(Found::describe).collect::<Vec<_>>().join("; ")
                     ));
                 }
@@ -97,6 +104,29 @@ impl Outcome {
                 answering.iter().map(Found::describe).collect::<Vec<_>>().join("; "),
                 if written { "" } else { "A run on a terminal asks which. " }
             )],
+        }
+    }
+
+    pub fn picked(found: Found) -> Self {
+        Outcome::Chosen { found, endpoint: None, added: false, others: Vec::new(), how: How::Asked }
+    }
+
+    pub fn was_picked(&self) -> bool {
+        matches!(self, Outcome::Chosen { how: How::Asked, .. })
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Outcome::Chosen { found, .. } => found.url(),
+            _ => None,
+        }
+    }
+
+    pub fn unrecorded_urls(&self, refused: bool) -> Vec<String> {
+        match self {
+            Outcome::Undecided { answering } => answering.iter().filter_map(Found::url).map(str::to_string).collect(),
+            _ if refused => self.url().map(str::to_string).into_iter().collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -198,12 +228,15 @@ pub trait Ask {
     fn choose(&mut self, options: &[Found]) -> Option<usize>;
 }
 
-pub struct TerminalAsk;
+/// `writes` says what picking an engine writes, so a pick is the yes. Why: #3962.
+pub struct TerminalAsk<'a> {
+    pub writes: &'a dyn Fn(&Found) -> Option<String>,
+}
 
-impl Ask for TerminalAsk {
+impl Ask for TerminalAsk<'_> {
     fn choose(&mut self, options: &[Found]) -> Option<usize> {
-        let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
-        prompt_choice(interactive, options, &mut std::io::stdin().lock(), &mut std::io::stderr())
+        let on_terminal = crate::init_detect::on_a_terminal();
+        prompt_choice(on_terminal, options, self.writes, &mut std::io::stdin().lock(), &mut std::io::stderr())
     }
 }
 
@@ -211,6 +244,7 @@ impl Ask for TerminalAsk {
 pub fn prompt_choice(
     interactive: bool,
     options: &[Found],
+    writes: &dyn Fn(&Found) -> Option<String>,
     input: &mut dyn std::io::BufRead,
     out: &mut dyn std::io::Write,
 ) -> Option<usize> {
@@ -219,25 +253,19 @@ pub fn prompt_choice(
     }
     let _ = writeln!(out, "darkmux init: more than one engine answers on this machine:");
     for (i, f) in options.iter().enumerate() {
+        let picking = writes(f).map(|w| format!("; picking it will {w}")).unwrap_or_default();
         // The operator picks by what is shown: strict, so an id or url read
         // from an engine shows every mark and escape as text.
-        let _ = writeln!(out, "  {}) {}", i + 1, darkmux_types::user_files::escape_text_strict(&f.describe()));
+        let _ = writeln!(out, "  {}) {}", i + 1, darkmux_types::user_files::escape_text_strict(&format!("{}{picking}", f.describe())));
     }
-    let _ = write!(out, "Which is this machine's engine? [1]: ");
+    let _ = write!(out, "Which is this machine's engine? (a number; Enter records none): ");
     let _ = out.flush();
-    let mut line = String::new();
-    input.read_line(&mut line).ok()?;
-    parse_choice(&line, options.len())
+    parse_choice(&crate::init_detect::read_answer(input)?, options.len())
 }
 
-/// An answer to [`TerminalAsk`]: empty is the first option, a number in range
-/// is that option, anything else is none.
+/// An answer to [`TerminalAsk`]: a number in range is that option, anything else (an empty line too) is none.
 pub fn parse_choice(line: &str, n: usize) -> Option<usize> {
-    let line = line.trim();
-    if line.is_empty() {
-        return Some(0);
-    }
-    line.parse::<usize>().ok().filter(|i| (1..=n).contains(i)).map(|i| i - 1)
+    line.trim().parse::<usize>().ok().filter(|i| (1..=n).contains(i)).map(|i| i - 1)
 }
 
 /// The `/v1` root an `--engine-url` names: as given, or with `/v1` added when

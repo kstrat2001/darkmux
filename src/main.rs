@@ -1609,17 +1609,6 @@ fn print_init_detected(report: &init::InitReport) -> bool {
     matches!(outcome, init_detect::AddOutcome::Refused(_))
 }
 
-fn print_init_config(report: &init::InitReport) {
-    let Some(p) = report.config_path.as_ref() else { return };
-    if let Some(gap) = report.config_gap.as_ref() {
-        println!("{}", init::config_gap_line(p, gap));
-    } else if report.config_already_present {
-        println!("config: already present at {}", p.display());
-    } else if report.config_created {
-        println!("config: created at {} (machine_id seeded — edit to set Redis, dirs, runtime knobs)", p.display());
-    }
-}
-
 fn print_init_skills(report: &init::InitReport) {
     println!(
         "skills targets: {}",
@@ -1722,8 +1711,11 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
         }
         print_init_utility_model(&report, p);
     }
-    print_init_config(&report);
+    if let Some(line) = init::config_line(&report) {
+        println!("{line}");
+    }
     print_init_skills(&report);
+    let first_fix = init::first_fix(&report);
     if let Some(p) = report.hook_added {
         if report.hook_already_present {
             println!("hook: already present in {}", p.display());
@@ -1756,14 +1748,8 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
             n += 1;
             println!("  {n}. {text}");
         };
-        // Names the registry this run used: DARKMUX_HOME moves it. Why: #3143.
-        if report.worker_model_unfilled_reason.is_some() {
-            let path = report
-                .profile_registry_path
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "the profile registry".to_string());
-            step(&format!("Edit {path} to point at a downloaded model (`lms ls` lists them)"));
+        if let Some(fix) = first_fix.as_deref() {
+            step(fix);
         }
         first_steps(
             darkmux_types::config_access::sandbox_with_source().ok().map(|(v, _)| v),

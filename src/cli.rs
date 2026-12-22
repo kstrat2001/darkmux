@@ -447,9 +447,9 @@ pub(crate) enum Cmd {
     /// and CLAUDE.md integration so Claude Code knows about darkmux. Safe to
     /// re-run; refreshes the bundled skills after a darkmux upgrade (`darkmux doctor`
     /// flags stale darkmux-* skills and points here). Never changes an existing
-    /// config.json without asking: when it lacks default settings, `init` names
-    /// them and asks on the terminal before adding them; with no terminal it
-    /// leaves the file alone and says how many are missing.
+    /// config.json without asking, unless you pass --engine-url: when it lacks
+    /// default settings, `init` names them and asks on the terminal before
+    /// adding them; with no terminal it adds none and says how many are missing.
     Init {
         /// Add a SessionStart hook to ~/.claude/settings.json that runs
         /// `darkmux machine status` so Claude sees the current stack at

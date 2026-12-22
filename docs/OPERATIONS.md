@@ -138,7 +138,7 @@ Or edit `~/.darkmux/profiles.json` directly and replace each `<your-worker-model
 
 ### Configuration
 
-`darkmux init` also writes **`~/.darkmux/config.json`**, your one place to configure darkmux. It's self-documenting: every common setting is written with its default visible, so you tune the file instead of hunting through docs. `init` never changes an existing `config.json` without asking: when the file lacks default settings (a newer release added some, or `darkmux config set` wrote it first), it names them and asks on the terminal before adding them. With no terminal to ask on (a script, an agent, a pipe), the file stays as it is, and `init` says how many settings are missing and how to add them. `--force` is not a yes. Refreshing the skills works the same whatever you answer.
+`darkmux init` also writes **`~/.darkmux/config.json`**, your one place to configure darkmux. It's self-documenting: every common setting is written with its default visible, so you tune the file instead of hunting through docs. `init` never changes an existing `config.json` without asking, unless you pass `--engine-url`, which sets `default_engine` in it: when the file lacks default settings (a newer release added some, or `darkmux config set` wrote it first), it names them and asks on the terminal before adding them. With no terminal to ask on (a script, an agent, a pipe), the file stays as it is, and `init` says how many settings are missing and how to add them (`darkmux init --dry-run` lists them). `--force` is not a yes. Refreshing the skills works the same whatever you answer.
 
 ```json
 {

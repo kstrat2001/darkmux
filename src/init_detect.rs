@@ -118,11 +118,22 @@ pub trait Confirm {
 
 pub struct TerminalConfirm;
 
+/// Why: #3962.
+pub fn on_a_terminal() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// Bytes that are not text are an answer, not a missing terminal. Why: #3962.
+pub fn read_answer(input: &mut dyn std::io::BufRead) -> Option<String> {
+    let mut line = Vec::new();
+    input.read_until(b'\n', &mut line).ok()?;
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
 impl Confirm for TerminalConfirm {
     fn confirm(&mut self, question: &str) -> Option<bool> {
-        let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         ask_yes_no(
-            interactive,
+            on_a_terminal(),
             question,
             &mut std::io::stdin().lock(),
             &mut std::io::stderr(),
@@ -141,10 +152,8 @@ pub fn ask_yes_no(
     }
     let _ = write!(out, "{question} [y/N] ");
     let _ = out.flush();
-    let mut line = String::new();
-    input.read_line(&mut line).ok()?;
     Some(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
+        read_answer(input)?.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
 }
