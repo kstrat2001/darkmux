@@ -1,0 +1,160 @@
+//! A hosted call's API key never reaches the text of a failed call. Loopback servers and a made-up key only.
+//! Why: #3791.
+
+use super::*;
+use std::io::Write;
+
+const KEY: &str = "made-up-key-1234567890-1234567890-1234567890";
+
+/// The whole request: closing on unread bytes would reset the connection under the reply.
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    let mut got = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n @ 1..) = std::io::Read::read(stream, &mut buf) {
+        got.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&got).into_owned();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+        let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+        if body.len() >= length.unwrap_or(0usize) {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Answers every request with what `reply` makes of the request it read.
+fn serve(reply: impl Fn(&str) -> String + Send + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let request = read_request(&mut stream);
+            let _ = stream.write_all(reply(&request).as_bytes());
+        }
+    });
+    format!("http://{addr}/v1/chat/completions")
+}
+
+fn answer(status: u16, body: &str) -> String {
+    format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+fn call(url: &str, header: &str, value: &str) -> anyhow::Error {
+    let body = serde_json::json!({"model": "m", "messages": []});
+    remote_chat_completion(url, Some(&(header.to_string(), value.to_string())), &body, 10, None).unwrap_err()
+}
+
+/// The header line carrying the key, as the server received it.
+fn received(request: &str) -> String {
+    request.lines().find(|l| l.contains(KEY)).expect("the request carries the key").to_string()
+}
+
+#[test]
+fn an_endpoint_that_echoes_the_key_never_puts_it_in_the_error() {
+    for (header, value) in [("api-key", KEY.to_string()), ("Authorization", format!("Bearer {KEY}"))] {
+        for status in [200u16, 400, 401, 500] {
+            let url = serve(move |r| {
+                let doc = serde_json::json!({"error": {"message": format!("refused {}", received(r)), "code": 400}});
+                answer(status, &doc.to_string())
+            });
+            let err = call(&url, header, &value);
+            let text = format!("{err:#}");
+            assert!(!text.contains(KEY) && !format!("{err:?}").contains(KEY), "{header} {status}: {text}");
+            assert!(text.contains("refused") && text.contains("[redacted key]"), "{header} {status}: {text}");
+        }
+    }
+}
+
+/// The body quote is cut at 200 characters: a cut key must not leave its first half behind.
+#[test]
+fn a_key_the_quote_cuts_in_half_is_redacted_whole() {
+    let url = serve(|r| {
+        assert!(r.contains(KEY));
+        answer(502, &format!("{}{KEY} tail", "x".repeat(180)))
+    });
+    let text = format!("{:#}", call(&url, "api-key", KEY));
+    assert!(!text.contains("made-up-key"), "{text}");
+}
+
+/// The key arrives spelled with JSON escapes, so it appears only once the body is parsed.
+#[test]
+fn a_key_that_appears_only_in_the_parsed_error_is_redacted_and_charged_the_same() {
+    for (status, spent) in [(500u16, true), (400, false)] {
+        let url = serve(move |r| {
+            assert!(r.contains(KEY));
+            answer(status, &format!(r#"{{"error":{{"message":"refused {}"}}}}"#, KEY.replace('-', "\\u002d")))
+        });
+        let err = call(&url, "api-key", KEY);
+        let text = format!("{err:#}");
+        assert!(text.contains("refused [redacted key]"), "{text}");
+        assert_eq!(call_may_have_spent(&err), spent, "HTTP {status}");
+    }
+}
+
+#[test]
+fn a_retryable_failure_is_redacted_and_stays_retryable() {
+    let key = darkmux_trajectory::AuthKey::of_header(Some(KEY));
+    let text = format!("slow down {KEY}");
+    assert!(matches!(without_key(HostedCallError::RateLimited(text.clone()), &key),
+        HostedCallError::RateLimited(m) if m == "slow down [redacted key]"));
+    assert!(matches!(without_key(HostedCallError::ServerShed(text.clone()), &key),
+        HostedCallError::ServerShed(m) if m == "slow down [redacted key]"));
+    let plain = without_key(HostedCallError::Other(anyhow!("{text}")), &key);
+    assert!(matches!(plain, HostedCallError::Other(e) if format!("{e:#}") == "slow down [redacted key]"));
+    let other = without_key(HostedCallError::RateLimited("slow down".into()), &key);
+    assert!(matches!(other, HostedCallError::RateLimited(m) if m == "slow down"));
+}
+
+/// A reply that holds the key is still the model's reply: only errors are rewritten.
+#[test]
+fn a_good_reply_is_returned_as_it_came() {
+    let url = serve(|_| answer(200, &serde_json::json!({"choices": [{"message": {"content": KEY}}]}).to_string()));
+    let body = serde_json::json!({"model": "m", "messages": []});
+    let reply = remote_chat_completion(&url, Some(&("api-key".into(), KEY.into())), &body, 10, None).unwrap();
+    assert_eq!(reply.pointer("/choices/0/message/content").and_then(|c| c.as_str()), Some(KEY));
+}
+
+/// A live call with a hostile curlrc: no trace file, no headers in the error.
+#[test]
+#[serial_test::serial]
+fn a_hosted_call_never_reads_the_users_curlrc() {
+    darkmux_types::run_in_own_process!();
+    let home = tempfile::TempDir::new().unwrap();
+    let trace = home.path().join("trace");
+    std::fs::write(home.path().join(".curlrc"), format!("verbose\ntrace-ascii = \"{}\"\n", trace.display())).unwrap();
+    // SAFETY: its own process, and serial.
+    unsafe {
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("CURL_HOME", home.path());
+    }
+    let text = format!("{:#}", call(&serve(|_| String::new()), "Authorization", &format!("Bearer {KEY}")));
+    assert!(!trace.exists(), "curl read the curlrc");
+    assert!(text.contains("curl exit 52") && !text.contains(KEY), "{text}");
+}
+
+#[test]
+fn curl_gets_q_first_and_its_stderr_loses_auth_headers() {
+    for streams in [false, true] {
+        let args = curl_args(30, std::path::Path::new("/tmp/cfg"), streams);
+        assert_eq!(args.first().map(String::as_str), Some("-q"), "{args:?}");
+    }
+    let noisy = "> Authorization: Bearer made-up-one\n> api-key: made-up-two\n> X-API-Key: made-up-three\n\
+                 curl: (52) Empty reply from server";
+    let msg = describe_curl_failure("https://example.invalid/v1/chat", 52, noisy);
+    assert!(!msg.contains("made-up"), "{msg}");
+    assert!(msg.contains("Empty reply from server"), "{msg}");
+}
+
+/// A line break inside a value would start a new curl option.
+#[test]
+fn a_line_break_in_the_key_cannot_add_a_curl_option() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = serve(move |r| {
+        let _ = tx.send(r.to_string());
+        answer(400, "{}")
+    });
+    call(&url, "api-key", &format!("{KEY}\nheader = X-Injected:yes\n#"));
+    let request = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!request.lines().any(|l| l.to_ascii_lowercase().starts_with("x-injected")), "{request}");
+}

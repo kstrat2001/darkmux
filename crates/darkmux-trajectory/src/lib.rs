@@ -1,12 +1,14 @@
 //! The event log one role execution writes ([`TrajectoryEvent`]), read through one fold ([`TrajectoryFold`]).
 //! The host tails it live and the lab reads it after; it is the only per-execution record. Why: #2992.
 
+pub mod auth_key;
 pub mod envelope;
 pub mod event;
 pub mod fold;
 pub mod prompt_progress;
 pub mod usage;
 
+pub use auth_key::AuthKey;
 pub use envelope::{FailedExec, ResumedFrom, RuntimeEnvelope};
 pub use event::*;
 pub use fold::*;

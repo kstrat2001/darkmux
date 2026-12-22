@@ -643,6 +643,8 @@ struct UnitContext {
 
 /// `rule_segment` keeps two rules' `u-0001` from sharing a session, a container name and finding keys. Why: #2383.
 fn unit_context(the_plan: &Plan, unit: &Unit, run: &RunId, role_id: &str, rule_segment: &str) -> Result<UnitContext> {
+    // The id is a folder and a file name under the mission directory. Why: #3741.
+    darkmux_crew::mission_config::validate_id(&format!("`{DISPATCH_UNIT_KIND}`: unit id"), unit.id())?;
     let source = match unit {
         Unit::Site { source, .. } | Unit::Read { source, .. } | Unit::Edge { source, .. } => source.clone(),
     };

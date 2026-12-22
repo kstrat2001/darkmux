@@ -328,6 +328,16 @@ fn refuse_unsettable_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why: #3837.
+fn create_private_parent(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { return Ok(()) };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(parent).with_context(|| format!("creating {}", parent.display()))
+}
+
 pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     refuse_unsettable_key(key)?;
     let Some(ty) = key_type(key) else {
@@ -356,6 +366,7 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     }
 
     let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
+    create_private_parent(path)?;
     std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
         "set `{key}` = {parsed} in {}\n{RESTART_CLAUSE}",
@@ -1711,5 +1722,29 @@ mod tests {
         assert_eq!(parse_bool_token("maybe"), None);
         let err = parse_value(Ty::Bool, "maybe").unwrap_err();
         assert!(format!("{err:#}").contains("maybe"), "got: {err:#}");
+    }
+
+    /// Why: #3837.
+    #[test]
+    fn set_at_creates_missing_parent_directory_private_to_the_user() {
+        let root = tempfile::TempDir::new().unwrap();
+        let outer = root.path().join("fresh");
+        let dir = outer.join(".darkmux");
+        let cfg = dir.join("config.json");
+        assert!(!outer.exists());
+        let out = set_at(&cfg, "runtime.turn_delay_ms", "250").unwrap();
+        assert!(out.contains("runtime.turn_delay_ms"), "{out}");
+        assert!(cfg.is_file());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["runtime"]["turn_delay_ms"], serde_json::json!(250));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for created in [&outer, &dir] {
+                let mode = std::fs::metadata(created).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "expected 0700 on {}, got {:o}", created.display(), mode);
+            }
+        }
     }
 }
