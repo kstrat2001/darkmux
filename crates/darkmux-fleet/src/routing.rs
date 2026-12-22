@@ -1,26 +1,10 @@
-//! Fleet dispatch routing — local vs a `profile@machine` address, and direct
-//! work submission to the owning machine (#2916).
-//!
-//! A profile address (`--profile host@studio`, #2916 stage 2) sends the
-//! dispatch STRAIGHT to that machine's work-submission listener
-//! (`submission.rs`), which resolves `host` against its own registry, checks
-//! the fleet token and the connecting node before it runs anything, and
-//! answers at once with a refusal or (with `--wait`, the default) the
-//! finished dispatch's result. An address naming this machine runs here. The
-//! `--machine` flag that used to name the target is gone (4.0): the profile
-//! names its machine.
-//! Until 4.0 the dispatch was published to the Redis work queue
-//! (`darkmux:work`) and waited on through the flow stream; the queue is
-//! retired because it could not say who wrote an entry, and any runner
-//! claimed any job.
+//! Runs a dispatch here, or submits a `profile@machine` one to the owning machine's fleet listener: #2916.
 
 use crate::WorkJob;
 use darkmux_types::session_id::SessionId;
 use anyhow::{anyhow, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Build a [`WorkJob`] from what the sending side has on hand. Centralizes
-/// the stamped defaults (`published_at_unix_ms` = now).
 #[allow(clippy::too_many_arguments)]
 pub fn build_work_job(
     target_machine: String,
@@ -37,8 +21,7 @@ pub fn build_work_job(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or_else(|_| {
-            // (#906) A pre-epoch / badly-NTP-skewed clock makes 0 the stamp.
-            // Surface it rather than silently mislabeling the job.
+            // A pre-epoch clock stamps 0: say so rather than silently mislabel the job. Why: #906.
             eprintln!("darkmux: system clock is before the Unix epoch — stamping published_at_unix_ms=0");
             0
         });
@@ -60,34 +43,17 @@ pub fn build_work_job(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Dispatch routing
-//
-// `dispatch_routed` is the front door for user-facing dispatch callers: it
-// decides local vs remote. `crew::dispatch::dispatch` is purely local. The
-// receiving machine runs a submitted job through `runner::execute_job`,
-// which never re-routes.
-// ─────────────────────────────────────────────────────────────────────────
 
 use crate::job::{Boundary, SingleShotJob};
 use darkmux_crew::dispatch::{self, DispatchOpts, DispatchResult, RoutingDecision};
 
-/// Route a dispatch local-vs-remote, then run it locally via the raw
-/// `crew::dispatch::dispatch` primitive. `phase_review`'s QA-gate dispatch is
-/// the one caller: it is reached only from an already-wave-protected
-/// `StepKind` whose `seat()` resolved residency for the whole wave, so it must
-/// not independently Exclusive-reconcile (see `dispatch_reconciled`'s own
-/// doc). Thin wrapper over [`dispatch_routed_via`].
+/// The raw primitive, for `phase_review`'s QA gate: its wave has already settled residency, so it must not
+/// reconcile again.
 pub fn dispatch_routed(opts: DispatchOpts) -> Result<DispatchResult> {
     dispatch_routed_via(opts, dispatch::dispatch)
 }
 
-/// (#2916 stage 2) Split a `profile@machine` address in `opts.profile_name`
-/// into the owning machine's own profile name and `opts.machine`. A plain
-/// profile name is left alone. The machine is resolved at dispatch time
-/// against the roster, by its canonical `machine_id` (case-insensitive).
-/// Every caller of [`dispatch_routed_via`] gets the same reading of an
-/// address (contract 1).
+/// The one reading of a `profile@machine` address; a plain profile name is left alone. Why: #2916.
 pub fn apply_profile_address(opts: &mut DispatchOpts) -> Result<()> {
     let Some(raw) = opts.profile_name.as_deref() else { return Ok(()) };
     if !darkmux_types::profile_address::ProfileAddress::is_address(raw) {
@@ -111,7 +77,6 @@ pub fn apply_profile_address(opts: &mut DispatchOpts) -> Result<()> {
     Ok(())
 }
 
-/// The address a routed dispatch was written as, for messages.
 fn address_label(opts: &DispatchOpts, target: &str) -> String {
     match opts.profile_name.as_deref() {
         Some(p) => format!("{p}@{target}"),
@@ -119,16 +84,7 @@ fn address_label(opts: &DispatchOpts, target: &str) -> String {
     }
 }
 
-/// Route a dispatch local-vs-remote, then run it. When a `profile@machine`
-/// address names another machine ([`apply_profile_address`]), the dispatch
-/// is SUBMITTED to that machine's fleet listener
-/// (`submission::submit_work`): its roster host on the fleet's submission
-/// port, with the fleet token. The receiver answers at once with a
-/// refusal ("studio does not accept work from macbook-pro"), or runs it and
-/// (with `--wait`) replies with the result. Otherwise the dispatch falls
-/// through to `local_dispatch`, a caller-injected LOCAL execution primitive
-/// (#1509): the CLI verb passes `dispatch_as_crew_of_one`, radio passes its
-/// single-shot primitive, `phase_review` the raw one via [`dispatch_routed`].
+/// `local_dispatch` is the caller's own primitive for a dispatch that stays here. Why: #1509.
 pub fn dispatch_routed_via(
     opts: DispatchOpts,
     local_dispatch: impl FnOnce(DispatchOpts) -> Result<DispatchResult>,
@@ -136,15 +92,8 @@ pub fn dispatch_routed_via(
     dispatch_routed_single_shot(opts, None, None, local_dispatch)
 }
 
-/// [`dispatch_routed_via`] for a caller whose exchange is ONE tool-less
-/// single-shot under the radio persona (the answering seat). `single_shot`
-/// travels with a job submitted to a peer, which then builds the persona
-/// itself and runs the exchange through the single-shot primitive
-/// ([`SingleShotJob`]); a dispatch that stays here ignores it, because the
-/// caller's `local_dispatch` is already that primitive. `boundary` travels the
-/// same way and is enforced by the receiver against the profile it resolves
-/// ([`Boundary`]); a dispatch that stays here is checked by
-/// [`enforce_local_boundary`] against the profile it resolves on this machine.
+/// For the radio answering seat: `single_shot` matters only to a peer, `boundary` is enforced wherever the
+/// dispatch runs. Why: #3005, #3009.
 pub fn dispatch_routed_single_shot(
     mut opts: DispatchOpts,
     single_shot: Option<SingleShotJob>,
@@ -162,8 +111,7 @@ pub fn dispatch_routed_single_shot(
                     "darkmux dispatch: `{}` names this machine; running it here.",
                     address_label(&opts, &target)
                 );
-                // The address is spent: the local path resolves the bare
-                // profile name against this machine's own registry.
+                // The address is spent: the bare profile name resolves against this machine's own registry.
                 opts.machine = None;
                 enforce_local_boundary(&opts, boundary)?;
             }
@@ -171,14 +119,8 @@ pub fn dispatch_routed_single_shot(
                 target,
                 local_unknown: true,
             } => {
-                // (#2584, same class as #2561/#2580) `WorkJob` carries no
-                // `resume_from` field, and the receiver runs the job with
-                // `resume_from: None` — so a submitted dispatch would start
-                // fresh on the other machine and exit 0 under a name the
-                // operator chose because it looked like a resume. Refuse
-                // HERE, before the route record is emitted or anything is
-                // sent. A checkpoint is a directory on THIS machine; the
-                // other machine has no access to it.
+                // A submitted job cannot carry a local checkpoint, so it would start fresh and report success. Refused
+                // before the route record is emitted or anything is sent. Why: #2584.
                 if opts.resume_from.is_some() {
                     return Err(anyhow!(
                         "darkmux dispatch: --resume-from is not supported with \
@@ -192,9 +134,7 @@ pub fn dispatch_routed_single_shot(
                         opts.role_id
                     ));
                 }
-                // PR-C.3 review MEDIUM (Wave-E.7): local machine_id is
-                // unresolvable. The receiver still checks who is calling by
-                // the network, not by this name; say what happened.
+                // The receiver identifies the caller by the network, not by this name, so the job still goes out.
                 eprintln!(
                     "{}",
                     darkmux_types::style::warn(&format!(
@@ -205,8 +145,7 @@ pub fn dispatch_routed_single_shot(
                         address_label(&opts, &target)
                     ))
                 );
-                // #290 — the pinned route record, so the audit trail and
-                // topology UI see the operator-pinned routing decision.
+                // Records the operator's pinned routing decision: #290.
                 dispatch::emit_route_record(&opts, Some(&target));
                 return dispatch_via_submission(opts, &target, single_shot, boundary);
             }
@@ -214,8 +153,7 @@ pub fn dispatch_routed_single_shot(
                 target,
                 local_unknown: false,
             } => {
-                // (#2584) Same refusal as the `local_unknown: true` arm
-                // above — see its comment for the mechanism.
+                // As in the arm above. Why: #2584.
                 if opts.resume_from.is_some() {
                     return Err(anyhow!(
                         "darkmux dispatch: --resume-from is not supported with \
@@ -235,25 +173,17 @@ pub fn dispatch_routed_single_shot(
             RoutingDecision::Local {
                 matches_was_explicit: false,
             } => {
-                // Unreachable in this branch (we matched Some(target) above)
-                // — but the enum's total shape covers it.
+                // Unreachable: `opts.machine` is set here.
             }
         }
     }
 
-    // Local fall-through — no address naming another machine means run here.
     enforce_local_boundary(&opts, boundary)?;
     local_dispatch(opts)
 }
 
-/// The data boundary for a dispatch that stays on this machine, enforced the
-/// way a receiver enforces it: the profile the dispatch resolves here
-/// (`dispatch_leaves_this_machine`, which fails closed) must not leave
-/// the machine under `managed_only` (a hosted endpoint; the default engine on
-/// loopback stays, #316). A receiver's own check (`submission::check_boundary`)
-/// still refuses its default engine. Refused with the typed boundary refusal a
-/// peer's refusal carries, so a caller that re-asks with hosted-safe data on
-/// [`RefusalCode::Boundary`] does the same for a seat here.
+/// A seat here gets the check a receiver makes, and the same typed refusal. The default engine on loopback
+/// counts as this machine. Why: #316, #3016.
 fn enforce_local_boundary(opts: &DispatchOpts, boundary: Option<Boundary>) -> Result<()> {
     let refusal = match boundary {
         None => return Ok(()),
@@ -268,19 +198,8 @@ fn enforce_local_boundary(opts: &DispatchOpts, boundary: Option<Boundary>) -> Re
     Err(anyhow::Error::new(crate::SubmitRefused { code: refusal.code(), reason: refusal.reason("this machine") }))
 }
 
-/// Submit a dispatch to `target`'s fleet listener instead of running it
-/// here (#2916). With `opts.wait` (the default) this returns when the other
-/// machine's dispatch finishes, with its exit code and output; with
-/// `--no-wait` it returns once the job is accepted. A refusal is an `Err`
-/// carrying the receiver's own reason.
-///
-/// What crosses: role, message, session id, `--profile`, `--workdir` (a
-/// path on the RECEIVER, and only if its allow-list entry grants
-/// `workspace`), `--image`, `timeout_seconds`, and, for the radio answering
-/// seat, `single_shot` (persona parameters and the token budget, never a
-/// system prompt). What does not: `--timeout`'s inactivity override,
-/// `--max-completion-tokens` (outside `single_shot`), compaction flags,
-/// `--json` (the receiver's human output is returned as stdout).
+/// What does not cross: `--timeout`, `--max-completion-tokens` (outside `single_shot`), compaction flags
+/// and `--json`. A refusal is an `Err` carrying the receiver's own reason.
 fn dispatch_via_submission(
     opts: DispatchOpts,
     target: &str,
@@ -310,8 +229,6 @@ fn dispatch_via_submission(
     Ok(reply_to_dispatch_result(reply, &session_id, target))
 }
 
-/// Translate a reply `submit_work` returned (completed, accepted or queued)
-/// into the `DispatchResult` the CLI prints.
 pub(crate) fn reply_to_dispatch_result(
     reply: crate::SubmissionReply,
     session_id: &SessionId,
@@ -322,15 +239,13 @@ pub(crate) fn reply_to_dispatch_result(
     let run = session_id.wire();
     let follow = format!("Follow it in the viewer, or on {target} with `darkmux run list --kind dispatch`.");
     let stdout = match reply.status {
-        // (#2916 stage 2) Queued without `--wait`: the receiver's own words,
-        // verbatim (control characters removed), and how to follow it.
+        // The receiver's own words, control characters removed.
         ReplyStatus::Queued => format!(
             "queued on {target}; not waiting (run={run}): {}. {follow}\n",
             crate::sanitize_remote_text(reply.reason.as_deref().unwrap_or("its seat is busy"))
         ),
         ReplyStatus::Accepted => format!("submitted to {target}; not waiting (run={run}). {follow}\n"),
-        // A status this darkmux does not know is never read as success: it
-        // fails, whatever exit code the reply carried.
+        // Never read as success, whatever exit code the reply carried.
         ReplyStatus::Unknown => {
             return DispatchResult {
                 exit_code: 1,
@@ -344,7 +259,7 @@ pub(crate) fn reply_to_dispatch_result(
                 trajectory: None,
             }
         }
-        // (#2916 review C1) Remote output never reaches the terminal raw.
+        // Remote output never reaches the terminal raw: #2916.
         ReplyStatus::Completed | ReplyStatus::Error | ReplyStatus::Refused | ReplyStatus::Checked => {
             return DispatchResult {
                 exit_code: reply.exit_code.unwrap_or(1),
@@ -367,7 +282,7 @@ mod tests {
     use serial_test::serial;
     use std::time::Duration;
 
-    /// All distinct values so a field-swap (X landing where Y belongs) fails.
+    /// All distinct, so a field swap fails.
     fn sample_job() -> WorkJob {
         build_work_job(
             "studio".to_string(),              // target_machine
@@ -423,9 +338,6 @@ mod tests {
         assert!(!r.stdout.contains("session"), "{}", r.stdout);
     }
 
-    /// A status this darkmux does not know fails the dispatch, even when the
-    /// reply carries an exit code of 0: an unrecognized status is never read
-    /// as a success.
     #[test]
     fn an_unrecognized_reply_status_is_never_read_as_success() {
         let reply: crate::SubmissionReply =
@@ -437,18 +349,12 @@ mod tests {
         assert!(r.stdout.is_empty(), "the unknown reply's output is not passed through: {}", r.stdout);
     }
 
-    // (#1509) `dispatch_routed_via`'s local-dispatch injection seam. No
-    // `opts.machine` means the local fall-through runs — never touches
-    // the network, so this is a fast, hermetic unit test even though
-    // `dispatch_routed_via` is the same function a live `profile@machine` dispatch
-    // uses.
 
     fn local_opts(role_id: &str) -> DispatchOpts {
         DispatchOpts {
             declared_runtimes: Default::default(),
             workdir_git_writable: false,
             finding_sites: None,
-            // (#2914) Work never runs on the utility model.
             allow_utility_model: false,
             remote_origin: None,
             live_channel: true,
@@ -515,24 +421,10 @@ mod tests {
         assert!(err.to_string().contains("injected failure"), "{err}");
     }
 
-    // ─── #2584: `--resume-from` routed to another machine via `profile@machine`
-    //     must refuse BEFORE anything is sent ──────────────────────────
-    //
-    // `dispatch_via_submission` sends a `WorkJob` that carries no
-    // `resume_from` field at all, and the receiver runs it with
-    // `resume_from: None`. A dispatch with `--profile <p>@<peer> --resume-from
-    // <dir>` would start FRESH on the other machine and exit 0 — the
-    // promise-break #2561/#2580 closed on the other two routes.
-    //
-    // ORDER, not just an `Err`: a real loopback listener stands in for the
-    // peer's fleet listener (the roster points `peer-b` at it, on the fleet
-    // port), and it must NEVER accept a connection. The positive control
-    // below proves the same setup DOES dial it when there is no resume, so
-    // the refusal test cannot pass vacuously.
+    // A real listener stands in for the peer: a refused resume must never dial it, and the control test below
+    // proves the same setup does dial without one. Why: #2584.
 
-    /// A bare TCP listener that records every accepted connection on `tx`
-    /// and closes it at once (so a sender that dials it fails fast instead
-    /// of waiting on a read).
+    /// Closes each connection at once, so a sender that dials it fails fast.
     fn spawn_connection_counting_peer() -> (u16, std::sync::mpsc::Receiver<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
         let port = listener.local_addr().unwrap().port();
@@ -547,10 +439,7 @@ mod tests {
         (port, rx)
     }
 
-    /// Env for a `host@peer-b` dispatch whose submission would dial
-    /// the counting peer: a roster naming `peer-b` at 127.0.0.1, the fleet
-    /// port pointed at the peer, a fleet token, a private flows dir.
-    /// Restores everything on drop.
+    /// Restores the environment on drop.
     struct PeerEnv {
         _roster_dir: tempfile::TempDir,
         flows_dir: tempfile::TempDir,
@@ -576,17 +465,12 @@ mod tests {
             .unwrap();
             let flows_dir = tempfile::TempDir::new().unwrap();
             unsafe {
-                // Local differs from the target, so `routing_decision`
-                // resolves `Remote { local_unknown: false }`. The
-                // `local_unknown: true` arm runs in its own process in
-                // `tests/resume_from_local_unknown_arm.rs` (the machine-id
-                // `OnceLock` is already set in this shared binary).
+                // Differs from the target. An unresolvable id needs its own process: `tests/resume_from_local_unknown_arm.rs`.
                 std::env::set_var("DARKMUX_MACHINE_ID", "local-a");
                 std::env::set_var("DARKMUX_FLEET_FILE", &roster);
                 std::env::set_var("DARKMUX_FLEET_LISTENER_PORT", port.to_string());
                 std::env::set_var("DARKMUX_SERVE_TOKEN", "test-fleet-token");
-                // `local_sink_dir()` re-resolves this LIVE per write, so an
-                // empty dir afterwards proves no record was emitted.
+                // Re-resolved on every write, so an empty directory afterward proves no record was emitted.
                 std::env::set_var("DARKMUX_FLOWS_DIR", flows_dir.path());
             }
             Self { _roster_dir: roster_dir, flows_dir, prev }
@@ -641,9 +525,7 @@ mod tests {
         assert!(files.is_empty(), "no flow record may be written before the refusal: {files:?}");
     }
 
-    /// (#2916 re-review C6) A receiver's echoed session id is used only
-    /// when well-formed: one carrying a terminal escape is dropped and the
-    /// sender's own id is kept.
+    /// Why: #2916.
     #[test]
     #[serial]
     fn a_malformed_echoed_session_id_is_not_used() {
@@ -652,8 +534,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
-                // Read the WHOLE request (headers, then Content-Length bytes)
-                // before answering, or the client may still be writing.
+                // Read the whole request before answering, or the client may still be writing.
                 let mut got = Vec::new();
                 let mut b = [0u8; 65536];
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -690,12 +571,9 @@ mod tests {
         let mut opts = local_opts("pr-reviewer");
         opts.machine = Some("peer-b".to_string());
         let r = dispatch_routed_via(opts, |_| panic!("never local")).unwrap();
-        // The hostile echo is not a session: the dispatch keeps its own.
         assert_eq!(r.session_id, local_opts("pr-reviewer").session, "{:?}", r.session_id);
     }
 
-    /// A peer that reads one whole request, sends its body on the channel,
-    /// and answers `reply` (a newline-delimited body) with HTTP 200.
     fn spawn_scripted_peer(reply: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -741,8 +619,7 @@ mod tests {
         }));
     }
 
-    /// (#2916 stage 2) `host@peer-b` is submitted to peer-b, and what
-    /// crosses is the OWNER's profile name, never the address.
+    /// Why: #2916.
     #[test]
     #[serial]
     fn an_address_is_submitted_to_its_machine_with_the_bare_profile() {
@@ -759,10 +636,7 @@ mod tests {
         assert_eq!(sent["schema"], "8.0", "a job with no target uid is written at the lowest version");
     }
 
-    /// (#3028) The headline: peer-b renamed itself `studio-now` and this
-    /// roster learned that from its card. Both addresses reach the one entry
-    /// with no edit, and the job carries the uid the entry learned, so the
-    /// receiver can accept it under either name.
+    /// Why: #3028.
     #[test]
     #[serial]
     fn both_the_old_and_the_new_name_reach_the_renamed_peer_carrying_its_uid() {
@@ -785,8 +659,7 @@ mod tests {
         }
     }
 
-    /// (#3028) An entry that has learned no uid sends none: the receiver then
-    /// checks the name, as it did before wire 8.1.
+    /// Why: #3028.
     #[test]
     #[serial]
     fn an_entry_with_no_learned_uid_sends_no_uid() {
@@ -800,8 +673,7 @@ mod tests {
         assert!(sent["job"].get("target_machine_uid").is_none(), "{sent}");
     }
 
-    /// The answering seat's single-shot mode rides the job to the peer as
-    /// parameters; an ordinary dispatch to the same peer writes no such field.
+    /// Why: #3005.
     #[test]
     #[serial]
     fn a_single_shot_dispatch_submits_its_mode_to_the_peer() {
@@ -825,8 +697,7 @@ mod tests {
         }
     }
 
-    /// A registry with one local and one hosted profile, for the boundary
-    /// checks of a dispatch that stays here. Restores the env on drop.
+    /// One local and one hosted profile; restores the environment on drop.
     struct Registry {
         _dir: tempfile::TempDir,
         prev: Option<String>,
@@ -865,11 +736,7 @@ mod tests {
         Ok(DispatchResult { exit_code: 0, stdout: "here".into(), stderr: String::new(), session_id: crate::test_session("s"), execution: None, out_dir: None, trajectory: None })
     }
 
-    /// A profile address naming THIS machine runs here: the address is spent,
-    /// nothing crosses the wire, and under `managed_only` a local profile runs
-    /// while a hosted one is refused with the typed boundary refusal BEFORE the
-    /// local dispatch is called (the routing layer no longer relies on the
-    /// caller's own grounding choice alone).
+    /// Why: #3016.
     #[test]
     #[serial]
     fn an_address_naming_this_machine_enforces_the_boundary_on_the_local_seat() {
@@ -900,9 +767,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing was submitted to a peer");
     }
 
-    /// The boundary crosses with the job, and a refusal at it reaches the
-    /// sender as a typed code: the sender's caller reads the code, never the
-    /// sentence.
+    /// Why: #3009.
     #[test]
     #[serial]
     fn a_boundary_crosses_and_a_boundary_refusal_reaches_the_caller_typed() {
@@ -919,8 +784,6 @@ mod tests {
         assert_eq!(err.downcast_ref::<crate::SubmitRefused>().map(|r| r.code), Some(crate::RefusalCode::Boundary), "{err:#}");
     }
 
-    /// `check_route` submits a check: no prompt text, the route's role,
-    /// profile and boundary, and the receiver's answer comes back typed.
     #[test]
     #[serial]
     fn check_route_submits_a_check_and_reads_the_answer() {
@@ -947,9 +810,7 @@ mod tests {
         assert_eq!(sent["schema"], "8.0", "a job with no target uid is written at the lowest version");
     }
 
-    /// The doctor's check never writes the roster and never contacts a node
-    /// nothing has pinned: an unpinned entry is reported as such, the roster
-    /// file is byte-identical, and the peer sees no connection (so no token).
+    /// Why: #3009.
     #[test]
     #[serial]
     fn a_read_only_check_of_an_unpinned_peer_writes_nothing_and_sends_nothing() {
@@ -965,7 +826,6 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "nothing may reach an unpinned node");
     }
 
-    /// The inverse: a pinned entry is still checked by the read-only path.
     #[test]
     #[serial]
     fn a_read_only_check_of_a_pinned_peer_asks_it() {
@@ -986,8 +846,6 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "a pinned peer is asked");
     }
 
-    /// A check with nothing to check (no machine in the address, no peer to
-    /// reach) is unanswered with the reason, and sends nothing.
     #[test]
     #[serial]
     fn check_route_without_a_route_is_unanswered() {
@@ -999,8 +857,6 @@ mod tests {
         }
     }
 
-    /// (#2916 stage 2) An address naming THIS machine runs here, on the
-    /// bare profile name, and nothing is sent.
     #[test]
     #[serial]
     fn an_address_naming_this_machine_runs_here_on_the_bare_profile() {
@@ -1018,9 +874,6 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "nothing may be sent for a local address");
     }
 
-    /// (#2916 stage 2) A malformed address, or one that conflicts with a
-    /// machine the caller already named, is refused before anything runs
-    /// or is sent.
     #[test]
     #[serial]
     fn a_bad_address_is_refused_before_anything_is_sent() {
@@ -1038,15 +891,13 @@ mod tests {
         let err = dispatch_routed_via(opts, |_| panic!("never local")).unwrap_err();
         assert!(format!("{err:#}").contains("already addressed to peer-c"), "{err:#}");
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "nothing may be sent");
-        // Refused before the route record, too: nothing was dispatched.
+        // Refused before the route record, too.
         let files: Vec<_> = std::fs::read_dir(env.flows_dir.path())
             .map(|rd| rd.filter_map(|e| e.ok()).collect())
             .unwrap_or_default();
         assert!(files.is_empty(), "no flow record may be written for a refused address: {files:?}");
     }
 
-    /// (#2916 stage 2 review C1) A connection that never opens sent
-    /// nothing, and the sender says so instead of "may still be running".
     #[test]
     #[serial]
     fn a_refused_connection_says_nothing_was_sent() {
@@ -1057,13 +908,10 @@ mod tests {
         opts.profile_name = Some("host@peer-b".to_string());
         let msg = format!("{:#}", dispatch_routed_via(opts, |_| panic!("never local")).unwrap_err());
         assert!(msg.contains("nothing was sent") && !msg.contains("may still be running"), "{msg}");
-        // The refused connection names the listener, not a raw errno.
         assert!(msg.contains("fleet listener") && msg.contains("not accepting connections"), "{msg}");
         assert!(!msg.contains("os error"), "{msg}");
     }
 
-    /// (#2916 stage 2) Queued without `--wait`: the answer is the
-    /// receiver's own words, and the dispatch is not an error.
     #[test]
     #[serial]
     fn a_queued_answer_without_wait_is_reported_verbatim() {
@@ -1081,8 +929,6 @@ mod tests {
         assert_eq!(r.session_id, darkmux_types::session_id::SessionId::relay(crate::test_session("n"), "local-a"));
     }
 
-    /// (#2916 stage 2) Waited on: the queued lines come first, then the
-    /// result, which is what the dispatch returns.
     #[test]
     #[serial]
     fn a_waited_queued_job_returns_its_final_result() {
@@ -1097,16 +943,13 @@ mod tests {
         assert_eq!((r.exit_code, r.stdout.as_str()), (3, "late"));
     }
 
-    /// Positive control for the test above: the same setup WITHOUT a resume
-    /// does dial the peer (and fails loudly, since the peer answers
-    /// nothing), so "never dialed" above means refused, not misconfigured.
+    /// The control for the refusal test: without a resume, the same setup does dial the peer.
     #[test]
     #[serial]
     fn without_a_resume_the_same_setup_does_submit_to_the_peer() {
         let (port, rx) = spawn_connection_counting_peer();
         let _env = PeerEnv::new(port);
-        // The sender verifies the node at 127.0.0.1 before sending (#2916
-        // review C1): say it is `peer-b`'s node.
+        // The sender verifies the node at 127.0.0.1 before sending, so name it as `peer-b`'s.
         crate::submission::test_sender_provider::set(Box::new(crate::identity::StaticIdentityProvider {
             local: crate::identity::test_node("nLOCAL", "local-a", "100.64.0.1"),
             peers: vec![crate::identity::test_node("nPEERB", "peer-b", "127.0.0.1")],
@@ -1118,138 +961,14 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5)).expect("the submission must have dialed the peer");
         let msg = format!("{err:#}");
         assert!(msg.contains("no answer from http://127.0.0.1:"), "{msg}");
-        // (#2916 stage 2 review C1) The request reached the peer, so the
-        // sender cannot know whether it runs: it says so, with the session.
+        // The request reached the peer, so the sender cannot know whether it runs.
         assert!(msg.contains("may still be running on peer-b") && msg.contains(".relay.local-a."), "{msg}");
     }
 
-    // ─── #2584 conformance: every call site of `dispatch_via_submission` must be
-    //     guarded against `resume_from` ─────────────────────────────────
-    //
-    // The test above pins the `local_unknown: false` arm (the ordinary
-    // cross-machine case) end-to-end. The sibling `local_unknown: true` arm
-    // — local machine_id unresolvable — turns out ALSO to be reachable from
-    // a real dispatch, in `resume_from_local_unknown_arm.rs` (a separate
-    // integration-test binary in this crate's `tests/`): forcing it needs
-    // only `DARKMUX_MACHINE_ID` unset and `PATH` emptied so the `hostname`
-    // shell-out fails to spawn, and it must run in its OWN process because
-    // `darkmux_flow::resolve_machine_id()` caches that shell-out's result in
-    // a process-wide `OnceLock` — once any test in a shared binary resolves
-    // it to `Some(<hostname>)`, every later test in that same process is
-    // stuck with that cached value regardless of what env it mutates
-    // afterward. An earlier version of this comment called that arm
-    // "not producible portably" — that was true only of the EXISTING shared
-    // unit-test binary, not of the arm itself; a fresh binary is enough.
-    //
-    // So this check is not the only thing standing between the operator and
-    // the untested arm any more. It still earns its place as a SECOND,
-    // structural layer: it does not run `dispatch_routed_via` at all, it
-    // reads `routing.rs`'s own source and proves EACH match arm's own call
-    // site carries the guard IN THAT ARM — a future edit that restores only
-    // one arm's refusal, or drops a guard during a refactor of this match,
-    // fails a fast test without needing a live dispatch to reach the arm
-    // that lost it. **The per-arm scoping is load-bearing, not incidental,**
-    // and has needed fixing TWICE, in opposite directions:
-    // - The ORIGINAL version searched the whole ENCLOSING FUNCTION for a
-    //   preceding guard rather than the call's own match-arm scope, which
-    //   meant the FIRST arm's guard (textually earlier in the source)
-    //   satisfied the search for the SECOND arm's call too — deleting only
-    //   the second arm's guard left this check GREEN (too WIDE).
-    // - The round-1 fix scoped the search to `nearest_enclosing_block`
-    //   instead, which is itself wrong both ways: a brace-less arm has no
-    //   block of its own, so the nearest enclosing block widens back out to
-    //   the whole `match` (still too WIDE, same failure, different shape);
-    //   and a call nested one level deeper than the guard WITHIN the same
-    //   arm (an ordinary `if`, a closure body) shrinks the nearest
-    //   enclosing block down PAST that arm's own guard, failing the check
-    //   on correct code (too NARROW).
-    // The round-2 fix (`guard_search_scope` / `match_arm_span_within`)
-    // computes the arm's actual span structurally — from the enclosing
-    // match's own depth-0 `=>` boundaries — rather than proxying it with
-    // "nearest brace block". See `guard_search_scope`'s doc for the
-    // mechanism and `resume_from_guard_precedes`'s doc for why `body` must
-    // arrive pre-scoped either way.
-    // - Round-2's own walk still broke, in the WIDE-only direction: it
-    //   returned at the FIRST block it recognized as a match body, and a
-    //   NESTED match between an arm's guard and its call also has its own
-    //   depth-0 arrows — so the walk stopped at the inner match's arm
-    //   instead of continuing out to the real, outer one, cutting the
-    //   outer guard out of the search (a false ACCUSATION against correct
-    //   code, never a false certification — see `guard_search_scope`'s
-    //   doc for why the direction is structurally one-way). The round-3
-    //   fix keeps walking through every containing block and remembers
-    //   the OUTERMOST one recognized as a match, instead of stopping at
-    //   the first.
-    //
-    // **Which layer is authoritative, for a maintainer facing one red and
-    // one green:** the runtime test
-    // (`dispatch_routed_via_refuses_resume_from_before_anything_is_sent`
-    // below, plus its `local_unknown: true` sibling in
-    // `resume_from_local_unknown_arm.rs`) is GROUND TRUTH — it runs the
-    // real function against a real fake peer and observes whether a
-    // connection was actually made. This structural scan is a CHEAP PROXY
-    // for that ground truth, run on every `cargo test` without needing a
-    // live dispatch; it exists to catch a regression FASTER, not to
-    // out-rank the thing it approximates. A red scan with a green runtime
-    // suite is worth investigating (the runtime tests only cover the two
-    // arm shapes that exist TODAY, not every shape a future edit could
-    // introduce) but is not proof of a live bypass by itself; a red
-    // runtime test is.
-    //
-    // **Same shape as `darkmux-crew`'s `every_dispatch_unmanaged_call_site_
-    // is_guarded_against_resume_from` (#2580), NOT an extension of it.**
-    // That check is hard-pinned to one file (`dispatch_internal.rs`) and
-    // one identifier (`dispatch_unmanaged`) in a DIFFERENT crate; generalizing
-    // it to also cover `dispatch_via_submission` here would mean a
-    // crate-or-workspace-wide scan — exactly the redesign its own doc
-    // comment says a genuine visibility change would require, not
-    // something worth building for a second, unrelated chokepoint. The
-    // lexer discipline below (comment/string-aware, brace-matched,
-    // structural if-block requirement) is copied in shape from that check
-    // — same false-positive/false-negative traps apply to any text scan
-    // over Rust source — but it is its own, separately-scoped check over
-    // `routing.rs`, matching this file's much smaller premise (one caller
-    // function, one private non-`pub` callee, no descendant module besides
-    // its own inline `mod tests`).
-    //
-    // **What this cannot see, named plainly (same limits as #2580's
-    // check, for the same reasons):**
-    // - A `pub`/`pub(crate)` widening of `dispatch_via_submission`, or a new
-    //   descendant module — both are pinned by the assertions below, so
-    //   either fails LOUD rather than silently, but if `dispatch_via_submission`
-    //   genuinely needs wider visibility this scan's premise is gone.
-    // - A reimplementation of "submit this dispatch to another machine"
-    //   that never calls `dispatch_via_submission` itself. Anything that
-    //   builds its own `WorkJob`s via `fleet::build_work_job` and calls
-    //   `fleet::submit_work` directly would skip the `--resume-from` guard
-    //   below, and this check would not notice.
-    // - A call reached only through a function-pointer alias.
-    // - A call inside an `impl` block method or a macro body (the function
-    //   extractor only indexes column-0 `fn`/`pub fn` items) — this FAILS
-    //   THE TEST LOUDLY (a panic naming the shape) rather than silently
-    //   certifying it.
-    // - A guard whose message text is factored into a helper function
-    //   instead of inlined at the `return Err`/`bail!` site — the anchor
-    //   match is textual against the CALLING function's own body.
-    // - The anchor match inside a qualifying block is still TEXTUAL, not a
-    //   real control-flow prover — accepted as vanishingly unlikely given
-    //   how specific the anchor phrase is, same as #2580's check accepts.
-    // - (#2609 review round 3 Also-fix 1) A call site sitting BEFORE the
-    //   enclosing match's first arm's own `=>` — a match scrutinee, or a
-    //   pattern guard's condition (`Foo(x) if call_here() => ...`) — falls
-    //   back to `nearest_enclosing_block`'s WHOLE-match scope instead of a
-    //   single arm's, so a sibling arm's guard is visible there too (too
-    //   WIDE, same failure class as a brace-less arm, different trigger).
-    //   Neither of this file's two real call sites is in a scrutinee or a
-    //   pattern guard today — both are ordinary arm bodies — so this is
-    //   correct by accident rather than by construction; see
-    //   `match_arm_span_within`'s doc for the mechanism.
+    // A cheap proxy for the runtime tests, which are ground truth. It cannot see a function-pointer alias, or a
+    // submission that never calls the function it scans for. Why: #2584, #2609.
 
-    /// If `cs[i]` begins a `//` line comment, `/* */` block comment, raw
-    /// string, ordinary string, or char literal, returns the index just
-    /// past it. Otherwise `None` — genuine code. Copied in shape from
-    /// `darkmux-crew`'s `dispatch_internal_tests::skip_non_code_span`
-    /// (different crate; that one isn't reachable from here).
+    /// The index just past a comment, string or char literal that starts at `cs[i]`, else `None`.
     fn skip_non_code_span(cs: &[char], i: usize) -> Option<usize> {
         let c = cs[i];
         let next = cs.get(i + 1).copied();
@@ -1324,20 +1043,7 @@ mod tests {
         }
     }
 
-    /// If a function-declaration keyword sequence (`fn `, `pub fn `, or a
-    /// restricted-visibility form — `pub(crate) fn `, `pub(super) fn `,
-    /// `pub(self) fn `, `pub(in a::b) fn `) begins at `cs[i]`, returns the
-    /// index just past the trailing space of `fn `. Otherwise `None`.
-    ///
-    /// (#2584 review — Also-fix 1) The earlier version of this scan only
-    /// recognized `fn ` and `pub fn `, so a `pub(crate) fn` at column 0
-    /// (this very file already declares three: `scan_flow_entries_for_
-    /// completion`, `match_completion`, `completion_to_dispatch_result`)
-    /// silently dropped out of the function index — invisible to every
-    /// consumer of `top_level_function_spans`, including the guard-search
-    /// used by `every_dispatch_via_submission_call_site_is_guarded_against_
-    /// resume_from` above, with no failure signal pointing at the real
-    /// cause. Recognizing the restricted forms here closes that gap.
+    /// `pub(...) fn` must count: a function this misses drops out of the index silently. Why: #2609.
     fn fn_decl_prefix_len(cs: &[char], i: usize) -> Option<usize> {
         if cs[i..].starts_with(&['f', 'n', ' ']) {
             return Some(i + 3);
@@ -1347,11 +1053,7 @@ mod tests {
         }
         let mut j = i + 3;
         if cs.get(j) == Some(&'(') {
-            // Skip the parenthesized visibility qualifier — `(crate)`,
-            // `(super)`, `(self)`, `(in some::path)` — by depth-matched
-            // parens rather than a fixed keyword list, so a future Rust
-            // edition's restricted-visibility syntax doesn't need a rewrite
-            // here too.
+            // Depth-matched, so any `pub(in path)` form works.
             let mut depth = 1i32;
             let mut k = j + 1;
             while k < cs.len() && depth > 0 {
@@ -1367,7 +1069,6 @@ mod tests {
             }
             j = k;
         }
-        // Require at least one space between the visibility keyword and `fn`.
         let space_start = j;
         while cs.get(j) == Some(&' ') {
             j += 1;
@@ -1382,12 +1083,7 @@ mod tests {
         }
     }
 
-    /// Every top-level (column-0) function in `src`, as `(name,
-    /// body_start, body_end)` byte-offset spans covering from the opening
-    /// `{` through its matching closing `}`. Same algorithm as
-    /// `darkmux-crew`'s `top_level_function_spans`, extended (#2584 review)
-    /// to recognize restricted-visibility `fn` declarations via
-    /// `fn_decl_prefix_len` above.
+    /// As `(name, body_start, body_end)` byte offsets, braces included.
     fn top_level_function_spans(src: &str) -> Vec<(String, usize, usize)> {
         let mut spans = Vec::new();
         let cs: Vec<char> = src.chars().collect();
@@ -1455,10 +1151,7 @@ mod tests {
         spans
     }
 
-    /// Every top-level `mod`/`pub mod`/`pub(crate) mod` DECLARATION line in
-    /// `src` (comment/string-aware). Every module declared here is a
-    /// DESCENDANT module, and Rust makes this file's private items
-    /// (including `dispatch_via_submission`) visible to every descendant.
+    /// A descendant module sees this file's private items, so the scan must know of each one.
     fn top_level_mod_declarations(src: &str) -> Vec<String> {
         let cs: Vec<char> = src.chars().collect();
         let byte_offsets: Vec<usize> = src.char_indices().map(|(b, _)| b).collect();
@@ -1490,11 +1183,7 @@ mod tests {
         out
     }
 
-    /// Every call-shaped occurrence of `name` in `src`: the whole
-    /// identifier (not a longer identifier that merely contains it), found
-    /// only at genuine code positions, followed by optional whitespace and
-    /// then `(`. Excludes the `fn <name>(` / `pub fn <name>(` declaration
-    /// itself. Returns the byte offset of the start of `name` for each hit.
+    /// Byte offsets of the name; the declaration itself is excluded.
     fn find_calls(src: &str, name: &str) -> Vec<usize> {
         let cs: Vec<char> = src.chars().collect();
         let byte_offsets: Vec<usize> = src.char_indices().map(|(b, _)| b).collect();
@@ -1529,8 +1218,7 @@ mod tests {
         hits
     }
 
-    /// Every top-level-ish `if` in `body`, as `(cond_start, block_start,
-    /// block_end)` byte offsets INTO `body`.
+    /// As `(cond_start, block_start, block_end)` byte offsets into `body`.
     fn find_if_blocks(body: &str) -> Vec<(usize, usize, usize)> {
         let cs: Vec<char> = body.chars().collect();
         let byte_offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
@@ -1603,17 +1291,7 @@ mod tests {
         out
     }
 
-    /// Every matching brace-delimited block in `body` (comment/string-aware),
-    /// at EVERY nesting depth — struct-pattern braces (`Foo { a, b } =>`)
-    /// included, since this scan doesn't need to distinguish those from
-    /// control-flow blocks: it only ever uses the result to find the
-    /// SMALLEST block containing a given offset, and a struct-pattern brace
-    /// never contains anything past its own `=>`.
-    ///
-    /// (#2584 review MUST-FIX) Added so the guard search below can be scoped
-    /// to "the block immediately containing this call" instead of "anywhere
-    /// in the whole enclosing function" — see `resume_from_guard_precedes`'s
-    /// doc for why the wider scope was a false-negative trap.
+    /// Struct-pattern braces are included; they never hold anything past their own `=>`.
     fn all_brace_block_spans(body: &str) -> Vec<(usize, usize)> {
         let cs: Vec<char> = body.chars().collect();
         let byte_offsets: Vec<usize> = body.char_indices().map(|(b, _)| b).collect();
@@ -1642,24 +1320,7 @@ mod tests {
         out
     }
 
-    /// The SMALLEST brace-delimited block in `body` that contains `at` —
-    /// i.e. the nearest enclosing block (the containment test is half-open,
-    /// `start <= at < end`, not a strict open interval). Falls back to the
-    /// entire `body` span if `at` isn't inside any brace pair (shouldn't
-    /// happen for a call site inside a real function body, but a scan
-    /// bug here must fail wide-open rather than panic).
-    ///
-    /// (#2609 review round 2) This is no longer what scopes the guard
-    /// search for a call inside a `match` arm — see `guard_search_scope`,
-    /// which uses this only as its fallback for a call that isn't inside
-    /// any `match` at all. Using this DIRECTLY as the arm-guard scope (the
-    /// round-1 fix) was itself a proxy that broke in both directions: a
-    /// brace-less arm has no block of its own, so the smallest enclosing
-    /// block widens all the way out to the whole `match` — visible to a
-    /// SIBLING arm's guard; and a call nested one level deeper than the
-    /// guard WITHIN the same arm (an ordinary `if`, a closure body) shrinks
-    /// the smallest enclosing block down PAST the arm's own guard. Neither
-    /// failure is hypothetical — see `guard_search_scope`'s doc.
+    /// Not the scope for a call inside a `match` arm: see `guard_search_scope`. Falls back to all of `body`.
     fn nearest_enclosing_block(body: &str, at: usize) -> (usize, usize) {
         all_brace_block_spans(body)
             .into_iter()
@@ -1668,14 +1329,7 @@ mod tests {
             .unwrap_or((0, body.len()))
     }
 
-    /// Every `=>` at bracket-depth 0 relative to `inner` (comment/string
-    /// aware, depth tracked over `(){}[]` together), as the byte offset
-    /// just PAST each one. `inner` is expected to be a brace block's
-    /// content with its own wrapping `{`/`}` already stripped, so a
-    /// `match`'s own arms — each `Pattern => body`, separated at the
-    /// match's own top level — show up at depth 0 while anything inside a
-    /// nested block (an arm's own `{ ... }` body, an `if`, a closure) does
-    /// not.
+    /// Byte offsets just past each `=>`; `inner` has its own braces stripped.
     fn depth0_arrow_ends(inner: &str) -> Vec<usize> {
         let cs: Vec<char> = inner.chars().collect();
         let byte_offsets: Vec<usize> = inner.char_indices().map(|(b, _)| b).collect();
@@ -1708,37 +1362,8 @@ mod tests {
         out
     }
 
-    /// If `[block_start, block_end)` (a full brace-delimited span, braces
-    /// included, as returned by `all_brace_block_spans`) is a `match`
-    /// body — recognized STRUCTURALLY by having at least one `=>` at
-    /// bracket-depth 0 relative to its own content, which is what a
-    /// `match`'s own top level looks like and an ordinary `if`/closure/loop
-    /// block does not — returns the byte span of the ARM that contains
-    /// `at`: from just after that arm's own `=>` to just before the next
-    /// arm's `=>` (or the block's closing brace, for the last arm).
-    /// Returns `None` when `[block_start, block_end)` isn't a match body,
-    /// so the caller keeps walking outward to a bigger ancestor block.
-    ///
-    /// This is deliberately generous at the arm's END boundary: it runs up
-    /// to the NEXT arm's own `=>`, which over-includes that next arm's
-    /// pattern (and any `if <guard>` on it) as part of "this" arm's
-    /// span. Accepted as vanishingly unlikely to matter — the same kind of
-    /// textual-heuristic tolerance `resume_from_guard_precedes`'s own doc
-    /// already accepts — because a match arm's PATTERN never itself
-    /// contains a `resume_from`-conditioned guard with this exact anchor.
-    ///
-    /// (#2609 review round 3 Also-fix 1, documentation only) When `at`
-    /// sits inside `[block_start, block_end)` but BEFORE this match's
-    /// first arm's own `=>` — the scrutinee, or a pattern guard's
-    /// condition (`Foo(x) if call_here() => ...`) — none of the per-arm
-    /// ranges built from `arrow_ends` cover it (they all start at or after
-    /// the first arrow), so this returns `None` even though `at` genuinely
-    /// is inside a match body. `guard_search_scope`'s walk then keeps going
-    /// outward and can land on `nearest_enclosing_block`'s WHOLE-match
-    /// fallback for that call, which makes a sibling arm's guard visible —
-    /// too WIDE. Not fixed here: neither of this file's two real call
-    /// sites sits in a scrutinee or a pattern guard (both are ordinary arm
-    /// bodies), so this is a named gap, not a live bypass today.
+    /// `None` when the block is not a `match` body, or `at` sits before its first `=>` (a scrutinee or a pattern
+    /// guard), a known gap: the wider fallback can then see a sibling arm's guard. Why: #2609.
     fn match_arm_span_within(
         body: &str,
         block_start: usize,
@@ -1763,75 +1388,8 @@ mod tests {
         None
     }
 
-    /// The scope `resume_from_guard_precedes` should search for the call
-    /// at `at` in `body`: when `at` sits inside a `match` arm (braced or
-    /// brace-less), the byte span of THAT ARM alone — from
-    /// `match_arm_span_within` — so a sibling arm's guard is invisible
-    /// (the too-WIDE failure a brace-less arm produces against plain
-    /// `nearest_enclosing_block`) while a nested block WITHIN the same arm
-    /// (an ordinary `if`, a closure body) stays visible (the too-NARROW
-    /// failure `nearest_enclosing_block` produces by shrinking to that
-    /// nested block instead of the whole arm). Falls back to
-    /// `nearest_enclosing_block` when `at` isn't inside any `match` at all
-    /// — there is no arm to scope to.
-    ///
-    /// (#2609 review round 2) Walks every brace block containing `at`,
-    /// SMALLEST first. Starting from the smallest is what fixes the
-    /// too-narrow case: a nested `if`/closure block around the call is
-    /// tried first, is correctly rejected (it has no depth-0 `=>` of its
-    /// own), and the walk continues outward to the arm's own block, then —
-    /// since an arm's own `{ ... }` body ALSO has no depth-0 `=>` of its
-    /// own — outward again to the `match`'s own enclosing block, which
-    /// does, and which is where `match_arm_span_within` computes the
-    /// correct per-arm boundaries regardless of how deep the call sits
-    /// inside that one arm.
-    ///
-    /// (#2609 review round 3 MUST-FIX) That reasoning silently assumed
-    /// every block nested BETWEEN the arm's guard and the call has no
-    /// `=>` of its own — true for an `if` or a closure, false for a
-    /// NESTED `match`, which has depth-0 arrows relative to its own
-    /// content just like the outer one does. The round-2 code returned at
-    /// the FIRST block `match_arm_span_within` recognized, so a call
-    /// wrapped in a nested match (with the real, outer arm's guard left
-    /// untouched, earlier in the SAME outer arm) scoped to the inner
-    /// match's own arm instead — cutting the outer guard out of the
-    /// search and producing a false accusation against provably-correct
-    /// code. Red-proven: wrapping `dispatch_via_submission(opts, Some(&target))`
-    /// in `match true { true => return dispatch_via_submission(...), false =>
-    /// {} }` inside the `local_unknown: false` arm, guard left in place,
-    /// made the structural scan below FAIL while the runtime test
-    /// (`dispatch_routed_via_refuses_resume_from_before_anything_is_
-    /// sent`) stayed GREEN — ground truth says the guard fires, the
-    /// scan accused it anyway.
-    ///
-    /// Fixed by not stopping at the first match: the walk now keeps going
-    /// through every containing block, smallest to largest, and remembers
-    /// the LAST (i.e. largest / outermost) span `match_arm_span_within`
-    /// recognizes, falling back to `nearest_enclosing_block` only when
-    /// NONE of them are. A nested match's own block is still recognized
-    /// and still yields a span — that span is just no longer trusted as
-    /// final the moment a bigger ancestor match also claims the offset.
-    ///
-    /// **Direction, corrected (round 4) — this paragraph previously had it
-    /// backwards.** Taking the LAST (outermost) recognized arm span rather
-    /// than the first does widen the chosen scope monotonically — an outer
-    /// arm's span always contains every block nested inside it, never the
-    /// reverse. But widening the search scope is what produces a false
-    /// CERTIFICATION, not a false accusation: more text becomes visible to
-    /// `resume_from_guard_precedes`, and — as round 3's own bug showed —
-    /// that "more text" can be a SIBLING arm's guard inside a nested
-    /// `match`, which the guard search then accepts as "preceding" a call
-    /// that is genuinely unguarded in its own arm. A false ACCUSATION (a
-    /// real guard the scan fails to see) is what a scope that is too
-    /// NARROW produces — round 2's failure mode, not this one. So the
-    /// security property this whole conformance check exists for did NOT
-    /// hold throughout round 3; `nested_match_sibling_exclusions` below is
-    /// what restores it, by excluding a nested match's sibling-arm text
-    /// from the guard search even though that text sits inside the (still
-    /// outermost) scope. This is also what the assertion's own failure
-    /// message already said ("not a sibling arm's or an unrelated
-    /// block's") while this comment claimed the opposite could never
-    /// happen.
+    /// The outermost `match` arm holding `at`. The nearest block is too narrow for a call nested inside its arm
+    /// and too wide for a brace-less one. Why: #2609.
     fn guard_search_scope(body: &str, at: usize) -> (usize, usize) {
         let mut containing: Vec<(usize, usize)> = all_brace_block_spans(body)
             .into_iter()
@@ -1847,38 +1405,8 @@ mod tests {
         outermost_arm.unwrap_or_else(|| nearest_enclosing_block(body, at))
     }
 
-    /// Byte ranges within `body`, inside the outermost scope
-    /// `[scope_start, scope_end)` computed by `guard_search_scope`, that
-    /// must stay invisible to the guard search even though they sit inside
-    /// that scope: the SIBLING-arm text of any `match` block that is
-    /// nested strictly inside the scope and that also contains `at`.
-    ///
-    /// (#2609 review round 4 MUST-FIX) `guard_search_scope`'s outermost-arm
-    /// widening (round 3) fixed round 2's too-NARROW failure but opened a
-    /// too-WIDE one: when the call sits in one arm of a nested `match` and
-    /// a DIFFERENT (sibling) arm of that SAME nested `match` carries a
-    /// `resume_from` guard, the outer arm's span contains the nested
-    /// match's whole brace block — every sibling arm included — so the
-    /// sibling's guard reads as "preceding" the call even though the two
-    /// arms are mutually exclusive at runtime and the call's own arm has
-    /// no guard at all. Red-proven: wrapping the call in
-    /// `match true { true => { <the real guard, moved here> } false => {
-    /// dispatch_via_submission(...) } }`, with the guard genuinely absent from
-    /// the `false` arm the call lives in, made the structural scan below
-    /// PASS while the runtime test
-    /// (`dispatch_routed_via_refuses_resume_from_before_anything_is_
-    /// sent`, dialed against a real peer) FAILED — a live bypass the
-    /// scan certified as safe.
-    ///
-    /// Fixed not by narrowing `guard_search_scope`'s scope (that would
-    /// reopen round 2's bug) but by excluding, from WITHIN the unchanged
-    /// outermost scope, every nested match's sibling-arm text: for each
-    /// match block strictly inside the outer scope that also contains
-    /// `at`, only the arm of THAT block containing `at` stays visible to
-    /// the guard search — the rest of the block (its sibling arms) is
-    /// excluded even though it lies inside the outer arm's byte range. A
-    /// guard in the SAME inner arm as the call is unaffected (it isn't in
-    /// an excluded range); a guard in a sibling arm is.
+    /// A nested `match`'s other arms never run with the call, so a guard in one must not vouch for it.
+    /// Why: #2609.
     fn nested_match_sibling_exclusions(
         body: &str,
         scope_start: usize,
@@ -1887,11 +1415,7 @@ mod tests {
     ) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         for (block_start, block_end) in all_brace_block_spans(body) {
-            // Only blocks STRICTLY nested inside the outer scope — this
-            // naturally excludes the ancestor match block that produced
-            // the outer scope itself (that block always starts at or
-            // before `scope_start` and/or ends at or after `scope_end`,
-            // since it also holds the outer arm's OWN siblings).
+            // Skips the ancestor `match` the scope came from.
             if block_start < scope_start || block_end > scope_end {
                 continue;
             }
@@ -1910,11 +1434,7 @@ mod tests {
         out
     }
 
-    /// Collapse Rust string-literal line continuations (a `\` immediately
-    /// followed by a newline strips the newline and the next line's
-    /// leading whitespace) — this repo wraps long operator-facing messages
-    /// that way, so a raw-byte substring search for a multi-word anchor
-    /// would be brittle to wherever the literal happens to be wrapped.
+    /// Operator messages wrap with a trailing backslash, so a raw search for a phrase would miss it.
     fn collapse_str_continuations(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let cs: Vec<char> = s.chars().collect();
@@ -1933,46 +1453,12 @@ mod tests {
         out
     }
 
-    /// The phrase every remote-address + `--resume-from` guard must contain —
-    /// the same promise `validate_resume_checkpoint` (container path) and
-    /// the #2561/#2580 remote-single-shot guards state, restated true for
-    /// the queued-peer route.
+    /// Every guard against a remote resume must state this promise.
     const RESUME_FROM_GUARD_ANCHOR: &str =
         "darkmux never silently starts a dispatch fresh under a name that looked like a resume";
 
-    /// True iff `body[..call_at_in_body]` contains an `if` block whose
-    /// CONDITION mentions `resume_from`, whose block closes at or before
-    /// `call_at_in_body`, and whose block text (after `\`-continuation
-    /// collapsing) contains BOTH `RESUME_FROM_GUARD_ANCHOR` and a
-    /// diverging construct (`return Err`/`bail!`/`panic!`).
-    ///
-    /// **`body` must already be scoped to the call site's own match-arm
-    /// span (or nearest enclosing block, when the call isn't inside a
-    /// match) — see `guard_search_scope` — never the whole enclosing
-    /// FUNCTION and never just `nearest_enclosing_block` directly.**
-    /// (#2584 review MUST-FIX; scoping mechanism replaced #2609 review
-    /// round 2 — see `guard_search_scope`'s doc for why plain
-    /// `nearest_enclosing_block` is itself insufficient) Both
-    /// `dispatch_via_submission` call sites live in the same function
-    /// (`dispatch_routed_via`'s two `Remote` match arms), and this function
-    /// only checks "some guard occurs before this call ANYWHERE in `body`" —
-    /// it has no notion of match-arm exclusivity. Called with the whole
-    /// function body, the FIRST arm's guard (earlier in the source) would
-    /// satisfy this check for the SECOND arm's call too, even after deleting
-    /// the second arm's own guard — the two arms are mutually exclusive at
-    /// runtime, but textually the first arm's guard still "precedes" the
-    /// second arm's call. Scoping `body` to the call's own match-arm span
-    /// closes this: the first arm's guard sits in a sibling span the scoped
-    /// search never sees.
-    ///
-    /// `excluded` (#2609 review round 4 MUST-FIX) is a set of byte ranges
-    /// INTO `body` — from `nested_match_sibling_exclusions` — that must be
-    /// treated as if they weren't there, even though `body` is already
-    /// scoped down to the outermost arm and these ranges sit inside it: a
-    /// nested `match`'s sibling-arm text, which the outermost-scope fix
-    /// (round 3) made visible again. A candidate guard whose `if` keyword
-    /// starts inside one of these ranges is skipped, exactly as if it had
-    /// never been found.
+    /// `body` must already be scoped by `guard_search_scope`: over the whole function, one arm's guard would
+    /// vouch for the other arm's call. Why: #2609.
     fn resume_from_guard_precedes(
         body: &str,
         call_at_in_body: usize,
@@ -2000,15 +1486,7 @@ mod tests {
         false
     }
 
-    /// Every genuine-code occurrence of the literal substring `needle` in
-    /// `src` (comment/string-aware, via `skip_non_code_span`), as byte
-    /// offsets. Needed because this conformance test's own source lives in
-    /// the SAME FILE it scans (`routing.rs`'s `mod tests` is inline, unlike
-    /// `dispatch_internal.rs` + its separate `dispatch_internal_tests.rs`
-    /// in `darkmux-crew`) — a raw `str::matches` would also count this very
-    /// test's own doc comments and the `DEFINITION_MARKER` string literal's
-    /// VALUE as "occurrences", exactly the kind of false positive #2580's
-    /// own review found and fixed for its sibling check.
+    /// Code positions only: this test's own text sits in the file it scans.
     fn find_code_substring_occurrences(src: &str, needle: &str) -> Vec<usize> {
         let cs: Vec<char> = src.chars().collect();
         let byte_offsets: Vec<usize> = src.char_indices().map(|(b, _)| b).collect();
@@ -2038,19 +1516,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("reading {} for resume_from conformance: {e}", path.display()));
 
         let functions = top_level_function_spans(&src);
-        // (#2584 review — Also-fix 1) This file declares 9 top-level
-        // (column-0, outside `mod tests`) functions today, 3 of them
-        // `pub(crate)` — a shape `fn_decl_prefix_len` now recognizes
-        // explicitly. The floor below is DELIBERATELY not pinned to
-        // "today's count minus one": a floor with zero slack against the
-        // real count means the FIRST legitimate function move out of this
-        // file (a refactor, not a regression) trips this assertion, and a
-        // message that only says "the extractor is broken" sends the
-        // maintainer chasing the wrong cause — the real one being that this
-        // scan's premise ("every relevant fn lives in this one file")
-        // no longer holds. A few functions of real slack, plus a message
-        // that names BOTH possibilities, keeps a genuine extractor
-        // regression loud without turning an honest refactor into one.
+        // Slack on purpose: a legitimate move out of this file should not read as a broken extractor.
         assert!(
             functions.len() > 3,
             "found only {} top-level fns in routing.rs (expected more: this file \
@@ -2063,7 +1529,6 @@ mod tests {
             functions.len()
         );
 
-        // ── pin: `dispatch_via_submission` stays module-PRIVATE ──────────────
         let definitions = find_code_substring_occurrences(&src, DEFINITION_MARKER);
         assert_eq!(
             definitions.len(),
@@ -2081,8 +1546,6 @@ mod tests {
              real redesign (a crate-or-workspace-wide scan), not a bigger pin."
         );
 
-        // ── pin: this file declares no descendant module other than its
-        //    own inline `#[cfg(test)] mod tests` ────────────────────────
         let mod_decls = top_level_mod_declarations(&src);
         assert_eq!(
             mod_decls,
@@ -2098,19 +1561,7 @@ mod tests {
             "found zero calls to `dispatch_via_submission(`: either the extractor regressed or the \
              function was deleted; either way this test's premise no longer holds"
         );
-        // (#2584 review — Also-fix 2) This is a bare count assertion, and
-        // its failure cuts BOTH ways — don't just bump the constant to make
-        // it pass again without asking which direction moved and why:
-        // MORE than 2 is probably an honest new call site that needs the
-        // same guard this test enforces on the existing two (bump the
-        // constant once that guard is in place). FEWER than 2 is the
-        // dangerous direction — it can mean a call site was hidden from
-        // this scan rather than removed, e.g. a function-pointer alias
-        // (`let f = dispatch_via_submission; ...; f(opts, ...)` — `find_calls`
-        // only matches the identifier `dispatch_via_submission` immediately
-        // followed by `(`, so an alias call never counts here at all).
-        // Blindly lowering this constant to match a drop makes that
-        // exact bypass permanent and silent.
+        // On a drop, do not just lower this: a function-pointer alias hides a real call. Why: #2609.
         assert_eq!(
             call_offsets.len(),
             2,
@@ -2137,27 +1588,9 @@ mod tests {
             let body = &src[*fn_start..*fn_end];
             let call_at_in_body = call_at - fn_start;
 
-            // (#2584 review MUST-FIX; scoping mechanism replaced #2609
-            // review round 2) Scope the guard search to the call's own
-            // match-arm SPAN — for these two call sites, that is each
-            // `Remote` match arm's own extent, computed structurally from
-            // the enclosing match's `=>` boundaries, not proxied by "the
-            // nearest brace block" (which breaks in both directions — see
-            // `guard_search_scope`'s doc) — NOT the whole `{fn_name}`
-            // function. `dispatch_routed_via` holds BOTH `dispatch_via_
-            // queue` call sites (one per match arm), and a function-wide
-            // search would let one arm's guard vouch for the OTHER arm's
-            // call, since match arms are mutually exclusive at runtime but
-            // not textually ordered against each other. See
-            // `resume_from_guard_precedes`'s doc for the full mechanism.
             let (scope_start, scope_end) = guard_search_scope(body, call_at_in_body);
             let scoped_body = &body[scope_start..scope_end];
             let call_at_in_scoped = call_at_in_body - scope_start;
-            // (#2609 review round 4 MUST-FIX) The outermost scope above is
-            // still right — narrowing it back would reopen round 2's bug —
-            // but it can also make a nested match's SIBLING arm visible to
-            // the guard search below. Exclude that sibling-arm text
-            // explicitly; see `nested_match_sibling_exclusions`'s doc.
             let excluded_in_body =
                 nested_match_sibling_exclusions(body, scope_start, scope_end, call_at_in_body);
             let excluded_in_scoped: Vec<(usize, usize)> = excluded_in_body

@@ -1,7 +1,4 @@
-//! (#3275) Which user a dispatch container runs as: the operator's
-//! `runtime.container_user` override, else the platform's answer. A value
-//! that doesn't parse refuses every dispatch, so doctor fails it here first,
-//! naming the setting and the fix.
+//! A `runtime.container_user` that doesn't parse refuses every dispatch, so doctor fails it here first: #3275.
 
 use crate::{Check, Status};
 use darkmux_platform::{ContainerUser, Platform};
@@ -12,8 +9,7 @@ pub fn check_container_user() -> Check {
     describe(value.as_deref().map(|v| (v, source)), darkmux_platform::current())
 }
 
-/// The row for an override and the tier it came from (`None` when unset) on
-/// `platform`.
+/// `None` when unset.
 fn describe(override_value: Option<(&str, Source)>, platform: &dyn Platform) -> Check {
     let check = |status, message: String, hint: Option<String>| Check { name: NAME.into(), status, message, hint };
     let Some((value, source)) = override_value else {
@@ -23,7 +19,7 @@ fn describe(override_value: Option<(&str, Source)>, platform: &dyn Platform) -> 
             None,
         );
     };
-    // The setting as the operator set it: the env var wins over the key.
+    // As the operator set it: the env var wins over the key.
     let setting = if source == Source::Env { "DARKMUX_CONTAINER_USER" } else { "runtime.container_user" };
     match ContainerUser::parse(value) {
         Ok(user) => check(
@@ -43,7 +39,6 @@ fn describe(override_value: Option<(&str, Source)>, platform: &dyn Platform) -> 
     }
 }
 
-/// The user, said for a person.
 fn who(user: ContainerUser) -> String {
     match user.docker_user() {
         Some(u) => format!("runs as {u}"),
@@ -53,15 +48,10 @@ fn who(user: ContainerUser) -> String {
 
 pub(crate) const NAME: &str = "container user";
 
-/// (#906) Where a lab run's model-written tests (its verify command and
-/// grader suites) run. In the configured sandbox (#3112: `runtime.sandbox`)
-/// passes; on the host warns, because code a model wrote then runs as the
-/// operator, with their files and network.
+/// On the host, code a model wrote runs as the operator, with their files and network: #906.
 pub fn check_lab_tests_placement(sandbox: &Result<darkmux_sandbox::BackendKind, String>) -> Check {
     let (on_host, source) = darkmux_types::config_access::tests_on_host_with_source();
-    // (#3112 review) The selection every start uses (a Seatbelt without
-    // `sandbox-exec` is refused there too); a refused one has its own Fail
-    // row (`sandbox`), so name the setting.
+    // A refused sandbox has its own Fail row (`sandbox`), so name the setting.
     let sandbox = sandbox.as_ref().map_or("runtime.sandbox", |k| darkmux_sandbox::setting_value(*k));
     describe_tests_placement(on_host, source, sandbox)
 }
@@ -101,8 +91,7 @@ fn describe_tests_placement(on_host: bool, source: Source, sandbox: &str) -> Che
 mod tests {
     use super::*;
 
-    /// (#906) Tests in a container pass; on the host warns, naming the
-    /// setting the operator turned on.
+    /// Why: #906.
     #[test]
     fn lab_tests_on_the_host_warn_naming_the_setting() {
         assert_eq!(describe_tests_placement(false, Source::BuiltIn, "docker").status, Status::Pass);
@@ -113,8 +102,7 @@ mod tests {
         assert!(env.message.contains("DARKMUX_TESTS_ON_HOST"), "{}", env.message);
     }
 
-    /// (#3112) Off the host, the row names the sandbox the tests run in:
-    /// a container only under Docker.
+    /// Why: #3112.
     #[test]
     fn lab_tests_in_a_sandbox_name_the_configured_one() {
         let seatbelt = describe_tests_placement(false, Source::BuiltIn, "seatbelt");
@@ -150,8 +138,7 @@ mod tests {
         assert!(host.message.contains("1000:1000"), "{}", host.message);
     }
 
-    /// (#3276 re-review F1) The row names the tier the value came from: an
-    /// env value is never credited to the config key.
+    /// Why: #3276.
     #[test]
     fn the_row_names_the_tier_the_value_came_from() {
         let image = platform(ContainerUser::Image);

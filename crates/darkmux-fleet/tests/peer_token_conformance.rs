@@ -1,20 +1,5 @@
-//! (#2916 re-review MUST 3, round 3 C4) The fleet token leaves this machine
-//! through ONE helper, `darkmux_fleet::peer` (`fleet_get` /
-//! `fleet_post_json`), which only attaches it to a target pinned to an
-//! address the identity provider verified.
-//!
-//! **This is a tripwire, not a proof.** It reads the non-test source of the
-//! workspace, `runtime/` and `plugins/` as TEXT and fails when something
-//! outside the allowlist does one of the ordinary things that would put the
-//! token on the wire: reads it (`serve_token()`, the env var, the Keychain
-//! item), or attaches an `Authorization` header (`.set(` / `.header(` with
-//! that name in any case, or `bearer_auth`). Code that builds the header
-//! name at run time, or reads the token through some other path, passes it.
-//! Review is still the gate; this catches the easy regression.
-//!
-//! Reading the token is allowed where it is COMPARED, never sent: the flow
-//! crate's own definition, the viewer's request gate, and the fleet
-//! listener's gate.
+//! A tripwire over source text, not a proof: code that builds the header name at run time passes it.
+//! Reading the token is allowed only where it is compared, never sent. Why: #2916.
 
 use std::path::{Path, PathBuf};
 
@@ -45,9 +30,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The file's non-test part: everything before its first `#[cfg(test)]`
-/// MODULE (`#[cfg(test)]` followed by `mod`), so a test-only helper
-/// function earlier in the file does not hide the production code after it.
+/// Everything before the first `#[cfg(test)]` module, so an earlier test-only helper hides nothing.
 fn production_part(src: &str) -> &str {
     let mut from = 0;
     while let Some(i) = src[from..].find("#[cfg(test)]") {
@@ -61,7 +44,7 @@ fn production_part(src: &str) -> &str {
     src
 }
 
-/// The offending patterns in `prod`: (reads the token, attaches a header).
+/// As `(reads the token, attaches a header)`.
 fn findings(prod: &str) -> (bool, bool) {
     let lower = prod.to_ascii_lowercase();
     let reads = prod.contains("serve_token()")
@@ -109,7 +92,6 @@ fn the_fleet_token_is_attached_only_by_the_peer_helper() {
     );
 }
 
-/// The tripwire's own patterns, proven on samples, and the module cut.
 #[test]
 fn the_tripwire_sees_each_pattern() {
     for (src, reads, sets) in [

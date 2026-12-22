@@ -1,9 +1,4 @@
-//! The fleet work job: what one machine asks another to run (#2916).
-//!
-//! A job travels in one HTTP request, straight to the target machine's
-//! work-submission listener, which checks the fleet token and the connecting
-//! node before it runs anything (`submission.rs`). The job's SHAPE checks
-//! below run on both sides.
+//! The fleet work job. Its shape is checked on both sides; who may run what is `submission.rs`'s: #2916.
 
 use anyhow::{anyhow, Result};
 use darkmux_types::session_id::{SessionId, SessionKind};
@@ -173,26 +168,10 @@ pub struct SingleShotJob {
     pub max_completion_tokens: u32,
 }
 
-/// Wire version of a work submission, `major.minor` ([`WorkVersion`]). The
-/// receiver reads the envelope's `schema` BEFORE parsing the job, so a sender
-/// on another version gets a reply naming the version, not a field error. A
-/// receiver takes the same major with a minor at or below its own. Unknown
-/// fields are refused within a minor (a sender cannot smuggle fields a
-/// receiver might start interpreting), so the minor is what lets the wire
-/// grow: a new optional field ships as a minor bump, and an older receiver
-/// refuses a newer minor by naming both versions. A shape change that is not
-/// additive is a major bump.
-///
-/// "8.0" is the base shape. "8.1" (#3028) added the job's optional
-/// `target_machine_uid`; a submission is written at the lowest version that
-/// can say its job ([`WorkJob::wire_version`]), and this constant is the
-/// highest a receiver takes. "8.2" (#3505) added the reply's optional `code`
-/// (a refused dispatch's refusal code, on an `error` reply); the job is
-/// unchanged, so a submission is still written at 8.0 or 8.1, and a sender
-/// on an older minor ignores the field.
+/// Read before the job is parsed, so a version gap is named, never a field error. An added optional field
+/// is a minor bump (8.1: #3028, 8.2: #3505), any other shape change a major. Why: #3009.
 pub const WORK_JOB_SCHEMA_VERSION: &str = "8.2";
 
-/// A work wire version, `major.minor` (see [`WORK_JOB_SCHEMA_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WorkVersion {
     pub major: u32,
@@ -200,8 +179,7 @@ pub struct WorkVersion {
 }
 
 impl WorkVersion {
-    /// Parse `"<major>.<minor>"`: exactly two unsigned decimal numbers. Any
-    /// other spelling (a bare `"8"`, `"8.0.1"`, `"v8.0"`) is `None`.
+    /// Exactly two unsigned decimal numbers: `"8"`, `"8.0.1"` and `"v8.0"` are `None`.
     pub fn parse(s: &str) -> Option<Self> {
         let (major, minor) = s.split_once('.')?;
         let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
@@ -211,13 +189,11 @@ impl WorkVersion {
         Some(Self { major: major.parse().ok()?, minor: minor.parse().ok()? })
     }
 
-    /// The version this darkmux speaks.
     pub fn current() -> Self {
         Self::parse(WORK_JOB_SCHEMA_VERSION).expect("WORK_JOB_SCHEMA_VERSION is major.minor")
     }
 
-    /// Whether a receiver at `self` takes a submission written at `sender`:
-    /// the same major, and a minor at or below the receiver's own.
+    /// The same major, and a minor at or below the receiver's own.
     pub fn takes(&self, sender: &WorkVersion) -> bool {
         self.major == sender.major && sender.minor <= self.minor
     }
@@ -229,44 +205,30 @@ impl std::fmt::Display for WorkVersion {
     }
 }
 
-/// Max byte size of a `WorkJob.message`. 256 KiB matches the
-/// reasoning-text cap in `dispatch_internal.rs` (#231 / S6). (#246 PR-C.2)
+/// Matches the reasoning-text cap: #231.
 pub(crate) const MAX_WORK_MESSAGE_BYTES: usize = 256 * 1024;
 
-/// Max byte size of `WorkJob.workdir`. (#246 PR-C.2)
 pub(crate) const MAX_WORK_WORKDIR_BYTES: usize = 4 * 1024;
 
-/// Max length for identifier fields (`target_machine`, `role_id`,
-/// `profile`). (#246 PR-C.2)
 pub(crate) const MAX_WORK_IDENTIFIER_LEN: usize = 64;
 
-/// Max allowed `timeout_seconds`. 1 hour bounds how long one sender can
-/// hold a receiver's single work slot. (#246 PR-C.3)
+/// Bounds how long one sender can hold a work slot. Why: #246.
 pub(crate) const MAX_WORK_TIMEOUT_SECONDS: u32 = 60 * 60;
 
-/// Max byte size of `WorkJob.image`. (#838 PR-C.2)
 pub(crate) const MAX_WORK_IMAGE_BYTES: usize = 256;
 
-/// How a job's address reads against the receiver ([`WorkJob::addressing`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Addressing {
-    /// The job is for this machine.
     Addressed,
-    /// The job is for another machine (a different uid, or a different name).
+    /// A different uid, or a different name.
     OtherMachine,
     /// The job names a hardware uid and this machine has none to compare.
     UidUnconfirmable,
 }
 
 impl WorkJob {
-    /// (#3028) Whether this job is addressed to the receiver named
-    /// `receiver` whose own hardware uid is `receiver_uid`: the ONE
-    /// comparison every receiving path makes (a run and a `check` alike).
-    /// A job that carries a uid is decided by the uid alone: a renamed
-    /// machine still answers to the address its sender learned, another
-    /// machine under the same name does not, and a receiver that cannot
-    /// read its own uid cannot confirm one, so it never falls back to the
-    /// name. A job without a uid is decided by the name.
+    /// A uid decides alone; without one the name does. A receiver that cannot read its own uid never falls
+    /// back to the name. Why: #3028, #3065.
     pub fn addressing(&self, receiver: &str, receiver_uid: Option<&str>) -> Addressing {
         match (self.target_machine_uid.as_deref(), receiver_uid) {
             (Some(want), Some(mine)) if want.eq_ignore_ascii_case(mine) => Addressing::Addressed,
@@ -277,25 +239,12 @@ impl WorkJob {
         }
     }
 
-    /// (#3028) The lowest wire version that can say this job: 8.0, or 8.1
-    /// when it carries `target_machine_uid`. A submission is written at this
-    /// version, so a sender that has learned no uid still reaches an 8.0
-    /// receiver.
+    /// The lowest version that can say this job, so a sender with no learned uid still reaches an 8.0 receiver.
     pub fn wire_version(&self) -> WorkVersion {
         WorkVersion { major: 8, minor: u32::from(self.target_machine_uid.is_some()) }
     }
 
-    /// Validate a job's SHAPE — called by the sender before the request
-    /// leaves and by the receiver before anything runs. Charset and size
-    /// only; who may run what is `submission.rs`'s job.
-    ///
-    /// - `target_machine`, `role_id`: `[a-z0-9_-]{1,64}`;
-    ///   `target_machine_uid`: 1..=64 letters, digits or `-`.
-    /// - `profile`: 1..=64 printable ASCII, no whitespace (profile names
-    ///   are the operator's own and may carry dots or capitals; the value
-    ///   is only ever compared against names, never used as a path).
-    /// - `message` ≤ 256 KiB, `workdir` ≤ 4 KiB, `timeout_seconds` in
-    ///   1..=3600, `image` a conservative image reference.
+    /// Shape only (charset and size), by the sender before it sends and the receiver before it runs.
     pub fn validate(&self) -> Result<()> {
         self.validate_target()?;
         validate_work_identifier("role_id", &self.role_id)?;
@@ -329,17 +278,12 @@ impl WorkJob {
         Ok(())
     }
 
-    /// The machine the job is addressed to: its name, and its uid when given.
     fn validate_target(&self) -> Result<()> {
         validate_machine_name("WorkJob.target_machine", &self.target_machine)?;
         self.target_machine_uid.as_deref().map_or(Ok(()), validate_machine_uid)
     }
 
-    /// A `single_shot` job is one tool-less exchange under the radio
-    /// persona: only the `radio-host` role has one, the persona's humor is a
-    /// percentage, the budget is real, and there is no container or
-    /// workspace for an `image` or `workdir` to apply to (refused rather
-    /// than silently ignored).
+    /// An `image` or `workdir` has nothing to apply to here, so it is refused, not silently ignored.
     fn validate_single_shot(&self, single_shot: &SingleShotJob) -> Result<()> {
         if self.role_id != darkmux_crew::loader::RADIO_HOST_ROLE_ID {
             return Err(anyhow!(
@@ -372,7 +316,7 @@ impl WorkJob {
 
 
 
-/// A job's `profile`: the receiver's own profile name, never an address.
+/// The receiver's own profile name, never an address.
 fn validate_job_profile(p: &str) -> Result<()> {
     if p.is_empty() || p.len() > MAX_WORK_IDENTIFIER_LEN || !p.chars().all(|c| c.is_ascii_graphic()) {
         return Err(anyhow!(
@@ -380,8 +324,7 @@ fn validate_job_profile(p: &str) -> Result<()> {
              with no spaces: {p:?}"
         ));
     }
-    // (#2916 stage 2) The sender splits `profile@machine`; the
-    // machine rides in `target_machine`, never in `profile`.
+    // The sender splits `profile@machine`; the machine rides in `target_machine`: #2916.
     if p.contains('@') {
         return Err(anyhow!(
             "WorkJob.profile is the receiver's own profile name and never contains `@` (the \
@@ -391,7 +334,6 @@ fn validate_job_profile(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// A job's timeout: non-zero, and within the cap.
 fn validate_job_timeout(timeout_seconds: u32) -> Result<()> {
     if timeout_seconds == 0 {
         return Err(anyhow!(
@@ -408,15 +350,7 @@ fn validate_job_timeout(timeout_seconds: u32) -> Result<()> {
     Ok(())
 }
 
-/// Charset+length check for an identifier-shaped field — the canonical
-/// validator used both at the submission boundary (`WorkJob::validate`) and
-/// at the CLI boundary (Wave-E.5 #255).
-///
-/// Allowlist: `[a-z0-9_-]` (ASCII lowercase + digits + underscore +
-/// hyphen), length 1..=MAX_WORK_IDENTIFIER_LEN. The full `label`
-/// parameter lets callers name the offending field as the operator
-/// thinks of it (`"mission_id"`, `"WorkJob.target_machine"`, etc.) so
-/// errors are operator-actionable rather than internal-shape-leaky.
+/// `label` names the field as the operator thinks of it, for the error.
 pub fn validate_identifier(label: &str, value: &str) -> Result<()> {
     if value.is_empty() {
         return Err(anyhow!("{label} must be non-empty"));
@@ -439,11 +373,7 @@ pub fn validate_identifier(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// (#2916) A machine name (`machine_id`): `[A-Za-z0-9_-]`, 1..=64. Machine
-/// names are ASCII case-INSENSITIVE everywhere (`host@MacBook-Pro`
-/// and `host@macbook-pro` name the same machine; compare with
-/// [`same_machine`]); the displayed name keeps its case. Capitals are
-/// allowed because a hostname-derived `machine_id` has them.
+/// Machine names are ASCII case-insensitive ([`same_machine`]); capitals come from hostnames: #2916.
 pub fn validate_machine_name(label: &str, value: &str) -> Result<()> {
     match darkmux_types::profile_address::machine_name_problem(value) {
         Some(problem) => Err(anyhow!("{label}: {problem}")),
@@ -451,12 +381,10 @@ pub fn validate_machine_name(label: &str, value: &str) -> Result<()> {
     }
 }
 
-/// Max length of `WorkJob.target_machine_uid`; a hardware UUID is 36.
+/// A hardware UUID is 36.
 const MAX_MACHINE_UID_LEN: usize = 64;
 
-/// (#3028) A machine's hardware uid on the wire: letters, digits and `-`,
-/// 1..=64. The receiver only compares it to its own uid, never uses it as a
-/// path or a name.
+/// Only compared, never used as a path or a name: #3028.
 pub fn validate_machine_uid(value: &str) -> Result<()> {
     let ok = !value.is_empty()
         && value.len() <= MAX_MACHINE_UID_LEN
@@ -468,20 +396,13 @@ pub fn validate_machine_uid(value: &str) -> Result<()> {
     }
 }
 
-/// (#2916) Whether two machine names name the same machine.
 pub fn same_machine(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// Max length of a submitted `session_id`.
 pub(crate) const MAX_SESSION_ID_LEN: usize = 128;
 
-/// (#2916) A submitted session id is part of file names and flow-record
-/// join keys on the receiver. Its charset is the session grammar's (the
-/// type cannot hold anything else); its length is bounded here. The bound
-/// is on what the SENDER sent: the receiver executes under its relay of
-/// that session, which escapes and wraps it and so is longer, and is the
-/// receiver's own mint.
+/// Bounds what the sender sent; the receiver's relay of it is longer.
 fn validate_session_id(value: &SessionId) -> Result<()> {
     let sent = match value.kind() {
         SessionKind::Relay { sender, .. } => sender.as_ref(),
@@ -493,24 +414,11 @@ fn validate_session_id(value: &SessionId) -> Result<()> {
     Ok(())
 }
 
-/// Wraps `validate_identifier` with the `"WorkJob.{field}"` label
-/// prefix used throughout `WorkJob::validate`. Kept as a thin shim so
-/// the existing internal call-sites read tightly.
 pub(crate) fn validate_work_identifier(field: &str, value: &str) -> Result<()> {
     validate_identifier(&format!("WorkJob.{field}"), value)
 }
 
-/// Validate a Docker image reference at the queue boundary.
-/// Rejects empty strings, values starting with `-` (docker-flag injection,
-/// #838), and any char outside the conservative image-ref charset
-/// `[A-Za-z0-9._/:@-]`. Also enforces a byte-size cap.
-///
-/// The allowlist covers the full Docker reference grammar:
-/// - registry host (`myregistry.io`)
-/// - slash-separated path segments (`org/repo`, `a/b/c`)
-/// - colon tag (`:latest`, `:v1.2.3`)
-/// - at digest (`@sha256:...`)
-/// - dots, underscores, hyphens in names
+/// A leading `-` would be read as a container-tool flag. Why: #838.
 pub fn validate_image_ref(value: &str) -> Result<()> {
     if value.is_empty() {
         return Err(anyhow!("image must be non-empty"));
@@ -538,7 +446,6 @@ pub fn validate_image_ref(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Wraps `validate_image_ref` with the `"WorkJob.image"` label prefix.
 fn validate_work_image(value: &str) -> Result<()> {
     validate_image_ref(value)
 }
@@ -547,7 +454,6 @@ fn validate_work_image(value: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Build a minimal valid WorkJob with all optional fields None.
     fn make_valid_job() -> WorkJob {
         WorkJob {
             target_machine: "studio".to_string(),
@@ -567,9 +473,6 @@ mod tests {
         }
     }
 
-    /// (#2916) `target_machine` is required and checked like every
-    /// identifier; `profile` allows the operator's own spellings but no
-    /// whitespace or control characters.
     #[test]
     fn validate_checks_target_machine_and_profile() {
         let mut job = make_valid_job();
@@ -592,10 +495,7 @@ mod tests {
         SingleShotJob { humor: 40, surface: darkmux_flow::payload::RadioSurface::Cli, max_completion_tokens: 16_384 }
     }
 
-    /// The answering seat's mode is the radio-host role's alone: it adds no
-    /// authority, so any other role, an out-of-range persona value, a zero
-    /// budget, or a container/workspace field (nothing to apply them to) is
-    /// refused rather than ignored.
+    /// Why: #3005.
     #[test]
     fn validate_single_shot_is_the_radio_host_roles_alone() {
         let mut job = make_valid_job();
@@ -621,7 +521,7 @@ mod tests {
             Some(SingleShotJob { surface: darkmux_flow::payload::RadioSurface::Unknown, ..single_shot() });
         let err = surface.validate().unwrap_err().to_string();
         assert!(err.contains("surface") && err.contains("cli") && err.contains("panel"), "{err}");
-        // And the refused messages carry no stray run of spaces from a lost line continuation.
+        // A lost line continuation would leave a run of spaces.
         assert!(!err.contains("  "), "{err}");
         assert!(!other_role.validate().unwrap_err().to_string().contains("  "));
 
@@ -633,8 +533,7 @@ mod tests {
         assert!(workdir.validate().unwrap_err().to_string().contains("neither `image` nor `workdir`"));
     }
 
-    /// The mode travels as data (parameters, no prompt text), an ordinary
-    /// job does not write the field, and an unknown key inside it is refused.
+    /// Why: #3005.
     #[test]
     fn single_shot_rides_the_wire_as_parameters_only() {
         let mut job = make_valid_job();
@@ -649,8 +548,7 @@ mod tests {
         assert!(serde_json::from_value::<WorkJob>(smuggled).is_err(), "a sender cannot add a prompt field");
     }
 
-    /// (#2916 stage 2) An address never crosses the wire: the sender splits
-    /// `profile@machine`, so a `profile` with `@` is refused.
+    /// Why: #2916.
     #[test]
     fn validate_refuses_an_address_in_profile() {
         let mut job = make_valid_job();
@@ -659,8 +557,6 @@ mod tests {
         assert!(err.contains("never contains `@`"), "{err}");
     }
 
-    /// (#2916 stage 2) The address parser and the wire accept the same
-    /// machine names.
     #[test]
     fn the_address_parser_and_the_wire_agree_on_machine_names() {
         let long = "m".repeat(65);
@@ -671,7 +567,6 @@ mod tests {
         }
     }
 
-    /// (#3028) The uid on the wire is a bounded token, never free text.
     #[test]
     fn target_machine_uid_is_a_bounded_token() {
         let with = |uid: &str| WorkJob { target_machine_uid: Some(uid.into()), ..make_valid_job() };
@@ -682,11 +577,7 @@ mod tests {
         }
     }
 
-    /// (#2954) v8 dropped `phase_id`: a job still carrying one is a field
-    /// the receiver does not know, refused whole, and the wire version says
-    /// so: a v7 submission carrying one gets the version remedy through
-    /// `WorkSubmission::parse`, never a field error. The same job without
-    /// it parses.
+    /// Why: #2954.
     #[test]
     fn a_job_carrying_a_phase_id_is_refused_at_v8() {
         assert_eq!(WORK_JOB_SCHEMA_VERSION, "8.2");
@@ -697,7 +588,7 @@ mod tests {
         let err = serde_json::from_value::<WorkJob>(v).unwrap_err().to_string();
         assert!(err.contains("phase_id"), "{err}");
 
-        // What a v7 sender actually posts: a submission whose job has one.
+        // What a v7 sender posts.
         let mut sub = serde_json::to_value(crate::WorkSubmission::new(make_valid_job(), true)).unwrap();
         sub["schema"] = "7".into();
         sub["job"]["phase_id"] = serde_json::json!("phase-1");
@@ -707,8 +598,6 @@ mod tests {
         );
     }
 
-    /// `major.minor` is exactly two decimal numbers; a receiver takes the
-    /// same major with a minor at or below its own, and nothing else.
     #[test]
     fn a_receiver_takes_the_same_major_at_or_below_its_own_minor() {
         let v = |s: &str| WorkVersion::parse(s).unwrap_or_else(|| panic!("{s} parses"));
@@ -726,10 +615,7 @@ mod tests {
         }
     }
 
-    /// `boundary` and `mode` are additive: a job that sets neither writes
-    /// neither, and a job that sets them round-trips. A boundary this darkmux
-    /// does not know reads as `Unknown` (the receiver refuses it); a mode it
-    /// does not know is a malformed job.
+    /// Why: #3009.
     #[test]
     fn boundary_and_mode_ride_the_wire_and_default_to_absent() {
         let plain = serde_json::to_value(make_valid_job()).unwrap();
@@ -749,10 +635,6 @@ mod tests {
         assert!(serde_json::from_value::<WorkJob>(odd_mode).is_err(), "an unknown mode is never read as `run`");
     }
 
-    /// (#2916) A session id is a join key and part of file names on the
-    /// receiver: the wire refuses a string outside the session grammar
-    /// (a traversal, a space, a control character, a pre-4.0 free-form id),
-    /// and `validate` bounds its length.
     #[test]
     fn the_session_id_is_read_strictly_and_bounded() {
         let mut v = serde_json::to_value(make_valid_job()).unwrap();
@@ -766,10 +648,6 @@ mod tests {
         assert!(job.validate().unwrap_err().to_string().contains("session_id"));
     }
 
-    /// The receiver runs a job under its relay of the sender's session,
-    /// which escapes and wraps it, so the relay is longer than what the
-    /// sender sent. The bound is on the sender's session: a relay of one
-    /// that passed must still pass when the receiver executes it.
     #[test]
     fn the_bound_is_on_the_senders_session_not_the_receivers_relay() {
         let mut job = make_valid_job();
@@ -785,7 +663,6 @@ mod tests {
         job.validate().expect("the receiver's relay of a bounded session is admitted");
     }
 
-    /// (#2916) The v5 wire shape refuses the fields v4 carried.
     #[test]
     fn v4_only_fields_are_refused() {
         let v = serde_json::to_value(make_valid_job()).unwrap();
@@ -797,11 +674,9 @@ mod tests {
         }
     }
 
-    // ---- validate_identifier tests ----
 
     #[test]
     fn validate_identifier_positive() {
-        // lowercase + digits + underscore + hyphen
         assert!(validate_identifier("field", "abc-123_xyz").is_ok());
     }
 
@@ -854,17 +729,13 @@ mod tests {
         assert!(err.to_string().contains("invalid char"));
     }
 
-    // ---- validate_image_ref tests ----
 
     #[test]
     fn validate_image_ref_valid() {
-        // A typical registry/path:tag reference
         assert!(validate_image_ref("rust:slim").is_ok());
-        // (#838 regression guard) registry/org-path + digest refs — the charset
-        // originally omitted '/' and rejected every real ref.
+        // The charset must take `/` and digests: #838.
         assert!(validate_image_ref("ghcr.io/org/repo:tag").is_ok());
         assert!(validate_image_ref("docker.io/library/rust@sha256:abc123").is_ok());
-        // image byte-cap boundary (was untested):
         assert!(validate_image_ref(&"a".repeat(MAX_WORK_IMAGE_BYTES)).is_ok());
         assert!(validate_image_ref(&"a".repeat(MAX_WORK_IMAGE_BYTES + 1)).is_err());
     }
@@ -887,7 +758,6 @@ mod tests {
         assert!(err.to_string().contains("invalid char"));
     }
 
-    // ---- WorkJob::validate boundary tests ----
 
     #[test]
     fn validate_job_zero_timeout() {

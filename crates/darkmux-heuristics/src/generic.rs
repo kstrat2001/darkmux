@@ -1,13 +1,4 @@
-//! Generic fallback heuristics provider.
-//!
-//! Matches *anything* — this is the catch-all that fires when no
-//! platform-specific provider claims the user's hardware. The rules here
-//! are deliberately conservative because the empirical lab work was done
-//! on Apple Silicon; on x86 + GPU, on AMD ROCm, on CPU-only systems, the
-//! optimal n_ctx and compactor pairings are different and unmeasured.
-//!
-//! The provider attaches a prominent warning note so the user knows the
-//! suggestion is unvalidated for their platform.
+//! The fallback that matches anything: conservative, because every measurement was made on Apple Silicon.
 
 use darkmux_hardware::HardwareSpec;
 use crate::{HeuristicsProvider, Rule, RulesTable};
@@ -21,10 +12,7 @@ const NOTE_UNVALIDATED: &str =
      Please tune n_ctx down if you see swap/OOM, and consider PR'ing a hardware-specific \
      provider with measured results back to https://github.com/kstrat2001/darkmux.";
 
-/// Rows are size buckets, columns Fast / Mid / Long. Conservative defaults
-/// — single-turn-only for big models, no compactor pairing
-/// (compactor-offload is an Apple-Silicon-shaped pattern and may not pay
-/// off on other platforms).
+/// Rows are size buckets, columns Fast / Mid / Long. No compactor: its benefit is unmeasured off Apple Silicon.
 static RULES: RulesTable = RulesTable([
     [Rule::solo(32_000), Rule::solo(32_000), Rule::solo(64_000)],
     [Rule::solo(32_000), Rule::solo(32_000), Rule::solo(64_000)],
@@ -109,7 +97,6 @@ mod tests {
     #[test]
     fn xl_long_is_minimal_ctx() {
         let r = PROVIDER.suggest(SizeBucket::Xl, TaskClass::Long, 100_000);
-        // Generic shouldn't recommend a wide ctx on a 122B model unmeasured.
         assert!(r.primary_n_ctx <= 32_000);
     }
 }

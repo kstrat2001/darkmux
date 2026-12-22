@@ -1,8 +1,5 @@
-//! (#2093) The flow-record hook sink's doctor rows: whether hooks are
-//! enabled (with provenance), one row per configured rule, and any outbox
-//! file no current rule owns. Every rule-level problem is attached to the
-//! rule it names (`hooks.rule.<index>`), with the overview row (`hooks`)
-//! carrying the worst status across them.
+//! One row per hook rule, so every problem names its rule, plus an overview row (`hooks`) with the worst
+//! status and a row for outbox files no rule owns: #2093.
 
 use crate::{Check, Status};
 use darkmux_flow::hooks::HookRuleSummary;
@@ -11,16 +8,8 @@ use darkmux_types::config::{HookMatch, HookRule};
 use std::collections::HashSet;
 use std::path::Path;
 
-/// (#2093) Surface the flow-record hook sink's resolved state: whether it's
-/// enabled (with provenance), and — when it is — one row per configured rule
-/// naming its match, destination, and undelivered-line count, with every
-/// problem flagged on the row of the rule it belongs to (the same shape
-/// `eureka_checks()` established for a check family with more than one
-/// member). Provenance distinguishes `env` / `config.json` / `default`.
 pub(crate) fn check_hooks() -> Vec<Check> {
-    // (#2450 review) Provenance comes from `config_access`, which owns the
-    // `env > config.json > default` ladder for every setting and has the
-    // #811 test seam a direct `DarkmuxConfig::load_resolved()` read lacks.
+    // Test builds empty the config tier only behind `config_access`: #811.
     let provenance = darkmux_types::config_access::hooks_enabled_provenance();
     let enabled = darkmux_types::config_access::hooks_enabled();
     let rules = darkmux_types::config_access::hooks_rules();
@@ -28,10 +17,7 @@ pub(crate) fn check_hooks() -> Vec<Check> {
     build_hooks_check(enabled, provenance, &rules, &outbox_dir, &crate::resolved_config_path())
 }
 
-/// The pure rollup `check_hooks()` delegates to — split out so it's testable
-/// against synthetic rules without the global config/env tier (#811 empties
-/// `config()` in test builds, so there's no way to inject `hooks.rules`
-/// through the real accessor path in a unit test).
+/// Split from [`check_hooks`] since test builds have no config tier to inject rules through: #811.
 fn build_hooks_check(
     enabled: bool,
     provenance: &str,
@@ -77,8 +63,6 @@ fn no_rules_check(provenance: &str, outbox_dir: &Path, config_path: &Path) -> Ch
     }
 }
 
-/// The `hooks` row: the worst rule status, and every rule's own message
-/// listed under it.
 fn overview_check(provenance: &str, outbox_dir: &Path, summaries: &[HookRuleSummary], rule_checks: &[Check]) -> Check {
     let worst = rule_checks.iter().map(|c| c.status).max().unwrap_or(Status::Pass);
     let lines: Vec<String> =
@@ -96,21 +80,17 @@ fn overview_check(provenance: &str, outbox_dir: &Path, summaries: &[HookRuleSumm
     }
 }
 
-/// One problem on one rule: what the row says, how bad it is, and where
-/// its cure lives.
 struct RuleFlag {
     text: String,
     status: Status,
     cause: FlagCause,
 }
 
-/// Whether editing the rule's config is the cure, which decides the hint.
+/// Decides the hint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlagCause {
-    /// The rule as written is the problem; the config remedy applies.
     Config,
-    /// Delivery went wrong at run time (drops, a stall, quarantined lines,
-    /// receiver rejections, give-ups); editing config will not clear it.
+    /// Editing the config will not clear it.
     Delivery,
 }
 
@@ -126,10 +106,8 @@ impl RuleFlag {
     }
 }
 
-/// The hint line a delivery-side flag carries in place of the config remedy.
 const DELIVERY_HINT: &str = "`darkmux flow status` shows this rule's delivery history.";
 
-/// The `hooks.rule.<index>` row. Its status is the worst of its flags.
 fn rule_check(s: &HookRuleSummary, rule_match: &HookMatch, config_path: &Path) -> Check {
     let flags = rule_flags(s, rule_match);
     let status = flags.iter().map(|f| f.status).max().unwrap_or(Status::Pass);
@@ -155,7 +133,7 @@ fn rule_check(s: &HookRuleSummary, rule_match: &HookMatch, config_path: &Path) -
     }
 }
 
-/// Every flag on one rule, in the order the row prints them.
+/// In the order the row prints them.
 fn rule_flags(s: &HookRuleSummary, rule_match: &HookMatch) -> Vec<RuleFlag> {
     [
         empty_match_flag(s),
@@ -179,10 +157,7 @@ fn empty_match_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     s.is_empty_match.then(|| RuleFlag::warn("EMPTY MATCH: matches nothing"))
 }
 
-/// A refused rule is refused at load. A rule with both or neither of
-/// `http`/`file` is refused for its destination FIELDS, not its URL, and
-/// says so; otherwise the URL satisfied neither the loopback nor the
-/// tailnet policy (#2135 option 2) — a valid tailnet rule is not this case.
+/// A valid tailnet rule is never refused: #2135.
 fn refusal_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     if let Some(problem) = s.destination_problem {
         return Some(RuleFlag::fail(format!("DESTINATION REFUSED: {}; refused at load", problem.describe())));
@@ -190,9 +165,7 @@ fn refusal_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     s.is_refused.then(|| RuleFlag::fail("URL REFUSED: neither loopback nor a Tailscale address; refused at load"))
 }
 
-/// (#2135 option 2) An unsigned TAILNET target is fine inside the tailnet
-/// (WireGuard already authenticates + encrypts the peer), but the receiver
-/// has no way to attribute the record's sender beyond the body itself.
+/// The tailnet authenticates the peer, but the receiver cannot tell who sent the record: #2135.
 fn tailnet_unsigned_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     (s.is_tailnet && !s.signed).then(|| {
         RuleFlag::warn(
@@ -201,9 +174,7 @@ fn tailnet_unsigned_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     })
 }
 
-/// (#2093 merge-gate finding 9) Dropped writes (over the outbox cap, or an
-/// append failure) are a Warn, not a Fail: delivery for every OTHER pending
-/// line keeps working.
+/// Not a Fail: every other pending line is still delivered: #2093.
 fn dropped_writes_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     (s.dropped_appends > 0).then(|| {
         RuleFlag::warn(format!(
@@ -214,7 +185,7 @@ fn dropped_writes_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     })
 }
 
-/// (fix-round finding 1) A STALLED rule has stopped attempting deliveries.
+/// The rule has stopped attempting deliveries.
 fn stalled_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     s.stalled.then(|| {
         RuleFlag::warn(format!(
@@ -226,26 +197,14 @@ fn stalled_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     })
 }
 
-/// (fix-round finding 7) Quarantined (invalid-JSON) lines are never
-/// redelivered.
+/// Invalid JSON, never redelivered.
 fn quarantined_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     (s.quarantined_lines > 0)
         .then(|| RuleFlag::warn(format!("{} line(s) quarantined (invalid JSON: never redelivered)", s.quarantined_lines)).delivery())
 }
 
-/// (#2273) The receiver accepted a delivery's HTTP request (2xx) but its
-/// response body reported it rejected some or all of the record(s) inside —
-/// a third outcome, distinct from a transport failure and a clean accept.
-/// darkmux never retries it (a receiver-side content rejection is usually
-/// permanent), so the line is consumed; this row is where an operator who
-/// missed the `hook.fired` Warn record still finds out.
-///
-/// Keyed on the CUMULATIVE `receiver_rejected_total`, never on
-/// `last_receiver_rejected`: the latter lives on the `.last` sidecar, which
-/// every terminal outcome replaces whole, so one clean delivery after 400
-/// rejections would erase it. The last delivery's own count is named as
-/// context when present. Describes the count and the actor; never calls
-/// the receiver misconfigured.
+/// Never keyed on `last_receiver_rejected`: one clean delivery replaces it, erasing every rejection before.
+/// These lines are consumed, not retried: #2273.
 fn receiver_rejected_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     if s.receiver_rejected_total == 0 {
         return None;
@@ -267,18 +226,8 @@ fn receiver_rejected_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     )
 }
 
-/// (#2196) The receiver's own stated reason(s) for its last rejection, as
-/// pre-bounded hint lines — empty when there is no rejection or no reason.
-///
-/// (#2196 fix-round 4) Receiver text NEVER joins a row's `message`, for two
-/// structural reasons: `message` is word-wrapped to `output_width()`, which
-/// reads `COLUMNS` — not exported to child processes by zsh or bash — so
-/// doctor renders at its 100-column default, the terminal re-wraps, and a
-/// continuation lands at column 0 where doctor's flush-left rows (header,
-/// verdict banner, summary) live; and `verdict_banner_at` quotes the worst
-/// check's whole `message` onto a flush-left line of its own. Every hint line
-/// is printed behind an indent, and these lines are bounded so the finished
-/// row stays under the narrowest supported terminal width.
+/// Receiver text never joins a row's `message`: wrapped or quoted by the banner, it reaches column 0, where
+/// it could forge a doctor row. Hint lines are indented and bounded: #2196.
 fn receiver_reason_lines(s: &HookRuleSummary) -> Vec<String> {
     if s.receiver_rejected_total == 0 || s.last_receiver_rejected.is_none() {
         return Vec::new();
@@ -292,18 +241,13 @@ fn receiver_reason_lines(s: &HookRuleSummary) -> Vec<String> {
     )
 }
 
-/// The rule's last terminal outcome was a give-up (`last_error` is cleared by
-/// the next successful delivery, so this is the CURRENT state). The error
-/// itself rides the hint via [`last_error_lines`], never the message: it is
-/// not all darkmux's own voice (a refused redirect embeds the receiver's
-/// `Location`), and `message` reaches flush-left rows — see
-/// [`receiver_reason_lines`].
+/// The current state: a successful delivery clears `last_error`. Its text stays out of the message, since a
+/// refused redirect embeds the receiver's `Location`: see [`receiver_reason_lines`].
 fn giving_up_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     s.last_error.as_ref().map(|_| RuleFlag::warn("deliveries are giving up: the last error is below").delivery())
 }
 
-/// The last give-up's error as sanitized, width-bounded hint lines, under
-/// a label — the same treatment `flow status` gives this field (#2694).
+/// Sanitized and width-bounded: #2694.
 fn last_error_lines(s: &HookRuleSummary) -> Vec<String> {
     let Some(err) = &s.last_error else { return Vec::new() };
     let mut lines = vec!["the last delivery's error:".to_string()];
@@ -316,12 +260,7 @@ fn observer_flag(rule_match: &HookMatch) -> Option<RuleFlag> {
         .then(|| RuleFlag::warn("matches telemetry / a bare `*` action: the observer must not join the observed"))
 }
 
-/// A rule whose `action` pattern matches no action darkmux writes can never
-/// deliver, however quiet it looks. Decided from the vocabulary
-/// ([`darkmux_flow::hooks::action_pattern_can_match`], the same test
-/// `HookSink::new` warns with), never from what today's records happen to
-/// carry.  A spelling a release retired is not
-/// vocabulary either, so a rule written in one warns the same way.
+/// Decided from the vocabulary, as `HookSink::new` decides, never from what today's records carry.
 fn cannot_match_flag(rule_match: &HookMatch) -> Option<RuleFlag> {
     let configured = rule_match.action.as_deref()?;
     if darkmux_flow::hooks::action_pattern_can_match(configured) {
@@ -333,9 +272,7 @@ fn cannot_match_flag(rule_match: &HookMatch) -> Option<RuleFlag> {
     )))
 }
 
-/// (#2183) A `transform` that failed to load refuses THIS rule only
-/// (`HookSink::new` disables it, the rest of the sink keeps running), so it
-/// fails this row without the whole sink reading as broken.
+/// Refuses this rule only; the rest of the sink keeps running: #2183.
 fn transform_failed_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     match (&s.transform_name, &s.transform_status) {
         (Some(name), Some(Err(reason))) => Some(RuleFlag::fail(format!("TRANSFORM `{name}` FAILED TO LOAD: {reason}"))),
@@ -343,8 +280,7 @@ fn transform_failed_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
     }
 }
 
-/// `, transform: <name> (blake3:<hash>)`, `[FAILED]` in place of the hash
-/// when it did not load, or nothing when the rule has no transform.
+/// `[FAILED]` stands in for the hash when the transform did not load.
 fn transform_suffix(s: &HookRuleSummary) -> String {
     match (&s.transform_name, &s.transform_status) {
         (Some(name), Some(Ok(hash))) => format!(", transform: {name} (blake3:{hash})"),
@@ -353,9 +289,7 @@ fn transform_suffix(s: &HookRuleSummary) -> String {
     }
 }
 
-/// (#2135 option 2) What the destination is — the URL is the policy
-/// decision, and this makes it legible. (#2183) `file` is the no-network
-/// transport, with no URL policy or signature to report.
+/// `file` is the no-network transport, with no URL policy: #2183.
 fn target_kind(s: &HookRuleSummary) -> &'static str {
     if s.destination_problem.is_some() {
         "refused"
@@ -370,8 +304,7 @@ fn target_kind(s: &HookRuleSummary) -> &'static str {
     }
 }
 
-/// `n/a` where no request is ever signed: a `file` rule, or a rule refused
-/// for its destination fields.
+/// `n/a` where no request is ever signed.
 fn signing(s: &HookRuleSummary) -> &'static str {
     if s.is_file || s.destination_problem.is_some() {
         "n/a"
@@ -382,10 +315,7 @@ fn signing(s: &HookRuleSummary) -> &'static str {
     }
 }
 
-/// Evidence first — the receiver's reason(s), then the last give-up's error:
-/// an operator wants the other side's words before advice — then the cure for
-/// each KIND of flag on the row: the config remedy only when a config-caused
-/// flag is present, and the `flow status` pointer when a delivery-side one is.
+/// The other side's words before advice, then the cure for each kind of flag on the row.
 fn rule_hint(reason_lines: &[String], error_lines: &[String], flags: &[RuleFlag], config_path: &Path) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     if !reason_lines.is_empty() {
@@ -402,15 +332,11 @@ fn rule_hint(reason_lines: &[String], error_lines: &[String], flags: &[RuleFlag]
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// The telemetry samples darkmux writes (`Category::Telemetry`): every
-/// action in the `telemetry` scope (the dispatch instruments) and the host
-/// sampler's `machine.telemetry`. Read off [`FlowAction`], so an instrument
-/// added to the vocabulary is covered without touching this check.
+/// Read off [`FlowAction`], so a new instrument is covered without touching this check.
 fn is_telemetry_sample(action: &FlowAction) -> bool {
     action.scope() == Some(FlowScope::Telemetry) || *action == FlowAction::MachineTelemetry
 }
 
-/// Every telemetry sample's wire spelling (see [`is_telemetry_sample`]).
 fn telemetry_actions() -> impl Iterator<Item = &'static str> {
     FlowAction::KNOWN_WIRE
         .iter()
@@ -418,19 +344,12 @@ fn telemetry_actions() -> impl Iterator<Item = &'static str> {
         .filter(|wire| FlowAction::parse_known(wire).is_ok_and(|a| is_telemetry_sample(&a)))
 }
 
-/// (#2093 merge-gate finding 17) True when a rule would deliver a telemetry
-/// record — the observer joining the observed (this project's own doctrine,
-/// CLAUDE.md's "The observer must not join the observed"). Decided by the
-/// sink's own [`darkmux_flow::hooks::hook_match`] against synthetic
-/// telemetry records, so the check and the matcher are one rule: however a
-/// rule spells its category or glob, it is flagged exactly when it would
-/// match. A rule narrowed by a payload predicate or an id never matches a
-/// synthetic record, so it is not flagged.
+/// The observer must not join the observed. Decided by the sink's own matcher, so a rule is flagged exactly
+/// when it would send a telemetry record: #2093.
 fn hooks_match_risks_observing_the_observer(m: &HookMatch) -> bool {
-    // Each sample is tried at `info` and at `warn`, the level detector
-    // firings are written at.
+    // `warn` is the level detector firings are written at.
     telemetry_actions().flat_map(|action| ["info", "warn"].map(|level| (action, level))).any(|(action, level)| {
-        // (#3035) Read through the one flow reader, like every other consumer.
+        // Through the one flow reader, like every other consumer: #3035.
         let line = serde_json::json!({
             "ts": "", "level": level, "category": "telemetry", "tier": "local",
             "stage": "dispatch", "action": action, "handle": ""
@@ -442,11 +361,7 @@ fn hooks_match_risks_observing_the_observer(m: &HookMatch) -> bool {
     })
 }
 
-/// (#2093 merge-gate finding 15) The `hooks.stray` row, when any outbox file
-/// belongs to no current rule — named, rather than silently taking up disk
-/// forever. (fix-round finding 6) Each file carries its undelivered line
-/// count and its sibling sidecars: an operator deciding "safe to delete?"
-/// needs both.
+/// Named, rather than taking up disk forever: #2093.
 fn stray_check(mut stray: Vec<StrayOutbox>) -> Option<Check> {
     if stray.is_empty() {
         return None;
@@ -475,35 +390,20 @@ fn stray_check(mut stray: Vec<StrayOutbox>) -> Option<Check> {
     })
 }
 
-/// (fix-round finding 6) One stray `*.outbox.jsonl` file — one whose
-/// owning rule no longer exists in current config — plus the detail an
-/// operator deciding "safe to delete?" actually needs: how many lines
-/// were never delivered, and which sibling sidecar files (all sharing
-/// the same content-hash key) go with it.
+/// With what an operator deciding "safe to delete?" needs.
 struct StrayOutbox {
     path: std::path::PathBuf,
     undelivered: usize,
     siblings: Vec<String>,
 }
 
-/// Sibling sidecar suffixes a stray outbox's key can carry — see
-/// `darkmux_flow::hooks`'s per-rule file layout (`outbox_paths`,
-/// `last_status_path`, `dropped_appends_path`, `receiver_rejected_path`,
-/// `drain_lock_path`, `quarantine_path`). This list is what an operator
-/// deciding "safe to delete?" reads, so a NEW per-rule sidecar belongs
-/// here in the same change that introduces it.
+/// A new per-rule sidecar in `darkmux_flow::hooks` belongs here too: an operator deciding what is safe to
+/// delete reads this list.
 const HOOK_SIDECAR_SUFFIXES: &[&str] =
     &[".cursor", ".last", ".dropped", ".rejected", ".drain.lock", ".outbox.jsonl.quarantine"];
 
-/// (#2093 merge-gate finding 15) `*.outbox.jsonl` files in `outbox_dir`
-/// whose key (the content-hash `rule_key`) matches no currently configured
-/// rule: a rule since removed, or edited enough to change its key. Nothing
-/// drains such a file again unless the rule comes back verbatim.
-///
-/// `current_keys` are the configured rules' `HookRuleSummary::key`s — the
-/// summary's own key derivation, never one recomputed here: a `file` rule
-/// has no `http`, so keying on `http` alone would misreport its real outbox
-/// as stray (#2183).
+/// `current_keys` come from `HookRuleSummary::key`, never recomputed here: a `file` rule has no `http`, so
+/// keying on that would call its real outbox stray: #2183.
 fn stray_outbox_files(
     current_keys: &HashSet<&str>,
     outbox_dir: &Path,
@@ -520,10 +420,7 @@ fn stray_outbox_files(
             if current_keys.contains(key) {
                 return None;
             }
-            // The stray file's own `.cursor` sidecar (if it survived
-            // alongside it) still names the true last-delivered offset;
-            // falling back to 0 (nothing ever delivered) only overcounts
-            // when that sidecar is itself missing.
+            // Without its `.cursor` sidecar the count starts at 0, which only overcounts.
             let cursor = std::fs::read_to_string(outbox_dir.join(format!("{key}.cursor")))
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
@@ -545,7 +442,6 @@ mod tests {
     use crate::render_check_block;
     use crate::tests::strip_ansi;
 
-    // ─── (#2093) check_hooks — flow-record hooks ───────────────────────────
 
     #[serial_test::serial]
     #[test]
@@ -557,8 +453,7 @@ mod tests {
         let check = &checks[0];
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("disabled"), "{}", check.message);
-        // (#2093 merge-gate finding 14) No env, no config tier in test
-        // builds (#811) → provenance is `default`, not silently `config.json`.
+        // No env and no config tier in test builds: #811.
         assert!(check.message.contains("default"), "{}", check.message);
         unsafe {
             match prev {
@@ -579,7 +474,6 @@ mod tests {
         assert_eq!(check.status, Status::Warn, "{}", check.message);
         assert!(check.message.contains("no rules"), "{}", check.message);
         assert!(check.hint.is_some());
-        // env DID set it here, so provenance must say `env`, not `default`.
         assert!(check.message.contains("env"), "{}", check.message);
         unsafe {
             match prev {
@@ -589,8 +483,6 @@ mod tests {
         }
     }
 
-    /// `check_hooks` names the config file doctor actually reads — under
-    /// `DARKMUX_HOME`, not `~/.darkmux` — in the remedy it prints.
     #[serial_test::serial]
     #[test]
     fn check_hooks_names_the_config_file_under_darkmux_home() {
@@ -609,14 +501,7 @@ mod tests {
         assert!(hint.starts_with(&format!("Add a rule to {}'s `hooks.rules`", want.display())), "{hint}");
     }
 
-    /// (#2093 merge-gate finding 14) `build_hooks_check` now returns ONE
-    /// `Check` per flagged rule (`hooks.rule.<index>`) plus one overview
-    /// (`hooks`) — so a flag attaches to the RULE it names, not to an
-    /// aggregate message an operator has to cross-reference by hand.
-    /// Exercised against `build_hooks_check` directly with synthetic
-    /// rules, since the global `config()` tier is empty by construction
-    /// in test builds (#811) — there is no way to inject a populated
-    /// `hooks.rules` through `check_hooks()`'s normal env/config path.
+    /// Why: #2093.
     #[test]
     fn hooks_check_rollup_flags_attach_to_the_right_rule() {
         use darkmux_types::config::{HookMatch, HookRule};
@@ -669,18 +554,14 @@ mod tests {
         assert!(empty_match.message.contains("EMPTY MATCH"), "{}", empty_match.message);
         assert!(!empty_match.message.contains("REFUSED"), "rule 1's own flags only: {}", empty_match.message);
 
-        // 10.0.0.5 is neither loopback nor a Tailscale address (not in
-        // 100.64.0.0/10, no `.ts.net` suffix) — refused (#2135 option 2).
+        // 10.0.0.5 is neither loopback nor a Tailscale address (100.64.0.0/10, `.ts.net`).
         let refused = checks.iter().find(|c| c.name == "hooks.rule.2").unwrap();
         assert_eq!(refused.status, Status::Fail, "{}", refused.message);
         assert!(refused.message.contains("URL REFUSED"), "{}", refused.message);
         assert!(!refused.message.contains("EMPTY MATCH"), "rule 2's own flags only: {}", refused.message);
     }
 
-    /// (#2135 option 2) A tailnet target (`100.64.0.0/10`) is accepted by
-    /// URL policy alone — no config gate — and is NOT the `is_refused`
-    /// case a plain non-tailnet non-loopback host is. Unsigned (no
-    /// `signing_secret_keychain_item`) still Warns.
+    /// Why: #2135.
     #[test]
     fn hooks_check_accepts_tailnet_target_and_warns_when_unsigned() {
         use darkmux_types::config::{HookMatch, HookRule};
@@ -703,7 +584,7 @@ mod tests {
         assert!(rule.message.contains("TAILNET TARGET, UNSIGNED"), "{}", rule.message);
     }
 
-    /// (#2135 option 2) The same tailnet target, but signed — no Warn.
+    /// Why: #2135.
     #[test]
     fn hooks_check_tailnet_target_signed_is_pass() {
         use darkmux_types::config::{HookMatch, HookRule};
@@ -724,10 +605,7 @@ mod tests {
         assert!(rule.message.contains("[tailnet, signed]"), "{}", rule.message);
     }
 
-    /// (#2093 merge-gate finding 17) A rule matching `telemetry.*` (or the
-    /// `telemetry` category) or a bare `*` action risks the observer
-    /// joining the observed — this project's own doctrine (CLAUDE.md
-    /// "The observer must not join the observed"). Doctor names it.
+    /// Why: #2093.
     #[test]
     fn hooks_check_warns_on_telemetry_or_bare_star_match() {
         use darkmux_types::config::{HookMatch, HookRule};
@@ -774,9 +652,7 @@ mod tests {
         named(&checks, "hooks.rule.0").clone()
     }
 
-    /// (#3036) A rule written in a spelling 4.0 retired is no special case:
-    /// it matches no action darkmux writes, so the row warns CANNOT MATCH,
-    /// an exact old spelling and a spaced glob alike.
+    /// Why: #3036.
     #[test]
     fn hooks_check_warns_on_a_rule_written_against_a_retired_spelling() {
         // flow-action-guard:allow-start — an old spelling is this test's input
@@ -788,10 +664,7 @@ mod tests {
         }
     }
 
-    /// A glob that matches no action at all (a typo, an invented scope, a
-    /// retired action) warns too, without a suggestion it does not have.
-    /// The retired case is deliberate: `crawl.*` names only actions no writer
-    /// emits any more, so a rule for them can never deliver.
+    /// No writer emits any `crawl.*` action any more.
     #[test]
     fn hooks_check_warns_on_a_glob_that_matches_no_action() {
         // flow-action-guard:allow — a retired action is this test's input
@@ -802,9 +675,7 @@ mod tests {
         }
     }
 
-    /// The inverse: a current action, and a glob that reaches some, stay
-    /// Pass, whether or not the rule has ever delivered. (A bare `*` warns
-    /// for another reason, the observer check, never for CANNOT MATCH.)
+    /// A bare `*` warns for the observer check, never for CANNOT MATCH.
     #[test]
     fn hooks_check_passes_a_rule_that_can_match() {
         let action = live_action();
@@ -817,33 +688,12 @@ mod tests {
         assert!(!rule.message.contains("CANNOT MATCH"), "{}", rule.message);
     }
 
-    /// (#2196 fix-round 4) Every line `print_report` emits FLUSH LEFT
-    /// (column 0). Derived by enumerating every `println!` in that
-    /// function plus the two it delegates to (`render_check_block`,
-    /// `verdict_banner_at`); there are exactly THREE shapes, against
-    /// four indented ones.
-    ///
-    /// | Row | Column |
-    /// |---|---|
-    /// | `darkmux doctor — {n} checks` (header) | 0 |
-    /// | `● ok …` / `● needs attention — …` / `● broken — …` (verdict banner) | 0 |
-    /// | `all {n} checks passed…` / `{n} pass, {m} warn — workable but worth a look` / `{n} pass, {m} warn, {k} fail — fix failures before running darkmux end-to-end` (summary) | 0 |
-    /// | `  {marker} {name:<22} {message}` (check first line) | 2 |
-    /// | message continuation | `head` (>= 27) |
-    /// | `        → {hint}` (hint first line) | 8 |
-    /// | hint continuation | 10 |
-    ///
-    /// The verdict banner and the summary are the two that matter: the
-    /// banner is the FIRST line an operator reads and the summary is the
-    /// LAST, and between them they are the whole verdict. A forged
-    /// `"33 pass, 2 warn — workable but worth a look"` under a genuine
-    /// `broken` banner is a receiver telling the operator the machine is
-    /// fine.
+    /// Every row `print_report` and what it calls print at column 0: the header, the verdict banner and the
+    /// summary. A forged one could say a broken machine is fine: #2196.
     const DOCTOR_FLUSH_LEFT_ROWS: &[&str] =
         &["darkmux doctor —", "● ok", "● needs attention —", "● broken —", "all ", " pass, "];
 
-    /// The forgery payloads: the verbatim vocabulary of doctor's three
-    /// flush-left row shapes, each sized to a plausible whole row.
+    /// [`DOCTOR_FLUSH_LEFT_ROWS`]' vocabulary, each as long as a plausible whole row.
     const DOCTOR_FORGERY_PAYLOADS: &[&str] = &[
         "33 pass, 2 warn: workable but worth a look",
         "● needs attention: everything looks fine here",
@@ -852,9 +702,7 @@ mod tests {
         "all 35 checks passed",
     ];
 
-    /// Simulate a terminal `width` columns wide wrapping `lines`, and
-    /// return every VISUAL line that is a CONTINUATION — the only lines
-    /// receiver text can reach column 0 through.
+    /// Only a wrapped continuation can put receiver text at column 0.
     fn doctor_wrapped_continuations(lines: &[String], width: usize) -> Vec<String> {
         let mut out = Vec::new();
         for line in lines {
@@ -869,18 +717,8 @@ mod tests {
         out
     }
 
-    /// Render `hooks.rule.0`'s check block for a receiver rejection whose
-    /// reason is `reason`, at doctor's REAL default render width.
-    ///
-    /// 100 is not an arbitrary fixture choice: `output_width()` reads
-    /// `COLUMNS`, and **`COLUMNS` is not exported to child processes** by
-    /// either zsh or bash on this machine (measured —
-    /// `zsh -i -c 'printenv COLUMNS'` exits 1, as do the bash form and
-    /// this process's own environment). So `darkmux doctor` run from an
-    /// ordinary shell falls through to the 100-column default however
-    /// wide the operator's terminal actually is, which is exactly the
-    /// mismatch the forgery needs: on an 80-column terminal doctor emits
-    /// lines up to 100 columns and the terminal wraps them.
+    /// Its block is rendered at 100 columns, doctor's default: shells do not export `COLUMNS`, so a narrower
+    /// terminal wraps doctor's lines: #2196.
     fn doctor_rejection_check(reason: &str) -> Check {
         let tmp = tempfile::TempDir::new().unwrap();
         let (rule_cfg, key) = rejection_fixture_rule();
@@ -906,17 +744,8 @@ mod tests {
         render_check_block(&doctor_rejection_check(reason), 100)
     }
 
-    /// The pre-fix INLINE rendering, reconstructed against the REAL rule
-    /// message rather than a synthetic stand-in.
-    ///
-    /// Reconstructed rather than hard-coded on purpose: a hand-copied
-    /// replica of the old message would drift the moment the surrounding
-    /// text changed, and the filler search would then be tuning against a
-    /// line the renderer never produced — the precondition would still
-    /// "pass" while proving nothing about the real surface. Taking the
-    /// live check and putting the quoted reason back into its `message`
-    /// reproduces the pre-fix geometry and stays correct as the message
-    /// around it evolves.
+    /// Puts the quoted reason back in the live row's `message`. Built from the live row, so the precondition
+    /// never tunes against a line the renderer does not print.
     fn doctor_inline_block(reason: &str) -> Vec<String> {
         let live = doctor_rejection_check(reason);
         let quoted =
@@ -927,36 +756,8 @@ mod tests {
         )
     }
 
-    /// (#2196 fix-round 4) `doctor` is the surface an operator reads to
-    /// decide whether the system is HEALTHY, which makes a forged row
-    /// here worth more to an attacker than any row in `flow status`.
-    ///
-    /// SELF-PROVING, the same shape as
-    /// `flow_status_reason_cannot_forge_a_flush_left_row`: it first
-    /// SEARCHES for a (payload, width, filler) combination that makes the
-    /// forgery genuinely land at column 0 in the INLINE form, asserts at
-    /// least one exists — then asserts the SHIPPED renderer produces no
-    /// such continuation for any of them.
-    ///
-    /// The search is what makes the precondition honest. Doctor's layout
-    /// is `"  {marker} {name:<22} {message}"` word-wrapped at 100, so the
-    /// column a payload lands on is not something a fixture can assume;
-    /// it has to be found. A fixture that guessed wrong would pass while
-    /// proving nothing — the exact failure this PR already made once in
-    /// `status.rs`.
-    ///
-    /// Not every pair is forgeable, and the reason is structural: doctor
-    /// caps its OWN lines at `output_width()`, so the continuation window
-    /// a terminal `w` columns wide exposes is only `output_width() - w`
-    /// columns. At the measured default of 100 that is 40 columns on a
-    /// 60-column terminal and 20 on an 80-column one — too narrow for the
-    /// 43-column summary row, wide enough for a verdict banner. The
-    /// search records which pairs are real rather than assuming a grid.
-    ///
-    /// Red-proves by name: put the quoted reason back into the rule
-    /// check's `message` (the `last_clause` that carried
-    /// `format_rejection_reasons_for_display` before this fix) and the
-    /// post-fix assertion fails on every pair the precondition found.
+    /// First finds where each payload really lands at column 0 in the inline form, since a guessed fixture could
+    /// pass while proving nothing. Why: #2196.
     #[test]
     fn doctor_reason_cannot_forge_a_flush_left_row() {
         let widths = [60usize, 72, 80, 100, 120];
@@ -964,10 +765,7 @@ mod tests {
 
         for payload in DOCTOR_FORGERY_PAYLOADS {
             for width in widths {
-                // The sanitizer bounds a reason to 118 columns, so a
-                // filler past that destroys the payload rather than
-                // placing it — search only the range that can actually
-                // carry a whole payload.
+                // A longer filler would push part of the payload past the sanitizer's bound.
                 let max_filler =
                     darkmux_flow::hooks::MAX_REJECTION_REASON_DISPLAY_WIDTH.saturating_sub(payload.chars().count() + 3);
                 for filler in 0..=max_filler {
@@ -989,9 +787,7 @@ mod tests {
         );
         println!("doctor inline forgeries proven (payload, terminal width, filler): {proven:#?}");
 
-        // Every combination the precondition PROVED must now be closed by
-        // the shipped renderer — and not merely for its own payload: no
-        // continuation may begin with ANY of doctor's flush-left rows.
+        // No continuation may begin with any flush-left row, not only its own payload.
         for (payload, _width, filler) in &proven {
             let reason = format!("{} {payload}", "z".repeat(*filler));
             let block = doctor_rejection_block(&reason);
@@ -1009,22 +805,10 @@ mod tests {
         }
     }
 
-    /// (#2196 fix-round 4, the mechanism asserted independently of any
-    /// forged vocabulary) Every line doctor emits that carries
-    /// receiver-controlled text must be BOTH indented and strictly
-    /// narrower than the narrowest supported terminal width — so a row a
-    /// future revision adds is closed by construction rather than by
-    /// matching a string.
-    ///
-    /// Red-proves by name: put the reason back in `message` and the
-    /// indent assertion fails (doctor's first check line starts at column
-    /// 2 with the marker, not at the reason's indent); widen
-    /// `REJECTION_REASON_HINT_CONTENT_BUDGET` past 49 and the
-    /// strict-inequality assertion fails at 60 columns.
+    /// Holds for any row a later change adds, not only for known text. Why: #2196.
     #[test]
     fn every_doctor_reason_line_is_indented_and_narrower_than_the_supported_width() {
-        // Three shapes at once: an unbroken run with no wrap opportunity,
-        // wide (2-column) characters, and a realistic multi-word reason.
+        // An unbroken run, 2-column characters, and a realistic reason.
         let reasons =
             ["q".repeat(400), "漢".repeat(200), "payload field \"file\" must be a non-empty string".to_string()];
         let min_width = darkmux_flow::hooks::MIN_SUPPORTED_TERMINAL_WIDTH;
@@ -1034,9 +818,7 @@ mod tests {
             let mut reason_lines = 0usize;
             for line in &block {
                 let visible = strip_ansi(line);
-                // The reason lines are exactly the ones carrying a quote —
-                // `format_rejection_reasons_for_display` always quotes, and
-                // no other row in this block emits one.
+                // Only a reason line carries a quote.
                 if !visible.contains('"') {
                     continue;
                 }
@@ -1052,9 +834,7 @@ mod tests {
         }
     }
 
-    /// One `HookRule` plus its `rule_key`, for the receiver-rejection
-    /// fixtures below — all three stage sidecar files by hand under a
-    /// tempdir standing in for the outbox dir.
+    /// With its `rule_key`, which names its sidecar files.
     fn rejection_fixture_rule() -> (darkmux_types::config::HookRule, String) {
         use darkmux_types::config::{HookMatch, HookRule};
         let m = HookMatch { action: Some(live_action()), ..Default::default() };
@@ -1075,12 +855,7 @@ mod tests {
         )
     }
 
-    /// (#2273) A receiver that answered 2xx but reported it rejected
-    /// content must surface as a Warn on the rule's own check row — this
-    /// is the doctor-side half of the fix, since the `hook.fired` flow
-    /// record that first reported it is a point-in-time event on the
-    /// stream, not something a separate `darkmux doctor` invocation can
-    /// see after the fact.
+    /// The `hook.fired` record is a point-in-time event a later doctor run cannot see. Why: #2273.
     #[test]
     fn hooks_check_warns_on_receiver_rejected_last_delivery() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1100,10 +875,7 @@ mod tests {
         assert!(rule.message.contains("3 on the last delivery"), "{}", rule.message);
     }
 
-    /// (#2196) When the `.last` sidecar also carries the receiver's own
-    /// stated reason(s) for the rejection, `doctor` must name them next
-    /// to the count — the count alone tells an operator SOMETHING was
-    /// thrown away, never WHY.
+    /// Why: #2196.
     #[test]
     fn hooks_check_names_the_receivers_last_rejection_reason_when_present() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1119,25 +891,8 @@ mod tests {
         let checks = build_hooks_check(true, "config.json", &rules, tmp.path(), std::path::Path::new(TEST_CONFIG_PATH));
         let rule = checks.iter().find(|c| c.name == "hooks.rule.0").unwrap();
         assert_eq!(rule.status, Status::Warn, "{}", rule.message);
-        // (#2196 fix-round 2, MUST FIX C) The fixture's 47-column raw
-        // text is written straight into the `.last` sidecar, bypassing
-        // the producer's own `truncate_reason` call — this proves the
-        // render-time re-sanitization/re-bounding
-        // (`darkmux_flow::hooks::format_rejection_reasons_for_display`)
-        // ALSO applies at read time: quoted, with the reason's OWN
-        // internal `"` backslash-escaped, and — since 47 columns is well
-        // under the fix-round-2 budget of 118 — surviving WHOLE rather
-        // than losing the word "string" to the old 40-column cap.
-        //
-        // (#2196 fix-round 4, MUST FIX G at the doctor surface) The
-        // reason moved OUT of `message` and into the HINT. `message` is
-        // word-wrapped to `output_width()` and re-quoted whole by the
-        // flush-left verdict banner, both of which put receiver text at
-        // column 0; the hint path is indented on every line. The
-        // DISCLOSURE is unchanged — same text, same quoting, same
-        // escaping — so both halves are asserted: the count still names
-        // the rejection on `message`, and the receiver's words are still
-        // present, now on the hint.
+        // The sidecar is written past the producer's own bound, so this proves the text is sanitized again when read.
+        // The count rides the message, the receiver's words only the hint: #2196.
         assert!(
             rule.message.contains("1 on the last delivery"),
             "the count must still ride the message: {}",
@@ -1149,13 +904,7 @@ mod tests {
             rule.message
         );
         let hint = rule.hint.as_deref().unwrap_or_default();
-        // Rejoined before matching: the hint carries the reason as its
-        // own WRAPPED lines (bounded so doctor's hint prefix plus the
-        // line stays under the narrowest supported terminal width), so
-        // the text is complete but not contiguous. Asserting on the
-        // rejoined form proves the disclosure survived the move whole —
-        // asserting on a raw substring would only prove where the wrap
-        // happened to fall.
+        // Rejoined, since the hint wraps the reason across lines.
         let rejoined = hint.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             rejoined.contains("\"payload field \\\"file\\\" must be a non-empty string\""),
@@ -1163,10 +912,7 @@ mod tests {
         );
     }
 
-    /// (#2196 inverted case) A rejection with no reason on record (the
-    /// receiver's body carried a count but no `results` detail) must not
-    /// print an empty or garbled reason clause — the plain count-only
-    /// message from before this fix.
+    /// Why: #2196.
     #[test]
     fn hooks_check_omits_the_reason_clause_when_none_was_recorded() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1185,15 +931,7 @@ mod tests {
         assert!(!rule.message.contains("()"), "no empty parens when there's no reason: {}", rule.message);
     }
 
-    /// (#2273 fix-round finding 1) The BLOCKER: `last_receiver_rejected`
-    /// lives on the `.last` sidecar, which every terminal outcome
-    /// truncate-replaces in full — so a clean delivery lands `ok: true`
-    /// with NO rejection field and, if the check keyed on that field,
-    /// erased the signal. On a live rule that is seconds after the loss.
-    ///
-    /// The fixture is the exact post-erasure state: many rejections
-    /// counted, and a `.last` document from the clean delivery that
-    /// followed them. `doctor` must still warn.
+    /// One clean delivery replaces the `.last` sidecar whole. Why: #2273.
     #[test]
     fn hooks_check_still_warns_after_a_later_clean_delivery_erased_the_last_value() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1219,13 +957,7 @@ mod tests {
         );
     }
 
-    /// (#2273 inverted case) A rule that has never seen a rejection
-    /// (`ok: true`, no rejection field, no counter sidecar) must NOT warn
-    /// — the guard has to key on a count actually being non-zero, never
-    /// on the rule merely having a delivery history at all. Without this,
-    /// a red-prove of the warn guard by deleting its condition entirely
-    /// could pass by accident if every fixture in the suite happened to
-    /// carry a rejection.
+    /// Why: #2273.
     #[test]
     fn hooks_check_stays_quiet_when_last_delivery_was_cleanly_accepted() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1239,10 +971,7 @@ mod tests {
         assert!(!rule.message.contains("rejected"), "{}", rule.message);
     }
 
-    /// (#2093 merge-gate finding 15) A `*.outbox.jsonl` file that belongs
-    /// to no CURRENTLY-configured rule — the artifact of a rule since
-    /// removed (or, before content-hash keying, silently reassigned by a
-    /// reorder) — is named, not silently ignored.
+    /// Why: #2093.
     #[test]
     fn hooks_check_warns_on_stray_outbox_file() {
         use darkmux_types::config::{HookMatch, HookRule};
@@ -1257,14 +986,10 @@ mod tests {
             attribution_headers: None,
             extras: Default::default(),
         }];
-        // A stray file belonging to a rule that's since been removed from
-        // config — its key can't match any CURRENT rule's `rule_key`.
+        // Its key matches no current rule's `rule_key`.
         std::fs::write(tmp.path().join("127.0.0.1-9999-deadbeefdeadbeef.outbox.jsonl"), "").unwrap();
 
-        // (#2273 fix-round finding 1) The new per-rule counter sidecar is
-        // one of the files an operator deciding "safe to delete?" has to
-        // be shown — a sidecar missing from `HOOK_SIDECAR_SUFFIXES` is
-        // silently left behind by whoever acts on this listing.
+        // A sidecar missing from `HOOK_SIDECAR_SUFFIXES` is left behind by whoever acts on this listing: #2273.
         std::fs::write(tmp.path().join("127.0.0.1-9999-deadbeefdeadbeef.rejected"), "5").unwrap();
 
         let checks = build_hooks_check(true, "config.json", &rules, tmp.path(), std::path::Path::new(TEST_CONFIG_PATH));
@@ -1293,18 +1018,13 @@ mod tests {
     }
 
 
-    // ─── characterization: every branch of `build_hooks_check`, pinned ──────
 
     const LOOPBACK: &str = "http://127.0.0.1:8790/events";
-    /// Stands in for `resolved_config_path()` — deliberately not under `~`,
-    /// so a remedy that names `~/.darkmux/config.json` regardless of
-    /// `DARKMUX_HOME` fails here.
+    /// Not under `~`, so a remedy that ignores `DARKMUX_HOME` fails here.
     const TEST_CONFIG_PATH: &str = "/darkmux-root/config.json";
     const REMEDY: &str = "Fix this rule in /darkmux-root/config.json (or `darkmux config set hooks.rules ...`).";
 
-    /// The action the fixtures' rules match: one darkmux writes today, taken
-    /// from its [`FlowAction`] so a rename moves the fixtures with it rather
-    /// than leaving every rule matching nothing.
+    /// From [`FlowAction`], so a rename moves the fixtures with it.
     fn live_action() -> String {
         FlowAction::StepComplete.as_str().to_string()
     }
@@ -1322,7 +1042,6 @@ mod tests {
         }
     }
 
-    /// The per-rule sidecar key a rule's files are named by.
     fn key_of(r: &darkmux_types::config::HookRule) -> String {
         darkmux_flow::hooks::summarize_configured_rules(std::slice::from_ref(r), std::path::Path::new("/nonexistent"))
             .remove(0)
@@ -1443,9 +1162,6 @@ mod tests {
         assert!(row.message.contains("observer must not join the observed"), "{}", row.message);
     }
 
-    /// The observer check reads the rule's typed match, not its rendered
-    /// description: a payload VALUE that happens to spell
-    /// `category=telemetry` is not a telemetry match.
     #[test]
     fn a_payload_value_spelling_the_telemetry_category_is_not_the_observer_warning() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1478,10 +1194,6 @@ mod tests {
         named(&checks_for(&[rule], tmp.path()), "hooks.rule.0").clone()
     }
 
-    /// The observer check IS the matcher: whatever `hook_match` would send a
-    /// telemetry record to is flagged, however the rule spells it — a padded,
-    /// capitalized category; a glob that reaches `machine.telemetry`; a
-    /// bare `*` narrowed only to the level detector firings are written at.
     #[test]
     fn the_observer_check_flags_whatever_the_matcher_would_send_telemetry_to() {
         use darkmux_types::config::HookMatch;
@@ -1576,9 +1288,7 @@ mod tests {
         );
     }
 
-    /// A rule refused for its destination fields has no transport, so no
-    /// transport flag either: a tailnet URL on it is never dialed, and
-    /// "unsigned" says nothing about it.
+    /// The rule has no transport, so its tailnet URL is never dialed.
     #[test]
     fn a_both_destinations_rule_with_a_tailnet_url_gets_no_transport_flags() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1632,9 +1342,7 @@ mod tests {
         assert_eq!(lines.last().copied(), Some(DELIVERY_HINT), "a receiver rejection is not a config problem");
     }
 
-    /// Reasons are only quoted as "the last rejection's" when the last
-    /// delivery actually carried a rejection count; otherwise nothing on the
-    /// row says which delivery they belong to.
+    /// Nothing on the row would say which delivery they belong to.
     #[test]
     fn reasons_without_a_last_delivery_count_are_not_quoted() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1653,10 +1361,7 @@ mod tests {
         assert_eq!(row.hint.as_deref(), Some(DELIVERY_HINT), "no reason block without a count to attach it to");
     }
 
-    /// A rule whose last terminal outcome was a give-up is not healthy: it
-    /// warns, names the error in the hint (never the message — the text is
-    /// not all darkmux's own, see `receiver_reason_lines`), and points at
-    /// `flow status`, not at config.
+    /// The error is in the hint, never the message: see [`receiver_reason_lines`].
     #[test]
     fn a_rule_whose_deliveries_give_up_warns_with_the_last_error() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1679,8 +1384,7 @@ mod tests {
         assert!(!hint.contains("Fix this rule"), "{hint}");
     }
 
-    /// The last error is not all darkmux's text: a raw newline or an over-wide
-    /// value must not reach column 0 when doctor renders the row.
+    /// The last error is not all darkmux's text.
     #[test]
     fn a_give_up_error_renders_indented_and_bounded() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1706,8 +1410,7 @@ mod tests {
         assert!(error_lines > 1, "{block:?}");
     }
 
-    /// The text of the first `<pre><code>` block after `after` in `html`,
-    /// with the handful of entities the guide uses decoded.
+    /// Decodes the handful of entities the guide uses.
     fn guide_block(html: &str, after: &str) -> String {
         let from = html.find(after).unwrap_or_else(|| panic!("the guide has no {after:?}"));
         let open = from + html[from..].find("<pre><code>").unwrap() + "<pre><code>".len();
@@ -1715,10 +1418,7 @@ mod tests {
         html[open..close].replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&")
     }
 
-    /// The guide's `darkmux doctor` example is the row doctor prints for the
-    /// guide's own Jira rule — the rule is parsed from the page, not rebuilt
-    /// here, and only the adapter hash is a placeholder. The example cannot
-    /// drift from either the rule above it or the renderer.
+    /// The rule is parsed from the page, so the example cannot drift from it or from the renderer.
     #[test]
     #[serial_test::serial]
     fn the_guide_shows_the_row_doctor_prints_for_its_jira_rule() {
@@ -1738,8 +1438,7 @@ mod tests {
         assert_eq!(example, format!("#0: {row}"));
     }
 
-    /// A clean last delivery after earlier give-ups clears the flag: the
-    /// `.last` sidecar holds only the latest terminal outcome.
+    /// The `.last` sidecar holds only the latest outcome.
     #[test]
     fn a_clean_last_delivery_is_not_giving_up() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1750,8 +1449,6 @@ mod tests {
         assert_eq!(named(&checks, "hooks.rule.0").status, Status::Pass);
     }
 
-    /// Config-caused and delivery-side flags on one rule each bring their own
-    /// hint: the config remedy for the one, `flow status` for the other.
     #[test]
     fn a_config_flag_and_a_delivery_flag_each_bring_their_own_hint() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1782,8 +1479,6 @@ mod tests {
         assert!(row.hint.as_deref().unwrap().starts_with("A rule was removed or edited since these were written."));
     }
 
-    /// The stray row lists files in name order, whatever order the
-    /// filesystem returned them in, so two runs of doctor print the same row.
     #[test]
     fn stray_files_are_listed_in_name_order() {
         let stray = |name: &str| StrayOutbox { path: format!("/o/{name}").into(), undelivered: 0, siblings: Vec::new() };
@@ -1795,8 +1490,7 @@ mod tests {
         );
     }
 
-    /// A fresh install has no outbox dir yet: that is not a problem, and not
-    /// a stray.
+    /// As on a fresh install.
     #[test]
     fn a_missing_outbox_dir_is_not_a_stray_row() {
         let tmp = tempfile::TempDir::new().unwrap();

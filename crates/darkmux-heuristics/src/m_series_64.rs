@@ -1,16 +1,5 @@
-//! Heuristics provider for Apple Silicon at the 64GB tier (popular MBP M4
-//! Pro / equivalent).
-//!
-//! These rules are **derived from the validated 128GB tier**, *not*
-//! independently measured. They reduce the canonical n_ctx values to fit a
-//! tighter unified-memory budget — bigctx 262K + 120K compactor doesn't
-//! fit reliably alongside macOS reserve + apps on a 64GB box. Treat as
-//! conservative starting points.
-//!
-//! Hardware match: Apple Silicon AND RAM tier == Medium (33–64 GB). The
-//! lower bound matters — at 32GB even 13B models are tight; the Small tier
-//! (0–32 GB) is now owned by `m_series_32`, so 32GB-and-below machines are
-//! handled there rather than falling through to `generic` (#906 doc-drift).
+//! Apple Silicon at 33-64 GB: derived from the 128 GB tier, not measured. 262K with a 120K compactor does
+//! not reliably fit beside macOS and apps here. Why: #3952.
 
 use darkmux_hardware::{HardwareSpec, Platform, RamTier};
 use crate::{HeuristicsProvider, Rule, RulesTable};
@@ -25,21 +14,15 @@ const NOTE_DERIVED: &str =
 
 /// Rows are size buckets, columns Fast / Mid / Long.
 static RULES: RulesTable = RulesTable([
-    // Tiny — same as 128 tier; ctx isn't RAM-bound here.
+    // Tiny: as at 128 GB; memory does not bound its context.
     [Rule::solo(32_000), Rule::solo(64_000), Rule::solo(131_072)],
-    // Small — same as 128 tier (fits cleanly).
+    // Small: as at 128 GB.
     [Rule::solo(32_000), Rule::solo(64_000), Rule::solo(131_072)],
-    // Medium — RAM gets tight. Drop bigctx; smaller compactor.
-    // 35B-A3B at MXFP4 ≈18GB; 4B compactor ≈2.5GB; KV cache scales
-    // with n_ctx. At 131K + 64K compactor we're roughly the same
-    // RAM envelope as 128-tier's 101K + 68K — fits 64GB safely.
+    // Medium: 131K + 64K takes about the memory 101K + 68K does at 128 GB.
     [Rule::solo(32_000), Rule::paired(64_000, 32_000), Rule::paired(131_072, 64_000)],
-    // Large (50-100B) — RAM critical at 64GB. Best to drop the
-    // compactor entirely on Mid; on Long expect tightness.
+    // Large (50-100B): no compactor on Mid; Long is tight.
     [Rule::solo(32_000), Rule::solo(32_000), Rule::paired(64_000, 32_000)],
-    // XL (100B+) — does not fit reliably on 64GB. Allow Fast with
-    // a tight ctx; Mid/Long are likely OOM. The dispatcher's
-    // Large/XL warning note will fire on top of these.
+    // Xl (100B+): Mid and Long are likely to run out of memory.
     [Rule::solo(16_000), Rule::solo(32_000), Rule::solo(32_000)],
 ]);
 
@@ -93,7 +76,7 @@ mod tests {
     #[test]
     fn medium_long_is_smaller_than_128_tier_bigctx() {
         let r = PROVIDER.suggest(SizeBucket::Medium, TaskClass::Long, 262_144);
-        // 131K (vs 262K on 128 tier) — RAM-conservative.
+        // 262K at 128 GB.
         assert_eq!(r.primary_n_ctx, 131_072);
         assert!(r.compactor.is_some());
         assert!(r.compactor.as_ref().unwrap().n_ctx < 120_000);
@@ -101,7 +84,6 @@ mod tests {
 
     #[test]
     fn xl_long_keeps_ctx_minimal() {
-        // Don't recommend big context on a 122B model at 64GB.
         let r = PROVIDER.suggest(SizeBucket::Xl, TaskClass::Long, 262_144);
         assert!(r.primary_n_ctx <= 32_000);
         assert!(r.compactor.is_none());

@@ -1,11 +1,5 @@
-//! The ratchet that keeps OS differences in this crate.
-//!
-//! Outside `darkmux-platform`, a line naming the OS (`target_os`,
-//! `consts::OS`) is allowed only where one already was when platform
-//! strategies arrived: `os-gates.allow` lists those per file. A file that
-//! gains one fails here; the fix is a `Platform` method. A file that loses
-//! one fails too, until its count in `os-gates.allow` is lowered, so the list
-//! records the migration and only shrinks.
+//! Keeps OS differences in this crate: elsewhere, lines naming the OS may only shrink from `os-gates.allow`.
+//! A gained line's fix is a `Platform` method.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,7 +24,6 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Lines naming the OS, per workspace-relative file, outside this crate.
 fn os_gates(root: &Path) -> BTreeMap<String, usize> {
     let mut files = Vec::new();
     rust_files(&root.join("src"), &mut files);
@@ -73,8 +66,6 @@ fn allowed() -> BTreeMap<String, usize> {
         .collect()
 }
 
-/// Every difference between the found gates and the allowed ones, worded as
-/// the fix.
 fn ratchet_violations(
     found: &BTreeMap<String, usize>,
     allowed: &BTreeMap<String, usize>,

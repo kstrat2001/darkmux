@@ -1,13 +1,5 @@
-//! Heuristics provider for Apple Silicon at the 128GB+ tier.
-//!
-//! These rules are the *validated* canonical shapes from PERFORMANCE.md
-//! and the lab notebook — bigctx (262K + 120K compactor) for medium-bucket
-//! MoE on long-agentic, v15.5 (101K + 68K compactor + the v15.5 knobs)
-//! for medium mid, etc. They are the empirical floor of darkmux: every
-//! other provider is either an extrapolation from these or a fallback.
-//!
-//! Hardware match: Apple Silicon AND RAM tier ≥ Large (i.e. 65 GB+).
-//! Below 65 GB the bigctx shapes won't fit; defer to `m_series_64`.
+//! Apple Silicon above 64 GB: the measured shapes (262K with a 120K compactor, 101K with 68K) that the 64 GB
+//! and 32 GB tables are cut down from. Why: #3952.
 
 use darkmux_hardware::{HardwareSpec, Platform, RamTier};
 use crate::{HeuristicsProvider, Rule, RulesTable};
@@ -17,16 +9,15 @@ pub static PROVIDER: Provider = Provider;
 
 /// Rows are size buckets, columns Fast / Mid / Long.
 static RULES: RulesTable = RulesTable([
-    // Tiny — no compactor at any task class.
+    // Tiny.
     [Rule::solo(32_000), Rule::solo(64_000), Rule::solo(131_072)],
-    // Small — no compactor; small models are fast enough that compaction
-    // overhead beats compaction savings.
+    // Small: fast enough that compaction costs more than it saves.
     [Rule::solo(32_000), Rule::solo(64_000), Rule::solo(131_072)],
-    // Medium — the v15.5 / bigctx sweet spot. Article 2 reference shapes.
+    // Medium: the measured shapes.
     [Rule::solo(32_000), Rule::paired(101_000, 68_000), Rule::paired(262_144, 120_000)],
-    // Large (50-100B) — RAM tighter even at 128 GB.
+    // Large (50-100B): memory is tighter even at 128 GB.
     [Rule::solo(32_000), Rule::paired(64_000, 32_000), Rule::paired(101_000, 64_000)],
-    // XL (100B+) — barely fits at any context.
+    // Xl (100B+): barely fits at any context.
     [Rule::solo(32_000), Rule::paired(50_000, 32_000), Rule::paired(101_000, 64_000)],
 ]);
 
@@ -70,9 +61,8 @@ mod tests {
     fn matches_apple_silicon_at_large_or_xl_ram() {
         assert!(PROVIDER.matches(&hw_at(128)));
         assert!(PROVIDER.matches(&hw_at(96)));
-        // 64GB is medium tier — should NOT match (m_series_64 picks it up).
+        // `m_series_64` claims 64 GB.
         assert!(!PROVIDER.matches(&hw_at(64)));
-        // Below medium definitely no match.
         assert!(!PROVIDER.matches(&hw_at(16)));
     }
 

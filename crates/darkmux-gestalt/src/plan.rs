@@ -1,32 +1,17 @@
-//! Plan vocabulary (#1274): Load/Unload/Reuse/Reconcile/Block actions, each
-//! carrying a typed [`Reason`] (Display renders the operator string; tests
-//! assert the variant) and a machine-checkable [`Precondition`] the packet-3
-//! executor re-verifies immediately before executing.
+//! What a plan can do, why, and what must still hold when it runs. Why: #1274.
 
 use crate::ownership::is_darkmux_owned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Proof-carrying mutation target — the #1284 namespace contract made
-/// structural rather than reviewed-for.
-///
-/// Every Unload target holds an `OwnedTarget`, and
-/// [`crate::ports::ModelHost::unload`] accepts nothing else. The field is
-/// private and the only constructor is the claim gate below, so a plan that
-/// mutates a foreign resident is UNREPRESENTABLE — absolute namespace
-/// ownership (operator decision 2026-07-10, #1274): user state is
-/// structurally unnameable in plan actions, with no exception path (the
-/// former #408 adoption constructor is deleted, superseded by that
-/// decision). `Serialize`-only (no `Deserialize`): serialized plans are
-/// artifacts for humans and run records, and cannot be deserialized back
-/// into executable form.
+/// A mutation target that cannot name a user's model: [`OwnedTarget::claim`] is the only constructor. No
+/// `Deserialize`: a saved plan is a record and cannot be read back into one that runs. Why: #1274, #1284.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OwnedTarget {
     identifier: String,
 }
 
-/// Refusal from [`OwnedTarget::claim`]: the identifier is user/operator
-/// state (not darkmux-namespaced, not this call's own alias).
+/// The identifier is user state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignTargetError {
     pub identifier: String,
@@ -45,12 +30,7 @@ impl fmt::Display for ForeignTargetError {
 impl std::error::Error for ForeignTargetError {}
 
 impl OwnedTarget {
-    /// Claim `identifier` as a mutation target. Succeeds when the identifier
-    /// is darkmux-namespaced, or equals `own_alias` — the exact explicit
-    /// alias THIS call loads under (the documented namespace opt-out, whose
-    /// resident is darkmux's own load). Anything else is foreign and is
-    /// refused: user state is off-limits by construction, not by careful
-    /// coding.
+    /// Accepts a `darkmux:*` identifier, or the exact alias this call loads under. Why: #1274.
     pub fn claim(identifier: &str, own_alias: Option<&str>) -> Result<Self, ForeignTargetError> {
         if is_darkmux_owned(identifier) || own_alias == Some(identifier) {
             Ok(Self { identifier: identifier.to_string() })
@@ -64,36 +44,21 @@ impl OwnedTarget {
     }
 }
 
-/// Precondition the executor re-verifies against live host state immediately
-/// before executing an action (#1274 staleness decision: facts are
-/// snapshots; drift aborts-and-replans — no transactional machinery).
-/// Machine-checkable so the executor never re-derives intent from the
-/// action's shape.
+/// Checked against live state just before the action, since facts are a snapshot: drift aborts and replans.
+/// Why: #1274.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Precondition {
-    /// No resident shares this modelKey (guards a fresh Load — a resident
-    /// appearing since plan time means the plan is stale).
+    /// A resident that appeared since plan time makes the plan stale.
     NoResidentForModelKey { model_key: String },
-    /// No darkmux-owned resident — nor one under `identifier`, the exact
-    /// alias this load uses — shares this modelKey (guards a reconcile
-    /// reload after its free-phase unload, and a load-alongside Load whose
-    /// foreign duplicate is EXPECTED to remain resident; an OWNED copy
-    /// appearing since plan time means the plan is stale).
+    /// A user's copy may stay: only one darkmux owns, or one under `identifier`, makes the plan stale.
     NoOwnedResidentForModelKey { model_key: String, identifier: String },
-    /// The named resident is still present (guards an Unload);
-    /// `at_ctx` pins the observed ctx when known.
+    /// `at_ctx` is the context seen at plan time, when known.
     ResidentPresent { identifier: String, at_ctx: Option<u64> },
-    /// No precondition — only ever carried by non-mutating actions
-    /// (Reuse/Block). Every mutating action carries a real one (invariant,
-    /// asserted globally in the planner tests).
+    /// Only on an action that changes nothing.
     None,
 }
 
-/// The #1274 action vocabulary — decide_residency's shape (PR #1275) plus
-/// batch-level Unload. A reconcile is TWO actions — its Unload half rides
-/// the free phase and its Load half the load phase (both carrying
-/// [`Reason::InsufficientCtx`]) — so ALL frees precede ALL loads, the
-/// free-then-load RAM-headroom shape (see the [`Plan`] ordering contract).
+/// A reconcile is two actions, an Unload and a Load, so that every free runs before any load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Action {
     Load { model_key: String, identifier: String, min_ctx: u32 },
@@ -103,117 +68,59 @@ pub enum Action {
 }
 
 impl Action {
-    /// Does executing this action mutate host state? Mutating actions must
-    /// carry a non-[`Precondition::None`] precondition (asserted globally in
-    /// the planner tests) — the executor's re-verify contract keys on this.
+    /// A mutating action must carry a real [`Precondition`].
     pub fn is_mutating(&self) -> bool {
         matches!(self, Action::Load { .. } | Action::Unload { .. })
     }
 }
 
-/// Eviction ordering fact carried on [`Reason::BudgetEvict`], named honestly:
-/// no last-used fact exists anywhere today (host residency reports carry no
-/// timestamps), so eviction walks idle darkmux-owned residents in
-/// host-reported order — deterministic, documented, and NOT LRU. Real
-/// recency arrives with #1257 load provenance.
+/// Not LRU: the host reports no last-used time (#1257), so eviction follows its order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvictionOrder {
     HostReported,
 }
 
-/// Typed per-action reason — tests assert the variant; [`fmt::Display`]
-/// renders the operator string ("why did darkmux unload X?" always has an
-/// answer, #1274).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reason {
-    /// Load: no resident shares the modelKey.
     NoResident,
-    /// Reuse: darkmux-owned/alias resident with ctx >= minimum (never
-    /// reload down — #600 n_ctx-as-minimum).
+    /// Enough context, or more: never reloaded smaller. Why: #600.
     SufficientCtxResident,
-    /// Reconcile pair: resident undersized — the #1135 class; a second
-    /// concurrent load of the same weights is the #1271 OOM class, so
-    /// unload-then-load. Carried by BOTH halves: the free-phase Unload of
-    /// the stale and the load-phase reload at the required ctx.
+    /// On both halves of a reconcile. Why: #1135, #1271.
     InsufficientCtx,
-    /// Another darkmux-owned copy of the modelKey is resident under a
-    /// DIFFERENT identifier than the one this seat addresses (#3074 B10).
-    /// Carried by the Unload that replaces it (ctx may be ample: this is not
-    /// an undersized-ctx case) and by the Load that sits beside it when
-    /// another seat in the same plan addresses that copy (#3076).
+    /// On the Unload that replaces that copy, or on the Load beside it when a sibling seat addresses it.
+    /// Why: #3074, #3076.
     OtherOwnedCopy { identifier: String },
-    /// Load (alongside): a foreign (user/operator) resident shares the
-    /// weights, but its load configuration is unknown (the #1135 ghost) —
-    /// never reused, never touched; darkmux loads its own namespaced copy
-    /// beside it (absolute ownership, operator decision 2026-07-10, #1274).
-    /// Always paired with [`Warning::ForeignDuplicateResident`].
+    /// A user's copy has an unknown load config, so darkmux loads its own beside it. Why: #1274.
     ForeignDuplicateLoadAlongside { foreign_identifier: String },
-    /// Block: the pool cannot hold darkmux's own copy of the weights
-    /// alongside the user-loaded duplicate, and that duplicate is user state
-    /// darkmux may not free (absolute ownership, #1274). `limit_bytes` is
-    /// the effective pool headroom after every planned free. Names the
-    /// blocking instance and carries the eject-or-load-via-darkmux
-    /// suggestion in its Display.
+    /// `limit_bytes` is the pool's headroom after every planned free: the user's copy may not be freed. Why: #1274.
     ForeignDuplicateNoCapacity {
         foreign_identifier: String,
         foreign_bytes: Option<u64>,
         est_bytes: u64,
         limit_bytes: u64,
     },
-    /// Block: model key absent from the host catalog — the #1276 fast-fail
-    /// before any load attempt can hang. `nearest` = closest catalog keys
-    /// for the fix hint.
+    /// Refused before a load can hang. Why: #1276.
     UnknownModelKey { nearest: Vec<String> },
-    /// Unload (Exclusive-scope pass 1): darkmux-owned but not in the desired
-    /// set.
     NoLongerDesired,
-    /// Unload (release): every wanter of this identifier released — the
-    /// #1279 refcount, seats listed (sorted) for provenance.
+    /// `seats` is sorted. Why: #1279.
     LastWanterReleased { seats: Vec<String> },
-    /// Unload (budget/headroom): deterministic host-reported-order eviction
-    /// of an idle darkmux-owned resident to fit a pending load (#1243 auto
-    /// arm / #1140 headroom arm). `budget_bytes` is the binding limit — the
-    /// #1243 cap in the budget arm, the pool's available-bytes snapshot in
-    /// the headroom arm.
+    /// `budget_bytes` is the limit that bound: the budget (#1243), or the pool's free bytes (#1140).
     BudgetEvict {
         freeing_bytes: u64,
         need_bytes: u64,
         budget_bytes: u64,
         eviction_order: EvictionOrder,
     },
-    /// Block: the load cannot be satisfied within the AI RAM budget by any
-    /// eviction of darkmux-owned residents (#1243) — including the flat case
-    /// where the model alone exceeds the whole budget, which is refused for
-    /// BOTH caller intents.
+    /// No eviction would make it fit. A model larger than the whole budget is refused for both intents. Why: #1243.
     BudgetRefuse { est_bytes: u64, budget_bytes: u64 },
-    /// Block: the per-desired `Reconcile` arm found a resident sharing this
-    /// placement's model key at insufficient context, but that resident is
-    /// already `claimed` — pinned by a CONCURRENT darkmux command actively
-    /// dispatching to it (#1487), or already targeted by an earlier
-    /// decision in this same plan — so unloading it to reconcile would kill
-    /// a live dependency instead of freeing an idle one (#2669). Never an
-    /// eviction candidate, same as a pinned resident in the #1243 budget or
-    /// #1140 pool-headroom passes; this is that same refusal reached
-    /// through the Reconcile arm instead.
-    ///
-    /// `clearable` (#2672 CONSIDER 3): `true` when the claim's origin is an
-    /// EXTERNAL pin (`opts.pinned` — a live holder that may genuinely
-    /// release it), `false` when it's a SAME-PLAN collision (an earlier
-    /// decision in this identical `desired` list already claimed it) that
-    /// no amount of waiting can ever clear, since `plan_acquire` decides
-    /// from one fixed `facts` snapshot and would regenerate the identical
-    /// Block on every retry. Callers use this to gate whether a bounded
-    /// retry-hold is worth attempting at all (see `ensure_wave_loaded`).
+    /// The resident is in use, by another command or by an earlier decision in this plan: #1487, #2669.
+    /// `clearable` is false for the second, which no retry can clear: #2672.
     ClaimedResidentInsufficientCtx { identifier: String, resident_ctx: u64, min_ctx: u32, clearable: bool },
-    /// Block (budget arm): the load pushes darkmux-owned residency over the
-    /// #1243 budget by `over_bytes`, and would fit if the registry's
-    /// standing utility binding (`held_bytes`) were released. No arm evicts
-    /// it, so the plan names it instead.
+    /// It would fit if the utility model were released, which no plan does. Why: #3008.
     UtilityHeldResident { identifier: String, held_bytes: u64, est_bytes: u64, over_bytes: u64, budget_bytes: u64 },
 }
 
-/// Display-only GB rendering for the operator-facing suggestion strings
-/// (the plan data itself stays exact bytes — floats never enter `Eq` types).
+/// For display only: plan data stays in exact bytes.
 fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1e9)
 }
@@ -290,8 +197,6 @@ impl EvictionOrder {
     }
 }
 
-/// [`Reason::ForeignDuplicateNoCapacity`]: names the blocking instance and
-/// its pool cost, then the eject-or-load-via-darkmux suggestion.
 fn fmt_foreign_no_capacity(
     f: &mut fmt::Formatter<'_>,
     foreign_identifier: &str,
@@ -318,7 +223,6 @@ fn fmt_foreign_no_capacity(
     )
 }
 
-/// [`Reason::UnknownModelKey`], with the nearest catalog keys when any.
 fn fmt_unknown_model_key(f: &mut fmt::Formatter<'_>, nearest: &[String]) -> fmt::Result {
     write!(
         f,
@@ -330,8 +234,7 @@ fn fmt_unknown_model_key(f: &mut fmt::Formatter<'_>, nearest: &[String]) -> fmt:
     Ok(())
 }
 
-/// [`Reason::ClaimedResidentInsufficientCtx`]: the advice differs by
-/// whether waiting can ever clear the claim.
+/// The advice depends on whether waiting can clear the claim.
 fn fmt_claimed_resident(
     f: &mut fmt::Formatter<'_>,
     identifier: &str,
@@ -363,67 +266,32 @@ pub struct PlannedAction {
     pub precondition: Precondition,
 }
 
-/// Non-blocking findings the caller surfaces (CLI print, doctor, flow note).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Warning {
-    /// #1243 operator-explicit over-budget: the Load is still emitted
-    /// (operator intent wins), the numbers are loud.
+    /// The load is still planned: the operator asked for it. Why: #1243.
     BudgetExceededOperatorOverride {
         est_new_bytes: u64,
         darkmux_resident_bytes: u64,
         budget_bytes: u64,
     },
-    /// Reuse at a bigger ctx than requested — the cross-profile
-    /// declared-vs-actual breadcrumb, typed (interim provenance until
-    /// #1257).
+    /// Reused at a larger context than was asked: #1257.
     CtxDivergence { identifier: String, requested: u32, resident: u64 },
-    /// Budget accounting degraded: a darkmux-owned resident has unknown
-    /// bytes (counted as 0 against the cap — visible, never silent).
+    /// Counted as 0 against the budget.
     ResidentBytesUnknown { identifier: String },
-    /// A user-loaded duplicate of a desired model is resident (absolute
-    /// ownership, #1274): respected as pool consumption, never reused —
-    /// darkmux plans its own namespaced copy alongside. Names the duplicate
-    /// and its pool cost (`None` = the adapter could not size it).
+    /// A user's copy of a wanted model, never reused; `None` when its size is unknown. Why: #1274.
     ForeignDuplicateResident { foreign_identifier: String, est_bytes: Option<u64> },
-    /// The estimator could not price a pending load (missing catalog size)
-    /// — budget/headroom math counts it as 0 (documented degradation).
+    /// Counted as 0 against the budget and the pool.
     LoadEstimateUnknown { model_key: String },
 }
 
-/// TOTAL-EQUALITY, DETERMINISTIC-ORDER plan. Ordering contract (tested):
-///
-/// 0. REFUSAL phase (#2674): every [`Action::Block`], in desired-input
-///    order. NOTHING MUTATING PRECEDES A REFUSAL — the executor runs
-///    actions in order and stops at the first `Block`, so hoisting refusals
-///    ahead of the free phase is what makes a refused plan commit NOTHING,
-///    rather than leaving an earlier placement's unload/load committed on a
-///    wave that then fails (orphaned residency). Refusals are non-mutating,
-///    so the hoist costs nothing to execute and makes a serialized plan
-///    lead with WHY it will not proceed.
-/// 1. FREE phase: every Unload — Exclusive pass-1 unloads, the unload
-///    halves of reconciles, and budget/headroom evictions — in
-///    host-reported resident order
-/// 2. LOAD phase: the surviving per-desired decisions (Load/Reuse), in
-///    desired-input order
-///
-/// ALL frees precede ALL loads — the RAM-headroom two-pass shape
-/// (free-then-load). An earlier draft claimed this shape while
-/// carrying each reconcile's unload inside the load phase, interleaving a
-/// free after other loads; the reconcile split into a free-phase Unload +
-/// load-phase Load is the review MUST_FIX that restored the shape. Same
-/// input ⇒ identical Plan, always.
+/// Every Block first, so a refused plan changes nothing (#2674); then every Unload, in host order; then Loads
+/// and Reuses, in input order. Memory is freed before it is taken.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Plan {
     pub actions: Vec<PlannedAction>,
-    /// #1282 direction: malformed / remote entries, named, never batch-fatal.
-    /// [`crate::planner::plan_acquire`] takes already-ingested placements, so
-    /// it leaves this empty — callers thread [`crate::desired::ingest`]'s
-    /// quarantine list in when assembling the full picture.
+    /// Left empty by [`crate::planner::plan_acquire`]: a caller adds the list [`crate::desired::ingest`] returns.
     pub quarantined: Vec<crate::desired::Quarantined>,
-    /// `SwapResult.user_state_respected` parity — foreign residents
-    /// deliberately left alone and unused, surfaced (operator sovereignty,
-    /// #44). Populated by Exclusive-scope acquisition (the swap shape) in
-    /// host-reported order; Additive plans leave it empty.
+    /// User residents left alone and unused, in host order. Empty under an Additive scope.
     pub user_state_respected: Vec<String>,
     /// Emission order: per-desired decision warnings first (in desired-input
     /// order), then pass-1 warnings, then budget/headroom warnings.
@@ -448,20 +316,15 @@ mod tests {
 
     #[test]
     fn owned_target_refuses_foreign() {
-        // The structural half of the #1284 namespace contract, absolute
-        // under the 2026-07-10 operator decision (#1274): user state cannot
-        // become a mutation target — the claim gate is the ONLY constructor
-        // (the former #408 adoption bypass is deleted).
+        // Why: #1274, #1284.
         let err = OwnedTarget::claim("their-model", None).unwrap_err();
         assert_eq!(err.identifier, "their-model");
-        // A DIFFERENT alias is not this call's own alias — still foreign.
+        // Another alias is not this call's own.
         assert!(OwnedTarget::claim("their-model", Some("custom")).is_err());
     }
 
     #[test]
     fn budget_evict_display_is_honest_about_ordering() {
-        // (#1243 blocking resolution) The eviction order is named honestly:
-        // host-reported, never "LRU".
         let r = Reason::BudgetEvict {
             freeing_bytes: 20,
             need_bytes: 15,
@@ -475,8 +338,6 @@ mod tests {
 
     #[test]
     fn reason_display_renders_every_variant() {
-        // Display is the operator surface — every variant renders non-empty
-        // prose, and the Block variants carry their fix hints.
         let all = vec![
             Reason::NoResident,
             Reason::SufficientCtxResident,
@@ -549,9 +410,6 @@ mod tests {
                 "the non-clearable case must say so plainly: {not_clearable}"
             );
         }
-        // The capacity Block names the foreign instance, its pool cost, and
-        // the eject-or-load-via-darkmux suggestion (operator decision
-        // 2026-07-10, #1274).
         let s = Reason::ForeignDuplicateNoCapacity {
             foreign_identifier: "m-manual".into(),
             foreign_bytes: Some(30_000_000_000),
@@ -577,8 +435,6 @@ mod tests {
 
     #[test]
     fn reason_display_propagates_a_failing_writer() {
-        // Every multi-part rendering stops at the first failed write and
-        // returns the error, rather than swallowing it.
         struct Refuses;
         impl fmt::Write for Refuses {
             fn write_str(&mut self, _: &str) -> fmt::Result {
@@ -613,9 +469,6 @@ mod tests {
 
     #[test]
     fn plan_serializes_for_artifacts() {
-        // Serialize-only: a plan can land in a run artifact (OwnedTarget's
-        // private identifier included); the absence of Deserialize on
-        // Plan/Action/OwnedTarget is a compile-time property.
         let plan = Plan {
             actions: vec![PlannedAction {
                 action: Action::Unload { target: OwnedTarget::claim("darkmux:m", None).unwrap() },

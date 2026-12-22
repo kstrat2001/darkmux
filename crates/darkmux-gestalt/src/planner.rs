@@ -1,52 +1,5 @@
-//! The pure planner (#1274): deterministic and total — same
-//! `(desired, facts, opts, estimator)` ⇒ identical [`Plan`] (`Eq`), always.
-//!
-//! Zero I/O, zero clock reads, zero env reads. Composes
-//! [`decide_residency`] per placement, then the #1243 budget pass and the
-//! #1140 pool-headroom pass, then orders actions per the [`Plan`] ordering
-//! contract: a two-phase free-then-load shape — EVERY Unload (Exclusive
-//! pass-1, reconcile unload-halves, budget/headroom evictions) precedes
-//! EVERY Load, the free-then-load RAM-headroom discipline. Every placement —
-//! primary, utility, probe, judge — goes through the SAME path (#1280: no
-//! seat is exempt).
-//!
-//! The registry's standing utility binding ([`Facts::utility_binding`]) is
-//! held resident by policy: no arm (pass 1, the budget arm, the pool arm,
-//! release) unloads it. The budget arm Blocks a load the utility alone keeps
-//! from fitting with [`Reason::UtilityHeldResident`]; the advisory pool arm
-//! never Blocks on its account. Only `darkmux machine eject` releases it.
-//! A reconcile of the binding to the context its own seat needs is a reload,
-//! not a release, and still runs.
-//!
-//! # Cutover behavior changes (absolute ownership — operator, 2026-07-10, #1274)
-//!
-//! Named divergences from the two production paths this crate absorbs; each
-//! cuts over to the unified semantic when packet 3 re-points them here:
-//!
-//! - **Review** (darkmux-lab review.rs): a foreign resident sharing
-//!   the desired weights no longer hard-Blocks the placement. The planner
-//!   loads darkmux's own namespaced copy ALONGSIDE when the #1243 budget and
-//!   pool headroom fit (surfaced via [`Warning::ForeignDuplicateResident`]),
-//!   and Blocks naming the foreign instance — with an eject-or-load-via-
-//!   darkmux suggestion — only when the pool cannot hold both
-//!   ([`Reason::ForeignDuplicateNoCapacity`]). A foreign copy listed ahead
-//!   of a darkmux copy also no longer shadows it (ownership partitions
-//!   before matching — see [`decide_residency`]).
-//! - **Dispatch preflight** (dispatch path): the #408-derived behavior
-//!   of adopting a foreign resident — reusing it when sufficient, unloading
-//!   and reloading it when undersized — is REMOVED, superseded by the
-//!   operator decision. A user-loaded copy of the right model has unknown
-//!   load config (the #1135 ghost) and is never reused; user state is
-//!   structurally unnameable as a mutation target ([`OwnedTarget`] has no
-//!   foreign constructor). darkmux dispatches only TO `darkmux:*` instances.
-//!
-//! Capacity honesty within the new semantic: a budget refusal names the
-//! budget (the #1243 cap counts only darkmux-owned bytes, so the foreign
-//! copy is never its blocker), while a pool-headroom refusal names the
-//! foreign instance (its bytes ARE the pool pressure darkmux may not free).
-//! With no budget and no pool facts there is no known constraint: the load
-//! proceeds and the executor's #1139 insufficient-resources fast-fail
-//! backstops, as everywhere else.
+//! Deterministic: the same inputs give an equal [`Plan`]. Every seat takes the same path (#1280), user
+//! residents are never touched (#1274), and the utility model is never released (#3008).
 
 use crate::desired::Placement;
 use crate::estimator::FootprintEstimator;
@@ -59,46 +12,17 @@ use crate::plan::{
 use crate::residency::{decide_residency, ResidencyDecision};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Acquisition options. Deliberately NO `Default` impl: every caller chooses
-/// its intent and scope explicitly — a defaulted intent would silently pick
-/// which side of the #1243 budget behavior (evict vs warn-and-proceed) a
-/// call site gets. [`AcquireOpts::new`] is the ergonomic constructor for the
-/// still-required `intent`/`scope` pair, with `pinned` defaulted empty; a
-/// caller that needs to pin extends the value via struct-update syntax
-/// (`AcquireOpts { pinned: leases, ..AcquireOpts::new(intent, scope) }`).
+/// No `Default`: a defaulted intent would silently choose to evict or to override the budget. Why: #1243.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcquireOpts {
     pub intent: CallerIntent,
     pub scope: AcquireScope,
-    /// Namespaced (`darkmux:*`) identifiers a CONCURRENT darkmux command is
-    /// actively dispatching to (#1487 PR1 — the reconcile-to-need
-    /// concurrency-safety input). Seeded into the same `claimed` set that
-    /// already shields a reused/reconciled resident: never pass-1
-    /// `Unload(NoLongerDesired)`-ed, never an eviction candidate in the
-    /// #1243 budget or #1140 pool-headroom passes, and (#2669) never
-    /// unloaded by the per-desired `Reconcile` arm either — a pinned
-    /// resident sharing a model key with a desired placement at
-    /// insufficient context refuses honestly (`Block`) instead of being
-    /// unloaded-and-reloaded out from under the command that pinned it,
-    /// even when absent from `desired`. Because a pinned resident is therefore never removed from
-    /// residency, it stays counted as occupied bytes in both passes — a
-    /// desired load that cannot co-fit with the pinned set is refused
-    /// honestly (the existing named `Block`), never satisfied by evicting
-    /// the pinned model. A pinned identifier is a no-op unless it is
-    /// `is_darkmux_owned` or equals a desired placement's own identifier (an
-    /// explicit alias, #3073), and it must be present in `facts.residents`: this call
-    /// plans on residency, never fabricates occupancy for a lease naming a
-    /// model that has since left (the lease ∩ `lms ps` intersection is the
-    /// caller's job before calling in — see the #1487 design doc). Empty by
-    /// default via [`AcquireOpts::new`] — every caller that predates #1487
-    /// gets an identical plan.
+    /// Identifiers another darkmux command is using: never unloaded, and counted as occupied. Why: #1487, #2669.
+    /// Ignored when not resident, or neither `darkmux:*` nor a wanted alias (#3073).
     pub pinned: Vec<String>,
 }
 
 impl AcquireOpts {
-    /// Explicit intent + scope, `pinned` empty (#1487 PR1's backward-
-    /// compatible default — see struct docs for why `intent`/`scope` stay
-    /// required rather than folding into a whole-struct `Default`).
     pub fn new(intent: CallerIntent, scope: AcquireScope) -> Self {
         Self { intent, scope, pinned: Vec::new() }
     }
@@ -106,38 +30,24 @@ impl AcquireOpts {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcquireScope {
-    /// The exclusive shape: darkmux-owned residents NOT in the desired
-    /// set get `Unload(NoLongerDesired)` — pass 1, before loads (the
-    /// RAM-headroom two-pass order).
+    /// Unloads darkmux-owned residents nobody wants, before any load.
     Exclusive,
-    /// The ensure-loaded / cycler shape: touch only the desired placements;
-    /// other darkmux residents are left alone.
+    /// Touches only the desired placements.
     Additive,
 }
 
-/// Per-load budget/headroom bookkeeping.
 struct Pending {
     decision_idx: usize,
     model_key: String,
     est: Option<u64>,
 }
 
-/// A reconcile's free-phase half, held back until every refusal pass has
-/// run: a refused reconcile must not unload its stale (the resident stays,
-/// and stays counted as occupying) — with the halves split across phases,
-/// deferring the commit is what keeps refusal non-destructive.
+/// Held back until every refusal pass has run: a refused reconcile must not unload its resident.
 struct ReconcileFree {
     stale: ReconcileStale,
     unload: PlannedAction,
 }
 
-/// THE pure acquisition planner. See module docs; the per-arm behavior is
-/// specified by the table tests below, one row per #1278-family bug class.
-///
-/// The passes run in a fixed order, each a method on `Acquisition`:
-/// per-desired decisions, Exclusive pass 1, estimation, the #1243 budget
-/// arm's flat refusals, the surviving reconciles' stale credits, the budget
-/// arm's fit half, the #1140 pool-headroom arm, then assembly.
 pub fn plan_acquire(
     desired: &[Placement],
     facts: &Facts,
@@ -160,11 +70,7 @@ pub fn plan_acquire(
     if let Some(budget) = budget {
         acq.budget_flat_refusals(budget);
     }
-    // Reconcile stales leave residency too (freed before their reload) —
-    // committed via the SHARED removal-timing helper, AFTER the refusal
-    // pass: a refused reconcile no longer unloads its stale, so that
-    // resident stays counted as occupying. (The unload ACTION commits later
-    // still — after every refusal opportunity.)
+    // After the refusals: a refused reconcile keeps its resident, which still takes memory.
     acq.commit_surviving_stale_credits();
     if let Some(budget) = budget {
         acq.budget_fit(budget, opts.intent);
@@ -175,58 +81,30 @@ pub fn plan_acquire(
     acq.into_plan(user_state_respected)
 }
 
-/// The working state of one `plan_acquire` call.
 struct Acquisition<'a> {
     facts: &'a Facts,
-    /// Identifiers the desired placements load under — never pass-1
-    /// unloaded, never eviction candidates.
+    /// Never unloaded in pass 1, never evicted.
     desired_idents: BTreeSet<&'a str>,
     warnings: Vec<Warning>,
-    /// Per-desired decisions, in desired-input order.
+    /// In input order.
     decisions: Vec<PlannedAction>,
-    /// Resident identifiers a decision reuses or reconciles, plus live
-    /// pins — never pass-1 unloaded, never eviction candidates (a claimed
-    /// resident is targeted at most once).
+    /// Reused, reconciled or pinned: never unloaded in pass 1, never evicted.
     claimed: BTreeSet<String>,
-    /// (#2672 CONSIDER 3) The subset of `claimed` claimed by THIS call's
-    /// OWN earlier decisions (a `Reuse` or a successful `Reconcile`), never
-    /// by a pin alone. `Reason::ClaimedResidentInsufficientCtx`'s
-    /// `clearable` is `false` exactly for identifiers in here: a SAME-PLAN
-    /// collision (two placements in this one `desired` list resolving to
-    /// the identical stale resident) regenerates on every retry, because
-    /// `facts` is a single snapshot; an EXTERNAL pin can clear with time,
-    /// so `ensure_wave_loaded`'s bounded retry-hold is worth attempting.
+    /// Claimed by a decision in this plan, not by a pin. Facts are one snapshot, so no retry clears it. Why: #2672.
     same_plan_claimed: BTreeSet<String>,
-    /// Reconcile unload-halves, committed after the refusal passes (see
-    /// [`ReconcileFree`]).
     reconcile_frees: Vec<ReconcileFree>,
-    /// Decision index → the foreign duplicate behind a load-alongside Load
-    /// (identifier, pool cost) — the pool arm Blocks these, naming the
-    /// instance, when the copy cannot fit alongside.
+    /// By decision index: the user's copy behind a load, and its size.
     foreign_dups: BTreeMap<usize, (String, Option<u64>)>,
-    /// Unloads keyed by resident index so assembly can emit them in
-    /// host-reported order regardless of which pass produced them.
+    /// Keyed by resident index, so they can be emitted in host order.
     unloads: Vec<(usize, PlannedAction)>,
-    /// Resident indexes leaving residency (pass-1 unloads + surviving
-    /// reconcile stales + evictions) — the freed-bytes and remaining-base
-    /// bookkeeping.
+    /// Resident indexes that leave residency.
     removed: BTreeSet<usize>,
     pendings: Vec<Pending>,
 }
 
 impl<'a> Acquisition<'a> {
-    /// (#1487 PR1) Pinned externals — identifiers a CONCURRENT darkmux
-    /// command is actively dispatching to — are seeded into `claimed` up
-    /// front, so every check that already skips a claimed resident
-    /// (pass-1, both eviction arms, and — #2669 — the per-desired
-    /// `Reconcile` arm) protects the pin too. A pinned resident is
-    /// therefore never added to `removed` and stays counted as occupied in
-    /// `resident_base`/`single_pool_headroom`: the occupancy half of the
-    /// contract falls out of the same mechanism. Only actually-resident
-    /// pins that are darkmux-owned or name a desired placement's alias count:
-    /// a lease naming a model that has since left residency (or an
-    /// un-named non-namespaced identifier) is a no-op, never
-    /// fabricated occupancy — `facts.residents` (i.e. `lms ps`) is the truth.
+    /// Pins seed `claimed`. A lease can outlive its model, so only a resident one counts, and only one darkmux owns
+    /// or a placement names. Why: #1487, #3073.
     fn new(desired: &'a [Placement], facts: &'a Facts, pinned: &[String]) -> Self {
         let claimed = pinned
             .iter()
@@ -251,7 +129,6 @@ impl<'a> Acquisition<'a> {
         }
     }
 
-    /// One placement's decision, in desired-input order.
     fn decide(&mut self, p: &Placement) {
         match decide_residency(&self.facts.residents, p) {
             ResidencyDecision::LoadFresh => self.decide_load_fresh(p),
@@ -276,9 +153,7 @@ impl<'a> Acquisition<'a> {
         self.same_plan_claimed.insert(identifier.to_string());
     }
 
-    /// (#1276) Existence fast-fail: refuse before any load attempt can
-    /// hang. Skipped — not failed — when the catalog is unavailable
-    /// (leniency; the Deadline port backstops execution instead).
+    /// Refused before a load can hang; skipped when there is no catalog. Why: #1276.
     fn decide_load_fresh(&mut self, p: &Placement) {
         if let Some(catalog) = self.facts.catalog.as_deref() {
             if !catalog.iter().any(|c| c.model_key == p.model_key) {
@@ -297,14 +172,7 @@ impl<'a> Acquisition<'a> {
         ));
     }
 
-    /// (#2669) A stale resident already in `claimed` — a pin, or claimed by
-    /// an earlier decision in THIS same plan — is never targeted by an
-    /// unload-then-reload: that is the #1487 hazard pass-1 and both
-    /// eviction arms already refuse, reached through a different arm.
-    /// `decide_residency` picks this arm purely from ctx vs.
-    /// `facts.residents`, with no visibility into `claimed`, so the check
-    /// lives here, before the stale is claimed a second time. The refusal
-    /// is a `Block` naming the claimed instance, never an eviction.
+    /// `decide_residency` cannot see `claimed`, so a resident in use is refused here. Why: #2669.
     fn decide_reconcile(
         &mut self,
         p: &Placement,
@@ -343,12 +211,7 @@ impl<'a> Acquisition<'a> {
         self.decisions.push(load_for(p, reason, no_owned_resident(p)));
     }
 
-    /// (#3076) Another darkmux-owned copy of the key is resident. When a
-    /// sibling placement in this wave addresses that very identifier it is
-    /// the sibling's copy: never unloaded (whatever the order the seats are
-    /// decided in), so this seat loads its own beside it and the budget arm
-    /// Blocks it, honestly, if the two do not fit. Otherwise the copy is
-    /// replaced as before, under a reason that does not blame its ctx.
+    /// A copy a sibling seat addresses stays, whichever seat is decided first; any other is replaced. Why: #3076.
     fn decide_other_owned_copy(&mut self, p: &Placement, other: String, other_ctx: u64) {
         let reason = Reason::OtherOwnedCopy { identifier: other.clone() };
         if self.desired_idents.contains(other.as_str()) {
@@ -358,12 +221,7 @@ impl<'a> Acquisition<'a> {
         self.decide_reconcile(p, other, other_ctx, reason);
     }
 
-    /// Absolute ownership (operator, 2026-07-10, #1274): the user-loaded
-    /// duplicate has unknown load config (the #1135 ghost) — never reused,
-    /// never touched. darkmux plans its own namespaced copy alongside; the
-    /// budget/pool arms Block it (naming the foreign instance in the pool
-    /// case) when it cannot fit. No #1276 catalog check here: the resident
-    /// duplicate is existence proof for the weights.
+    /// No catalog check: the user's copy proves the weights exist. Why: #1274.
     fn decide_foreign_duplicate(&mut self, p: &Placement, foreign_identifier: String) {
         let foreign_bytes = resident_bytes(self.facts, &foreign_identifier);
         self.warnings.push(Warning::ForeignDuplicateResident {
@@ -379,23 +237,18 @@ impl<'a> Acquisition<'a> {
         ));
     }
 
-    /// Exclusive pass 1: unload the no-longer-desired, respect user state.
-    /// Returns the foreign residents left alone and unused.
+    /// Returns the user residents left alone.
     fn exclusive_pass1(&mut self) -> Vec<String> {
         let mut respected = Vec::new();
         for (idx, r) in self.facts.residents.iter().enumerate() {
             if !is_darkmux_owned(&r.identifier) {
-                // Foreign — never touched (a load-alongside duplicate
-                // included). Listed as respected unless a decision claims
-                // it as this call's own explicit alias.
+                // User state, listed unless it is this call's own alias.
                 if !self.is_wanted(&r.identifier) {
                     respected.push(r.identifier.clone());
                 }
                 continue;
             }
-            // The standing utility binding is held resident by policy: a
-            // dispatch that does not name it leaves it loaded (only
-            // `darkmux machine eject` releases it).
+            // Only `darkmux machine eject` releases the utility model. Why: #3008.
             if self.is_wanted(&r.identifier) || self.holds_utility(&r.identifier) {
                 continue;
             }
@@ -405,20 +258,12 @@ impl<'a> Acquisition<'a> {
         respected
     }
 
-    /// The registry's standing utility binding: never an eviction
-    /// candidate on any arm. It leaves residency only through the
-    /// operator's explicit `darkmux machine eject` (or a user unloading it
-    /// outside darkmux). A reconcile of the binding to the ctx its own seat
-    /// needs is a reload, not a release, and runs through the per-desired
-    /// arm, which never consults this.
+    /// A reconcile of it is a reload, not a release, and never asks this. Why: #3008.
     fn holds_utility(&self, identifier: &str) -> bool {
         self.facts.utility_binding.as_deref() == Some(identifier) && is_darkmux_owned(identifier)
     }
 
-    /// The held utility resident and its footprint, when it is resident,
-    /// staying, sized, and NOT itself wanted: exactly the bytes an eviction
-    /// arm would have taken had the policy not held them. `None` when
-    /// holding it costs the plan nothing.
+    /// What an eviction could have taken from it; `None` when holding it costs the plan nothing.
     fn held_utility_bytes(&self) -> Option<(String, u64)> {
         let (idx, r) = self
             .facts
@@ -432,13 +277,11 @@ impl<'a> Acquisition<'a> {
         Some((r.identifier.clone(), r.est_bytes?))
     }
 
-    /// Desired, or already targeted by a decision (or pinned).
     fn is_wanted(&self, identifier: &str) -> bool {
         self.desired_idents.contains(identifier) || self.claimed.contains(identifier)
     }
 
-    /// Estimate every Load decision (only when a budget or pool arm will
-    /// run). An unknown estimate warns and counts 0.
+    /// An unknown estimate warns and counts 0.
     fn estimate_pending_loads(&mut self, est: &dyn FootprintEstimator) {
         for (i, d) in self.decisions.iter().enumerate() {
             let Action::Load { model_key, min_ctx, .. } = &d.action else { continue };
@@ -450,12 +293,7 @@ impl<'a> Acquisition<'a> {
         }
     }
 
-    /// #1243 budget arm, refusal half. A load whose estimate alone exceeds
-    /// the whole budget is refused for BOTH intents — no eviction sequence
-    /// can ever satisfy it. The refusal names the BUDGET even behind a
-    /// foreign duplicate: the cap counts only darkmux-owned bytes, so
-    /// ejecting the user copy could never make this fit (capacity honesty —
-    /// see module docs).
+    /// Refused for both intents. Names the budget even beside a user's copy, which it never counts. Why: #1243.
     fn budget_flat_refusals(&mut self, budget: u64) {
         warn_unknown_owned_resident_bytes(&mut self.warnings, self.facts);
         for pend in &self.pendings {
@@ -478,15 +316,7 @@ impl<'a> Acquisition<'a> {
         );
     }
 
-    /// #1243 budget arm, fit half. Base = darkmux-owned residents that
-    /// remain after pass 1 + surviving reconcile stales. User loads NEVER
-    /// count (#1243) — physical pressure cross-checks are doctor scope.
-    ///
-    /// The arm exists to make room for pending loads, so it runs only when
-    /// the loads that survived the flat refusals need bytes: a base already
-    /// over budget with nothing to add (nothing desired, everything reused,
-    /// every load refused, or only unpriced or zero-sized loads, which
-    /// count 0) evicts nothing and claims no override.
+    /// Runs only when a surviving load needs bytes: with nothing to add, a base over budget stays. Why: #1243.
     fn budget_fit(&mut self, budget: u64, intent: CallerIntent) {
         let need = self.pending_sum();
         if need == 0 {
@@ -497,7 +327,7 @@ impl<'a> Acquisition<'a> {
             return;
         }
         match intent {
-            // Operator intent wins, loudly — the Load stays.
+            // The load stays: the operator asked for it.
             CallerIntent::OperatorExplicit => {
                 self.warnings.push(Warning::BudgetExceededOperatorOverride {
                     est_new_bytes: need,
@@ -509,10 +339,7 @@ impl<'a> Acquisition<'a> {
         }
     }
 
-    /// Auto never breaches (#1243): evict idle darkmux-owned residents,
-    /// then refuse any load that cannot fit even alone after every
-    /// eviction, or that fits only if the held utility binding were
-    /// released (naming that resident).
+    /// Never breaches: evicts idle residents, then refuses what still cannot fit. Why: #1243.
     fn budget_fit_auto(&mut self, budget: u64, base: u64, need: u64) {
         let freed = self.evict_idle(base + need - budget, |freeing| Reason::BudgetEvict {
             freeing_bytes: freeing,
@@ -524,11 +351,7 @@ impl<'a> Acquisition<'a> {
         if base + need <= budget {
             return;
         }
-        // A load that cannot fit even alone is refused (the plain budget
-        // refusal). Loads that each fit alone both survive, except when the
-        // held utility is what makes the running total not fit: counted in
-        // plan order atop the base and the loads already kept, that load
-        // Blocks naming the utility.
+        // Loads that each fit alone both stay, unless the held utility is why the total does not fit.
         let held = self.held_utility_bytes();
         let mut running = base;
         for pend in &self.pendings {
@@ -559,18 +382,8 @@ impl<'a> Acquisition<'a> {
         }
     }
 
-    /// #1140 pool-headroom arm (Auto only; single-pool v1 rule). Pool facts
-    /// are advisory headroom, not an operator contract: the arm evicts to
-    /// make room (never taking the held utility binding), and refuses ONLY a
-    /// load-alongside behind a foreign duplicate (whose bytes darkmux may
-    /// not free — the one shortfall with a nameable, un-evictable cause).
-    /// The held utility is never a reason to refuse here: the free-pages
-    /// snapshot is pessimistic, so a shortfall it leaves is the executor's
-    /// call, not a Block.
-    /// Every other shortfall falls through to the executor's #1139
-    /// insufficient-resources fast-fail backstop. With zero or multiple
-    /// pools the arm is skipped (a placement→pool mapping fact arrives with
-    /// a second ResourceProbe).
+    /// Pool figures are advisory and pessimistic, so only a load beside a user's copy is refused; any other
+    /// shortfall is left to the host (#1139). Runs only when there is exactly one pool. Why: #1140.
     fn pool_headroom_arm(&mut self) {
         let snapshot_available = self
             .facts
@@ -579,8 +392,6 @@ impl<'a> Acquisition<'a> {
             .next()
             .expect("the pool arm runs only with exactly one pool")
             .available_bytes;
-        // Snapshot plus every planned free (pass 1, budget evictions,
-        // surviving reconcile stales) — the shared #1140 accounting.
         let effective = single_pool_headroom(self.facts, &self.removed)
             .expect("the pool arm runs only with exactly one pool");
         let need = self.pending_sum();
@@ -599,9 +410,7 @@ impl<'a> Acquisition<'a> {
         }
     }
 
-    /// A load-alongside that cannot fit even alone Blocks, naming the
-    /// foreign duplicate whose bytes darkmux may not free (absolute
-    /// ownership, 2026-07-10, #1274).
+    /// Names the user's copy, which darkmux may not free. Why: #1274.
     fn refuse_foreign_duplicates_over(&mut self, effective: u64) {
         for pend in &self.pendings {
             if !is_load_like(&self.decisions[pend.decision_idx].action) {
@@ -626,11 +435,7 @@ impl<'a> Acquisition<'a> {
         }
     }
 
-    /// Evict idle darkmux-owned residents in host-reported order (#1243;
-    /// named honestly — no recency fact exists, so this is NOT LRU) until
-    /// `short` bytes are freed or no candidate remains. Unknown-size
-    /// residents are never chosen: the plan cannot account the gain. Shared
-    /// by the budget and pool arms. Returns the bytes freed.
+    /// In host order, not LRU. A resident of unknown size is never chosen: its gain cannot be counted.
     fn evict_idle(&mut self, short: u64, reason: impl Fn(u64) -> Reason) -> u64 {
         let mut freed = 0;
         for (idx, r) in self.facts.residents.iter().enumerate() {
@@ -645,9 +450,6 @@ impl<'a> Acquisition<'a> {
         freed
     }
 
-    /// The bytes evicting resident `idx` would free, or `None` when it is
-    /// not an eviction candidate: already leaving, user state, wanted, the
-    /// held utility binding, or of unknown size.
     fn evictable_bytes(&self, idx: usize, r: &ResidentFact) -> Option<u64> {
         let excluded = self.removed.contains(&idx)
             || !is_darkmux_owned(&r.identifier)
@@ -664,20 +466,8 @@ impl<'a> Acquisition<'a> {
     }
 
 
-    /// Assembly: refusals, then the free phase, then the rest.
-    ///
-    /// (#2674 refuse-fast) Every `Block` sorts to the FRONT of the action
-    /// list, ahead of the free phase and every load — so no mutating action
-    /// can commit before every refusal in this SAME plan has been decided.
-    /// `execute_plan` runs actions in order and stops at the first failure,
-    /// a `Block` included; a mutation ahead of a refusal would commit
-    /// host-side on a plan that was always going to fail (orphaned
-    /// residency). Refusals are non-mutating, so hoisting them costs nothing
-    /// to execute and makes a serialized plan lead with WHY it will not
-    /// proceed. Relative order among the refusals themselves is preserved
-    /// (desired-input order), so the refusal a caller reports is unchanged.
+    /// Refusals lead: execution stops at the first, so a plan that fails has changed nothing. Why: #2674.
     fn into_plan(mut self, user_state_respected: Vec<String>) -> Plan {
-        // Commit reconcile unload-halves (post-refusal — see ReconcileFree).
         for rf in std::mem::take(&mut self.reconcile_frees) {
             if is_load_like(&self.decisions[rf.stale.decision_idx].action) {
                 self.unloads.push((rf.stale.resident_idx, rf.unload));
@@ -698,7 +488,6 @@ impl<'a> Acquisition<'a> {
     }
 }
 
-/// A non-mutating refusal.
 fn block(model_key: &str, resident_identifier: Option<String>, reason: Reason) -> PlannedAction {
     PlannedAction {
         action: Action::Block { model_key: model_key.to_string(), resident_identifier },
@@ -707,7 +496,6 @@ fn block(model_key: &str, resident_identifier: Option<String>, reason: Reason) -
     }
 }
 
-/// A Load of `p` under its own identifier.
 fn load_for(p: &Placement, reason: Reason, precondition: Precondition) -> PlannedAction {
     PlannedAction {
         action: Action::Load {
@@ -720,8 +508,7 @@ fn load_for(p: &Placement, reason: Reason, precondition: Precondition) -> Planne
     }
 }
 
-/// The precondition of a Load that expects no OWNED copy of the weights (a
-/// reconcile reload, a load-alongside) — a foreign copy may remain.
+/// A user's copy may stay.
 fn no_owned_resident(p: &Placement) -> Precondition {
     Precondition::NoOwnedResidentForModelKey {
         model_key: p.model_key.clone(),
@@ -729,9 +516,7 @@ fn no_owned_resident(p: &Placement) -> Precondition {
     }
 }
 
-/// The Unload of a `darkmux:*` resident (pass 1, evictions, release). The
-/// expect is the namespace contract: every caller filters on
-/// `is_darkmux_owned` first, and `OwnedTarget` refuses anything else.
+/// Callers have already checked `is_darkmux_owned`.
 fn unload_owned(r: &ResidentFact, reason: Reason) -> PlannedAction {
     PlannedAction {
         action: Action::Unload {
@@ -745,28 +530,13 @@ fn unload_owned(r: &ResidentFact, reason: Reason) -> PlannedAction {
     }
 }
 
-/// The reported footprint of the resident named `identifier` (`None` when
-/// it is not resident or its size is unknown). Shared with the #1285 wave
-/// scheduler's foreign-duplicate bookkeeping.
+/// `None` when it is not resident or its size is unknown.
 pub(crate) fn resident_bytes(facts: &Facts, identifier: &str) -> Option<u64> {
     facts.residents.iter().find(|r| r.identifier == identifier).and_then(|r| r.est_bytes)
 }
 
-/// Refcounted, deduplicated release — the #1279 fix by construction: the
-/// planning unit is the BATCH, not one seat. Emits at most ONE
-/// `Unload(LastWanterReleased)` per DISTINCT identifier among `releasing`
-/// (in host-reported resident order), and none at all for identifiers any
-/// `still_active` placement still wants, or that are not resident in `facts`
-/// (a phantom unload is never issued).
-///
-/// Alias-release asymmetry (recorded deliberately): a placement under an
-/// explicit un-namespaced alias is treated as OURS by acquisition
-/// (reuse/reconcile eligible) but is SKIPPED here — release-parity with the
-/// review cycler's namespace guard, which no-ops on aliases. The fix
-/// (release-by-OwnedTarget would permit alias unload, since the alias is
-/// claimable as this call's own identifier) is deferred as an operator call;
-/// until then an aliased resident is only ever reclaimed manually or by the
-/// alias-bearing profile's own reconcile.
+/// One Unload per identifier, and none while an active placement wants it. Why: #1279. An alias outside the
+/// namespace is skipped, though acquisition treats it as darkmux's. Why: #3952.
 pub fn plan_release(releasing: &[Placement], still_active: &[Placement], facts: &Facts) -> Plan {
     let active: BTreeSet<&str> = still_active.iter().map(|p| p.identifier.as_str()).collect();
     let mut actions: Vec<PlannedAction> = Vec::new();
@@ -802,9 +572,7 @@ pub fn plan_release(releasing: &[Placement], still_active: &[Placement], facts: 
     Plan { actions, ..Default::default() }
 }
 
-/// Shared Reuse emission: the action plus the declared-vs-actual divergence
-/// breadcrumb when the resident is bigger than requested (typed interim
-/// provenance until #1257).
+/// Warns when the resident's context is larger than asked: #1257.
 fn push_reuse(
     decisions: &mut Vec<PlannedAction>,
     warnings: &mut Vec<Warning>,
@@ -830,9 +598,7 @@ fn is_load_like(action: &Action) -> bool {
     matches!(action, Action::Load { .. })
 }
 
-/// (#1243 accounting degradation, loud) Unknown-size darkmux-owned residents
-/// count 0 against the cap and say so, in host-reported order. Shared with
-/// the #1285 wave scheduler — one emission of the degradation, not two.
+/// Counted as 0 against the budget, and said so.
 pub(crate) fn warn_unknown_owned_resident_bytes(warnings: &mut Vec<Warning>, facts: &Facts) {
     for r in &facts.residents {
         if is_darkmux_owned(&r.identifier) && r.est_bytes.is_none() {
@@ -841,21 +607,14 @@ pub(crate) fn warn_unknown_owned_resident_bytes(warnings: &mut Vec<Warning>, fac
     }
 }
 
-/// A reconcile's stale-instance bookkeeping handle: which per-placement
-/// decision the reconcile is (caller-side index) and which reported
-/// resident its stale is. The unit of the #1243/#1140 removal-timing
-/// accounting shared by `plan_acquire` and the #1285 wave scheduler.
 pub(crate) struct ReconcileStale {
     /// Index into the caller's per-placement decision list.
     pub(crate) decision_idx: usize,
-    /// Index into `Facts::residents` of the stale instance.
     pub(crate) resident_idx: usize,
 }
 
 impl ReconcileStale {
-    /// Locate the stale instance among the reported residents. The expect is
-    /// safe by construction: [`crate::residency::decide_residency`] only
-    /// names identifiers it found in `facts.residents`.
+    /// `decide_residency` names only identifiers it found here, so the lookup cannot miss.
     pub(crate) fn locate(facts: &Facts, stale_identifier: &str, decision_idx: usize) -> Self {
         let resident_idx = facts
             .residents
@@ -866,17 +625,8 @@ impl ReconcileStale {
     }
 }
 
-/// THE removal-timing rule of the #1243/#1140 accounting, shared between
-/// `plan_acquire` and the #1285 wave scheduler (one implementation, not
-/// two): a reconcile's stale leaves the budget base and joins the pool's
-/// freeable headroom ONLY once the reconcile has survived every refusal
-/// pass — `survives(decision_idx)`. Committing the credit during
-/// classification is the phantom-headroom bug class: a refused reconcile
-/// keeps its stale loaded, so scheduling later work against its "freed"
-/// bytes plans into headroom that does not physically exist. Both consumers
-/// follow the same ordering: flat refusals first (against the un-credited
-/// accounting), then this commit, then fit/packing against the updated
-/// base.
+/// A stale resident counts as freed only once its reconcile survives every refusal. Counted sooner, later
+/// work is packed into memory still in use. Why: #1289.
 pub(crate) fn commit_surviving_stales<'a>(
     stales: impl IntoIterator<Item = &'a ReconcileStale>,
     removed: &mut BTreeSet<usize>,
@@ -889,12 +639,7 @@ pub(crate) fn commit_surviving_stales<'a>(
     }
 }
 
-/// Single-pool headroom after every planned free (the #1140 arm's
-/// accounting, shared with the #1285 wave scheduler): the pool's
-/// `available_bytes` snapshot plus the bytes of every resident in `removed`
-/// (unknown sizes free 0 — the same degradation as the base). `None` when
-/// the single-pool v1 rule does not apply (zero or multiple pools — a
-/// placement→pool mapping fact arrives with a second ResourceProbe).
+/// Free bytes plus what `removed` gives back; `None` unless there is exactly one pool. Why: #1140.
 pub(crate) fn single_pool_headroom(facts: &Facts, removed: &BTreeSet<usize>) -> Option<u64> {
     if facts.pools.len() != 1 {
         return None;
@@ -906,10 +651,7 @@ pub(crate) fn single_pool_headroom(facts: &Facts, removed: &BTreeSet<usize>) -> 
     facts.pools.values().next().map(|pool| pool.available_bytes + freed)
 }
 
-/// Sum of darkmux-owned resident bytes that remain after the indexes in
-/// `removed` leave residency. Unknown sizes count 0 (warned separately).
-/// Shared with the #1285 wave scheduler — one definition of the #1243
-/// budget base.
+/// The darkmux-owned bytes that stay; an unknown size counts 0.
 pub(crate) fn resident_base(facts: &Facts, removed: &BTreeSet<usize>) -> u64 {
     facts
         .residents
@@ -922,8 +664,7 @@ pub(crate) fn resident_base(facts: &Facts, removed: &BTreeSet<usize>) -> u64 {
         .sum()
 }
 
-/// Sum of estimates for pendings whose decision is still a Load (refused
-/// ones drop out). Unknown estimates count 0 (warned at estimation).
+/// Refused loads drop out; an unknown estimate counts 0.
 fn pending_sum(decisions: &[PlannedAction], pendings: &[Pending]) -> u64 {
     pendings
         .iter()
@@ -932,10 +673,7 @@ fn pending_sum(decisions: &[PlannedAction], pendings: &[Pending]) -> u64 {
         .sum()
 }
 
-/// v1 fix-hint matching for [`Reason::UnknownModelKey`] (#1276): keys that
-/// contain the requested key (or vice versa) case-insensitively, else keys
-/// sharing a >= 3-char prefix; alphabetical, capped at 3. Deliberately
-/// simple — std-only, no similarity crate.
+/// Containment, else a shared prefix of 3 or more; alphabetical, at most 3. Why: #1276.
 fn nearest_model_keys(requested: &str, catalog: &[CatalogFact]) -> Vec<String> {
     let req = requested.to_ascii_lowercase();
     let mut hits: Vec<String> = catalog
@@ -958,9 +696,6 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    //! The table: one row per #1278-family bug class. Every row is a
-    //! `Facts` + `Vec<Placement>` in, a totally-Eq [`Plan`] out, asserted
-    //! with `assert_eq!` on the whole value.
 
     use super::*;
     use crate::estimator::FixedEstimator;
@@ -1009,8 +744,6 @@ mod tests {
         AcquireOpts::new(intent, scope)
     }
 
-    /// (#1487 PR1) Same as `opts`, with a pinned set attached via
-    /// struct-update syntax — the pattern PR 2's chokepoint wiring uses.
     fn opts_pinned(intent: CallerIntent, scope: AcquireScope, pinned: &[&str]) -> AcquireOpts {
         AcquireOpts {
             pinned: pinned.iter().map(|s| s.to_string()).collect(),
@@ -1042,8 +775,6 @@ mod tests {
         }
     }
 
-    /// The load-phase half of a reconcile: same shape as a fresh load but
-    /// carrying the reconcile pair's reason + owned-scope precondition.
     fn reconcile_load_action(model_key: &str, min_ctx: u32) -> PlannedAction {
         PlannedAction {
             action: Action::Load {
@@ -1059,7 +790,6 @@ mod tests {
         }
     }
 
-    /// The free-phase half of a reconcile: the stale instance's Unload.
     fn reconcile_unload_action(identifier: &str, stale_ctx: u64) -> PlannedAction {
         PlannedAction {
             action: Action::Unload { target: OwnedTarget::claim(identifier, None).unwrap() },
@@ -1071,7 +801,6 @@ mod tests {
         }
     }
 
-    // ── residency table rows ─────────────────────────────────────────────
 
     #[test]
     fn load_fresh() {
@@ -1088,8 +817,7 @@ mod tests {
 
     #[test]
     fn reuse_sufficient_ctx() {
-        // Never reload down: a 16k resident satisfies an 8k request with
-        // zero Load/Unload emitted.
+        // Why: #600.
         let f = facts(vec![resident("darkmux:m", "m", 16_000, None)]);
         let plan = plan_acquire(&[placement("m", 8_000)], &f, additive_auto(), &no_est());
         assert_eq!(
@@ -1116,8 +844,6 @@ mod tests {
 
     #[test]
     fn reuse_cross_profile_divergence_breadcrumb() {
-        // The typed declared-vs-actual breadcrumb (#1257 interim): reuse at
-        // 100k when 68k was requested carries the divergence numbers.
         let f = facts(vec![resident("darkmux:m", "m", 100_000, None)]);
         let plan = plan_acquire(&[placement("m", 68_000)], &f, additive_auto(), &no_est());
         assert_eq!(
@@ -1133,10 +859,7 @@ mod tests {
 
     #[test]
     fn reconcile_undersized() {
-        // The #1135 class as one row: a 4096 default-ctx resident wanted at
-        // 32k reconciles — an unload-then-load PAIR, the Unload in the free
-        // phase and the Load in the load phase, both carrying
-        // InsufficientCtx.
+        // Why: #1135.
         let f = facts(vec![resident("darkmux:m", "m", 4_096, None)]);
         let plan = plan_acquire(&[placement("m", 32_000)], &f, additive_auto(), &no_est());
         assert_eq!(
@@ -1153,12 +876,7 @@ mod tests {
 
     #[test]
     fn foreign_duplicate_loads_alongside() {
-        // Named divergence, absolute-ownership decision, operator-approved
-        // 2026-07-10, #1274: a foreign resident sharing the modelKey no
-        // longer Blocks (the pre-cutover review semantic) — its load config
-        // is the #1135 ghost, so it is never reused (its 16k ctx would have
-        // satisfied the 8k request); darkmux loads its own namespaced copy
-        // alongside, and the duplicate + its pool cost are surfaced.
+        // The user's copy has enough context and is still not reused. Why: #1274.
         let f = facts(vec![resident("m-manual", "m", 16_000, Some(9 * GB))]);
         let plan = plan_acquire(&[placement("m", 8_000)], &f, additive_auto(), &no_est());
         assert_eq!(
@@ -1189,11 +907,7 @@ mod tests {
 
     #[test]
     fn foreign_duplicate_blocks_on_pool_capacity() {
-        // The other half of the absolute-ownership semantic (operator,
-        // 2026-07-10, #1274): the duplicate's bytes are pool pressure
-        // darkmux may not free, so when the namespaced copy cannot fit
-        // alongside it the placement Blocks — naming the foreign instance
-        // and carrying the eject-or-load-via-darkmux suggestion.
+        // Why: #1274.
         let pools: Pools = BTreeMap::from([(
             PoolId("unified".into()),
             PoolFact { capacity_bytes: 32 * GB, available_bytes: 10 * GB },
@@ -1232,9 +946,7 @@ mod tests {
 
     #[test]
     fn foreign_duplicate_budget_refusal_names_budget() {
-        // Capacity honesty: the #1243 cap counts only darkmux-owned bytes,
-        // so a budget refusal behind a foreign duplicate names the BUDGET —
-        // ejecting the user copy could never make the load fit the cap.
+        // Unloading the user's copy could not make the load fit: the budget never counts it. Why: #1243.
         let f = Facts {
             residents: vec![resident("m-manual", "m", 16_000, Some(30 * GB))],
             budget: Budget { max_darkmux_bytes: Some(8 * GB) },
@@ -1250,7 +962,6 @@ mod tests {
                 precondition: Precondition::None,
             }]
         );
-        // The duplicate is still surfaced with its pool cost.
         assert_eq!(
             plan.warnings,
             vec![Warning::ForeignDuplicateResident {
@@ -1262,12 +973,7 @@ mod tests {
 
     #[test]
     fn ownership_partition_determinism() {
-        // Named divergence, absolute-ownership decision, operator-approved
-        // 2026-07-10, #1274: ownership partitions BEFORE matching, so a
-        // user copy listed ahead of a darkmux copy no longer shadows it —
-        // both host orders now Reuse the darkmux instance (the pre-cutover
-        // first-match-across-ownership rule Blocked on the user-first
-        // order). Same input order ⇒ same output, always.
+        // Why: #1274.
         let user_first = facts(vec![
             resident("m-manual", "m", 16_000, None),
             resident("darkmux:m", "m", 16_000, None),
@@ -1292,8 +998,6 @@ mod tests {
 
     #[test]
     fn explicit_alias_is_ours() {
-        // The namespace opt-out: a resident under the placement's own
-        // explicit identifier reuses, never treated as a foreign duplicate.
         let f = facts(vec![resident("my-alias", "m", 8_000, None)]);
         let plan =
             plan_acquire(&[aliased("m", 8_000, "my-alias")], &f, additive_auto(), &no_est());
@@ -1311,12 +1015,9 @@ mod tests {
         );
     }
 
-    // ── #1276 catalog rows ───────────────────────────────────────────────
 
     #[test]
     fn unknown_model_fast_fail_1276() {
-        // No Load can ever reach a hanging load attempt: an uncataloged key
-        // blocks at plan time, with nearest-match fix hints.
         let f = Facts {
             catalog: Some(vec![
                 CatalogFact { model_key: "qwen3-4b-instruct".into(), size_bytes: Some(GB) },
@@ -1337,19 +1038,7 @@ mod tests {
 
     #[test]
     fn nearest_model_keys_are_alphabetical_and_capped_at_three_2696() {
-        // #2696 (same shape as the free-phase unload sort): `nearest_model_keys`
-        // docs promise "alphabetical, capped at 3", enforced by `hits.sort()`
-        // + `hits.truncate(3)` — but `unknown_model_fast_fail_1276` above (the
-        // only prior fixture exercising this fn) has exactly ONE match, so
-        // neither the sort nor the truncate has ever been observable: a
-        // single-element Vec reads identically sorted or not, capped or not.
-        //
-        // Four catalog keys match "qwen3-4b" here, inserted in an order that
-        // is neither alphabetical nor host/insertion-preserving ("z", "m",
-        // "b", "a"), so: (1) leaving them unsorted would report
-        // ["qwen3-4b-z", "qwen3-4b-m", "qwen3-4b-b"] instead of the correct
-        // alphabetical-first-three, and (2) skipping the truncate would
-        // report all four instead of three.
+        // Four matches, listed out of order: a single one would hide a missing sort or cap. Why: #2696.
         let f = Facts {
             catalog: Some(vec![
                 CatalogFact { model_key: "qwen3-4b-z".into(), size_bytes: Some(GB) },
@@ -1367,10 +1056,7 @@ mod tests {
             other => panic!("expected exactly one UnknownModelKey Block: {other:?}"),
         };
 
-        // Non-vacuity: four catalog entries genuinely match "qwen3-4b" (a
-        // fifth, "devstral", genuinely does not) — otherwise capping at
-        // three and sorting alphabetically would be indistinguishable from
-        // doing nothing.
+        // `devstral` is the entry that does not match.
         assert_eq!(
             nearest.len(),
             3,
@@ -1387,19 +1073,14 @@ mod tests {
 
     #[test]
     fn catalog_unavailable_lenient() {
-        // Facts.catalog = None means the existence check is SKIPPED, not
-        // failed — the bounded Deadline port backstops execution instead.
         let f = Facts { catalog: None, ..Default::default() };
         let plan = plan_acquire(&[placement("m", 8_000)], &f, additive_auto(), &no_est());
         assert_eq!(plan.actions, vec![load_action("m", 8_000)]);
     }
 
-    // ── #1280 utility rows ───────────────────────────────────────────────
 
     #[test]
     fn utility_same_contract_1280() {
-        // The utility seat rides the IDENTICAL path — no warn-only gap: the
-        // absent utility model gets a real namespaced ctx-pinned Load.
         let f = facts(vec![resident("darkmux:primary", "primary", 32_000, None)]);
         let desired =
             vec![placement_seat("primary", 32_000, "primary"), placement_seat("util", 68_000, "utility")];
@@ -1423,10 +1104,7 @@ mod tests {
 
     #[test]
     fn utility_reconcile_jit_default_ctx() {
-        // The #1135 class closed for the compactor too: a stale 4096
-        // default-ctx utility load reconciles to the 68k the seat needs —
-        // its free rides the free phase, AHEAD of the primary's fresh load
-        // (the two-pass ordering contract).
+        // Why: #1135.
         let f = facts(vec![resident("darkmux:util", "util", 4_096, None)]);
         let desired =
             vec![placement_seat("primary", 32_000, "primary"), placement_seat("util", 68_000, "utility")];
@@ -1441,11 +1119,9 @@ mod tests {
         );
     }
 
-    // ── scope rows ───────────────────────────────────────────────────────
 
     #[test]
     fn exclusive_scope_pass1_unloads() {
-        // The swap two-pass shape: unload-before-load, in THAT order.
         let f = facts(vec![resident("darkmux:old", "old", 8_000, None)]);
         let plan = plan_acquire(
             &[placement("new", 8_000)],
@@ -1473,7 +1149,6 @@ mod tests {
 
     #[test]
     fn additive_scope_leaves_others() {
-        // ensure-loaded parity: only the desired placement is touched.
         let f = facts(vec![resident("darkmux:old", "old", 8_000, None)]);
         let plan = plan_acquire(&[placement("new", 8_000)], &f, additive_auto(), &no_est());
         assert_eq!(plan.actions, vec![load_action("new", 8_000)]);
@@ -1481,8 +1156,6 @@ mod tests {
 
     #[test]
     fn user_state_respected_provenance() {
-        // SwapResult.user_state_respected parity: foreign residents
-        // deliberately left alone are surfaced, and no action targets them.
         let f = facts(vec![resident("their-model", "their-model", 8_000, None)]);
         let plan = plan_acquire(
             &[placement("new", 8_000)],
@@ -1510,9 +1183,7 @@ mod tests {
 
     #[test]
     fn exclusive_dispatch_not_naming_the_utility_keeps_it() {
-        // The live report: a dispatch staffing only its own model must not
-        // unload the standing utility binding in pass 1, while a sibling
-        // darkmux resident the dispatch does not name still goes.
+        // Why: #3008.
         let f = util_facts(vec![
             resident("darkmux:util-4b", "util-4b", 68_000, None),
             resident("darkmux:old", "old", 8_000, None),
@@ -1529,8 +1200,7 @@ mod tests {
 
     #[test]
     fn exclusive_unbound_utility_is_still_unloaded() {
-        // Inverse: the hold is the binding's, not a name pattern. Without
-        // the binding the same resident is ordinary pass-1 fodder.
+        // The hold is the binding's, not a name pattern.
         let f = Facts {
             residents: vec![resident("darkmux:util-4b", "util-4b", 68_000, None)],
             ..Default::default()
@@ -1546,8 +1216,7 @@ mod tests {
 
     #[test]
     fn budget_arm_never_evicts_the_utility_and_names_it_when_that_blocks_a_load() {
-        // 20 GB utility resident + 15 GB load under a 30 GB cap: the load
-        // fits only by evicting the utility, so it Blocks naming it.
+        // 20 GB held and 15 GB wanted, under 30 GB.
         let f = Facts {
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
             ..util_facts(vec![resident("darkmux:util-4b", "util-4b", 68_000, Some(20 * GB))])
@@ -1570,8 +1239,7 @@ mod tests {
 
     #[test]
     fn budget_arm_still_refuses_plainly_when_the_utility_is_not_the_cause() {
-        // The load exceeds the whole budget alone: releasing the utility
-        // could never help, so the refusal stays the budget's.
+        // The load alone is over the budget.
         let f = Facts {
             budget: Budget { max_darkmux_bytes: Some(10 * GB) },
             ..util_facts(vec![resident("darkmux:util-4b", "util-4b", 68_000, Some(2 * GB))])
@@ -1586,8 +1254,6 @@ mod tests {
 
     #[test]
     fn budget_arm_evicts_a_sibling_but_not_the_utility() {
-        // Both idle and owned; only the non-utility resident is a
-        // candidate, and its bytes are enough.
         let f = Facts {
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
             ..util_facts(vec![
@@ -1602,9 +1268,7 @@ mod tests {
 
     #[test]
     fn budget_arm_counts_loads_cumulatively_and_blames_the_utility() {
-        // 30 GB budget, 10 GB held utility, two 15 GB loads: each fits with
-        // the utility (25 GB), together they do not (40 GB). The first
-        // loads; the second Blocks naming the utility, which alone is why.
+        // 30 GB budget, 10 GB held, two 15 GB loads: each fits, but not both.
         let f = Facts {
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
             ..util_facts(vec![resident("darkmux:util-4b", "util-4b", 68_000, Some(10 * GB))])
@@ -1634,9 +1298,7 @@ mod tests {
 
     #[test]
     fn pool_arm_never_evicts_the_utility_and_never_blocks_on_its_account() {
-        // The pool fact is free pages only (pessimistic). A small load the
-        // utility's bytes would have closed the gap for falls through to the
-        // executor like any other shortfall, with the utility kept.
+        // The utility's bytes would have closed this gap.
         let f = Facts {
             pools: pool_10gb(),
             ..util_facts(vec![resident("darkmux:util-4b", "util-4b", 68_000, Some(12 * GB))])
@@ -1648,9 +1310,7 @@ mod tests {
 
     #[test]
     fn pool_arm_leaves_a_shortfall_the_utility_would_not_close_to_the_executor() {
-        // 30 GB load, 10 GB free, a 12 GB utility: even released it would
-        // not fit, so the plan does not blame the utility (the #1139
-        // fast-fail owns this shortfall) and still does not evict it.
+        // 10 GB free and a 12 GB utility cannot hold 30 GB.
         let f = Facts {
             pools: pool_10gb(),
             ..util_facts(vec![resident("darkmux:util-4b", "util-4b", 68_000, Some(12 * GB))])
@@ -1662,8 +1322,6 @@ mod tests {
 
     #[test]
     fn utility_wrong_ctx_reconcile_still_reloads_under_the_hold() {
-        // Reconcile is a reload, not a release: the held binding at the
-        // jit-default ctx is still unloaded and reloaded at the seat's ctx.
         let f = util_facts(vec![resident("darkmux:util-4b", "util-4b", 4_096, None)]);
         let plan = plan_acquire(
             &[placement_seat("util-4b", 68_000, "utility")],
@@ -1691,21 +1349,9 @@ mod tests {
         assert_eq!(unloaded_ids(&plan), vec!["darkmux:other".to_string()]);
     }
 
-    // ── #1487 pinned-externals rows ─────────────────────────────────────
-    //
-    // The reconcile-to-need concurrency-safety input (design doc, PR 1):
-    // an identifier a CONCURRENT darkmux command is actively dispatching
-    // to must never be unloaded or evicted by THIS call's plan, and must
-    // stay counted as occupying real bytes. Each row asserts the delta
-    // against the identical unpinned fixture — the pin is the only
-    // variable changing.
 
     #[test]
     fn pinned_resident_survives_exclusive_pass1_1487() {
-        // WITHOUT a pin, an Exclusive-scope resident absent from `desired`
-        // unloads in pass 1 (`exclusive_scope_pass1_unloads` covers the
-        // same shape) — WITH the identical resident pinned, this call must
-        // never touch it: another darkmux command is mid-dispatch on it.
         let f = facts(vec![resident("darkmux:busy", "busy", 8_000, None)]);
         let excl = opts(CallerIntent::OperatorExplicit, AcquireScope::Exclusive);
 
@@ -1734,10 +1380,7 @@ mod tests {
 
     #[test]
     fn pinned_non_resident_identifier_is_noop_1487() {
-        // A lease naming a model that has already left residency (operator
-        // manually unloaded, TTL fired, LMStudio restarted) is never
-        // protected and never fabricates occupancy — `facts.residents`
-        // (i.e. `lms ps`) is always the truth, never the lease.
+        // A lease can outlive its model.
         let f = Facts::default();
         let pinned = opts_pinned(CallerIntent::Auto, AcquireScope::Exclusive, &["darkmux:ghost"]);
         let plan = plan_acquire(&[placement("m", 8_000)], &f, pinned, &no_est());
@@ -1747,12 +1390,7 @@ mod tests {
 
     #[test]
     fn pinned_resident_blocks_budget_load_never_evicted_1487() {
-        // WITHOUT the pin, the identical 20GB idle resident is evicted and
-        // the load proceeds (`budget_auto_evicts_before_load_1243` covers
-        // that shape) — WITH it pinned, the resident must count as
-        // occupied AND never be an eviction candidate: the load Blocks
-        // honestly (the existing named `BudgetRefuse`) instead of evicting
-        // a model a concurrent command is using.
+        // Unpinned, this resident is evicted and the load proceeds.
         let f = Facts {
             residents: vec![resident("darkmux:busy", "busy", 8_000, Some(20 * GB))],
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
@@ -1791,27 +1429,10 @@ mod tests {
         );
     }
 
-    // ── #2669: the Reconcile arm must honor `claimed` too ────────────────
-    //
-    // #1487 seeded `pinned` into `claimed`, but only pass-1, the #1243
-    // budget loop, and the #1140 pool-headroom loop actually consulted it —
-    // the per-desired `Reconcile` arm picked purely off `decide_residency`
-    // (ctx vs. `facts.residents`), with zero visibility into `claimed`, so
-    // a pinned resident sharing a model key with a desired placement at
-    // insufficient context was STILL unloaded-and-reloaded out from under
-    // whoever pinned it. Each row below asserts the delta against the
-    // identical un-pinned fixture, same pattern as the #1487 rows above.
 
     #[test]
     fn reconcile_arm_never_unloads_a_pinned_same_process_resident_2669() {
-        // RED-PROVE, same shape as the issue's own repro: a same-process
-        // sibling's lease pins "darkmux:m" (via `opts.pinned`, exactly how
-        // `LeaseGuard::all_live_leased_models` feeds `ensure_wave_loaded`),
-        // the host has it resident at ctx 32_000, and the wave wants it at
-        // 68_000. WITHOUT the pin, this reconciles — unload then reload —
-        // `reconcile_undersized` covers that shape already. WITH the pin,
-        // the stale must never be unloaded: the placement Blocks honestly
-        // instead, naming the claimed instance.
+        // Unpinned, this reconciles.
         let f = facts(vec![resident("darkmux:m", "m", 32_000, None)]);
 
         let unpinned = plan_acquire(&[placement("m", 68_000)], &f, additive_auto(), &no_est());
@@ -1853,23 +1474,7 @@ mod tests {
         );
     }
 
-    /// (#2672 CONSIDER 4) The distinguishing fixture: an EXPLICITLY
-    /// ALIASED placement (identifier "custom-alias", NOT the default
-    /// "darkmux:{model_key}") over the SAME pinned resident "darkmux:m".
-    /// Every OTHER #2669 fixture happens to have the stale identifier
-    /// equal to the placement's own identifier (both default to
-    /// "darkmux:{model_key}"), so a mutant checking `claimed.contains(&p.
-    /// identifier)` instead of `claimed.contains(&stale_identifier)` is
-    /// invisible to them — `p.identifier` and `stale_identifier` are
-    /// simply the same string in every other row. Here they are NOT: the
-    /// placement wants "custom-alias" but `decide_residency` still finds
-    /// "darkmux:m" (darkmux-owned, so it matches regardless of the
-    /// placement's own identifier — see `decide_residency`'s own doc) as
-    /// the stale resident. That mutant would check `claimed.contains(
-    /// "custom-alias")` — never pinned itself — and wrongly proceed to
-    /// unload the ACTUALLY-pinned "darkmux:m", which is exactly the bug
-    /// this whole PR fixes, reached through an aliased identifier instead
-    /// of the default one.
+    /// The alias differs from the stale identifier, so checking the placement's own identifier would miss the pin.
     #[test]
     fn reconcile_arm_checks_the_stale_identifier_not_the_placements_own_2672() {
         let f = facts(vec![resident("darkmux:m", "m", 32_000, None)]);
@@ -1900,10 +1505,6 @@ mod tests {
 
     #[test]
     fn pinned_alias_resident_is_claimed_when_a_placement_names_it_3073() {
-        // #3073 1.4 / #3074 B10 sibling: a live lease on an explicit alias
-        // (no `darkmux:` prefix) that a desired placement also names must
-        // claim it, so the Reconcile arm Blocks instead of unloading the
-        // alias mid-generation.
         let f = facts(vec![resident("custom", "m", 20_000, None)]);
         let pinned = opts_pinned(CallerIntent::Auto, AcquireScope::Additive, &["custom"]);
         let aliased =
@@ -1931,8 +1532,6 @@ mod tests {
 
     #[test]
     fn pinned_alias_nobody_names_stays_unclaimed_3073() {
-        // The inverted case: a non-namespaced pin that no desired placement
-        // names is user state and still never enters `claimed`.
         let f = facts(vec![resident("custom", "other", 20_000, None)]);
         let pinned = opts_pinned(CallerIntent::Auto, AcquireScope::Additive, &["custom"]);
         let plan = plan_acquire(&[placement("m", 32_768)], &f, pinned, &no_est());
@@ -1941,12 +1540,6 @@ mod tests {
 
     #[test]
     fn reconcile_arm_still_reconciles_once_unclaimed_2669() {
-        // INVERTED direction: the identical stale-ctx fixture, but nothing
-        // has it claimed — this must still reconcile normally (unload then
-        // reload at the required ctx), never silently Block just because
-        // the #2669 guard now exists. A fix that stops evicting things it
-        // legitimately should would mean a routine reconcile — the #1135
-        // class this arm exists to close — starts refusing every time.
         let f = facts(vec![resident("darkmux:m", "m", 32_000, None)]);
         let plan = plan_acquire(&[placement("m", 68_000)], &f, additive_auto(), &no_est());
         assert_eq!(
@@ -1960,20 +1553,7 @@ mod tests {
 
     #[test]
     fn reconcile_arm_blocks_a_resident_claimed_earlier_in_the_same_plan_2669() {
-        // The general form of the invariant, not just the #1487 pinned
-        // case: `claimed` also grows as THIS call's own earlier decisions
-        // land, and the doc on `claimed` already promised "a claimed
-        // resident is targeted at most once." Two placements sharing one
-        // model key both resolve against the SAME stale resident (`facts`
-        // is a snapshot — the second placement's `decide_residency` call
-        // sees the exact same pre-reconcile ctx the first one did, never
-        // the first's in-progress plan): the first legitimately reconciles
-        // it, claiming "darkmux:shared"; the second must Block rather than
-        // reconcile the SAME identifier a second time. Pre-#2669 this
-        // emitted a physically broken plan instead — TWO Unloads of the
-        // identical resident (the `commit_surviving_stales` free-phase
-        // commit has no dedup of its own), which a real executor would run
-        // as a double-unload and fail the second one as #1279 NotResident.
+        // Both placements see the same snapshot, so only the claim stops a second unload.
         let f = facts(vec![resident("darkmux:shared", "shared", 4_096, None)]);
         let desired = vec![placement("shared", 8_000), placement("shared", 68_000)];
         let plan = plan_acquire(&desired, &f, additive_auto(), &no_est());
@@ -1996,10 +1576,7 @@ mod tests {
             "the FIRST placement's reconcile survives: {:?}",
             plan.actions
         );
-        // (#2674) The refusal leads the plan — the surviving reconcile is
-        // still PLANNED (the artifact shows what would have happened) but
-        // can never COMMIT ahead of it, so a wave that fails on this Block
-        // leaves residency untouched rather than half-reconciled.
+        // The surviving reconcile is still planned, after the refusal. Why: #2674.
         let refusal = plan.actions.first().expect("two decisions");
         assert_eq!(
             refusal,
@@ -2012,9 +1589,7 @@ mod tests {
                     identifier: "darkmux:shared".into(),
                     resident_ctx: 4_096,
                     min_ctx: 68_000,
-                    // (#2672 CONSIDER 3) Same-plan origin, never external —
-                    // no amount of waiting resolves this, so it must never
-                    // be retried (unlike the pinned-external case above).
+                    // A same-plan claim: no retry can clear it. Why: #2672.
                     clearable: false,
                 },
                 precondition: Precondition::None,
@@ -2049,11 +1624,6 @@ mod tests {
 
     #[test]
     fn sibling_seats_copy_is_never_unloaded_whichever_seat_decides_first_3076() {
-        // One wave, same key m: darkmux:other@100k is resident and a sibling
-        // seat addresses it. Seat darkmux:m used to Unload it (then the
-        // sibling's Reuse pointed at nothing); in the reversed order the
-        // sibling claimed it first and darkmux:m Blocked with an
-        // "insufficient ctx" reason about a 100k copy.
         let f = facts(vec![resident("darkmux:other", "m", 100_000, None)]);
         for m_first in [true, false] {
             let plan = plan_acquire(
@@ -2096,9 +1666,7 @@ mod tests {
 
     #[test]
     fn unwanted_other_owned_copy_is_replaced_under_its_own_reason_3076() {
-        // Nobody addresses darkmux:other: it is replaced, and the reason
-        // (shown by `mission config show` and the plan) does not claim its
-        // ctx is below anything: it is ample.
+        // 100k is ample, so the reason must not blame the context.
         let f = facts(vec![resident("darkmux:other", "m", 100_000, None)]);
         let plan = plan_acquire(&[placement("m", 32_000)], &f, additive_auto(), &no_est());
         let reason = Reason::OtherOwnedCopy { identifier: "darkmux:other".into() };
@@ -2110,10 +1678,7 @@ mod tests {
 
     #[test]
     fn empty_pinned_is_byte_identical_to_pre_1487() {
-        // Regression guard: `pinned` defaulting empty via `AcquireOpts::new`
-        // must reproduce the EXACT plan every pre-#1487 caller got — the
-        // same budget-eviction fixture as `budget_auto_evicts_before_load_1243`,
-        // asserted byte-for-byte.
+        // The `budget_auto_evicts_before_load_1243` fixture.
         let f = Facts {
             residents: vec![resident("darkmux:idle", "idle", 8_000, Some(20 * GB))],
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
@@ -2151,12 +1716,9 @@ mod tests {
         );
     }
 
-    // ── #1243 budget rows ────────────────────────────────────────────────
 
     #[test]
     fn budget_auto_evicts_before_load_1243() {
-        // Auto never breaches: an idle darkmux-owned resident is evicted
-        // (host-reported order, named honestly) before the Load.
         let f = Facts {
             residents: vec![resident("darkmux:idle", "idle", 8_000, Some(20 * GB))],
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
@@ -2192,10 +1754,6 @@ mod tests {
 
     #[test]
     fn budget_arm_never_evicts_without_a_surviving_load() {
-        // The darkmux base alone already exceeds the budget. With nothing
-        // left to load, whether nothing was desired, everything is reused,
-        // or the only load was refused flat, there is no pending load to
-        // make room for: nothing is evicted, and no override is claimed.
         let f = Facts {
             residents: vec![
                 resident("darkmux:idle", "idle", 8_000, Some(20 * GB)),
@@ -2226,18 +1784,14 @@ mod tests {
                 );
             }
         }
-        // Recovery: the same over-budget base with a real pending load still
-        // evicts to make room for it.
+        // With a real pending load, the same base evicts.
         let plan = plan_acquire(&[placement("m", 8_000)], &f, additive_auto(), &est_map(&[("m", 5 * GB)]));
         assert!(plan.actions.iter().any(|a| matches!(a.action, Action::Unload { .. })), "{plan:?}");
     }
 
     #[test]
     fn budget_eviction_stops_once_the_load_fits_exactly() {
-        // Equality edge on the eviction walk: after evicting the first idle
-        // resident the pending load fits the budget EXACTLY, so the second
-        // idle resident stays. A `>=` flipped to `>` in the stop condition
-        // evicts it too while every wide-margin row stays green.
+        // After one eviction the load fits exactly: separates `>=` from `>` in the stop condition.
         let f = Facts {
             residents: vec![
                 resident("darkmux:idle1", "idle1", 8_000, Some(10 * GB)),
@@ -2262,8 +1816,6 @@ mod tests {
 
     #[test]
     fn budget_operator_override_warns_1243() {
-        // Same over-budget shape, operator-explicit: the Load survives, the
-        // numbers are loud, nothing is evicted.
         let f = Facts {
             residents: vec![resident("darkmux:idle", "idle", 8_000, Some(20 * GB))],
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
@@ -2288,8 +1840,6 @@ mod tests {
 
     #[test]
     fn budget_refuse_model_bigger_than_budget() {
-        // A model whose estimate alone exceeds the whole budget is refused
-        // for BOTH intents — no eviction sequence is proposed, ever.
         let f = Facts {
             budget: Budget { max_darkmux_bytes: Some(8 * GB) },
             ..Default::default()
@@ -2315,9 +1865,6 @@ mod tests {
 
     #[test]
     fn budget_refused_reconcile_keeps_stale_resident() {
-        // With the reconcile pair split across phases, refusal must stay
-        // non-destructive: a reconcile whose reload is budget-refused emits
-        // NO unload — the stale resident stays, and stays counted.
         let f = Facts {
             residents: vec![resident("darkmux:m", "m", 4_096, Some(6 * GB))],
             budget: Budget { max_darkmux_bytes: Some(8 * GB) },
@@ -2338,8 +1885,7 @@ mod tests {
 
     #[test]
     fn budget_counts_only_darkmux_owned() {
-        // User loads never count against the cap: 25GB of user state +
-        // 4GB darkmux + a 10GB load fits a 30GB budget — plain Load.
+        // 25 GB of user models, 4 GB of darkmux's and a 10 GB load, under a 30 GB budget.
         let f = Facts {
             residents: vec![
                 resident("user-big", "user-big", 8_000, Some(25 * GB)),
@@ -2358,8 +1904,6 @@ mod tests {
 
     #[test]
     fn budget_loads_that_fit_alone_both_survive() {
-        // Two loads that each fit the #1243 budget alone but not together,
-        // nothing evictable: neither is refused, both Loads survive.
         let f = Facts {
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
             ..Default::default()
@@ -2381,8 +1925,6 @@ mod tests {
 
     #[test]
     fn pool_headroom_evict_1140() {
-        // The headroom arm: eviction scoped strictly to the namespace makes
-        // room in the pool before the Load.
         let pools: Pools = BTreeMap::from([(
             PoolId("unified".into()),
             PoolFact { capacity_bytes: 32 * GB, available_bytes: 10 * GB },
@@ -2419,8 +1961,6 @@ mod tests {
 
     #[test]
     fn resident_bytes_unknown_degrades_loud() {
-        // Accounting degradation is visible, never silent: an unknown-size
-        // darkmux resident under an active budget warns and counts as 0.
         let f = Facts {
             residents: vec![resident("darkmux:idle", "idle", 8_000, None)],
             budget: Budget { max_darkmux_bytes: Some(10 * GB) },
@@ -2438,16 +1978,10 @@ mod tests {
         );
     }
 
-    // ── two-pass ordering rows ───────────────────────────────────────────
 
     #[test]
     fn reconcile_free_precedes_fresh_load() {
-        // The review's concrete regression, as a table row: desired = a
-        // fresh Load A (est 20GB) + a reconcile of B (stale 30GB resident
-        // at the wrong ctx). B's free MUST precede A's load — the
-        // free-then-load RAM-headroom shape. The pre-fix
-        // draft emitted [Load A, Reconcile B], loading 20GB before the
-        // 30GB free.
+        // A's 20 GB must not load before B's stale 30 GB is freed.
         let pools: Pools = BTreeMap::from([(
             PoolId("unified".into()),
             PoolFact { capacity_bytes: 64 * GB, available_bytes: 25 * GB },
@@ -2477,32 +2011,7 @@ mod tests {
 
     #[test]
     fn free_phase_unloads_sort_by_host_reported_index_2696() {
-        // #2696: `unloads.sort_by_key(|(idx, _)| *idx)` is a documented
-        // contract (module docs: "orders actions per the Plan ordering
-        // contract"; `EvictionOrder::HostReported`), not an implementation
-        // detail — the emitted order must match what an operator reads in
-        // `lms ps`, and reversing the comparator left the whole suite green
-        // because every existing fixture with 2+ unloads produced them all
-        // from the SAME arm (a single `for (idx, r) in
-        // facts.residents.iter().enumerate()` loop), whose insertion order
-        // already equals host order — the sort was a no-op every fixture
-        // happened to agree with.
-        //
-        // Here the two unloads come from DIFFERENT arms at DIFFERENT points
-        // in the function: the reconcile stale for "darkmux:b" (host idx 0)
-        // is committed into `unloads` LAST (via `reconcile_frees`, after
-        // pass 1 and the budget/pool arms), while the pass-1 unload of
-        // "darkmux:aaa" (host idx 1, no longer desired) is pushed FIRST.
-        // Insertion order is therefore [(1, aaa), (0, b)] — genuinely
-        // disagreeing with host order [(0, b), (1, aaa)] — so the sort has
-        // real work to do and a fixture composed only of same-arm unloads
-        // could never observe it. Also chosen so identifier "darkmux:aaa"
-        // sorts alphabetically BEFORE "darkmux:b", so "sort by identifier"
-        // is a distinguishable wrong answer too, not an accidental match.
-        //
-        // Composes with #2692's refuse-fast hoist: this plan carries no
-        // Block, so `blocks` is empty and assembly is `unloads(sorted) ++
-        // proceeding`, unaffected by the hoist.
+        // The unloads come from two passes, so neither push order nor name order matches host order. Why: #2696.
         let f = facts(vec![
             resident("darkmux:b", "b", 4_096, None),     // host idx 0 — reconciled
             resident("darkmux:aaa", "aaa", 4_096, None), // host idx 1 — no longer desired
@@ -2514,9 +2023,6 @@ mod tests {
             &no_est(),
         );
 
-        // Non-vacuity: genuinely two unloads, targeting genuinely distinct
-        // residents — otherwise the order assertion below could hold
-        // vacuously against a fixture that produced one unload or none.
         let unload_idents: Vec<&str> = plan
             .actions
             .iter()
@@ -2559,12 +2065,9 @@ mod tests {
         );
     }
 
-    // ── #1279 release rows ───────────────────────────────────────────────
 
     #[test]
     fn release_dedup_1279() {
-        // Two seats resolved to the SAME identifier release exactly ONE
-        // Unload — the batch is the planning unit, by construction.
         let f = facts(vec![resident("darkmux:m", "m", 8_000, None)]);
         let releasing =
             vec![placement_seat("m", 8_000, "probe:a"), placement_seat("m", 8_000, "probe:b")];
@@ -2591,8 +2094,6 @@ mod tests {
 
     #[test]
     fn release_refcount_still_wanted() {
-        // A wanter remains (the judge) — zero actions until the last one
-        // releases.
         let f = facts(vec![resident("darkmux:m", "m", 8_000, None)]);
         let plan = plan_release(
             &[placement_seat("m", 8_000, "probe")],
@@ -2604,28 +2105,21 @@ mod tests {
 
     #[test]
     fn release_not_resident_is_silent() {
-        // A phantom unload is never issued — the op MockHost would reject
-        // with NotResident never enters the plan.
         let plan = plan_release(&[placement("m", 8_000)], &[], &facts(vec![]));
         assert_eq!(plan, Plan::default());
     }
 
     #[test]
     fn release_respects_alias_namespace_guard() {
-        // The recorded alias-release asymmetry: an explicit un-namespaced
-        // alias is ours to acquisition but skipped by release (review
-        // cycler no-op parity) — see plan_release docs for the deferred fix.
+        // Why: #3952.
         let f = facts(vec![resident("custom", "m", 8_000, None)]);
         let plan = plan_release(&[aliased("m", 8_000, "custom")], &[], &f);
         assert_eq!(plan, Plan::default());
     }
 
-    // ── cross-cutting invariants ─────────────────────────────────────────
 
     #[test]
     fn plan_total_equality_determinism() {
-        // The property every other row relies on: same input ⇒ identical
-        // Plan, including across a budget-arm fixture with evictions.
         let f = Facts {
             residents: vec![
                 resident("darkmux:idle", "idle", 8_000, Some(20 * GB)),
@@ -2645,9 +2139,6 @@ mod tests {
 
     #[test]
     fn frees_always_precede_loads() {
-        // The two-pass ordering contract as a global invariant, asserted
-        // across the same battery the precondition invariant uses: in every
-        // produced plan, no Unload appears after any Load.
         let assert_two_pass = |plan: &Plan, label: &str| {
             let first_load = plan.actions.iter().position(|a| matches!(a.action, Action::Load { .. }));
             let last_unload =
@@ -2669,19 +2160,7 @@ mod tests {
 
     #[test]
     fn no_mutation_precedes_a_refusal() {
-        // (#2674) The refuse-fast ordering contract as a global invariant:
-        // in EVERY produced plan, no Load and no Unload may appear before
-        // any Block. `execute_plan` runs actions in order and stops at the
-        // first Block, so a mutating action ahead of one is a host-side
-        // commit on a plan that was always going to fail — the orphaned-
-        // residency exposure #2674 closes. Asserted across both batteries:
-        // the non-blocking one (vacuously true, and the row that catches a
-        // future fixture growing a Block) and the blocking one below, whose
-        // rows all committed something before their refusal pre-#2674.
-        //
-        // Non-vacuity: every blocking row must genuinely carry BOTH a
-        // refusal and a mutation, or the invariant below proves nothing
-        // (a fixture that stopped blocking would pass silently).
+        // Execution stops at the first Block, so an earlier change would stay on a plan that failed. Why: #2674.
         for (plan, label) in &blocking_battery() {
             assert!(
                 plan.actions.iter().any(|a| matches!(a.action, Action::Block { .. })),
@@ -2714,13 +2193,7 @@ mod tests {
 
     #[test]
     fn a_blocked_plan_still_records_what_it_would_have_done() {
-        // The deliberate non-goal, pinned so a future "simplification"
-        // doesn't quietly drop it: refuse-fast reorders, it does not PRUNE.
-        // A refused plan still carries the surviving placements' actions
-        // after the Block — the serialized plan stays a full record of what
-        // the planner decided — they simply can never execute ahead of the
-        // refusal. (Pruning them would also change `Plan` equality for
-        // every blocking fixture, a far wider blast radius than a reorder.)
+        // Reordered, not pruned: the plan stays a full record of what was decided. Why: #2674.
         let plan = plan_acquire(
             &[placement("a", 32_000), placement("b", 32_000)],
             &facts(vec![
@@ -2745,18 +2218,7 @@ mod tests {
 
     #[test]
     fn refusals_keep_desired_input_order() {
-        // (#2674) The hoist reorders refusals AGAINST mutations and must
-        // not reorder them against EACH OTHER. `Vec::partition` is stable,
-        // so this holds structurally — pinned here because the consequence
-        // is not cosmetic: `execute_plan` reports the FIRST refusal in
-        // action order, and `ensure_wave_loaded` holds-and-retries only on
-        // `ClaimedResidentInsufficientCtx { clearable: true }`. Report the
-        // wrong one of a mixed pair and the wave either burns its whole
-        // three-attempt hold on a same-plan collision that can never clear
-        // (#2672 CONSIDER 3), or skips the hold that would have let a
-        // finishing sibling free its model.
-        //
-        // Mutation this pins: `blocks.reverse()` before assembly.
+        // The first refusal is the one reported, and its `clearable` decides whether a wave is retried. Why: #2672.
         let plan = plan_acquire(
             &[
                 placement("shared", 8_000),
@@ -2777,9 +2239,7 @@ mod tests {
             .filter(|a| matches!(a.action, Action::Block { .. }))
             .map(|a| &a.reason)
             .collect();
-        // Non-vacuity: two refusals, and they genuinely DIFFER in the field
-        // the caller's retry decision reads — otherwise the ordering
-        // assertion below could not distinguish anything.
+        // The two must differ in `clearable`, or their order would show nothing.
         assert_eq!(refusals.len(), 2, "two placements refuse: {:?}", plan.actions);
         assert!(
             matches!(refusals[0], Reason::ClaimedResidentInsufficientCtx { clearable: false, .. })
@@ -2804,14 +2264,11 @@ mod tests {
         );
     }
 
-    /// Fixture battery whose every row REFUSES — one per reachable `Block`
-    /// reason, each paired with an earlier placement that (pre-#2674)
-    /// committed a mutation ahead of the refusal.
+    /// One row per reachable `Block` reason, each beside a mutation. Why: #2674.
     fn blocking_battery() -> Vec<(Plan, &'static str)> {
         vec![
             (
-                // A pass-1 unload folded in ahead of a later placement's
-                // Block — the ordering #2674 calls out specifically.
+                // A pass-1 unload.
                 plan_acquire(
                     &[placement("m", 68_000)],
                     &facts(vec![
@@ -2824,9 +2281,7 @@ mod tests {
                 "exclusive pass-1 unload + claimed-resident Block",
             ),
             (
-                // An earlier placement's whole reconcile pair (unload AND
-                // load) ahead of a later placement's claimed-resident
-                // Block — the two-concurrent-sessions shape.
+                // A whole reconcile, then a resident another command claims.
                 plan_acquire(
                     &[placement("a", 68_000), placement("b", 68_000)],
                     &facts(vec![
@@ -2839,8 +2294,7 @@ mod tests {
                 "earlier reconcile + claimed-resident Block",
             ),
             (
-                // Same-plan collision (`clearable: false`): the first
-                // placement reconciles the shared stale, the second Blocks.
+                // A same-plan collision: `clearable: false`.
                 plan_acquire(
                     &[placement("shared", 8_000), placement("shared", 68_000)],
                     &facts(vec![resident("darkmux:shared", "shared", 4_096, None)]),
@@ -2850,21 +2304,7 @@ mod tests {
                 "same-plan collision Block",
             ),
             (
-                // MIXED `clearable` — the row that makes the refusals'
-                // relative order decision-bearing rather than cosmetic.
-                // Placement 0 reconciles the shared stale; placement 1
-                // collides with it in this SAME plan (`clearable: false`,
-                // never resolvable by waiting); placement 2 hits a resident
-                // claimed by an EXTERNAL pin (`clearable: true`, which a
-                // finishing sibling can clear).
-                //
-                // `ensure_wave_loaded` gates its bounded retry-hold on the
-                // `clearable` of the refusal its executor reports — the
-                // FIRST in action order — so which of these two leads
-                // decides whether a wave burns three attempts on a
-                // deterministic failure (#2672 CONSIDER 3) or skips a hold
-                // that would have succeeded. See
-                // `refusals_keep_desired_input_order` below.
+                // Both values of `clearable`: a same-plan collision, then an external pin.
                 plan_acquire(
                     &[
                         placement("shared", 8_000),
@@ -2881,7 +2321,7 @@ mod tests {
                 "same-plan collision + externally-claimed Block (mixed clearable)",
             ),
             (
-                // An earlier fresh load ahead of an unknown-model-key Block.
+                // A fresh load, then an unknown model key.
                 plan_acquire(
                     &[placement("known", 8_000), placement("absent", 8_000)],
                     &Facts {
@@ -2897,7 +2337,7 @@ mod tests {
                 "fresh load + unknown-model-key Block",
             ),
             (
-                // A budget eviction ahead of an over-budget refusal.
+                // A budget eviction, then a refusal over budget.
                 plan_acquire(
                     &[placement("fits", 8_000), placement("huge", 8_000)],
                     &Facts {
@@ -2911,8 +2351,7 @@ mod tests {
                 "budget eviction + over-budget Block",
             ),
             (
-                // A pool-headroom eviction ahead of a foreign-duplicate
-                // no-capacity refusal.
+                // A pool eviction, then a user's copy with no room beside it.
                 plan_acquire(
                     &[placement("dup", 8_000)],
                     &Facts {
@@ -2936,11 +2375,6 @@ mod tests {
 
     #[test]
     fn mutating_actions_always_carry_preconditions() {
-        // The global executor contract: every mutating action in ANY
-        // produced plan carries a non-None precondition to re-verify —
-        // asserted across a battery of fixture plans covering fresh loads,
-        // reconcile pairs, pass-1 unloads, budget evictions, load-alongside,
-        // and release.
         for (plan, label) in &battery() {
             assert!(
                 plan.actions.iter().any(|a| a.action.is_mutating()),
@@ -2958,13 +2392,9 @@ mod tests {
         }
     }
 
-    /// Shared fixture battery for the global invariants above.
     #[test]
     fn exact_fit_boundaries_proceed() {
-        // Equality edges on the strict capacity comparisons: an estimate
-        // exactly equal to the pool headroom or the #1243 allowance
-        // proceeds. A `>` flipped to `>=` inverts these rows while every
-        // wide-margin fixture stays green.
+        // Separates `>` from `>=` at the pool headroom and at the budget.
         let pools: Pools = BTreeMap::from([(
             PoolId("unified".into()),
             PoolFact { capacity_bytes: 32 * GB, available_bytes: 10 * GB },
@@ -2997,11 +2427,7 @@ mod tests {
 
     #[test]
     fn budget_post_eviction_refuse_with_unevictable_base() {
-        // The post-eviction refusal arm of #1243 auto-never-breaches: a
-        // fresh load that fits the flat cap alone still cannot fit atop an
-        // un-evictable darkmux base (a desired resident being reused) and
-        // nothing is evictable — the load Blocks naming the budget while
-        // the Reuse survives.
+        // It fits the budget alone, but not beside a reused resident, which cannot be evicted.
         let f = Facts {
             residents: vec![resident("darkmux:pinned", "pinned", 16_000, Some(20 * GB))],
             budget: Budget { max_darkmux_bytes: Some(30 * GB) },
@@ -3018,9 +2444,6 @@ mod tests {
             "pinned reuse must survive the refusal, got {:?}",
             plan.actions
         );
-        // (#2674) The refusal sorts to the front; the surviving Reuse is
-        // non-mutating, so leading with the Block changes nothing about
-        // what executing this plan does to the host.
         assert_eq!(
             plan.actions[0],
             PlannedAction {
@@ -3031,9 +2454,7 @@ mod tests {
         );
     }
 
-    // ── the namespace contract, swept across every plan_acquire branch ───
 
-    /// One swept scenario: its inputs and the plan they produced.
     struct Swept {
         desired: Vec<Placement>,
         facts: Facts,
@@ -3041,13 +2462,7 @@ mod tests {
         plan: Plan,
     }
 
-    /// Every combination of a small resident universe, desired set, catalog,
-    /// intent, scope, budget, pool and pin set, planned. The universe is
-    /// chosen so the sweep reaches every `plan_acquire` branch (asserted by
-    /// the non-vacuity check in the contract test below): an undersized and
-    /// an oversized owned resident, a foreign duplicate, an explicit-alias
-    /// resident, an idle owned resident (the eviction candidate and utility
-    /// binding), unrelated user state, and an unknown-size owned resident.
+    /// Chosen so the sweep reaches every `plan_acquire` branch, which the contract test below checks.
     fn sweep() -> Vec<Swept> {
         let own_a = [None, Some(4_096u64), Some(64_000)];
         let desired_sets: Vec<Vec<Placement>> = vec![
@@ -3125,7 +2540,7 @@ mod tests {
         out
     }
 
-    /// Exhaustive (no wildcard) so a new Reason variant must be placed.
+    /// No wildcard, so a new variant must be placed.
     fn reason_label(r: &Reason) -> &'static str {
         match r {
             Reason::NoResident => "NoResident",
@@ -3157,12 +2572,7 @@ mod tests {
 
     #[test]
     fn namespace_contract_holds_on_every_swept_branch() {
-        // CLAUDE.md contract 4 (#1274), checked on every plan the sweep
-        // produces: darkmux only ever mutates or reuses what it owns (a
-        // `darkmux:*` identifier, or the exact alias a desired placement
-        // loads under); user state is never unloaded, never reused, never
-        // loaded under; a live pin is never unloaded; Exclusive scope lists
-        // every untouched foreign resident as respected.
+        // Contract 4: darkmux changes or reuses only what it owns. Why: #1274.
         let swept = sweep();
         let mut reasons: BTreeSet<&str> = BTreeSet::new();
         let mut warnings: BTreeSet<&str> = BTreeSet::new();
@@ -3233,7 +2643,6 @@ mod tests {
                 }
             }
         }
-        // Non-vacuity: the sweep genuinely reached every acquisition branch.
         for want in [
             "NoResident", "SufficientCtxResident", "InsufficientCtx", "ForeignDuplicateLoadAlongside",
             "ForeignDuplicateNoCapacity", "UnknownModelKey", "NoLongerDesired", "BudgetEvict",
@@ -3252,10 +2661,7 @@ mod tests {
 
     #[test]
     fn pool_headroom_shortfall_without_a_foreign_duplicate_is_never_refused() {
-        // The #1140 arm refuses only a load-alongside behind a foreign
-        // duplicate. Loads that exceed the pool headroom together, or even
-        // alone, with nothing evictable all stay Loads: the executor's
-        // #1139 fast-fail owns that shortfall.
+        // The host's own refusal owns that shortfall: #1139.
         let f = Facts {
             pools: BTreeMap::from([(
                 PoolId("unified".into()),

@@ -1,49 +1,15 @@
-//! (#2584 follow-up) Runtime proof for the `RoutingDecision::Remote {
-//! local_unknown: true }` arm of `dispatch_routed_via` — the arm the PR's
-//! own comments and the sibling structural conformance test in
-//! `routing.rs` both called "not producible portably" from a unit test.
-//!
-//! That claim is false; it was only unreachable from the EXISTING unit
-//! test binary. `darkmux_flow::resolve_machine_id()` caches the
-//! `hostname(1)` shell-out result in a process-wide `OnceLock` the first
-//! time anything reaches that line with no `DARKMUX_MACHINE_ID` resolved.
-//! Every test in `routing.rs`'s inline `mod tests` runs in the SAME
-//! process, and several of them call `dispatch_routed_via` (transitively
-//! calling `resolve_machine_id`) with a real, resolvable machine id — so
-//! by the time any test wanted `local_unknown: true`, the `OnceLock` was
-//! already frozen at `Some(<real hostname>)` for the rest of that
-//! process's life, no matter what env is mutated afterward.
-//!
-//! A SEPARATE integration-test binary (this file) starts with a fresh,
-//! uninitialized `OnceLock`. Forcing the arm from here needs only:
-//!
-//! 1. `DARKMUX_MACHINE_ID` unset (so `config_access::machine_id()` falls
-//!    through to the hostname fallback) — and this crate's `[dev-dependencies]`
-//!    already build `darkmux-types` with its `test-support` feature, which
-//!    empties the config tier by construction (#811), so there is no
-//!    `config.machine_id` to also unset.
-//! 2. The `hostname` shell-out itself failing to spawn. Emptying `PATH`
-//!    (a single empty-string entry, which POSIX `execvp` treats as "search
-//!    only the current directory") is enough — `hostname` isn't in this
-//!    test binary's working directory, so `Command::new("hostname").output()`
-//!    returns `Err`, `.ok()` collapses that to `None`, and the cached value
-//!    is `None` for the rest of this process.
-//!
-//! No new dependencies; this crate already carries `tempfile` as a
-//! dev-dependency for the sibling ordering test in `routing.rs`.
+//! A separate binary on purpose: `resolve_machine_id()` caches its answer once per process, so only a fresh
+//! process reaches the `local_unknown: true` arm. Why: #2609.
 
 use darkmux_crew::dispatch::{CompactionDispatchArgs, DispatchOpts};
 use std::time::Duration;
 
-/// Same shape as `routing.rs`'s private `local_opts` test helper — that one
-/// isn't reachable from an external integration-test binary, so it's
-/// duplicated here rather than widened for one caller.
+/// As `routing.rs`'s `local_opts`, which this binary cannot reach.
 fn opts_for(role_id: &str) -> DispatchOpts {
     DispatchOpts {
         declared_runtimes: Default::default(),
         workdir_git_writable: false,
         finding_sites: None,
-        // (#2914) Work never runs on the utility model.
         allow_utility_model: false,
         remote_origin: None,
         live_channel: true,
@@ -78,10 +44,7 @@ fn opts_for(role_id: &str) -> DispatchOpts {
     }
 }
 
-/// Bare TCP listener recording every accepted connection — the peer fleet-listener
-/// stand-in. Copied in shape from `routing.rs`'s
-/// `spawn_connection_counting_peer` (that one is `#[cfg(test)]`-private to
-/// the unit-test binary, unreachable from here).
+/// As `routing.rs`'s helper of the same name, which this binary cannot reach.
 fn spawn_connection_counting_peer() -> (u16, std::sync::mpsc::Receiver<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().unwrap().port();
@@ -96,25 +59,7 @@ fn spawn_connection_counting_peer() -> (u16, std::sync::mpsc::Receiver<()>) {
     (port, rx)
 }
 
-/// Restores a fixed set of env vars to their pre-test values on drop —
-/// including on an unwinding panic, unlike a plain restore block placed
-/// after the assertions it's guarding. (#2609 review round 2 Also-fix)
-/// Harmless today (this is the only test in this binary, about to exit
-/// either way), but nothing said so, and a second test added to this file
-/// would silently inherit an emptied `PATH` / unset `DARKMUX_MACHINE_ID`
-/// from any panic here and race on the leftover `DARKMUX_FLEET_FILE` /
-/// `DARKMUX_FLOWS_DIR`. Captures the ORIGINAL values at construction time
-/// (before the caller mutates anything), then restores them all when
-/// dropped — including during unwind, since `Drop::drop` runs on the
-/// unwind path by default (this crate doesn't set `panic = "abort"`).
-///
-/// (#2609 review round 3 Also-fix 2) Captures via `var_os`/`OsString`,
-/// not `var(..).ok()`/`String` — the earlier form (pre-existing, carried
-/// forward unchanged by the round-2 fix above) collapsed a
-/// non-UTF8-representable original value to `None`, i.e. to "was unset",
-/// so drop would REMOVE such a var instead of restoring its real original
-/// value. `OsString` round-trips the raw bytes regardless of encoding, so
-/// "unset" and "set to something `var()` can't decode" stay distinct.
+/// Restores on unwind too. `OsString`, so a value that is not UTF-8 is restored, not removed.
 struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
 impl EnvRestore {
@@ -139,9 +84,7 @@ impl Drop for EnvRestore {
 #[test]
 fn dispatch_routed_via_refuses_resume_from_on_the_local_unknown_arm_before_anything_is_sent()
 {
-    // Captured BEFORE any mutation below, so this always restores the
-    // real pre-test values regardless of how (or whether) the test below
-    // returns.
+    // Captured before any mutation below.
     let _restore_env = EnvRestore::capture(&[
         "DARKMUX_MACHINE_ID",
         "PATH",
@@ -151,23 +94,16 @@ fn dispatch_routed_via_refuses_resume_from_on_the_local_unknown_arm_before_anyth
         "DARKMUX_FLOWS_DIR",
     ]);
 
-    // ── force `resolve_machine_id()` to cache `None`, before anything else
-    //    in this process can call it ──────────────────────────────────
+    // Makes `resolve_machine_id()` cache `None` before anything else calls it.
     unsafe {
         std::env::remove_var("DARKMUX_MACHINE_ID");
-        // A single empty PATH entry means "search only the current working
-        // directory" (POSIX execvp) — reliably different from an UNSET
-        // PATH, which some libc fall back to a default search list
-        // (confstr(_CS_PATH)) for. `hostname` is not in this test binary's
-        // cwd, so the shell-out fails to spawn.
+        // An empty entry searches only the current directory; an unset `PATH` can fall back to a default list.
         std::env::set_var("PATH", "");
     }
 
     let (port, rx) = spawn_connection_counting_peer();
     let flows_dir = tempfile::TempDir::new().unwrap();
-    // (#2916) A roster naming `peer-b` at 127.0.0.1, the fleet port on the
-    // counting peer, and a fleet token: without the refusal, the submission
-    // would dial exactly this listener.
+    // Without the refusal, the submission would dial this listener.
     let roster_dir = tempfile::TempDir::new().unwrap();
     let roster = roster_dir.path().join("fleet.json");
     std::fs::write(
@@ -182,11 +118,7 @@ fn dispatch_routed_via_refuses_resume_from_on_the_local_unknown_arm_before_anyth
         std::env::set_var("DARKMUX_FLOWS_DIR", flows_dir.path());
     }
 
-    // Sanity: prove the arm this test claims to reach is the one actually
-    // reached, before trusting the refusal below. If this ever fails, the
-    // env forcing above stopped working (e.g. a libc PATH fallback) and
-    // every assertion after it would otherwise pass VACUOUSLY against the
-    // `local_unknown: false` arm the sibling unit test already covers.
+    // Proves the arm was reached; otherwise the checks below could pass through the other arm.
     let local = darkmux_flow::resolve_machine_id();
     assert!(
         local.is_none(),
@@ -209,10 +141,6 @@ fn dispatch_routed_via_refuses_resume_from_on_the_local_unknown_arm_before_anyth
     .expect_err("--resume-from with a remote profile address must refuse on this arm too, not submit");
     let msg = format!("{err:#}");
 
-    // Env restoration now happens unconditionally when `_restore_env` drops
-    // at the end of this function's scope — including on an unwinding
-    // panic from any assertion above or below this point — rather than in
-    // a manual block here that only ran on the success path.
 
     assert!(
         msg.contains("`host@peer-b`"),
