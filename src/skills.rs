@@ -77,11 +77,6 @@ const EMBEDDED_SKILLS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Maintainer skills operate on the darkmux source tree, so they are not shipped. Named, so
-/// `embedded_covers_every_shipped_skill` catches a skill left out. Why: #1449.
-#[cfg(test)]
-pub const MAINTAINER_ONLY_SKILLS: &[&str] = &["darkmux-point-release"];
-
 /// The doctor crate cannot depend on this binary crate, so its freshness check takes this as input. Why: #1426.
 pub fn embedded_skills() -> &'static [(&'static str, &'static str)] {
     EMBEDDED_SKILLS
@@ -934,8 +929,6 @@ mod tests {
         let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("skills");
         let embedded: std::collections::HashSet<&str> =
             EMBEDDED_SKILLS.iter().map(|(n, _)| *n).collect();
-        let excluded: std::collections::HashSet<&str> =
-            MAINTAINER_ONLY_SKILLS.iter().copied().collect();
 
         let mut unshipped: Vec<String> = Vec::new();
         for entry in fs::read_dir(&skills_dir).expect("skills/ dir exists") {
@@ -946,15 +939,14 @@ mod tests {
             if !name.starts_with("darkmux-") || !path.join("SKILL.md").exists() {
                 continue;
             }
-            if !embedded.contains(name) && !excluded.contains(name) {
+            if !embedded.contains(name) {
                 unshipped.push(name.to_string());
             }
         }
         unshipped.sort();
         assert!(
             unshipped.is_empty(),
-            "these skills/darkmux-* dirs are neither embedded nor maintainer-only \
-             (add to EMBEDDED_SKILLS or MAINTAINER_ONLY_SKILLS): {unshipped:?}"
+            "these skills/darkmux-* dirs are not embedded (add to EMBEDDED_SKILLS): {unshipped:?}"
         );
     }
 

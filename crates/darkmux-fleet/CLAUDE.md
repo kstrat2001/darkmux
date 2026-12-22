@@ -1,6 +1,6 @@
 # Fleet networking
 
-Claude Code loads this file when it works in this directory. It holds the rules for the code here, moved verbatim from the root `CLAUDE.md` (#3133), which keeps a one-line pointer to it.
+Claude Code loads this file when it works in this directory. The root `CLAUDE.md` keeps a one-line pointer to it.
 
 ## Fleet networking: what an agent sets up, and what it doesn't
 

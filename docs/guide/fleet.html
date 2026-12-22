@@ -130,7 +130,7 @@ darkmux machine trust laptop --profiles host,coder-studio --roles radio-host,cod
 darkmux config set fleet.listener.enabled true
 brew services restart darkmux
 
-darkmux doctor 2&gt;&amp;1 | grep -i fleet   <span class="comment"># fleet token / identity / listener / trust rows</span></code></pre>
+darkmux doctor -v 2&gt;&amp;1 | grep -i fleet   <span class="comment"># fleet token / identity / listener / trust rows</span></code></pre>
     <p>Then, from the laptop (the fleet token in its Keychain too, and the studio in its roster, below):</p>
     <pre><code>darkmux dispatch radio-host "summarize today's runs" --profile host@studio</code></pre>
     <p><code>host@studio</code> is an address: <code>host</code> is the studio's own profile, and <code>studio</code> is its <code>machine_id</code>, looked up in the laptop's roster. The laptop needs no profile called <code>host</code>; the studio resolves it, and refuses a name it does not define rather than running its default. An address naming the machine you are on runs there, like a plain name, and everything that depends on where the model runs (for radio's answering seat, whether grounding is withheld from a hosted endpoint) treats it as a plain name too. With <code>--wait</code> (the default) the command returns when the studio's dispatch finishes, with its exit code and output. <code>--no-wait</code> returns as soon as the studio accepts (or queues) the job. A refusal comes back immediately, naming the reason: <code>studio does not accept work from macbook-pro</code>, <code>not in the allow-list scope: profile coder-big</code>, <code>profile nope is not defined on studio</code>, or <code>busy: studio is running other work on that seat (…)</code>.</p>
