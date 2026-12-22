@@ -348,12 +348,25 @@ impl TurnAccum {
             return;
         }
         if self.requotes_unmarked(content) {
-            let new = crate::cut_turn::trim_overlap(&self.unmarked, content).to_string();
+            let new = self.unmarked_answer_text(content).to_string();
             self.unmarked.push_str(&new);
         }
         self.absorb(&stitched.reasoning, &stitched.content);
         if self.think_closed {
             self.unmarked.clear();
+        }
+    }
+
+    /// Empty when the thought already held all of it: #3960.
+    fn unmarked_answer_text<'a>(&self, content: &'a str) -> &'a str {
+        let new = crate::cut_turn::trim_overlap(&self.thought, content);
+        let said = new.trim();
+        let too_short_to_tell = said.chars().count() < crate::cut_turn::MIN_OVERLAP_CHARS;
+        match (self.unmarked.is_empty(), too_short_to_tell) {
+            (true, true) => "",
+            (_, false) if self.thought.contains(said) => "",
+            (true, false) => content,
+            (false, _) => new,
         }
     }
 

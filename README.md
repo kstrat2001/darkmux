@@ -19,7 +19,7 @@ darkmux turns a Mac (or a few of them on a tailnet) into a working local-AI flee
 brew tap kstrat2001/tap
 brew install darkmux
 
-darkmux init      # config + profiles + agent skills (never overwrites)
+darkmux init      # config + profiles + agent skills (asks before changing an existing config)
 darkmux doctor    # pre-flight: engines, models, sandbox, runtime, RAM
 ```
 
