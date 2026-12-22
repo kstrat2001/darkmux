@@ -331,6 +331,119 @@ fn a_tmpdir_too_long_for_a_socket_is_refused_by_name() {
     );
 }
 
+/// A daemon in a session of its own, as `pg_ctl start` leaves one: `<cwd> <deaf>`, its pid on stdout.
+/// Asked to quit (`SIGQUIT`), it leaves `<its program>.asked`.
+const DAEMON: &str = r#"#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+static char asked[2048];
+static void quit(int s) { creat(asked, 0600); _exit(0); }
+int main(int c, char **v) {
+  snprintf(asked, sizeof asked, "%s.asked", v[0]);
+  if (chdir(v[1])) return 1;
+  signal(SIGQUIT, v[2][0] == '1' ? SIG_IGN : quit);
+  pid_t p = fork();
+  if (p) { printf("daemon %d\n", p); return 0; }
+  setsid(); close(0); close(1); close(2); alarm(60);
+  for (;;) pause();
+}
+"#;
+
+/// [`DAEMON`] built as `<dir>/<name>`: what the kernel calls a process's program is its file.
+fn daemon_named(dir: &Path, name: &str) -> PathBuf {
+    let (source, program) = (dir.join("daemon.c"), dir.join(name));
+    std::fs::write(&source, DAEMON).unwrap();
+    let built = Command::new("/usr/bin/cc").arg(&source).arg("-o").arg(&program).status().unwrap();
+    assert!(built.success(), "cc could not build the test's daemon");
+    program
+}
+
+fn daemon_in(said: &str) -> Daemon {
+    let pid = said.lines().find_map(|l| l.strip_prefix("daemon "));
+    Daemon(pid.unwrap_or_else(|| panic!("no daemon started: {said}")).to_string())
+}
+
+/// A [`DAEMON`]'s pid, killed when dropped.
+struct Daemon(String);
+
+impl Daemon {
+    fn outside(program: &Path, cwd: &Path) -> Self {
+        let out = Command::new(program).arg(cwd).arg("0").output().unwrap();
+        daemon_in(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn alive(&self) -> bool {
+        Command::new("/bin/kill").args(["-0", &self.0]).stderr(Stdio::null()).status().unwrap().success()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = Command::new("/bin/kill").args(["-KILL", &self.0]).stderr(Stdio::null()).status();
+    }
+}
+
+/// (#3977) A server in a session of its own ends with its sandbox: asked, made to when it is deaf,
+/// and when the sandbox deleted its data folder.
+#[test]
+#[serial_test::serial]
+fn a_postgres_in_a_session_of_its_own_ends_with_its_sandbox() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let _state = StateDir::new();
+    let built = tempfile::TempDir::new().unwrap();
+    let program = daemon_named(built.path(), "postgres");
+    for (case, deaf, after) in [("asked", "0", "true"), ("deaf", "1", "true"), ("deleted", "0", "rm -rf \"$TMPDIR/pg\"")] {
+        let mut p = server(&format!("darkmux-server-own-session-{case}"), true);
+        p.mounts.push(crate::Mount { host: built.path().into(), at: "/unused".into(), access: crate::Access::ReadOnly });
+        p.entrypoint = Some("/bin/sh".into());
+        let program = canonical(&program);
+        p.command = vec!["-c".into(), format!("mkdir -p \"$TMPDIR/pg/data\"; '{}' \"$TMPDIR/pg/data\" {deaf}; {after}", program.display())];
+        let daemon = daemon_in(&ran(&p));
+        assert!(!daemon.alive(), "{case}: PostgreSQL outlived its sandbox");
+    }
+}
+
+/// (#3977) Only a `postgres` working in the sandbox's own `tmp` is ended: never another program there,
+/// nor a `postgres` elsewhere, whatever pid the sandbox wrote in a `postmaster.pid`.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_ends_no_process_but_its_own_postgres() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let root = tempfile::TempDir::new().unwrap();
+    let postgres = daemon_named(root.path(), "postgres");
+    let other = daemon_named(root.path(), "tmux");
+    let d = canonical(root.path()).join("box");
+    let data = d.join("tmp/pg/data");
+    let beside = d.join("tmp-of-another");
+    for dir in [&data, &beside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(d.join("ipc-before"), "").unwrap();
+    let own = Daemon::outside(&postgres, &data);
+    let elsewhere = Daemon::outside(&postgres, root.path());
+    let beside = Daemon::outside(&postgres, &beside);
+    let person = Daemon::outside(&other, &data);
+    std::fs::write(data.join("postmaster.pid"), format!("{}\n", elsewhere.0)).unwrap();
+    let rm = Command::new("/bin/sh")
+        .args(["-c", &format!("d=$1\n{RM_DIR}"), "sh", &d.to_string_lossy()])
+        .env("PATH", DEFAULT_PATH)
+        .status()
+        .unwrap();
+    assert!(rm.success() && !d.exists());
+    assert!(!own.alive(), "the sandbox's own postgres was left running");
+    assert!(root.path().join("postgres.asked").exists(), "it was killed unasked: only a clean shutdown frees all it made");
+    assert!(elsewhere.alive(), "a postgres named by a forged postmaster.pid was killed");
+    assert!(beside.alive(), "a postgres beside the sandbox's tmp was killed");
+    assert!(person.alive(), "another program in the sandbox's tmp was killed");
+}
+
 /// (#3834) A real PostgreSQL 16 (Homebrew) runs and is SIGKILLed in a local server's sandbox;
 /// its objects are freed. Opt-in: `--run-ignored only`.
 #[test]

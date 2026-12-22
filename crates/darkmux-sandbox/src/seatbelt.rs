@@ -134,12 +134,31 @@ const LAUNCHED: &str = r#"{RM}
 exit $rc
 "#;
 
-/// (#3834) Removes `$d`: first what its own PostgreSQL declares (`FREE`), then its short link.
+/// (#3834) Removes `$d`: first its own PostgreSQL (`END`), then what that declares (`FREE`), then its short link.
 const RM_DIR: &str = concat!(
-    r#"{ [ ! -f "$d/ipc-before" ] || "#,
+    r#"{ [ ! -f "$d/ipc-before" ] || { "#,
+    END!(),
+    r#" "$d"; "#,
     FREE!(),
-    r#" "$d"; l=$(cat "$d/link" 2>/dev/null) && [ "$(readlink "$l")" = "$d/tmp" ] && rm -f "$l"; rm -rf "$d"; }"#
+    r#" "$d"; }; l=$(cat "$d/link" 2>/dev/null) && [ "$(readlink "$l")" = "$d/tmp" ] && rm -f "$l"; rm -rf "$d"; }"#
 );
+
+/// Perl ending each `postgres` working under the sandbox's `tmp`, both as the kernel says (`proc_info` is system
+/// call 336), never by a pid the sandbox wrote. No single quote: it runs inside one. Why: #3977.
+macro_rules! END {
+    () => {
+        concat!(
+            r#"/usr/bin/perl -e 'my ($d) = @ARGV; "#,
+            r#"sub ask { my ($p, $flavor, $size, $at) = @_; my $b = "\0" x $size; syscall(336, 2, $p + 0, $flavor, 0, $b, $size) < 0 ? "" : unpack("Z*", substr($b, $at)) } "#,
+            r#"sub servers { my %s; for (`/bin/ps -A -o pid=,ppid=,uid=,stat=`) { my ($p, $parent, $u, $st) = split; next if $u != $< || $st =~ /^Z/; "#,
+            r#"$s{$p} = $parent if ask($p, 11, 4096, 0) =~ m{/postgres$} && index(ask($p, 9, 2352, 152) . "/", "$d/tmp/") == 0 } %s } "#,
+            r#"my ($until, $kills, %asked) = (time + 6, 0); while (my %s = servers()) { "#,
+            r#"if (time < $until) { kill("QUIT", $_) for grep { !exists $s{$s{$_}} && !$asked{$_}++ } keys %s } else { kill("KILL", keys %s); last if ++$kills > 100 } "#,
+            r#"select(undef, undef, undef, 0.02) }'"#
+        )
+    };
+}
+use END;
 
 /// (#3834) Perl freeing only what each `postmaster.pid` under the sandbox's `tmp` declares, by its
 /// postmaster's pid, key walk, magic value, start time and the launch snapshot (rules: #3834).
