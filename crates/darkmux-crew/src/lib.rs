@@ -104,6 +104,7 @@ pub mod sleep_assertion;
 // (#1230) Generic dependency-graph scheduler over `Step` and `Phase`.
 pub mod scheduler;
 pub(crate) mod messages_wire;
+pub(crate) mod hosted_proxy;
 pub mod single_shot;
 // (#2902 step 3) The one endpoint/model resolver.
 pub mod target;
