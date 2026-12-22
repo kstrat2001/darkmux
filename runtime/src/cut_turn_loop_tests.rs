@@ -241,6 +241,10 @@ fn each_reply_shape_banks_its_reasoning_once_and_its_answer_whole() {
         (false, &[("R", "Use `</think>` to ")], "R", "Use `</think>` to "),
         (false, &[("", "<think>\nré日本\n</think>\n日本 é")], "ré日本", "日本 é"),
         (false, &[("", "<think>\n\n</think>\n\nAns")], "", "Ans"),
+        (false, &[("", "The tag `</think>` closes a block and ")], "", "The tag `</think>` closes a block and "),
+        (false, &[("", "<think>\nthe `</think>` tag ends it, so I go on\n</think>\n\nAns")], "the `</think>` tag ends it, so I go on", "Ans"),
+        (false, &[("R", "Ans one "), ("", "<think>\nR2\n</think>\n\nand two ")], "RR2", "Ans one and two "),
+        (false, &[("", "R\n</think>\nAns")], "R\n", "\nAns"),
     ];
     let restarts: &[Row] = &[
         (true, &[("R", ""), ("", "Use `</think>` to ")], "R", "Use `</think>` to "),
@@ -393,7 +397,27 @@ fn a_thought_repeated_without_its_mark_never_reaches_the_answer() {
     assert_eq!(after_stalls(&thought, &[&thought], answer), answer, "an exact repeat");
     assert_eq!(after_stalls(&thought, &[&reread, &again], answer), answer, "rereads up to the budget");
     assert_eq!(after_stalls(&thought, &[&reread, &thought], answer), answer, "a reread, then an exact repeat");
+    assert_eq!(after_stalls(&thought, &[&again, &again], answer), answer, "three in the first reread");
+    assert_eq!(after_stalls(&thought, &[&reread, &format!("{reread}{again}")], answer), answer, "two, then five");
+    let half: String = thought.chars().take(thought.chars().count() / 2).collect();
+    assert_eq!(after_stalls(&thought, &[&format!("{again}{half}")], answer), answer, "the last repeat cut off");
     assert_eq!(after_stalls(&thought, &[&format!("{thought}ok")], answer), answer, "a repeat and a stray word");
+}
+
+#[test]
+fn only_repeats_of_the_whole_thought_are_left_out_of_the_unmarked_text() {
+    let unmarked = |thought: &str, reply: &str| {
+        turn_after(true, &[("", &format!("<think>\n{thought}")), ("", reply)]).unmarked
+    };
+    let thought = "We read the config file.";
+    assert_eq!(unmarked(thought, &format!("{thought}\n{thought}\n{thought}\n")), "", "on lines of their own");
+    assert_eq!(unmarked(thought, &format!("{thought} {thought} {thought} We read the con")), "", "the last one cut");
+    for more in ["It names two burrs.", "42.", "We read the\nconfig file."] {
+        let reply = format!("{thought} {thought} {thought} {more}");
+        assert_eq!(unmarked(thought, &reply), reply, "{more}");
+    }
+    let code = "    assert_eq!(left, right);\n";
+    assert_eq!(unmarked(code, &code.repeat(2)), code.repeat(2), "a code line can be meant twice");
 }
 
 #[test]
@@ -587,4 +611,167 @@ fn generated_restarting_turns_deliver_their_answer_and_nothing_else() {
         turn.fold(&mut messages, &mut done);
         assert_eq!(done.content.unwrap(), answer, "{slices:?}");
     }
+}
+
+fn finish_turn(by_note: bool, cut: &[(&str, &str)], last: (&str, &str)) -> String {
+    let as_reply = |(reasoning, content): (&str, &str), finish: &str| match reasoning.is_empty() {
+        true => reply(Some(content), None, finish, 100, 500),
+        false => reasoning_reply(reasoning, Some(content), finish, 500),
+    };
+    let mut replies: Vec<Reply> = cut.iter().map(|s| as_reply(*s, "length")).collect();
+    replies.push(as_reply(last, "stop"));
+    let mut s = thinking_with(500, "finish_turn", replies);
+    if !by_note {
+        s.assistant_prefill = crate::cut_turn::AssistantPrefill::Continues;
+    }
+    delivered(run_scenario(s))
+}
+
+/// Why: #3966.
+#[test]
+#[serial_test::serial]
+fn a_cut_thought_is_not_delivered_with_the_answer() {
+    for by_note in [false, true] {
+        let run = |cut: &[(&str, &str)], last| finish_turn(by_note, cut, last);
+        assert_eq!(run(&[("T1", "")], ("", "The answer.")), "The answer.", "{by_note}");
+        assert_eq!(run(&[("T1", "")], ("T2", "The answer.")), "The answer.", "{by_note}");
+        assert_eq!(run(&[("T1", "")], ("T2", "Write </think> last.")), "Write </think> last.", "{by_note}");
+        assert_eq!(run(&[("T1", ""), ("", "Ans one ")], ("", "and two.")), "Ans one and two.", "{by_note}");
+        assert_eq!(run(&[("T1", ""), ("", "Ans one ")], ("", "")), "Ans one ", "{by_note}");
+        assert_eq!(run(&[("T1", ""), ("", "Ans one "), ("T2", "and two ")], ("", "end.")), "Ans one and two end.", "{by_note}");
+        assert_eq!(run(&[("R", "Ans one ")], ("I think I am finished here", "")), "Ans one ", "{by_note}");
+        assert_eq!(run(&[("T1", ""), ("", "Ans one ")], ("I am finished", "")), "Ans one ", "{by_note}");
+    }
+    let closes = finish_turn(false, &[("T1", ""), ("", "more thought ")], ("", "and more\n</think>\n\nThe answer."));
+    assert_eq!(closes.trim(), "The answer.");
+}
+
+/// Why it is still handed over: #1221, #3966.
+#[test]
+#[serial_test::serial]
+fn a_turn_that_never_answered_hands_over_its_open_thought() {
+    for by_note in [false, true] {
+        assert_eq!(finish_turn(by_note, &[("private thought ", "")], ("", "")), "private thought ");
+    }
+    assert_eq!(finish_turn(false, &[("T1 ", "")], ("T2", "")), "T1 T2");
+    let mut s = thinking_with(500, "cap_mid_thought", vec![reasoning_reply("private thought ", None, "length", 500)]);
+    s.max_cumulative_tokens = Some(500);
+    let o = run_scenario(s).result.unwrap();
+    assert_eq!(o.final_answer.as_deref(), Some("private thought "));
+}
+
+/// Why: #3966.
+#[test]
+fn only_a_turn_with_nothing_but_reasoning_is_reported_as_unanswered() {
+    assert!(turn_after(false, &[("T1", "")]).holds_only_reasoning());
+    assert!(!turn_after(false, &[("T1", "Ans")]).holds_only_reasoning());
+    assert!(!turn_after(false, &[("", "Ans")]).holds_only_reasoning());
+}
+
+/// Why: #3966.
+#[test]
+#[serial_test::serial]
+fn a_resumed_turn_keeps_the_unmarked_answer_text_it_had_banked() {
+    let mut s = Scenario::new("resume_unmarked", vec![reply(Some("and two."), None, "stop", 120, 5)]);
+    s.resume_from = Some(checkpoint::RunCheckpoint {
+        schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+        role_id: "test-role".into(),
+        messages: vec![
+            Message::system("test system"),
+            Message::user("do the task"),
+            Message::assistant_prefill("<think>\nT1Ans one "),
+        ],
+        turns: 1,
+        total_completion_tokens: 500,
+        compactions: 0,
+        pending_hand_back: Some(checkpoint::PendingHandBack {
+            thought: "T1Ans one ".into(),
+            is_reasoning: true,
+            unmarked: "Ans one ".into(),
+            ..Default::default()
+        }),
+        pending_tool_calls: None,
+        pending_tool_calls_seq_base: 0,
+        pending_head_started: false,
+        written_at_unix_ms: 0,
+    });
+    assert_eq!(delivered(run_scenario(s)), "Ans one and two.");
+}
+
+/// Why: #3965.
+#[test]
+fn the_first_reply_that_shows_how_reasoning_is_marked_decides_for_the_dispatch() {
+    use crate::cut_turn::ThinkMarks;
+    let bare = "R\n</think>\nAns";
+    let mut field = turn_after(false, &[("R", "Ans")]);
+    field.abandon(&mut vec![]);
+    field.absorb_reply("", bare);
+    assert_eq!((field.marks, field.answer.as_str()), (Some(ThinkMarks::Field), bare));
+    let mut template = turn_after(false, &[("", bare)]);
+    template.abandon(&mut vec![]);
+    template.absorb_reply("", "S</think>Ans");
+    assert_eq!((template.marks, template.answer.as_str()), (Some(ThinkMarks::Template), "Ans"));
+    assert_eq!(turn_after(false, &[("", "<think>\nR")]).marks, Some(ThinkMarks::Inline));
+    assert_eq!(turn_after(false, &[("", "plain")]).marks, None);
+}
+
+fn restarted(cut: &[&str], last: &str) -> String {
+    let mut replies: Vec<Reply> = cut.iter().map(|c| reply(Some(c), None, "length", 100, 500)).collect();
+    replies.push(reply(Some(last), None, "stop", 100, 5));
+    delivered(run_scenario(restarting("restarted", replies)))
+}
+
+const BANKED: &str = "Alpha beta gamma delta. Epsilon zeta eta theta. ";
+
+/// Why: #3857.
+#[test]
+#[serial_test::serial]
+fn a_requote_cut_before_it_reaches_the_seam_is_not_delivered_twice() {
+    let requote = "Alpha beta gamma delta. Epsilon zeta";
+    let full = format!("{BANKED}Iota kappa.");
+    assert_eq!(restarted(&[BANKED, requote], &full), full);
+    assert_eq!(restarted(&[BANKED, requote], "Iota kappa."), full);
+    let thinks_again = format!("<think>\na new thought\n</think>\n\n{requote}");
+    assert_eq!(restarted(&[BANKED, &thinks_again], "Iota kappa."), full);
+}
+
+/// Why: #3857.
+#[test]
+#[serial_test::serial]
+fn a_finished_reply_that_says_an_earlier_sentence_again_is_kept() {
+    let again = "Alpha beta gamma delta. Epsilon zeta";
+    assert_eq!(restarted(&[BANKED], again), format!("{BANKED}{again}"));
+}
+
+/// Why: #3857.
+#[test]
+#[serial_test::serial]
+fn a_cut_reply_that_leaves_the_requote_for_new_text_is_kept_whole() {
+    let differs = "Alpha beta gamma delta. Epsilon differs ";
+    assert_eq!(restarted(&[BANKED, differs], "here."), format!("{BANKED}{differs}here."));
+}
+
+/// Why: #3857.
+#[test]
+fn a_continuing_endpoints_repeat_is_never_trimmed() {
+    let repeat = "Alpha beta gamma delta. Epsilon zeta";
+    assert_eq!(turn_after(false, &[("", BANKED), ("", repeat)]).answer, format!("{BANKED}{repeat}"));
+}
+
+/// Why: #3859.
+#[test]
+#[serial_test::serial]
+fn a_code_line_repeated_across_the_cut_is_delivered_twice() {
+    let line = "    assert_eq!(a, b);\n";
+    let head = format!("fn t() {{\n{line}");
+    assert_eq!(restarted(&[&head], &format!("{line}}}\n")), format!("{head}{line}}}\n"));
+    assert_eq!(restarted(&[&head, line], "}\n"), format!("{head}{line}}}\n"));
+}
+
+/// Why: #3857.
+#[test]
+fn text_past_a_repeat_at_the_seam_is_kept_though_it_was_said_before() {
+    let banked = "Alpha beta gamma. Delta eta. Alpha beta gamma. ";
+    let turn = turn_after(true, &[("", banked), ("", "Alpha beta gamma. Delta eta")]);
+    assert_eq!(turn.answer, format!("{banked}Delta eta"));
 }

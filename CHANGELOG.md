@@ -134,11 +134,30 @@ darkmux release.
   inside the reply's own think block was banked twice and sent back twice, on LM Studio too. On an
   endpoint that restarts a turn, a thought from a separate reasoning field no longer appears in the
   final answer, and text with no think markup after such a thought is the answer.
+- **A cut-off thought is no longer delivered with the answer (#3966).** On an endpoint that
+  continues a cut-off turn, the reasoning came out in front of an answer that followed it, and on
+  any endpoint a last reply holding only reasoning was added to an answer already begun. A turn that
+  never answered still hands over its reasoning, and the runtime's log now says that is what it is.
+- **A cut-off thought repeated several times in one reply stays out of the answer (#3960).** On an
+  endpoint that restarts a cut-off turn, a reply that was only the thought three or more times over
+  could be delivered as answer text.
+- **A quoted `</think>` in a cut-off reply is text, not markup (#3965).** An answer or a thought that
+  quotes the tag is no longer split there, and a think block opened after the thought closed stays
+  out of the answer on an endpoint that continues the turn.
 - **An LM Studio reached by `url` now gets the note, not the prefill (#3833).** Only a managed LM
   Studio defaults to `continues`; an endpoint darkmux reaches by `url` defaults to `restarts`,
   whatever serves it, so an LM Studio on another machine declared that way gets the note. That
   works, but loses the mid-sentence continuation. Declare it in `profiles.json`:
   `"endpoints": { "<id>": { "url": "http://<host>:1234/v1", "assistant_prefill": "continues" } }`.
+- **A restarted reply that re-quotes the answer no longer duplicates it (#3857).** Where the endpoint
+  restarts a cut-off turn, a reply cut off again before its re-quote reached the end of the banked
+  answer was kept as new text. It now adds nothing and spends the stall budget, and a reply that
+  restates the whole banked answer is trimmed at any length.
+- **A line of code repeated across a cut is kept (#3859).** One or two whole lines of code that repeat
+  where a turn was cut were dropped as a re-quote. A repeated clause of prose still is.
+- **An empty call no longer adds a second instruction to the cut-off-turn note (#3858).** The stall
+  nudge asked for a final answer in the message that asked the model to continue. Where the note
+  carries the turn, it now goes alone.
 - **Runtime notes go in ahead of a live cut-off turn (#3833).** A note added between a cut and its
   continuation was appended after the handed-back turn, which ended it, so the model restarted
   even on LM Studio: a drained feedback note (the soft inactivity warning, a reasoning-loop

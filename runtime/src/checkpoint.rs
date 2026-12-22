@@ -21,6 +21,9 @@ pub struct PendingHandBack {
     /// Must round-trip, or a resumed prefill can double-wrap the opener: #1221.
     #[serde(default)]
     pub carries_own_opener: bool,
+    /// Must round-trip, or a resumed turn can lose answer text: #3966.
+    #[serde(default)]
+    pub unmarked: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +315,7 @@ mod tests {
             think_closed: false,
             is_reasoning: true,
             carries_own_opener: false,
+            unmarked: String::new(),
         });
         write_checkpoint(ws.path(), &checkpoint).unwrap();
         let loaded = read_checkpoint(&checkpoint_file_path(ws.path())).unwrap();
@@ -323,6 +327,7 @@ mod tests {
                 think_closed: false,
                 is_reasoning: true,
                 carries_own_opener: false,
+                unmarked: String::new(),
             })
         );
     }

@@ -46,6 +46,7 @@ fn seeded_restores_the_counters_and_the_hand_back_latch_only() {
             think_closed: false,
             is_reasoning,
             carries_own_opener: false,
+            unmarked: String::new(),
         }),
         pending_tool_calls: None,
         pending_tool_calls_seq_base: 0,
