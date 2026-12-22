@@ -372,6 +372,42 @@ fn an_answer_that_opens_by_requoting_the_cut_thought_is_all_delivered() {
     assert_eq!(run(separate, &["two burrs."]), format!("{REQUOTED}two burrs."));
 }
 
+/// `stalls` are the unmarked cut replies between the cut inline thought and the finished one.
+fn after_stalls(thought: &str, stalls: &[&str], last: &str) -> String {
+    let mut replies = vec![reply(Some(&format!("<think>\n{thought}")), None, "length", 100, 500)];
+    replies.extend(stalls.iter().map(|c| match c.is_empty() {
+        true => reply(None, None, "length", 100, 500),
+        false => reply(Some(c), None, "length", 100, 500),
+    }));
+    replies.push(reply(Some(last), None, "stop", 100, 5));
+    delivered(run_scenario(thinking_with(500, "unmarked_stall", replies)))
+}
+
+#[test]
+#[serial_test::serial]
+fn a_thought_repeated_without_its_mark_never_reaches_the_answer() {
+    let thought = fresh_reasoning(1);
+    let reread = format!("{thought}{thought}");
+    let again = format!("{thought}{thought}{thought}");
+    let answer = "Here is the answer.";
+    assert_eq!(after_stalls(&thought, &[&thought], answer), answer, "an exact repeat");
+    assert_eq!(after_stalls(&thought, &[&reread, &again], answer), answer, "rereads up to the budget");
+    assert_eq!(after_stalls(&thought, &[&reread, &thought], answer), answer, "a reread, then an exact repeat");
+    assert_eq!(after_stalls(&thought, &[&format!("{thought}ok")], answer), answer, "a repeat and a stray word");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_stall_after_an_unmarked_answer_began_keeps_what_was_answered() {
+    let full = format!("{REQUOTED}two burrs.");
+    assert_eq!(after_stalls(CUT_DRAFT, &[REQUOTED, ""], "two burrs."), full, "an empty reply");
+    assert_eq!(after_stalls(CUT_DRAFT, &[REQUOTED, REQUOTED], "two burrs."), full, "the opening repeated");
+    let draft_again = CUT_DRAFT.split_once("whole").unwrap().1.trim_end_matches("pre");
+    let from_the_draft = format!("whole{draft_again}pre-ground pepper. The grinder has ");
+    assert_eq!(after_stalls(CUT_DRAFT, &[&from_the_draft, &from_the_draft], "two burrs."), format!("{from_the_draft}two burrs."), "a longer opening repeated");
+    assert_eq!(after_stalls(CUT_DRAFT, &[REQUOTED, "The grinder has two "], "burrs."), full, "a short step on");
+}
+
 #[test]
 fn a_continuing_endpoints_requote_stays_in_the_thought_when_it_closes() {
     let mut turn = turn_after(false, &[("", "<think>\nwe read the config file "), ("", "read the config file and")]);
