@@ -139,9 +139,33 @@ darkmux release.
 
 - **A runtime's install cleanup removes only its own unpinned builds (#3831).** With a second
   managed runtime, a Node install would have removed an unused Python install as unpinned.
+- **`darkmux init` leaves a registry it did not create alone (#3725).** With the profile registry at
+  `~/.config/darkmux/profiles.json`, `init` wrote its example to `~/.darkmux/profiles.json`, which
+  then won the search and hid yours. It now writes the example only when the search finds no
+  registry, with `DARKMUX_HOME` set too. A registry outside darkmux's own root is never written by
+  `init`'s automatic steps (the worker model, the utility binding, a detected server's endpoint): it
+  says what it would change instead. `--engine-url` and `--add-engine` still write to it.
+- **`darkmux config set` works before the first `darkmux init` (#3837).** It creates the missing
+  directory, readable only by you.
 
 ### Security
 
+- **Behavior change: mission ids are held to `[a-z0-9_-]`, at most 128 characters (#3741).** A grown
+  task's id comes from a step's output, and one holding `/` and `..` wrote its records outside the
+  mission directory. A mission config's own id and its phase, task and step ids, the ids a `grow`
+  renders and a crawl plan's unit ids are now refused outside that set. A config that names a task
+  `Build.v2`, or grows tasks from file names such as `src.Foo`, ran before and is refused now: a
+  static id at launch and by `darkmux doctor`, a grown one when the phase that grows it starts, each
+  naming the id. Rename the id, or have the producing step emit a safe one. Runs already recorded
+  still load.
+- **A hosted call no longer reads your curlrc, and its errors never hold the API key (#3791).** A
+  `verbose` in `~/.curlrc` put the `Authorization` header in the error of a failed call, and so in
+  its `dispatch.error` record. curl now runs with `-q`, and the key's value is taken out of any error
+  a call returns, an endpoint that echoes the request included, on the host and in the runtime. A key
+  under 8 characters is not searched for.
+- **The runtime no longer follows redirects (#3790).** An endpoint using `api-key` auth that answered
+  with a redirect had its key sent on to the new address. A redirect is now an error naming the
+  status and the base URL to check. No redirected model call worked before.
 - **A Seatbelt sandbox no longer reaches the user's session services, launchd's listings or
   `/Library`'s data (#3845).** It looks up only two Mach services, user and group lookups and the
   user's certificate trust agent, where before it could look up any but four: Launch Services,

@@ -328,6 +328,16 @@ fn refuse_unsettable_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Why: #3837.
+fn create_private_parent(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else { return Ok(()) };
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(parent).with_context(|| format!("creating {}", parent.display()))
+}
+
 pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     refuse_unsettable_key(key)?;
     let Some(ty) = key_type(key) else {
@@ -356,21 +366,7 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     }
 
     let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
-    // Why: #3837.
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if !parent.exists() {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder
-                .create(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-    }
+    create_private_parent(path)?;
     std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
         "set `{key}` = {parsed} in {}\n{RESTART_CLAUSE}",

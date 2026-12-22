@@ -5707,6 +5707,7 @@ fn write_release_check_cache(cache: &std::path::Path, tag: &str, now_ms: u64, in
 fn fetch_latest_release_tag() -> Result<String, String> {
     let output = Command::new("curl")
         .args([
+            "-q",
             "-sL",
             "--max-time",
             DARKMUX_RELEASE_FETCH_TIMEOUT_SECS,

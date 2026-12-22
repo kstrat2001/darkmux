@@ -21386,27 +21386,7 @@ mod workspace_changes_wiring {
         std::fs::write(worktree.path().join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(held(worktree.path(), false, false), None, "a pointer file names whatever the run left");
     }
-
-    /// Why: #3791.
-    #[test]
-    fn hosted_curl_ignores_curlrc_and_scrubs_auth_headers_from_stderr() {
-        for streams in [false, true] {
-            let args = super::super::curl_args(30, std::path::Path::new("/tmp/cfg"), streams);
-            assert_eq!(
-                args.first().map(String::as_str),
-                Some("-q"),
-                "-q must be first so curl skips ~/.curlrc: {args:?}"
-            );
-        }
-        let noisy = "> POST /v1/chat/completions HTTP/1.1\n\
-                     > Authorization: Bearer sk-live-secret-12345\n\
-                     > api-key: azure-secret-99999\n\
-                     > X-API-Key: anthropic-secret-77777\n\
-                     curl: (52) Empty reply from server";
-        let msg = super::super::describe_curl_failure("https://example.invalid/v1/chat", 52, noisy);
-        assert!(!msg.contains("sk-live-secret-12345"), "{msg}");
-        assert!(!msg.contains("azure-secret-99999"), "{msg}");
-        assert!(!msg.contains("anthropic-secret-77777"), "{msg}");
-        assert!(msg.contains("Empty reply from server"), "{msg}");
-    }
 }
+
+#[path = "hosted_key_tests.rs"]
+mod hosted_key_tests;

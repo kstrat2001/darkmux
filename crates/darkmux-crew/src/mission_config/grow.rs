@@ -439,7 +439,24 @@ mod tests {
             let err = grow_task(&template(), &spec(), &items, PLAN_PATH)
                 .expect_err(&format!("suffix {bad:?} must be refused"))
                 .to_string();
-            assert!(err.contains("invalid") || err.contains("identifier"), "bad={bad:?}: {err}");
+            assert!(err.contains("id suffix contains invalid char"), "bad={bad:?}: {err}");
         }
+    }
+
+    /// A suffix within the limit can still make an id over it. Why: #3741.
+    #[test]
+    fn grow_refuses_a_grown_task_or_step_id_over_the_length_limit() {
+        let over = |template_id: &str, step_id: &str| {
+            let mut t = template();
+            t.id = template_id.to_string();
+            t.steps[0].id = step_id.to_string();
+            let items = vec![json!({"id": "s".repeat(100), "rule": "r-a"})];
+            grow_task(&t, &spec(), &items, PLAN_PATH).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(over("t", "s"), Ok(()));
+        let task = over(&"t".repeat(100), "s").unwrap_err();
+        assert!(task.contains("grown task id exceeds 128-char limit"), "{task}");
+        let step = over("t", &"s".repeat(100)).unwrap_err();
+        assert!(step.contains("grown step id exceeds 128-char limit"), "{step}");
     }
 }

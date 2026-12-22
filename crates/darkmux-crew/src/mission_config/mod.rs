@@ -406,6 +406,21 @@ pub fn validate_id(label: &str, value: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Empty, unsafe as a path segment, or already seen. Why: #3741.
+fn id_findings<'a>(label: &str, path: String, id: &'a str, seen: &mut BTreeSet<&'a str>) -> Vec<ValidationFinding> {
+    let mut messages = Vec::new();
+    if id.trim().is_empty() {
+        messages.push(format!("{label} is empty"));
+    } else {
+        messages.extend(validate_id(label, id).err().map(|e| e.to_string()));
+        if !seen.insert(id) {
+            messages.push(format!("duplicate {label} \"{id}\""));
+        }
+    }
+    let finding = |message| ValidationFinding { severity: FindingSeverity::Error, path: path.clone(), message };
+    messages.into_iter().map(finding).collect()
+}
+
 impl MissionConfig {
     /// (#2430, #2312) A retired kind id is an Error naming its replacement. Each task's first step's `requires` must
     /// be `provides`d by the last step of a `depends_on`/`reads`/`grow.from` producer.
@@ -522,20 +537,7 @@ impl MissionConfig {
     pub fn validate(&self, known_step_kinds: &[&str]) -> Vec<ValidationFinding> {
         let mut findings = Vec::new();
 
-        if self.id.trim().is_empty() {
-            findings.push(ValidationFinding {
-                severity: FindingSeverity::Error,
-                path: "id".to_string(),
-                message: "mission config id is empty".to_string(),
-            });
-        } else if let Err(e) = validate_id("mission config id", &self.id) {
-            // Why: #3741.
-            findings.push(ValidationFinding {
-                severity: FindingSeverity::Error,
-                path: "id".to_string(),
-                message: e.to_string(),
-            });
-        }
+        findings.extend(id_findings("mission config id", "id".to_string(), &self.id, &mut BTreeSet::new()));
 
         // (#2004) The `gh_verb` gate fails open, so a config left on the old name would run ungated.
         findings.extend(self.retired_key_findings());
@@ -609,53 +611,11 @@ impl MissionConfig {
 
         for (pi, phase) in self.phases.iter().enumerate() {
             let phase_path = format!("phases[{pi}]");
-            if phase.id.trim().is_empty() {
-                findings.push(ValidationFinding {
-                    severity: FindingSeverity::Error,
-                    path: format!("{phase_path}.id"),
-                    message: "phase id is empty".to_string(),
-                });
-            } else {
-                if let Err(e) = validate_id("phase id", &phase.id) {
-                    findings.push(ValidationFinding {
-                        severity: FindingSeverity::Error,
-                        path: format!("{phase_path}.id"),
-                        message: e.to_string(),
-                    });
-                }
-                if !seen_phase_ids.insert(phase.id.as_str()) {
-                    findings.push(ValidationFinding {
-                        severity: FindingSeverity::Error,
-                        path: format!("{phase_path}.id"),
-                        message: format!("duplicate phase id \"{}\"", phase.id),
-                    });
-                }
-            }
+            findings.extend(id_findings("phase id", format!("{phase_path}.id"), &phase.id, &mut seen_phase_ids));
 
             for (ti, task) in phase.tasks.iter().enumerate() {
                 let task_path = format!("{phase_path}.tasks[{ti}]");
-                if task.id.trim().is_empty() {
-                    findings.push(ValidationFinding {
-                        severity: FindingSeverity::Error,
-                        path: format!("{task_path}.id"),
-                        message: "task id is empty".to_string(),
-                    });
-                } else {
-                    if let Err(e) = validate_id("task id", &task.id) {
-                        findings.push(ValidationFinding {
-                            severity: FindingSeverity::Error,
-                            path: format!("{task_path}.id"),
-                            message: e.to_string(),
-                        });
-                    }
-                    if !seen_task_ids.insert(task.id.as_str()) {
-                        findings.push(ValidationFinding {
-                            severity: FindingSeverity::Error,
-                            path: format!("{task_path}.id"),
-                            message: format!("duplicate task id \"{}\"", task.id),
-                        });
-                    }
-                }
+                findings.extend(id_findings("task id", format!("{task_path}.id"), &task.id, &mut seen_task_ids));
 
                 // (#2310) Only `complete` and `error` are recognized; an unknown value or `[]` would wedge the task Planned, so
                 // both are Errors.
@@ -855,28 +815,7 @@ impl MissionConfig {
 
                 for (si, step) in task.steps.iter().enumerate() {
                     let step_path = format!("{task_path}.steps[{si}]");
-                    if step.id.trim().is_empty() {
-                        findings.push(ValidationFinding {
-                            severity: FindingSeverity::Error,
-                            path: format!("{step_path}.id"),
-                            message: "step id is empty".to_string(),
-                        });
-                    } else {
-                        if let Err(e) = validate_id("step id", &step.id) {
-                            findings.push(ValidationFinding {
-                                severity: FindingSeverity::Error,
-                                path: format!("{step_path}.id"),
-                                message: e.to_string(),
-                            });
-                        }
-                        if !seen_step_ids.insert(step.id.as_str()) {
-                            findings.push(ValidationFinding {
-                                severity: FindingSeverity::Error,
-                                path: format!("{step_path}.id"),
-                                message: format!("duplicate step id \"{}\"", step.id),
-                            });
-                        }
-                    }
+                    findings.extend(id_findings("step id", format!("{step_path}.id"), &step.id, &mut seen_step_ids));
                     if step.kind.trim().is_empty() {
                         findings.push(ValidationFinding {
                             severity: FindingSeverity::Error,
@@ -2894,5 +2833,18 @@ mod tests {
         assert!(errors.contains(&"phases[0].id"), "{findings:?}");
         assert!(errors.contains(&"phases[0].tasks[0].id"), "{findings:?}");
         assert!(errors.contains(&"phases[0].tasks[0].steps[0].id"), "{findings:?}");
+    }
+
+    /// Why: #3741.
+    #[test]
+    fn an_id_is_held_to_one_length_and_one_charset() {
+        assert!(validate_id("task id", &"a".repeat(128)).is_ok());
+        let err = validate_id("task id", &"a".repeat(129)).unwrap_err().to_string();
+        assert!(err.contains("128-char limit (was 129 chars)"), "{err}");
+        assert!(validate_id("task id", "").unwrap_err().to_string().contains("must be non-empty"));
+        assert!(validate_id("task id", "exec-1f-a_0").is_ok());
+        for bad in ["a.b", "A", "a/b", "a\\b", "a b", "\u{e9}"] {
+            assert!(validate_id("task id", bad).is_err(), "{bad:?}");
+        }
     }
 }

@@ -17,6 +17,7 @@ use darkmux_types::shell::quote as shell_quote;
 use crate::loader::load_roles;
 use anyhow::{anyhow, bail, Context, Result};
 use darkmux_profiles::engine;
+use darkmux_trajectory::AuthKey;
 use std::fs;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -2732,6 +2733,7 @@ pub(crate) fn remote_chat_completion(
     mut progress: Option<&mut dyn FnMut(&crate::direct_stream::SseProgress)>,
 ) -> Result<serde_json::Value> {
     let attempts = RATE_LIMIT_BACKOFF_SECONDS.len() + 1;
+    let key = AuthKey::of_header(auth_header.map(|(_, v)| v.as_str()));
     let mut last: Option<HostedCallError> = None;
     for (i, delay) in std::iter::once(0u64)
         .chain(RATE_LIMIT_BACKOFF_SECONDS.iter().copied())
@@ -2747,7 +2749,8 @@ pub(crate) fn remote_chat_completion(
         if darkmux_types::interrupt::is_set() {
             anyhow::bail!("{}: the request to {url} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
         }
-        match remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut()) {
+        let attempt = remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut());
+        match attempt.map_err(|e| without_key(e, &key)) {
             Ok(v) => return Ok(v),
             Err(e @ (HostedCallError::RateLimited(_) | HostedCallError::ServerShed(_))) => last = Some(e),
             Err(HostedCallError::Other(e)) => return Err(e),
@@ -2964,7 +2967,39 @@ fn remote_chat_attempt(
         return Err(e);
     }
     let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok();
-    finish_reply(streams, messages, status, response)
+    let key = AuthKey::of_header(auth_header.map(|(_, v)| v.as_str()));
+    finish_keyed_reply(&key, streams, messages, status, response)
+}
+
+/// An endpoint can echo the request it refused. How the failure is charged and retried is kept. Why: #3791.
+fn without_key(e: HostedCallError, key: &AuthKey) -> HostedCallError {
+    let clean = |m: String| key.redact(&m).unwrap_or(m);
+    match e {
+        HostedCallError::RateLimited(m) => HostedCallError::RateLimited(clean(m)),
+        HostedCallError::ServerShed(m) => HostedCallError::ServerShed(clean(m)),
+        HostedCallError::Other(e) => HostedCallError::Other(match key.redact(&format!("{e:#}")) {
+            None => e,
+            Some(text) => match e.chain().find_map(|c| c.downcast_ref::<HostedFailureError>()) {
+                Some(f) => failure(f.kind, text),
+                None => anyhow!(text),
+            },
+        }),
+    }
+}
+
+/// An error quotes only the start of a body, so a body holding the key is read again without it: a cut would
+/// leave half a key. Why: #3791.
+fn finish_keyed_reply(
+    key: &AuthKey,
+    streams: bool,
+    messages: bool,
+    status: Option<u16>,
+    response: Vec<u8>,
+) -> std::result::Result<serde_json::Value, HostedCallError> {
+    let redacted = key.redact(&String::from_utf8_lossy(&response));
+    finish_reply(streams, messages, status, response).map_err(|e| {
+        redacted.and_then(|body| finish_reply(streams, messages, status, body.into_bytes()).err()).unwrap_or(e)
+    })
 }
 
 fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Duration>) -> Option<HostedCallError> {

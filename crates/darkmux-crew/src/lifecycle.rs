@@ -1812,26 +1812,59 @@ mod task_step_storage_tests {
     /// Why: #3741.
     #[test]
     #[serial]
-    fn save_task_and_save_step_refuse_path_traversal_ids() {
+    fn every_record_path_refuses_an_id_that_is_not_one_path_segment() {
         let _g = CrewGuard::new();
-        let bad_task: crate::types::Task = serde_json::from_value(serde_json::json!({
-            "id": "../../escape",
-            "phase_id": "p-1",
-            "description": "d",
-            "created_ts": 1
-        }))
-        .unwrap();
-        let err = save_task("m-1", &bad_task).unwrap_err().to_string();
-        assert!(err.contains("safe path segment"), "{err}");
+        let task = |phase: &str, id: &str| -> crate::types::Task {
+            serde_json::from_value(serde_json::json!({"id": id, "phase_id": phase, "description": "d", "created_ts": 1})).unwrap()
+        };
+        let step = |id: &str| -> crate::types::Step {
+            serde_json::from_value(serde_json::json!({"id": id, "task_id": "t", "kind": "procedural.noop", "created_ts": 1})).unwrap()
+        };
+        let mission = |id: &str| -> Mission {
+            serde_json::from_value(serde_json::json!({"id": id, "description": "d", "status": "active", "created_ts": 1})).unwrap()
+        };
+        let phase = |m: &str, id: &str| -> Phase {
+            serde_json::from_value(serde_json::json!({"id": id, "mission_id": m, "description": "d", "status": "planned", "created_ts": 1})).unwrap()
+        };
+        for bad in ["../escape", "a/b", "a\\b", "..", ".", "", "a..b", "a\0b"] {
+            let refused = [
+                ("save_mission", save_mission(&mission(bad))),
+                ("save_phase mission", save_phase(&phase(bad, "p"))),
+                ("save_phase phase", save_phase(&phase("m", bad))),
+                ("save_task mission", save_task(bad, &task("p", "t"))),
+                ("save_task phase", save_task("m", &task(bad, "t"))),
+                ("save_task task", save_task("m", &task("p", bad))),
+                ("save_step mission", save_step(bad, "p", &step("s"))),
+                ("save_step phase", save_step("m", bad, &step("s"))),
+                ("save_step step", save_step("m", "p", &step(bad))),
+                ("load_task mission", load_task(bad, "p", "t").map(|_| ())),
+                ("load_task phase", load_task("m", bad, "t").map(|_| ())),
+                ("load_task task", load_task("m", "p", bad).map(|_| ())),
+                ("load_step mission", load_step(bad, "p", "s").map(|_| ())),
+                ("load_step phase", load_step("m", bad, "s").map(|_| ())),
+                ("load_step step", load_step("m", "p", bad).map(|_| ())),
+                ("load_tasks mission", load_tasks_for_phase(bad, "p").map(|_| ())),
+                ("load_tasks phase", load_tasks_for_phase("m", bad).map(|_| ())),
+                ("load_steps mission", load_steps_for_phase(bad, "p").map(|_| ())),
+                ("load_steps phase", load_steps_for_phase("m", bad).map(|_| ())),
+            ];
+            for (what, result) in refused {
+                let err = result.expect_err(what).to_string();
+                assert!(err.contains("is not a safe path segment"), "{what} {bad:?}: {err}");
+            }
+        }
+    }
 
-        let bad_step: crate::types::Step = serde_json::from_value(serde_json::json!({
-            "id": "../escape",
-            "task_id": "t-1",
-            "kind": "procedural.noop",
-            "created_ts": 1
-        }))
+    /// Ids an older darkmux stored keep loading: the record paths refuse only what leaves the directory.
+    #[test]
+    #[serial]
+    fn a_stored_id_with_dots_or_uppercase_still_round_trips() {
+        let _g = CrewGuard::new();
+        let step: crate::types::Step = serde_json::from_value(
+            serde_json::json!({"id": "unit-src.Foo", "task_id": "t", "kind": "procedural.noop", "created_ts": 1}),
+        )
         .unwrap();
-        let err = save_step("m-1", "p-1", &bad_step).unwrap_err().to_string();
-        assert!(err.contains("safe path segment"), "{err}");
+        save_step("M-1", "Build.v2", &step).unwrap();
+        assert_eq!(load_step("M-1", "Build.v2", "unit-src.Foo").unwrap().id, "unit-src.Foo");
     }
 }

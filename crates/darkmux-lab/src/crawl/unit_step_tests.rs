@@ -2440,32 +2440,6 @@ fn a_key_keeps_the_runtimes_ordinal_even_when_a_line_does_not_parse() {
     );
 }
 
-#[test]
-#[serial_test::serial] // scopes DARKMUX_HOME, a process-global
-fn a_unit_id_holding_a_separator_still_names_its_findings() {
-    let home = TempDir::new().unwrap();
-    let _g = HomeGuard::set(home.path());
-    save_phase(PHASE, MISSION);
-    let ws = TempDir::new().unwrap();
-    let plan = write_plan(ws.path(), "unnamed-predicate", "u/0001", &"a".repeat(40));
-    let out = seeded_out_dir(ws.path(), 2);
-    let kind =
-        DispatchUnitStepKind::with_dispatch(Arc::new(move |_| ok_result(envelope("stop", 1, 1, 10), out.clone())));
-    let step = unit_step(serde_json::json!({ "plan": plan.to_string_lossy(), "unit": "u/0001" }));
-    let outcome = kind.run(&step, &unit_task(), &BTreeMap::new(), &darkmux_crew::step_kinds::StepRunCtx::solo(darkmux_types::session_id::RunId::mission(MISSION).unwrap())).unwrap();
-    let body = darkmux_crew::step_output::Output::<UnitOutcome>::read(&outcome.output, darkmux_crew::step_output::labels::UNIT_OUTCOME)
-        .unwrap()
-        .body;
-
-    let session = UNIT_EXECUTION;
-    assert!(darkmux_crew::findings::is_safe_execution_segment(session), "a minted id is one path segment: {session}");
-    assert_eq!(body.findings, 2);
-    assert_eq!(
-        body.finding_refs.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
-        vec![format!("{session}/1"), format!("{session}/2")],
-    );
-}
-
 /// Resolves the seat from a fixture registry, never the operator's.
 struct ProfilesGuard(Option<String>);
 impl ProfilesGuard {
@@ -3241,5 +3215,27 @@ fn the_no_progress_bound_judges_the_dispatch_fold_not_the_out_dir() {
 fn every_config_the_gate_accepts_is_one_from_step_reads() {
     for (what, config) in darkmux_crew::step_config::sweep::gate_accepted(ConfigKind::DispatchUnit) {
         UnitStepConfig::from_step(&unit_step(config)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+}
+
+/// Why: #3741.
+#[test]
+#[serial_test::serial] // scopes DARKMUX_HOME, a process-global
+fn a_unit_id_that_is_not_a_safe_path_segment_is_refused_before_anything_is_written() {
+    let home = TempDir::new().unwrap();
+    let _g = HomeGuard::set(home.path());
+    save_phase(PHASE, MISSION);
+    let ws = TempDir::new().unwrap();
+    for id in ["../../../../escaped", "a/b", "..", "U.1"] {
+        let plan = write_plan(ws.path(), "unnamed-predicate", id, &"a".repeat(40));
+        let kind = DispatchUnitStepKind::with_dispatch(Arc::new(|_| panic!("a refused unit is never dispatched")));
+        let step = unit_step(serde_json::json!({"plan": plan.to_string_lossy(), "unit": id, "rule": "unnamed-predicate"}));
+        let ctx = darkmux_crew::step_kinds::StepRunCtx::solo(darkmux_types::session_id::RunId::mission(MISSION).unwrap());
+
+        let err = format!("{:#}", kind.run(&step, &unit_task(), &BTreeMap::new(), &ctx).unwrap_err());
+
+        assert!(err.contains("unit id contains invalid char"), "{id}: {err}");
+        assert!(!home.path().join("escaped").exists(), "{id}");
+        assert!(!home.path().join("missions").join(MISSION).join("units").exists(), "{id}");
     }
 }
