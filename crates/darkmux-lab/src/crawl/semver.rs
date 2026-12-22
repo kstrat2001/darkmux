@@ -1,18 +1,11 @@
-//! Minimal inline npm semver-range check for the `stale-consumer` edge rule
-//! (#1959 packet 1). Supports exact versions, `^`, `~`, `>=`, `x`/`*`
-//! wildcards, and `||` of any of those — the "minimal inline check" the
-//! packet-1 brief scopes. Anything else (hyphen ranges, `>`/`<`/`<=`
-//! comparators, dist-tags like `latest`, `workspace:*`, git/URL
-//! dependencies) is deliberately UNSUPPORTED: [`range_admits`] returns
-//! `None` rather than guessing, so the planner records `range_admits: null`
-//! plus a note naming the range instead of a wrong answer.
+//! A minimal npm range check for the `stale-consumer` rule. Unsupported syntax (hyphen ranges, `<`,
+//! dist-tags, git URLs) returns `None`, never a guess. Why: #1959.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct SemVer(u64, u64, u64);
 
 fn parse_semver(s: &str) -> Option<SemVer> {
-    // Strip prerelease/build metadata (`-rc.1`, `+build5`) — packet-1 scope
-    // treats a prerelease as its release-line core version for range checks.
+    // A prerelease counts as its release-line core version. Why: #1959.
     let core = s
         .trim()
         .trim_start_matches('v')
@@ -24,12 +17,7 @@ fn parse_semver(s: &str) -> Option<SemVer> {
     if parts.is_empty() || parts[0].is_empty() {
         return None;
     }
-    // A MISSING component (partial version like "1.2") defaults to 0. A
-    // PRESENT-but-unparseable component rejects the whole parse — the two
-    // are not the same thing. Collapsing them (an earlier draft did, via
-    // `.and_then(...).unwrap_or(0)`) silently mis-parsed a hyphen range
-    // like "1.2.3 - 2.3.4" as the plain version "1.2.0" (patch "3 " failed
-    // to parse and fell back to 0 instead of failing).
+    // A missing component is 0; one that is present and does not parse rejects the whole version. Why: #3953.
     let component = |i: usize| -> Option<u64> {
         match parts.get(i) {
             None => Some(0),
@@ -53,13 +41,8 @@ enum RangeToken {
 
 fn parse_range_token(tok: &str) -> Option<RangeToken> {
     let tok = tok.trim();
-    // Any of our supported forms (exact, ^, ~, >=, x/*) is a single
-    // whitespace-free word. Internal whitespace means a hyphen range
-    // ("1.2.3 - 2.3.4") or a multi-comparator range (">1.0.0 <2.0.0") —
-    // both unsupported. Without this guard, `parse_semver`'s prerelease
-    // stripping (splitting on '-') would silently truncate "1.2.3 - 2.3.4"
-    // down to a clean-looking "1.2.3" and mis-parse the whole hyphen range
-    // as if it were the exact version "1.2.3".
+    // Every supported form is one word. With a space, prerelease stripping would read the hyphen range
+    // "1.2.3 - 2.3.4" as exactly 1.2.3. Why: #3953.
     if tok.is_empty() || tok.chars().any(char::is_whitespace) {
         return None;
     }
@@ -77,9 +60,6 @@ fn parse_range_token(tok: &str) -> Option<RangeToken> {
     }
     if tok.contains('x') || tok.contains('X') {
         let parts: Vec<&str> = tok.split('.').collect();
-        // Every component must be a plain number or an x/* wildcard — a
-        // stray non-numeric, non-wildcard component (e.g. a build tag)
-        // means this isn't really a wildcard range, so bail to unsupported.
         if !parts
             .iter()
             .all(|p| p.parse::<u64>().is_ok() || p.eq_ignore_ascii_case("x") || *p == "*")
@@ -115,25 +95,17 @@ fn token_admits(token: &RangeToken, v: SemVer) -> bool {
     }
 }
 
-/// The prerelease tag (everything between the version core and any build
-/// metadata `+...`) of a semver string, if it carries one — `"8.1.1-rc.1"`
-/// -> `Some("rc.1")`, `"8.1.1"` -> `None`. Used by
-/// `crate::crawl::plan::plan` (#1959 finding 11) to note in the edge ledger
-/// that a prerelease's range check treats it as its release-line core
-/// version (the same normalization `parse_semver` already applies), rather
-/// than silently doing that with no record of it.
+/// Lets the planner note that a prerelease was checked as its core version. Why: #1959.
 pub fn prerelease_tag(s: &str) -> Option<String> {
     let core = s.trim().trim_start_matches('v');
-    // Strip build metadata (`+build5`) before hunting for the prerelease
-    // separator — `-` inside build metadata isn't a prerelease marker.
+    // A `-` inside build metadata does not start a prerelease.
     let without_build = core.split('+').next().unwrap_or(core);
     let mut parts = without_build.splitn(2, '-');
     let _version_core = parts.next();
     parts.next().filter(|tag| !tag.is_empty()).map(str::to_string)
 }
 
-/// Does `range` (an npm semver range string) admit `version`? `None` means
-/// "unsupported syntax — don't know", never a silent `false`.
+/// `None` means unsupported syntax, never a silent `false`. Why: #1959.
 pub fn range_admits(range: &str, version: &str) -> Option<bool> {
     let v = parse_semver(version)?;
     let range = range.trim();

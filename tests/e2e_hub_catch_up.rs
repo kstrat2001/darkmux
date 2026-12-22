@@ -1,19 +1,4 @@
-//! (#3062) `darkmux serve` runs the hub catch-up tick: the periodic check that
-//! backfills the outage a one-shot writer recorded into the hub, with no write
-//! of the daemon's own to trigger it.
-//!
-//! The sink's unit tests call `tick()` by hand and `spawn_tick_thread`
-//! directly, so deleting the daemon's one call to `spawn_hub_catch_up_thread`
-//! left every one of them green. This boots the real release daemon (a binary
-//! with no test-support cfg, which is what honors `DARKMUX_REDIS_URL`) on a
-//! throwaway Redis; the harness refuses a binary that ignores that URL
-//! (#3155). The outage watermark and the day file holding the missed
-//! record are written AFTER the daemon has finished starting (its first write
-//! is the only other thing that reads the watermark), so the record can reach
-//! the hub only through the tick.
-//!
-//! RED-PROVED by hand: removing the `spawn_hub_catch_up_thread()` call from
-//! `darkmux-serve`'s `run()` makes this test fail.
+//! The sink's unit tests call the tick by hand; only this boots the daemon that has to start it. Why: #3062.
 
 #![cfg(unix)]
 

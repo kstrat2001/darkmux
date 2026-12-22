@@ -1,92 +1,28 @@
-//! (#3832, bundle format 8) Where a run's isolated work ran, as `lab submit`
-//! shares it: each run's `isolation`, so the evals site can keep a Seatbelt
-//! run apart from a Docker one, and a run on Node 22 apart from one on 24.
-//!
-//! The shape, one per run (`null` when the run's manifest recorded no
-//! `isolation`: a run before run manifest 1.4):
-//!
-//! ```json
-//! "isolation": {
-//!   "sandbox": "seatbelt",
-//!   "tests": "seatbelt",
-//!   "image": null,
-//!   "runtimes": [
-//!     { "name": "node", "version": "24.22.3", "series": "24", "from": "darkmux", "used_by": ["model", "tests"] }
-//!   ]
-//! }
-//! ```
-//!
-//! A Docker run with `runtime.tests_on_host` names its image and lists two
-//! entries for Node, `from: "image"` used by the model and `from: "darkmux"`
-//! used by the tests: `docs/guide/lab.html` shows it whole.
-//!
-//! - `sandbox`: the `runtime.sandbox` the run's work ran in (`docker`,
-//!   `seatbelt`, `landlock`), or null when it ran in none (a one-call
-//!   dispatch) or the setting was refused.
-//! - `tests`: where its own tests (and its grader's suite) ran: `docker`,
-//!   `seatbelt`, `landlock`, or `host` (`runtime.tests_on_host`); null for a
-//!   run with no tests of its own.
-//! - `image`: under Docker only, the image the work ran in, as the eval pins
-//!   it (its digest included when it pins one), or `darkmux-runtime` when it
-//!   pins none; null for any other sandbox, which has no image.
-//! - `runtimes`: a list, each entry one build of one runtime the run used.
-//!   `version` is always exact and always measured or supplied, never a
-//!   declaration: `from: "darkmux"` is darkmux's own pinned build, as the run
-//!   recorded it (`isolation.runtimes`); `from: "image"` is what `<runtime>
-//!   --version` printed in a Docker run's image at `lab run`'s preflight
-//!   (`isolation.image_runtimes`). `series` is the line of releases the site
-//!   keeps apart: Node's major (`24`), Python's major and minor (`3.13`); null
-//!   for a runtime darkmux does not know a series for. `used_by` says which
-//!   part of the run it served, in this order: `model` (the model's work in
-//!   its sandbox) and `tests` (its tests and grader). Only a runtime the
-//!   workload declares is recorded. Whatever else the run used is not: under
-//!   Seatbelt or Landlock, darkmux's default managed Node, picked from the
-//!   project's own files (#3861); under Docker, the image's undeclared
-//!   runtimes; the host's own tools. So an empty list means none was
-//!   recorded (that, or a run before run manifest 1.5), never that none was
-//!   used.
-//!
-//! Nothing here comes from anything but the run's own manifest and the
-//! workload document the bundle proves the run used (for a Docker run's
-//! image name only). A workload's declaration is never shared as a version.
+//! (#3832, bundle format 8) A run's `isolation` as `lab submit` shares it.
+//! Its shape is in `docs/guide/lab.html`; what each key may claim is in #3860.
 
 use serde_json::{json, Map, Value};
 
-/// The bundle format that adds `isolation`.
 pub(super) const ISOLATION_SINCE: u64 = 8;
-/// A runtime darkmux supplied (its pinned build).
 pub const FROM_DARKMUX: &str = "darkmux";
-/// A runtime measured in a Docker run's image.
 pub const FROM_IMAGE: &str = "image";
-/// Tests run on the host itself (`runtime.tests_on_host`).
 pub const TESTS_ON_HOST: &str = "host";
-/// The part of a run that is the model's work in its sandbox.
 pub const USED_BY_MODEL: &str = "model";
-/// The part of a run that is its tests and grader.
 pub const USED_BY_TESTS: &str = "tests";
-/// The sandbox whose work runs in an image, by its setting value (the one
-/// spelling of it, the sandbox seam's).
 fn docker() -> &'static str {
     darkmux_sandbox::setting_value(darkmux_sandbox::BackendKind::Docker)
 }
 
-/// The image of a `docker:<image>` tests placement (`run_isolation`'s).
 fn docker_image(tests: &str) -> Option<&str> {
     tests.strip_prefix(docker())?.strip_prefix(':')
 }
-/// The longest `image` the site takes.
 pub(super) const MAX_IMAGE: usize = 200;
-/// The coding-task schema from which every grade says where its suite ran.
 const RAN_IN_SINCE: u64 = 11;
 
-/// The `runtime.sandbox` values (contract 9's registry).
 fn sandbox_tokens() -> &'static [&'static str] {
     <darkmux_types::config::SandboxKind as darkmux_types::config_enum::ConfigEnum>::TOKENS
 }
 
-/// The bundle's `isolation` for a run, from its manifest and the workload
-/// document it used; notes in `why` what it leaves out. Null when the run
-/// recorded none.
 pub fn isolation_from(manifest: &Value, workload: Option<&Value>, why: &mut Vec<String>) -> Value {
     let Some(iso) = manifest.get("isolation").filter(|v| v.is_object()) else {
         return Value::Null;
@@ -102,13 +38,10 @@ pub fn isolation_from(manifest: &Value, workload: Option<&Value>, why: &mut Vec<
     })
 }
 
-/// A sandbox this darkmux knows, by its setting value.
 fn sandbox_of(value: Option<&str>) -> Option<&'static str> {
     sandbox_tokens().iter().copied().find(|t| Some(*t) == value)
 }
 
-/// Where the tests ran: the host, or a sandbox (`docker:<image>` is Docker;
-/// its image is [`image_of`]'s).
 fn tests_of(value: Option<&str>) -> Option<&'static str> {
     let place = value.map(|t| {
         if docker_image(t).is_some() {
@@ -123,9 +56,7 @@ fn tests_of(value: Option<&str>) -> Option<&'static str> {
     }
 }
 
-/// A Docker run's image: the one its tests ran in, else the workload's
-/// pinned image (the dispatch's), else darkmux's runtime image. Null, with
-/// the reason, when the site would refuse it.
+/// The image the tests ran in, else the workload's pinned one, else darkmux's runtime image. Why: #3860.
 fn image_of(iso: &Value, workload: Option<&Value>, why: &mut Vec<String>) -> Option<String> {
     let tested = iso
         .get("tests")
@@ -140,9 +71,6 @@ fn image_of(iso: &Value, workload: Option<&Value>, why: &mut Vec<String>) -> Opt
     super::stack_string("isolation.image", Some(image.to_string()), MAX_IMAGE, why)
 }
 
-/// Which parts of a run a build from `from` served: darkmux's builds serve
-/// whatever ran on the host (a sandbox there, or tests there); an image's
-/// serve whatever ran in Docker.
 fn used_by(from: &str, sandbox: Option<&str>, tests: Option<&str>) -> Vec<&'static str> {
     let served = |place: Option<&str>| match from {
         FROM_DARKMUX => place.is_some_and(|p| p != docker()),
@@ -158,9 +86,8 @@ fn used_by(from: &str, sandbox: Option<&str>, tests: Option<&str>) -> Vec<&'stat
     parts
 }
 
-/// The runtimes the run used: darkmux's builds and the image's measured
-/// ones, each as the run recorded it, each naming the parts of the run it
-/// served; one that served none is not named.
+/// Only runtimes the workload declares are recorded, so an empty list means none recorded, never none used.
+/// Why: #3860, #3861.
 fn runtimes_of(iso: &Value, sandbox: Option<&str>, tests: Option<&str>) -> Vec<Value> {
     let mut out = Vec::new();
     for (key, from) in [("runtimes", FROM_DARKMUX), ("image_runtimes", FROM_IMAGE)] {
@@ -179,7 +106,6 @@ fn runtimes_of(iso: &Value, sandbox: Option<&str>, tests: Option<&str>) -> Vec<V
     out
 }
 
-/// One runtime build as the bundle names it.
 fn entry(name: &str, version: &str, from: &str, used_by: &[&str]) -> Value {
     json!({
         "name": name,
@@ -190,11 +116,8 @@ fn entry(name: &str, version: &str, from: &str, used_by: &[&str]) -> Value {
     })
 }
 
-/// Why a run whose recorded grade cannot be shown to be where its tests ran
-/// cannot be shared, or `None`: its grade's `ran_in` (darkmux records it
-/// since #3832) against the run's `isolation.tests`. A grade from before
-/// then claims nothing, unless the run's coding-task schema says a darkmux
-/// that records it graded it: then an older darkmux's regrade dropped it.
+/// A grade that names no placement claims nothing, unless the manifest's schema says one was recorded and since
+/// dropped. Why: #3832.
 pub fn regrade_moved(manifest: &Value) -> Option<String> {
     manifest
         .pointer("/verify/grade")
@@ -218,7 +141,6 @@ pub fn regrade_moved(manifest: &Value) -> Option<String> {
     }
 }
 
-/// A grade recorded in `graded`, for a run whose tests ran in `ran`.
 fn moved(graded: &str, ran: &str) -> String {
     format!(
         "its recorded grade ran its suite in `{graded}`, not where its tests ran (`{ran}`), so that verdict is not \
@@ -227,7 +149,6 @@ fn moved(graded: &str, ran: &str) -> String {
     )
 }
 
-/// A grade that no longer says where it ran, in a manifest at `schema`.
 fn dropped(schema: u64, ran: &str) -> String {
     format!(
         "its grade does not say where its suite ran, though the run is at coding-task schema {schema}, which a \
@@ -236,14 +157,10 @@ fn dropped(schema: u64, ran: &str) -> String {
     )
 }
 
-/// The keys of a run's `isolation`, every one required.
 const KEYS: [&str; 4] = ["sandbox", "tests", "image", "runtimes"];
-/// The keys of one runtime's entry, every one required.
 const RUNTIME_KEYS: [&str; 5] = ["name", "version", "series", "from", "used_by"];
-/// The most runtime entries one run names.
 pub(super) const MAX_RUNTIMES: usize = 8;
 
-/// The forms of a runtime entry's strings.
 struct RuntimeForms {
     name: regex::Regex,
     series: regex::Regex,
@@ -260,9 +177,7 @@ impl RuntimeForms {
 }
 
 impl super::Refusals {
-    /// (#3832) A run's `isolation` as the site's strict parser reads it: in
-    /// format 8 every run carries it, null or the documented object; below 8
-    /// it is an unknown key.
+    /// Every run carries the key in format 8; below 8 it is unknown to the site. Why: #3860.
     pub(super) fn isolation(&mut self, i: usize, run: &Value, version: u64, forms: &super::Forms) {
         let at = format!("runs[{i}].isolation");
         if version < ISOLATION_SINCE {
@@ -368,7 +283,6 @@ impl super::Refusals {
         }
     }
 
-    /// `used_by`: `model`, `tests` or both, in that order.
     fn used_by(&mut self, at: &str, v: &Value) {
         let parts: Option<Vec<&str>> = v
             .as_array()
@@ -385,7 +299,6 @@ impl super::Refusals {
         }
     }
 
-    /// `o[key]`, or a refusal naming it as missing.
     fn required<'a>(
         &mut self,
         at: &str,
@@ -400,14 +313,12 @@ impl super::Refusals {
         v
     }
 
-    /// A refusal for each key of `o` outside `keys`.
     fn only_keys(&mut self, at: &str, o: &Map<String, Value>, keys: &[&str]) {
         for k in o.keys().filter(|k| !keys.contains(&k.as_str())) {
             self.errs.push(format!("{at}.{k}: unknown key"));
         }
     }
 
-    /// Null or one of `values`.
     fn one_of(&mut self, v: &Value, at: &str, values: &[&str]) {
         if !v.is_null() && !v.as_str().is_some_and(|s| values.contains(&s)) {
             let list = values

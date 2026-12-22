@@ -1,28 +1,5 @@
-//! (#3831) A workload's declared runtimes (`workload.runtimes`) in a lab
-//! run: checked and installed at `lab run`'s preflight, before any model
-//! loads, and recorded by exact version in the run's manifest
-//! (`isolation.runtimes`).
-//!
-//! The declaration is read once, with the rest of the workload document,
-//! before the run; every dispatch and every contained command of the run
-//! gets it from there (`DispatchOpts::declared_runtimes`, `TestRunner`), so
-//! nothing a run writes can change which runtime it gets. The document lives
-//! in the eval, so its hash (`fixture.workload_sha256`, the registry's
-//! `content_hash`) covers the declaration.
-//!
-//! Where it applies: in a sandbox on the host (Seatbelt, Landlock) and for
-//! tests on the host (`runtime.tests_on_host`), darkmux supplies each pinned
-//! build, first on PATH; one it cannot supply refuses the run, naming the
-//! runtime, the version and the way out. Under Docker the workload's `image`
-//! supplies the runtimes: the declaration is checked for what no machine
-//! could supply (a runtime darkmux does not manage, a version it does not
-//! read or pin), and then (#3832) each declared runtime is measured in the
-//! image, once, at the preflight (`<runtime> --version` in a contained run
-//! of the image, before any model loads). A version the declaration does
-//! not name refuses the run, naming the declared and found versions and the
-//! image; the found version is what the run's manifest records
-//! (`isolation.image_runtimes`). A declaration is never recorded as a
-//! version: only a measured one is.
+//! A workload's declared runtimes, settled before any model loads: supplied by darkmux on the host, measured in the
+//! image under Docker. The manifest never records a declaration as a version. Why: #3831, #3832.
 
 use crate::providers::coding_task::RunPlacement;
 use crate::workloads::types::LoadedWorkload;
@@ -30,40 +7,26 @@ use anyhow::{bail, Result};
 use darkmux_crew::managed_toolchain::{self, declared, Declarations};
 use std::collections::BTreeMap;
 
-/// (#3832) What a command prints in an image (its stdout), or why it could
-/// not be read: one contained run of `image`. [`in_image`] in a run; a test
-/// passes its own.
+/// [`in_image`] in a run; a test passes its own.
 pub(crate) type Probe<'a> = &'a dyn Fn(&str, &str) -> std::result::Result<String, String>;
 
-/// (#3832) The image a Docker run's work runs in, from the workload's pinned
-/// image (`None`: darkmux's runtime image): [`run_image`] in a run.
+/// [`run_image`] in a run; a test passes its own.
 pub(crate) type ImageOf<'a> = &'a dyn Fn(Option<&str>, &RunPlacement) -> Result<String>;
 
-/// Whether a run placed by `placement` gets darkmux's runtimes: its sandbox
-/// is on the host, or its tests run on the host.
 pub(crate) fn supplied_here(placement: &RunPlacement) -> bool {
     placement.tests_on_host || placement.sandbox.as_ref().is_ok_and(|k| k.on_host())
 }
 
-/// The preflight: refuse a declaration no machine could supply, then, where
-/// `placement` gets darkmux's runtimes, install each declared build (a stat
-/// once it is there), so a runtime that cannot be had here refuses the run
-/// before any model loads. Each refusal names the workload, the runtime, the
-/// version and the way out.
+/// Runs before any model loads, so a runtime that cannot be had here refuses the run early. Why: #3831.
 pub(crate) fn preflight(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<BTreeMap<String, String>> {
     preflight_with(loaded, placement, &run_image, &in_image)
 }
 
-/// The image the run's work and its tests run in under Docker: the
-/// workload's pinned image, else darkmux's runtime image, resolved and
-/// version-checked as the tests' is (`lab_test_image_in`).
 fn run_image(pinned: Option<&str>, placement: &RunPlacement) -> Result<String> {
     darkmux_crew::contained_command::lab_test_image_in(darkmux_sandbox::BackendKind::Docker, pinned, placement.read_selection())
 }
 
-/// [`preflight`] with the image read by `probe`. Returns each declared
-/// runtime's version as measured in a Docker run's image (empty for any
-/// other sandbox, and for a workload that declares none).
+/// Returns the versions measured in a Docker run's image; empty for any other sandbox. Why: #3832.
 pub(crate) fn preflight_with(loaded: &LoadedWorkload, placement: &RunPlacement, image_of: ImageOf, probe: Probe) -> Result<BTreeMap<String, String>> {
     let workload = &loaded.manifest.workload;
     let problems = declared::problems(&workload.runtimes);
@@ -82,7 +45,7 @@ pub(crate) fn preflight_with(loaded: &LoadedWorkload, placement: &RunPlacement, 
     Ok(measured)
 }
 
-/// (#3834) Refuse a declared local-server runtime where the run's sandbox cannot hold one.
+/// Why: #3834.
 fn refuse_local_server(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<()> {
     let workload = &loaded.manifest.workload;
     let Ok(kind) = placement.sandbox else { return Ok(()) };
@@ -92,14 +55,11 @@ fn refuse_local_server(loaded: &LoadedWorkload, placement: &RunPlacement) -> Res
     }
 }
 
-/// Whether a run placed by `placement` does its model's work in an image.
 pub(crate) fn in_docker(placement: &RunPlacement) -> bool {
     placement.sandbox == Ok(darkmux_sandbox::BackendKind::Docker)
 }
 
-/// (#3832) Each declared runtime's version in the run's image, read by
-/// `probe`; the run is refused, every runtime named, when one cannot be read
-/// or the declaration does not name what the image has.
+/// One refusal names every runtime that failed, not just the first. Why: #3832.
 fn measure_image(loaded: &LoadedWorkload, image: &str, probe: Probe) -> Result<BTreeMap<String, String>> {
     let workload = &loaded.manifest.workload;
     let label = image_label(loaded);
@@ -119,10 +79,7 @@ fn measure_image(loaded: &LoadedWorkload, image: &str, probe: Probe) -> Result<B
     Ok(found)
 }
 
-/// (#3832 re-review F2) Each declared runtime measured in the image a
-/// Docker placement runs in (the run's, or a regrade's suite), named in
-/// messages by its label ([`image_label`]); empty for a workload that
-/// declares none.
+/// The image is the run's, or a regrade's suite's. Why: #3832.
 pub(crate) fn measure_in_image_of(loaded: &LoadedWorkload, placement: &RunPlacement, probe: Probe) -> Result<BTreeMap<String, String>> {
     if loaded.manifest.workload.runtimes.is_empty() {
         return Ok(BTreeMap::new());
@@ -130,14 +87,11 @@ pub(crate) fn measure_in_image_of(loaded: &LoadedWorkload, placement: &RunPlacem
     measure_image(loaded, &run_image(loaded.manifest.workload.image.as_deref(), placement)?, probe)
 }
 
-/// How a message names a Docker run's image: the workload's pinned image,
-/// else darkmux's runtime image.
 pub(crate) fn image_label(loaded: &LoadedWorkload) -> &str {
     loaded.manifest.workload.image.as_deref().unwrap_or(crate::lab::manifest::RUNTIME_IMAGE_TESTS)
 }
 
-/// (#3832) The exact version of `name` in `image` (`label` is how a message
-/// names it), when `declared` names it; else why not.
+/// `label` is how a message names `image`. Why: #3832.
 pub(crate) fn measure_one(name: &str, declared: &str, image: &str, label: &str, probe: Probe) -> std::result::Result<String, String> {
     let runtime = declared::runtime_named(name).ok_or_else(|| format!("darkmux does not supply runtime `{name}`"))?;
     let (display, command) = (runtime.display, runtime.version_command);
@@ -155,7 +109,6 @@ pub(crate) fn measure_one(name: &str, declared: &str, image: &str, label: &str, 
     Ok(exact)
 }
 
-/// Text from an image, trimmed and cut to a line a message can carry.
 fn cut(text: &str) -> String {
     let t = text.trim();
     match t.char_indices().nth(200) {
@@ -164,9 +117,7 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// (#3832) What `command` prints in `image`: one contained run of it (no
-/// network, an empty tree, bounded), through the sandbox seam like every
-/// command darkmux runs in a container.
+/// One contained run: no network, an empty tree, a time bound. Why: #3832.
 pub(crate) fn in_image(image: &str, command: &str) -> std::result::Result<String, String> {
     use darkmux_crew::contained_command::{self, Placement};
     let scratch = probe_scratch(&std::env::temp_dir())?;
@@ -187,8 +138,6 @@ pub(crate) fn in_image(image: &str, command: &str) -> std::result::Result<String
     probe_outcome(ran)
 }
 
-/// A fresh scratch dir for one probe under `base`, holding the empty `tree`
-/// its command runs in; else why it could not be made.
 fn probe_scratch(base: &std::path::Path) -> std::result::Result<std::path::PathBuf, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -198,8 +147,6 @@ fn probe_scratch(base: &std::path::Path) -> std::result::Result<std::path::PathB
     Ok(scratch)
 }
 
-/// What one probe's contained run read: its stdout when it succeeded, else
-/// why not.
 fn probe_outcome(
     ran: std::result::Result<darkmux_crew::bounded_command::Bounded, darkmux_crew::contained_command::NotRun>,
 ) -> std::result::Result<String, String> {
@@ -217,10 +164,9 @@ fn probe_outcome(
     }
 }
 
-/// How long one probe may take (a cold image start included).
+/// Allows for a cold image start. Why: #3832.
 const PROBE_SECONDS: u64 = 120;
 
-/// Install each declared build where `placement` gets darkmux's runtimes.
 fn install_here(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<()> {
     let workload = &loaded.manifest.workload;
     if !supplied_here(placement) {
@@ -244,9 +190,7 @@ fn install_here(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<()>
     }
 }
 
-/// What the run's manifest records as `isolation.runtimes`: the exact version
-/// of each runtime in `declared` on this host, where `on_host` says the run
-/// got darkmux's runtimes; empty otherwise (Docker: the image supplies them).
+/// Empty under Docker, where the image supplies the runtimes. Why: #3831.
 pub(crate) fn supplied(declared: &Declarations, on_host: bool) -> BTreeMap<String, String> {
     if !on_host {
         return BTreeMap::new();
@@ -257,9 +201,7 @@ pub(crate) fn supplied(declared: &Declarations, on_host: bool) -> BTreeMap<Strin
     )
 }
 
-/// (#3832) What the manifest records as `isolation.image_runtimes`: what
-/// the preflight measured in the image, where the run's work ran in Docker
-/// (`docker`); empty otherwise.
+/// Empty unless the run's work ran in Docker. Why: #3832.
 pub(crate) fn measured(loaded: &LoadedWorkload, docker: bool) -> BTreeMap<String, String> {
     if !docker {
         return BTreeMap::new();

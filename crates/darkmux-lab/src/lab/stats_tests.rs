@@ -1,16 +1,7 @@
-//! (#2855) Tests for the derived-metrics layer.
-//!
-//! Each of these encodes a WRONG NUMBER that was actually published before
-//! this module existed. Where a test's name says "not", the naive reading is
-//! the thing it fails on: assigning usage frames instead of summing them,
-//! reading one gate, counting an unbilled stream's seconds, averaging power
-//! across idle. Mutating the code back to the naive form turns the named
-//! test red — that is what each one is for.
+//! (#2855) Each test pins a wrong number that was once published. Why: #2859.
 
 use super::*;
 
-/// A `dispatch.start` bounds block as a producer writes it: every required
-/// knob present, `overrides` laid over the built-in defaults.
 fn bounds_json(overrides: serde_json::Value) -> serde_json::Value {
     let mut bounds = serde_json::json!({
         "max_tokens_per_call": {"value": null, "source": "built-in"},
@@ -28,7 +19,6 @@ fn line(v: serde_json::Value) -> String {
     format!("{v}\n")
 }
 
-/// A `model.completed` with an explicit (possibly null) completion count.
 fn completed(seq: u64, ct: Option<u64>, rt: u64) -> String {
     line(serde_json::json!({
         "type": "model.completed", "seq": seq,
@@ -48,8 +38,6 @@ fn stream(seq: u64, t0: u64, t1: Option<u64>) -> String {
     s
 }
 
-/// `traj` between the run's bookends — `dispatch.start` at 1,000,000 ms
-/// and a clean `dispatch.complete` after `wall_ms` — through the one fold.
 fn run_fold(traj: &str, wall_ms: u64) -> darkmux_trajectory::TrajectoryFold {
     let start = line(serde_json::json!({"type": "dispatch.start", "ts": 1_000_000u64, "model": "test-model"}));
     let end = line(serde_json::json!({
@@ -62,14 +50,8 @@ fn stats(traj: &str, wall_ms: u64) -> RunStats {
     derive_stats("t".into(), &run_fold(traj, wall_ms), FlowFacts::default(), None, None)
 }
 
-// ---------------------------------------------------------------------------
-// Tokens
-// ---------------------------------------------------------------------------
 
-/// One seq emits several usage frames — every checkpoint continuation
-/// reports its own. Assigning instead of accumulating kept only the last and
-/// undercounted a real run 15x (4,553 against 68,553), turning 173 tok/s
-/// into 11.5.
+/// Why: #2859.
 #[test]
 fn usage_frames_accumulate_within_one_turn_and_are_not_assigned() {
     let traj = format!(
@@ -85,9 +67,7 @@ fn usage_frames_accumulate_within_one_turn_and_are_not_assigned() {
 }
 
 
-/// A call that reported no usage adds 0 to the token totals, and the run
-/// says how many did, so a partly-reported total reads as a lower bound
-/// instead of the run's spend. A fully reported run says none and is quiet.
+/// Why: #3017.
 #[test]
 fn calls_that_reported_no_usage_are_counted_so_the_totals_read_as_a_lower_bound() {
     let partly = format!(
@@ -108,12 +88,8 @@ fn calls_that_reported_no_usage_are_counted_so_the_totals_read_as_a_lower_bound(
     assert!(!s.unreconciled().iter().any(|r| r.contains("lower bound")));
 }
 
-// ---------------------------------------------------------------------------
-// Tool calls
-// ---------------------------------------------------------------------------
 
-/// A failed tool call counts in `tool_calls_failed` and still counts in the
-/// total; a call that reports no `ok` predates the field and succeeded.
+/// A call that reports no `ok` predates the field and succeeded.
 #[test]
 fn a_failed_tool_call_is_counted_apart_from_the_total() {
     let call = |seq: u64, name: &str, ok: Option<bool>| {
@@ -130,17 +106,11 @@ fn a_failed_tool_call_is_counted_apart_from_the_total() {
     assert_eq!(s.tool_calls.get("bash"), Some(&1));
 }
 
-// ---------------------------------------------------------------------------
-// Billing
-// ---------------------------------------------------------------------------
 
-/// A NULL `completion_tokens` is an UNBILLED stream, not a zero: the gate
-/// ended the call, so the endpoint's final usage frame never arrived. Its
-/// SECONDS are present while its TOKENS are absent, and counting both
-/// against each other reported 13.0 tok/s for an engine measured at 116.
+/// Why: #2855.
 #[test]
 fn a_null_usage_frame_is_an_unbilled_stream_not_a_zero() {
-    // 80s unbilled, then a 20s billed stream carrying 2,000 tokens.
+    // 80 s unbilled, then a 20 s billed stream of 2,000 tokens.
     let traj = format!(
         "{}{}{}{}",
         stream(1, 0, Some(80_000)),
@@ -161,9 +131,7 @@ fn a_null_usage_frame_is_an_unbilled_stream_not_a_zero() {
     assert!(s.unreconciled().iter().any(|r| r.contains("billed streams")));
 }
 
-/// Energy per token has to run over the SAME subset the tokens came from.
-/// Mixing all-generation seconds with billed-only tokens inflated one figure
-/// 6.9x.
+/// Why: #2855.
 #[test]
 fn energy_per_token_uses_billed_seconds_not_all_generation() {
     let traj = format!(
@@ -178,15 +146,11 @@ fn energy_per_token_uses_billed_seconds_not_all_generation() {
         ..Default::default()
     };
     let s = derive_stats("t".into(), &run_fold(&traj, 120_000), flows, None, None);
-    // 40 W x 20 billed seconds / 2 thousand tokens = 400 J per 1k tokens.
-    // Over all 100 generation seconds it would read 2,000 — five times high,
-    // exactly the unbilled fraction.
+    // 40 W over 20 billed seconds for 2 thousand tokens; all 100 seconds would read 2,000.
     assert_eq!(s.pkg_j_per_1k_tokens, Some(400.0));
 }
 
-/// A seq can carry MORE THAN ONE stream: an aborted turn is retried under
-/// the same seq. Keying spans by seq collapsed the pair and mis-timed both
-/// (measured: an 87.1s abort and its 8.8s retry, both seq 2).
+/// Why: #2855.
 #[test]
 fn two_streams_under_one_seq_are_timed_separately() {
     let traj = format!(
@@ -202,9 +166,6 @@ fn two_streams_under_one_seq_are_timed_separately() {
     assert_eq!(s.gen_ms_billed, 8_800, "the retry is what was billed");
 }
 
-/// A stream that never ended is a run that died mid-call. Its generation
-/// time is unknown, not zero, and the check says so rather than letting the
-/// silence read as a fast turn.
 #[test]
 fn an_unterminated_stream_is_reported_not_silently_zero() {
     let traj = format!("{}{}", stream(1, 0, Some(1_000)), stream(2, 2_000, None));
@@ -215,14 +176,8 @@ fn an_unterminated_stream_is_reported_not_silently_zero() {
     assert!(!s.checks.frames_match_streams, "no usage frames arrived for either");
 }
 
-// ---------------------------------------------------------------------------
-// The two gates
-// ---------------------------------------------------------------------------
 
-/// There are TWO gates. A reader that keys on `dispatch.checkpoint` alone
-/// reports zero degeneracy on runs the STREAM gate cut — which is how a
-/// campaign's 202 streaming observations and 9 degenerate turns became
-/// invisible.
+/// Why: #2859.
 #[test]
 fn both_gates_are_counted_and_never_conflated() {
     let traj = format!(
@@ -246,10 +201,7 @@ fn both_gates_are_counted_and_never_conflated() {
     assert_eq!(s.gates.checkpoint.policy.as_deref(), Some("enforce"));
 }
 
-/// Under `observe` the runtime RECORDS a degenerate finding and does not act
-/// on it: `would_conclude` is true while the verdict stays `continue`.
-/// Reading the verdict as the judgment makes every observing run look clean,
-/// which is the exact claim the policy exists to test.
+/// Why: #2859.
 #[test]
 fn observe_separates_the_finding_from_the_action() {
     let traj = line(serde_json::json!({
@@ -263,9 +215,7 @@ fn observe_separates_the_finding_from_the_action() {
     assert_eq!(s.gates.checkpoint.policy.as_deref(), Some("observe"));
 }
 
-/// The ratio is carried at full precision, because rounding it away changes
-/// the verdict: 0.2499837 rounds to `0.25` at 4dp and then reads as sitting
-/// ON the threshold, while the comparison the runtime made is a strict `<`.
+/// Why: #2859.
 #[test]
 fn a_tail_ratio_is_not_rounded_into_the_threshold() {
     let traj = line(serde_json::json!({
@@ -276,17 +226,13 @@ fn a_tail_ratio_is_not_rounded_into_the_threshold() {
     let r = s.gates.checkpoint.min_tail_ratio.unwrap();
     assert_eq!(r, 0.2499837, "carried as measured, not rounded");
     assert!(r < DEGENERATE_TAIL_RATIO);
-    // The trap, stated: at four decimals this number IS the threshold.
+    // At four decimals this number is the threshold.
     assert_eq!(format!("{r:.4}"), "0.2500");
     assert_eq!(format!("{:.*}", TAIL_RATIO_DISPLAY_DP, r), "0.249984");
     assert_eq!(s.gates.checkpoint.degenerate_turns_by_ratio, vec![1], "strictly below 0.25");
     assert!(s.checks.verdict_matches_ratio);
 }
 
-/// The threshold here is a COPY of the runtime's — the runtime crate is not
-/// a workspace member and cannot be imported. So it is never trusted alone:
-/// when the recorded judgment and the re-derived one name different turns,
-/// the check says the copy has drifted rather than quietly picking one.
 #[test]
 fn a_verdict_the_threshold_does_not_reproduce_is_surfaced() {
     let traj = line(serde_json::json!({
@@ -298,8 +244,6 @@ fn a_verdict_the_threshold_does_not_reproduce_is_surfaced() {
     assert!(s.unreconciled().iter().any(|r| r.contains("disagree")));
 }
 
-/// A checkpoint carrying no ratio is evidence of nothing; treating a missing
-/// ratio as a perfect 1.0 would report the turn as healthy.
 #[test]
 fn a_checkpoint_without_a_ratio_does_not_count_as_healthy() {
     let traj = line(serde_json::json!({
@@ -312,12 +256,8 @@ fn a_checkpoint_without_a_ratio_does_not_count_as_healthy() {
 
 
 
-// ---------------------------------------------------------------------------
-// Channels, time, rest
-// ---------------------------------------------------------------------------
 
-/// `model.reasoning` is the THINKING channel and `model.partial` is content.
-/// They differ by more than 10x, so neither may be quoted as "output chars".
+/// Why: #2859.
 #[test]
 fn reasoning_and_content_chars_are_counted_as_separate_channels() {
     let traj = format!(
@@ -333,9 +273,7 @@ fn reasoning_and_content_chars_are_counted_as_separate_channels() {
     assert_eq!(s.reasoning_chars_per_s, Some(4326.3));
 }
 
-/// Wall carries a thermal penalty charged PER TURN, so an engine taking more
-/// turns pays more rest at identical thermals. `active_ms` is the figure a
-/// cross-engine comparison uses (#2848).
+/// Why: #2848.
 #[test]
 fn active_time_excludes_rest() {
     let s = stats(&rest(120_000), 400_000);
@@ -343,9 +281,7 @@ fn active_time_excludes_rest() {
     assert!(s.checks.rest_within_wall);
 }
 
-/// The thermal ratchet doubles the delay after a serious episode. A run whose
-/// rests are not all the same length was slowed mid-run, which would
-/// otherwise read as the run-index trend a blocked design looks for.
+/// Why: #2859.
 #[test]
 fn distinct_rest_delays_expose_the_thermal_ratchet() {
     let turns: String = (1..=4).map(|seq| completed(seq, Some(10), 0)).collect();
@@ -363,11 +299,7 @@ fn distinct_rest_delays_expose_the_thermal_ratchet() {
     assert_eq!(s.rest_ms_per_turn, Some(15_000.0));
 }
 
-/// The same rest delay recurring is the ordinary case — one thermal budget,
-/// paid repeatedly at the same rate — and must NOT read as the ratchet
-/// having fired. (Mutation survivor: `rest_delays.len() > 1` mutated to
-/// `> 0` stayed green under the WHOLE suite, because nothing asserted the
-/// negative case — a repeated, not-yet-escalated delay.)
+/// Why: #2870.
 #[test]
 fn a_repeated_identical_rest_delay_does_not_fire_the_ratchet() {
     let traj = format!(
@@ -381,11 +313,7 @@ fn a_repeated_identical_rest_delay_does_not_fire_the_ratchet() {
     assert!(!s.thermal_ratchet_fired);
 }
 
-/// (Frontier review, 2026-09-23) The governor's ratchet is ONE-WAY — it only
-/// ever multiplies the duty-cycle delay, never divides it back down
-/// (`thermal_governor.rs`). Two distinct thermal delays where the SECOND is
-/// SMALLER cannot be the ratchet firing; the old "more than one distinct
-/// value" predicate could not tell this from a genuine escalation.
+/// Why: #2870.
 #[test]
 fn a_decreasing_thermal_delay_does_not_fire_the_ratchet() {
     let traj = format!(
@@ -398,9 +326,7 @@ fn a_decreasing_thermal_delay_does_not_fire_the_ratchet() {
     assert!(!s.thermal_ratchet_fired, "a decrease is not the one-way ratchet");
 }
 
-/// A distinct delay from an unrelated, non-thermal rest reason (a pace-file
-/// pause, say) must not be mistaken for the governor's ratchet — only
-/// `thermal-duty-cycle` rests carry ratchet evidence.
+/// Why: #2870.
 #[test]
 fn a_non_thermal_rest_with_a_different_delay_does_not_fire_the_ratchet() {
     let traj = format!(
@@ -413,10 +339,6 @@ fn a_non_thermal_rest_with_a_different_delay_does_not_fire_the_ratchet() {
     assert!(!s.thermal_ratchet_fired, "only one thermal-duty-cycle delay exists; nothing escalated");
 }
 
-/// A turn whose reasoning chars and reasoning tokens imply an impossible
-/// ratio is listed, not averaged in. Comparing against TOTAL completion
-/// tokens instead flagged three healthy turns whose output was mostly
-/// tool-call arguments.
 #[test]
 fn an_implausible_chars_per_token_turn_is_listed() {
     let traj = format!(
@@ -431,9 +353,6 @@ fn an_implausible_chars_per_token_turn_is_listed() {
     assert_eq!(s.suspect_turns[0].reasoning_chars_per_token, 900.0);
 }
 
-// ---------------------------------------------------------------------------
-// Host telemetry
-// ---------------------------------------------------------------------------
 
 fn telem(ts: u64, gpu_pct: u64, w: f64) -> String {
     line(serde_json::json!({
@@ -446,13 +365,7 @@ fn telem(ts: u64, gpu_pct: u64, w: f64) -> String {
     }))
 }
 
-/// Power averaged across the whole run mixes inference with idle and
-/// understates load by whatever fraction of the run was tool calls and rest.
-/// Busy-only, with the duty cycle beside it, is the honest pair.
-///
-/// (Revised after review: the first version of this test put four samples
-/// in the first 30 ms of a 100 s run and asserted 50 s busy — it enshrined
-/// the extrapolation it should have refused. These samples cover the run.)
+/// Why: #2859.
 #[test]
 fn power_is_averaged_over_busy_samples_only_with_a_duty_cycle() {
     let from = 1_000_000; // `metrics()`'s start
@@ -487,8 +400,7 @@ fn power_is_averaged_over_busy_samples_only_with_a_duty_cycle() {
     assert!(s.checks.have_telemetry_samples);
 }
 
-/// (#3331) An Omarchy sample: a package total with no rails, no GPU
-/// utilization, no thermal state, and board sensors.
+/// (#3331) An Omarchy sample: a package total, with no rails, GPU utilization or thermal state.
 fn omarchy_telem(ts: u64, pkg_mw: u64, nand_c: f64) -> String {
     line(serde_json::json!({
         "action": "machine.telemetry",
@@ -501,9 +413,7 @@ fn omarchy_telem(ts: u64, pkg_mw: u64, nand_c: f64) -> String {
     }))
 }
 
-/// (#3402) The highest GPU draw counts every sample in the window, busy or
-/// not: a GPU that drew power on samples under the utilization line did
-/// work, which the busy-only mean cannot say.
+/// Why: #3402.
 #[test]
 fn the_highest_gpu_draw_counts_samples_that_were_not_busy() {
     let from = 1_000_000;
@@ -526,11 +436,7 @@ fn the_highest_gpu_draw_counts_samples_that_were_not_busy() {
     assert!(!s.host_unmeasured.contains_key("gpu_w_max"), "{:?}", s.host_unmeasured);
 }
 
-/// (#3331) With no GPU utilization, a sample is busy when it was taken
-/// inside a model stream. The package watts and energy follow from that;
-/// the GPU duty, the rails and the thermal state are absent with a reason,
-/// never zero, and "never capped" is not claimed for a host that reads no
-/// speed limit.
+/// Why: #3331.
 #[test]
 fn a_host_with_no_gpu_figure_is_busy_inside_its_model_streams() {
     let from = 1_000_000;
@@ -543,7 +449,6 @@ fn a_host_with_no_gpu_figure_is_busy_inside_its_model_streams() {
     );
     let mut flows = FlowFacts::default();
     scan_flow_lines(raw.as_bytes(), from, from + 100_000, None, &mut flows);
-    // One stream across the first half of the run.
     let traj = format!("{}{}", stream(1, from + 1_000, Some(from + 55_000)), completed(1, Some(1_000), 0));
     let s = derive_stats("t".into(), &run_fold(&traj, 100_000), flows, None, None);
 
@@ -566,7 +471,7 @@ fn a_host_with_no_gpu_figure_is_busy_inside_its_model_streams() {
     assert!(s.checks.have_telemetry_samples && s.checks.telemetry_covers_run);
 }
 
-/// macOS samples carry every figure, so nothing is listed as unmeasured.
+/// Why: #3331.
 #[test]
 fn a_host_that_reads_everything_lists_nothing_unmeasured_but_board_sensors() {
     let from = 1_000_000;
@@ -578,7 +483,6 @@ fn a_host_that_reads_everything_lists_nothing_unmeasured_but_board_sensors() {
     assert_eq!(s.host_unmeasured.keys().collect::<Vec<_>>(), vec!["board_temp_c_max_busy"]);
 }
 
-/// Samples that were all idle leave the package figures absent, and say why.
 #[test]
 fn package_figures_with_no_busy_sample_say_so() {
     let from = 1_000_000;
@@ -590,8 +494,6 @@ fn package_figures_with_no_busy_sample_say_so() {
     assert_eq!(s.host_unmeasured.get("pkg_w_busy").map(String::as_str), Some("no telemetry sample in the run window was busy"));
 }
 
-/// The sampler runs continuously; only samples inside the run's own window
-/// describe the run.
 #[test]
 fn telemetry_outside_the_run_window_is_ignored() {
     let raw = format!("{}{}{}", telem(50, 96, 40.0), telem(150, 96, 40.0), telem(250, 96, 40.0));
@@ -600,8 +502,6 @@ fn telemetry_outside_the_run_window_is_ignored() {
     assert_eq!(flows.samples.len(), 1);
 }
 
-/// No telemetry means the power arm has no data — said plainly, rather than
-/// reported as zero watts.
 #[test]
 fn absent_telemetry_reads_as_absent_not_as_zero_watts() {
     let s = stats("", 1_000);
@@ -611,14 +511,8 @@ fn absent_telemetry_reads_as_absent_not_as_zero_watts() {
     assert!(s.unreconciled().iter().any(|r| r.contains("no host telemetry")));
 }
 
-// ---------------------------------------------------------------------------
-// End to end over a run directory
-// ---------------------------------------------------------------------------
 
-/// Flow files are named by UTC date. A reader that picks files by NAME
-/// returns nothing for a run that crossed midnight, or for any run read the
-/// next morning — so files are chosen by what they could contain, and both
-/// days' files are read here.
+/// Why: #2859.
 #[test]
 fn a_run_that_crossed_midnight_reads_both_days_files() {
     let run = tempfile::TempDir::new().unwrap();
@@ -643,8 +537,6 @@ fn a_run_that_crossed_midnight_reads_both_days_files() {
     std::fs::write(
         run.path().join("manifest.json"),
         serde_json::json!({
-            // The shape the manifest actually writes — `{passed, details}`,
-            // not a bare string.
             "verify": {"passed": true, "details": "verify command exited 0"},
             "ok": true, "session_id": "sid-1",
             "model_hardware": [{"model": "m", "from": "managed", "hardware": "submitting-machine"}]
@@ -653,8 +545,7 @@ fn a_run_that_crossed_midnight_reads_both_days_files() {
     )
     .unwrap();
 
-    // Yesterday's file carries the dispatch bounds; today's carries a busy
-    // sample. A one-file reader misses whichever it did not name.
+    // Yesterday's file holds the bounds, today's a busy sample.
     std::fs::write(
         flows.path().join("2026-09-21.jsonl"),
         line(serde_json::json!({
@@ -676,9 +567,6 @@ fn a_run_that_crossed_midnight_reads_both_days_files() {
     assert!(s.unreconciled().is_empty(), "a clean run quotes cleanly: {:?}", s.unreconciled());
 }
 
-/// A knob a newer writer adds to `dispatch.start.bounds` survives into the run's
-/// stats: the block is read as the map it is on the wire, not through the typed
-/// struct, which would drop a name this build does not declare.
 #[test]
 fn a_knob_this_build_does_not_declare_survives_into_the_stats() {
     let run = tempfile::TempDir::new().unwrap();
@@ -712,10 +600,7 @@ fn a_knob_this_build_does_not_declare_survives_into_the_stats() {
     assert_eq!(s.gates.checkpoint.policy.as_deref(), Some("enforce"), "the policy still reads through the typed knob");
 }
 
-/// (#3236, run stats 2.6.0) What the run's dispatch changed in its workspace
-/// is read from its own terminal record: counts only, as the flow carries
-/// them. A run whose record predates flow 2.10.0 has none, which is not "no
-/// changes".
+/// Why: #3236.
 #[test]
 fn the_runs_workspace_changes_come_from_its_terminal_record() {
     let stats_of = |terminal: serde_json::Value| {
@@ -767,13 +652,8 @@ fn the_runs_workspace_changes_come_from_its_terminal_record() {
     assert_eq!(super::RUN_STATS_SCHEMA_VERSION, "2.6.0");
 }
 
-// ---------------------------------------------------------------------------
-// A run directory with no trajectory
-// ---------------------------------------------------------------------------
 
-/// A run without a trajectory has no derivable numbers, and says so rather
-/// than returning a page of zeros. A `metrics.json` beside it (written
-/// until 4.0) changes nothing: it is never read.
+/// Why: #2992.
 #[test]
 fn a_run_without_a_trajectory_is_an_error_not_a_page_of_zeros() {
     let run = tempfile::TempDir::new().unwrap();
@@ -783,9 +663,7 @@ fn a_run_without_a_trajectory_is_an_error_not_a_page_of_zeros() {
     assert!(err.to_string().contains("no trajectory events"), "got: {err}");
 }
 
-/// (#3035) `run stats` refuses a trajectory a newer darkmux wrote, as
-/// `run inspect` does: its counts could silently omit what the newer shape
-/// added. One check (`inspect::checked_run_trajectory`) serves both.
+/// Why: #3035.
 #[test]
 fn stats_refuses_a_trajectory_from_a_newer_darkmux() {
     let run = tempfile::TempDir::new().unwrap();
@@ -799,7 +677,6 @@ fn stats_refuses_a_trajectory_from_a_newer_darkmux() {
     assert!(err.contains("written by a newer darkmux (trajectory `99.0`") && err.contains("Upgrade darkmux."), "{err}");
 }
 
-/// A missing flow directory is not an error — it means no power arm.
 #[test]
 fn a_missing_flow_directory_is_not_an_error() {
     let run = tempfile::TempDir::new().unwrap();
@@ -813,15 +690,9 @@ fn a_missing_flow_directory_is_not_an_error() {
     assert_eq!(s.wall_ms, 1_000);
 }
 
-// ---------------------------------------------------------------------------
-// The scan is bounded by the run, not by the archive
-// ---------------------------------------------------------------------------
 
-/// A minute, in the same unit as the run window.
 const MIN: u64 = 60_000;
 
-/// Write a flow file and stamp its modification time, so a test controls
-/// what the file-selection bound sees.
 fn flow_file(dir: &Path, name: &str, body: &str, mtime_ms: u64) {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();
@@ -830,7 +701,6 @@ fn flow_file(dir: &Path, name: &str, body: &str, mtime_ms: u64) {
         .unwrap();
 }
 
-/// A run directory whose window is `[start, start + wall]`.
 fn run_at(start: u64, wall: u64) -> tempfile::TempDir {
     let run = tempfile::TempDir::new().unwrap();
     std::fs::write(
@@ -845,15 +715,11 @@ fn run_at(start: u64, wall: u64) -> tempfile::TempDir {
     run
 }
 
-/// Junk the scan would have to parse if it opened the file: many lines of
-/// real-shaped records, none of them this run's.
 fn filler(n: usize, ts: u64) -> String {
     (0..n).map(|i| telem(ts + i as u64, 0, 0.0)).collect()
 }
 
-/// A file last written before the run began cannot contain any of it, and is
-/// never opened. Without this bound one `stats` call read 289 MB across 125
-/// files to describe a run that lasted four minutes.
+/// Why: #2859.
 #[test]
 fn a_flow_file_last_written_before_the_run_is_never_opened() {
     let start = 1_000 * MIN;
@@ -871,8 +737,7 @@ fn a_flow_file_last_written_before_the_run_is_never_opened() {
     assert_eq!(s.samples_busy, 1, "and the run's own sample is still found");
 }
 
-/// A file is abandoned once its own clock passes the end of the window.
-/// Files are append-only, so everything after that line is later still.
+/// Why: #2859.
 #[test]
 fn the_scan_stops_once_the_file_clock_passes_the_window() {
     let start = 1_000 * MIN;
@@ -892,9 +757,7 @@ fn the_scan_stops_once_the_file_clock_passes_the_window() {
     assert_eq!(s.samples_busy, 1);
 }
 
-/// The whole point, stated as a property: growing the archive does not grow
-/// the work. Ten old files or a thousand, one `stats` call reads the same
-/// lines.
+/// Why: #2859.
 #[test]
 fn the_cost_of_a_stats_call_does_not_grow_with_the_archive() {
     let start = 100_000 * MIN;
@@ -917,9 +780,6 @@ fn the_cost_of_a_stats_call_does_not_grow_with_the_archive() {
     assert_eq!(lines_for(200), 2);
 }
 
-/// Session records land a little outside the runtime's own window: the host
-/// writes `dispatch start` before the runtime stamps `started_at_unix_ms`.
-/// The slack keeps them; the telemetry bound does not widen with it.
 #[test]
 fn the_window_slack_keeps_session_records_but_not_outside_telemetry() {
     let start = 1_000 * MIN;
@@ -935,7 +795,7 @@ fn the_window_slack_keeps_session_records_but_not_outside_telemetry() {
         })),
         telem(start + MIN, 96, 40.0),
     );
-    // The session record precedes the run start; the slack keeps it.
+    // Before the run's start; the slack keeps it.
     flow_file(flows.path(), "d.jsonl", &body, start + 2 * MIN);
     let s = compute_from_dir(run.path(), flows.path()).unwrap();
     assert_eq!(s.flow_records_in_window, 1);
@@ -943,14 +803,7 @@ fn the_window_slack_keeps_session_records_but_not_outside_telemetry() {
     assert_eq!(s.samples_busy, 1, "the pre-run sample is not averaged into the run");
 }
 
-// ---------------------------------------------------------------------------
-// Merge-gate review, 2026-09-23. Each test below reproduces a PROVEN finding:
-// a wrong figure that passed every check, or a guard no test pinned.
-// ---------------------------------------------------------------------------
 
-/// Review MF1: `aborts` counted distinct SEQS. A turn aborted twice (the
-/// retry was aborted too) is two aborts. Measured: a real run with four
-/// abort records reported three.
 #[test]
 fn every_abort_counts_not_every_aborted_turn() {
     let abort = |seq: u64| line(serde_json::json!({"type": "dispatch.gate.abort", "seq": seq}));
@@ -966,10 +819,6 @@ fn rest(ms: u64) -> String {
 
 
 
-/// Review MF3: the "longest span on an aborted seq" guess ran even when null
-/// frames had already identified the unbilled span exactly, so a SHORT abort
-/// followed by a LONG billed retry marked the retry unbilled. Measured in the
-/// probe: 700 tok/s against a true 100.
 #[test]
 fn a_short_abort_then_a_long_retry_keeps_the_retry_billed() {
     let traj = format!(
@@ -988,8 +837,6 @@ fn a_short_abort_then_a_long_retry_keeps_the_retry_billed() {
     assert_eq!(s.tok_per_s, Some(100.0));
 }
 
-/// When frames and streams do NOT pair, null-frame indexes are not trusted:
-/// a frame missing from the middle would shift every later index.
 #[test]
 fn a_null_frame_is_not_paired_by_index_when_counts_differ() {
     let traj = format!(
@@ -1014,10 +861,7 @@ fn telem_at(ts: u64, gpu_pct: u64, interval_ms: u64) -> String {
     }))
 }
 
-/// Review MF4: two samples in the last ten seconds of a ten-minute run
-/// (the daemon started late) extrapolated to 600 s busy and 21 kJ, with no
-/// caveat. Busy time and energy are withheld when telemetry does not cover
-/// the run.
+/// Why: #2859.
 #[test]
 fn sparse_telemetry_withholds_busy_time_and_energy() {
     let from = 1_000_000; // `metrics()`'s start
@@ -1032,9 +876,6 @@ fn sparse_telemetry_withholds_busy_time_and_energy() {
     assert!(s.unreconciled().iter().any(|r| r.contains("telemetry")));
 }
 
-/// The sampler slows to ~51 s when idle and runs at ~5 s while busy, so
-/// counting SAMPLES over-weights busy time. Each sample is weighted by the
-/// interval it closes (`interval_ms`, measured equal to the actual gap).
 #[test]
 fn duty_is_weighted_by_time_not_by_sample_count() {
     let from = 1_000_000; // `metrics()`'s start
@@ -1050,8 +891,7 @@ fn duty_is_weighted_by_time_not_by_sample_count() {
     assert!(s.checks.telemetry_covers_run);
 }
 
-/// Review C5: `cumulative_chars` restarts with every stream, so the per-seq
-/// maximum dropped every stream but the largest on a retried turn.
+/// `cumulative_chars` restarts with every stream.
 #[test]
 fn content_chars_sum_across_streams_on_one_seq() {
     let partial = |n: u64| line(serde_json::json!({"type": "model.partial", "seq": 1, "cumulative_chars": n}));
@@ -1066,8 +906,6 @@ fn content_chars_sum_across_streams_on_one_seq() {
     assert_eq!(s.content_chars, 5_000);
 }
 
-/// Review C6: one invalid byte made `read_to_string` fail and the whole day
-/// file vanished, counted as neither read nor skipped.
 #[test]
 fn an_undecodable_flow_file_is_still_read() {
     let start = 1_000 * MIN;
@@ -1086,9 +924,6 @@ fn an_undecodable_flow_file_is_still_read() {
     );
 }
 
-/// Review C7: the stop bound's slack was unpinned. A session record written
-/// just after the run ends, after a telemetry line already past `run_to`,
-/// is still this run's.
 #[test]
 fn a_session_record_just_after_the_run_is_kept() {
     let start = 1_000 * MIN;
@@ -1105,9 +940,6 @@ fn a_session_record_just_after_the_run_is_kept() {
     assert_eq!(s.flow_records_in_window, 1);
 }
 
-/// Review C7: the open bound's slack was unpinned. The host writes `dispatch
-/// start` before the runtime stamps its start; a file last written in that
-/// gap still holds the run's bounds.
 #[test]
 fn a_file_last_written_just_before_the_run_is_still_opened() {
     let start = 1_000 * MIN;
@@ -1123,8 +955,6 @@ fn a_file_last_written_just_before_the_run_is_still_opened() {
     assert!(s.bounds.contains_key("max_turns"));
 }
 
-/// Review C8: an implausible chars-per-token turn was computed and never
-/// shown; a run with no flow records raised nothing.
 #[test]
 fn suspect_turns_and_missing_flow_records_are_caveats() {
     let traj = format!(
@@ -1139,8 +969,7 @@ fn suspect_turns_and_missing_flow_records_are_caveats() {
     assert!(u.iter().any(|r| r.contains("flow records")), "{u:?}");
 }
 
-/// Review M1: records written before `would_conclude` existed carry only the
-/// verdict. A conclusion there still counts as the finding.
+/// Records from before `would_conclude` existed carry only the verdict.
 #[test]
 fn an_older_checkpoint_without_would_conclude_still_counts_its_conclusion() {
     let traj = line(serde_json::json!({"type": "dispatch.checkpoint", "seq": 1, "tail_ratio": 0.1, "verdict": "conclude"}));
@@ -1148,14 +977,12 @@ fn an_older_checkpoint_without_would_conclude_still_counts_its_conclusion() {
     assert_eq!(s.gates.checkpoint.degenerate_turns, vec![1]);
 }
 
-/// Review M9: rest longer than wall is impossible; the check must fail.
 #[test]
 fn rest_longer_than_wall_fails_its_check() {
     let s = stats(&rest(5_000), 1_000);
     assert!(!s.checks.rest_within_wall);
 }
 
-/// Review M10: a second end record for one stream must not re-time it.
 #[test]
 fn a_duplicate_end_does_not_re_time_a_closed_stream() {
     let traj = format!(
@@ -1167,8 +994,6 @@ fn a_duplicate_end_does_not_re_time_a_closed_stream() {
     assert_eq!(s.gen_ms_all, 1_000);
 }
 
-/// Review M17: the runtime's comparison is strict. A ratio of exactly the
-/// threshold is NOT degenerate.
 #[test]
 fn a_ratio_exactly_at_the_threshold_is_not_degenerate() {
     let traj = line(serde_json::json!({
@@ -1180,17 +1005,12 @@ fn a_ratio_exactly_at_the_threshold_is_not_degenerate() {
     assert!(s.checks.verdict_matches_ratio);
 }
 
-/// Review C12: a run id that does not resolve read as "a run without runtime
-/// metrics", which sent the reader looking in the wrong place.
 #[test]
 fn a_run_that_does_not_exist_says_so() {
     let err = compute_from_dir(Path::new("/nonexistent/run-xyz"), Path::new("/nonexistent")).unwrap_err();
     assert!(err.to_string().contains("no run directory"), "got: {err}");
 }
 
-/// Review M14: when frames and streams do NOT pair, the fallback marks the
-/// LONGEST span on an aborted seq as the unbilled one (the gate fires at the
-/// end of the run it killed). Nothing pinned longest over shortest.
 #[test]
 fn without_a_pairing_the_longest_span_on_an_aborted_seq_is_the_unbilled_one() {
     let traj = format!(
@@ -1221,11 +1041,6 @@ fn with_policy_bound(value: &str) -> FlowFacts {
     f
 }
 
-/// A run with no checkpoint records (a clean run, or any run under `off`)
-/// showed no policy at all, though `dispatch start.bounds` recorded it. That
-/// made a healthy `enforce` run and an `off` run look identical, the exact
-/// ambiguity the detector policy exists to remove. Measured on a real
-/// `observe` run with no checkpoints.
 #[test]
 fn the_policy_is_read_from_the_bounds_when_no_checkpoint_recorded_it() {
     let s = derive_stats("t".into(), &run_fold("", 1_000), with_policy_bound("off"), None, None);
@@ -1233,9 +1048,6 @@ fn the_policy_is_read_from_the_bounds_when_no_checkpoint_recorded_it() {
     assert_eq!(s.checks.policy_consistent, None, "one source, nothing to compare");
 }
 
-/// The host resolves the policy it records in the bounds, but the runtime
-/// reads its OWN environment inside the container. When the two disagree,
-/// the policy that ran is not the one the operator's settings say.
 #[test]
 fn a_policy_the_runtime_did_not_run_is_flagged() {
     let traj = line(serde_json::json!({
@@ -1248,11 +1060,7 @@ fn a_policy_the_runtime_did_not_run_is_flagged() {
     assert!(s.unreconciled().iter().any(|r| r.contains("policy")));
 }
 
-// ---------------------------------------------------------------------------
-// Re-review of the coverage rule, 2026-09-23.
-// ---------------------------------------------------------------------------
 
-/// Coverage over `from..from+wall` for raw telemetry lines.
 fn coverage_of(raw: &str, wall: u64) -> RunStats {
     let from = 1_000_000; // `metrics()`'s start
     let mut flows = FlowFacts::default();
@@ -1261,7 +1069,7 @@ fn coverage_of(raw: &str, wall: u64) -> RunStats {
 }
 
 fn old_telem(off: u64, gpu: u64) -> String {
-    // Telemetry as recorded before 2026-09-05: no `interval_ms`.
+    // Telemetry from before 2026-09-05 has no `interval_ms`.
     line(serde_json::json!({
         "action": "machine.telemetry",
         "payload": {"sampled_at_ms": 1_000_000 + off, "sampler_cost_ms": 1, "gpu_pct": gpu,
@@ -1273,10 +1081,6 @@ fn new_telem(off: u64, gpu: u64, interval: u64) -> String {
     telem_at(1_000_000 + off, gpu, interval)
 }
 
-/// Re-review MF1: a sample with no `interval_ms` reached all the way back to
-/// the previous sample or the window start, so no gap was ever visible. Every
-/// run recorded before 2026-09-05 is like this. Two samples in the last ten
-/// seconds of a ten-minute run passed as 600 s busy and 27 kJ.
 #[test]
 fn old_telemetry_without_an_interval_still_shows_its_gaps() {
     let s = coverage_of(&format!("{}{}", old_telem(590_000, 96), old_telem(595_000, 96)), 600_000);
@@ -1284,8 +1088,6 @@ fn old_telemetry_without_an_interval_still_shows_its_gaps() {
     assert_eq!(s.busy_ms, None);
 }
 
-/// Re-review MF1, second shape: an unstamped first sample claimed the whole
-/// unobserved start of the run, so duty was made up.
 #[test]
 fn an_unstamped_first_sample_does_not_claim_the_unobserved_start() {
     let mut raw = old_telem(300_000, 0);
@@ -1296,8 +1098,6 @@ fn an_unstamped_first_sample_does_not_claim_the_unobserved_start() {
     assert!(!s.checks.telemetry_covers_run);
 }
 
-/// Re-review N4: the tail after the last sample is the only thing that sees
-/// a sampler that stopped partway through a run.
 #[test]
 fn a_sampler_that_stops_partway_fails_coverage() {
     let raw: String = (1..=60).map(|i| new_telem(i * 5_000, 96, 5_000)).collect();
@@ -1306,8 +1106,6 @@ fn a_sampler_that_stops_partway_fails_coverage() {
     assert!(s.telemetry_max_gap_ms.unwrap() >= 300_000);
 }
 
-/// Re-review N6: the allowance is TWICE the typical interval. A 15 s hole in
-/// a 5 s cadence is a hole.
 #[test]
 fn a_gap_of_three_intervals_fails_coverage() {
     let raw = format!(
@@ -1322,10 +1120,7 @@ fn a_gap_of_three_intervals_fails_coverage() {
     assert!(!s.checks.telemetry_covers_run);
 }
 
-/// Re-review N9: when the sampler switches from busy to idle cadence, the
-/// first idle sample is stamped with the idle interval but only the time
-/// since the previous sample is new. Counting its whole stamped interval
-/// double-counts, and halves this duty.
+/// The first idle sample carries the whole idle interval, but only the time since the previous sample is new.
 #[test]
 fn an_interval_overlapping_the_previous_sample_is_not_counted_twice() {
     let mut raw: String = (1..=10).map(|i| new_telem(i * 5_000, 96, 5_000)).collect();
@@ -1334,8 +1129,6 @@ fn an_interval_overlapping_the_previous_sample_is_not_counted_twice() {
     assert_eq!(s.gpu_duty_pct, Some(90.9), "50 s busy of 55 s; double-counting reads 49.5");
 }
 
-/// Re-review C3: an entry that opens but cannot be read (a directory named
-/// like a day file, or a read error midway) was counted as read, silently.
 #[test]
 fn a_flow_file_that_cannot_be_read_to_the_end_is_counted() {
     let start = 1_000 * MIN;
@@ -1348,8 +1141,6 @@ fn a_flow_file_that_cannot_be_read_to_the_end_is_counted() {
     assert!(s.unreconciled().iter().any(|r| r.contains("could not be read to the end")));
 }
 
-/// Re-review N14: the `files_unreadable` counter had no test. A file that
-/// cannot be opened is counted, so the scan's totals always add up.
 #[cfg(unix)]
 #[test]
 fn a_flow_file_that_cannot_be_opened_is_counted() {
@@ -1366,11 +1157,7 @@ fn a_flow_file_that_cannot_be_opened_is_counted() {
     assert_eq!(s.flow_scan.files_total, s.flow_scan.files_read + s.flow_scan.files_skipped + s.flow_scan.files_unreadable);
 }
 
-/// (#2833) A run whose manifest predates the work gate (`schema_version` <
-/// 6) but whose fixture declares `baseline.test_count` must be flagged
-/// `verify_ungated` — its `verify: pass` is the old, vacuous "exited 0"
-/// signal, not the gated one, and must never be silently compared as if it
-/// were.
+/// Why: #2833.
 #[test]
 fn a_pre_gate_run_on_a_baselined_fixture_is_flagged_ungated() {
     let run = tempfile::TempDir::new().unwrap();
@@ -1400,8 +1187,7 @@ fn a_pre_gate_run_on_a_baselined_fixture_is_flagged_ungated() {
     assert!(s.verify_ungated, "a pre-gate run on a baselined fixture must be flagged");
 }
 
-/// The same manifest, but already gated (`schema_version: 6`) — must NOT be
-/// flagged, even though the fixture still declares a baseline.
+/// Why: #2833.
 #[test]
 fn a_gated_run_on_the_same_fixture_is_not_flagged_ungated() {
     let run = tempfile::TempDir::new().unwrap();
@@ -1431,8 +1217,7 @@ fn a_gated_run_on_the_same_fixture_is_not_flagged_ungated() {
     assert!(!s.verify_ungated);
 }
 
-/// A pre-gate run on a fixture with NO baseline declared must not be
-/// flagged — the gate never would have applied to it anyway.
+/// Why: #2833.
 #[test]
 fn a_pre_gate_run_on_an_unbaselined_fixture_is_not_flagged_ungated() {
     let run = tempfile::TempDir::new().unwrap();
@@ -1462,13 +1247,8 @@ fn a_pre_gate_run_on_an_unbaselined_fixture_is_not_flagged_ungated() {
     assert!(!s.verify_ungated);
 }
 
-// ---------------------------------------------------------------------------
-// An interrupted run (#3014)
-// ---------------------------------------------------------------------------
 
-/// Promise: `run stats` on an interrupted run reports what completed plus an
-/// interrupted marker, not "no trajectory events". The run dir holds what the
-/// interrupt path preserved: the events so far and a terminal `interrupted`.
+/// Why: #3014.
 #[test]
 fn an_interrupted_run_reports_what_completed_and_says_it_was_interrupted() {
     let run = tempfile::TempDir::new().unwrap();
@@ -1496,7 +1276,6 @@ fn an_interrupted_run_reports_what_completed_and_says_it_was_interrupted() {
     assert!(crate::lab::stats_set::flags(&s).contains(&"INTERRUPTED"), "and the table flags it");
 }
 
-/// The inverse: a run that ended on its own carries no interrupted caveat.
 #[test]
 fn a_run_that_ended_on_its_own_is_not_flagged_interrupted() {
     let s = compute_from_dir(run_at(1_000_000, 5_000).path(), tempfile::TempDir::new().unwrap().path()).unwrap();
@@ -1504,11 +1283,7 @@ fn a_run_that_ended_on_its_own_is_not_flagged_interrupted() {
     assert!(!crate::lab::stats_set::flags(&s).contains(&"INTERRUPTED"));
 }
 
-// ---------------------------------------------------------------------------
-// Prefill, decode and context (Kain, 2026-10-23)
-// ---------------------------------------------------------------------------
 
-/// Output on the open stream on `seq` at `ts`, `generated_chars` so far `g`.
 fn output(seq: u64, ts: u64, g: u64) -> String {
     line(serde_json::json!({
         "type": "model.partial", "seq": seq, "ts": ts,
@@ -1516,7 +1291,6 @@ fn output(seq: u64, ts: u64, g: u64) -> String {
     }))
 }
 
-/// A stream from `t0` to `t1` whose output starts at `first` and goes on.
 fn streamed(seq: u64, t0: u64, first: u64, t1: u64) -> String {
     format!("{}{}{}{}", stream(seq, t0, None), output(seq, first, 4), output(seq, first + 1, 40), stream_end(seq, t1))
 }
@@ -1532,13 +1306,10 @@ fn prompt(seq: u64, prompt_tokens: u64, ct: u64) -> String {
     }))
 }
 
-/// `tok_per_s` runs over the whole stream, so a long prompt's processing
-/// reads as slow generation. Decode speed leaves the wait for the first
-/// token out; the wait itself is reported as time to first token.
+/// Why: #3352.
 #[test]
 fn decode_speed_leaves_out_the_wait_for_the_first_token() {
-    // Two billed streams: 8s then 2s before the first token, 10s and 8s long,
-    // 1,000 tokens each. Decode runs over (10-8) + (8-2) = 8s.
+    // Two billed streams of 1,000 tokens, 10 s and 8 s long, waiting 8 s and 2 s: decode runs over 2 + 6 = 8 s.
     let traj = format!(
         "{}{}{}{}",
         streamed(1, 0, 8_000, 10_000),
@@ -1555,8 +1326,6 @@ fn decode_speed_leaves_out_the_wait_for_the_first_token() {
     assert_eq!(s.context_peak_tokens, Some(48_000));
 }
 
-/// An unbilled stream's tokens are unknown, so its wait is left out of the
-/// decode time just as its seconds are left out of `tok_per_s`.
 #[test]
 fn decode_speed_uses_the_billed_streams_only() {
     let traj = format!(
@@ -1572,10 +1341,7 @@ fn decode_speed_uses_the_billed_streams_only() {
     assert_eq!(s.first_token_ms_median, Some(10_000), "the unbilled stream's wait is not a measured one");
 }
 
-/// (Argon review) A reply that arrived in one chunk was done at its first
-/// token: the milliseconds to the stream's end are teardown, and dividing by
-/// them read 200,000 tok/s. It keeps its time to first token and is left out
-/// of decode, tokens and time both.
+/// After the only chunk the stream is just teardown; dividing by it read 200,000 tok/s. Why: #3953.
 #[test]
 fn a_reply_in_one_chunk_is_left_out_of_decode_speed() {
     let traj = format!(
@@ -1597,9 +1363,7 @@ fn a_reply_in_one_chunk_is_left_out_of_decode_speed() {
     assert_eq!(alone.first_token_ms_max, Some(1_000));
 }
 
-/// A billed stream with tokens but no first-output mark (a runtime from
-/// before #2877, or one that sent no partials) leaves the split unknown:
-/// null, never the whole stream.
+/// Why: #3352.
 #[test]
 fn with_no_first_output_mark_decode_and_first_token_are_null_not_guessed() {
     let traj = format!("{}{}", stream(1, 0, Some(10_000)), prompt(1, 6_000, 1_000));
@@ -1623,13 +1387,8 @@ fn with_no_first_output_mark_decode_and_first_token_are_null_not_guessed() {
     assert_eq!(m.first_token_ms_median, Some(2_000), "the marked stream's wait is still a measurement");
 }
 
-// ---------------------------------------------------------------------------
-// Whose machine the host figures describe
-// ---------------------------------------------------------------------------
 
-/// A finished run of `model` that billed 800 tokens over 8 s, while this
-/// machine's GPU read busy throughout (its own work, or another run's), with
-/// `snapshot` as the manifest's `model_hardware` (no manifest when `None`).
+/// Bills 800 tokens over 8 s while this machine's GPU reads busy throughout.
 fn busy_run(model: &str, snapshot: Option<serde_json::Value>) -> RunStats {
     let start = 1_000 * MIN;
     let run = tempfile::TempDir::new().unwrap();
@@ -1651,7 +1410,6 @@ fn busy_run(model: &str, snapshot: Option<serde_json::Value>) -> RunStats {
     compute_from_dir(run.path(), flows.path()).unwrap()
 }
 
-/// The host figures a run would publish as its own.
 fn attributed(s: &RunStats) -> Vec<(&'static str, bool)> {
     vec![
         ("gpu_w_busy", s.gpu_w_busy.is_some()),
@@ -1677,10 +1435,7 @@ fn served(from: &str, hardware: Option<&str>) -> serde_json::Value {
     serde_json::json!([entry])
 }
 
-/// A hosted seat's run while this machine's GPU was busy with something
-/// else (a parallel local lab run): the watts, energy per token and thermal
-/// states are this machine's, never the run's. They are kept apart, and
-/// each withheld figure says why.
+/// Why: #3644.
 #[test]
 fn a_hosted_run_reports_no_host_figures_as_its_own() {
     let s = busy_run("m", Some(served("provider", Some("unknown"))));
@@ -1698,7 +1453,7 @@ fn a_hosted_run_reports_no_host_figures_as_its_own() {
     assert_eq!(s.tok_per_s, Some(100.0), "the run's own work is still measured");
 }
 
-/// A remote peer (another Mac's endpoint, declared `unknown`) is the same.
+/// Why: #3644.
 #[test]
 fn a_remote_peer_run_reports_no_host_figures_as_its_own() {
     let s = busy_run("m", Some(served("endpoint", Some("unknown"))));
@@ -1707,7 +1462,6 @@ fn a_remote_peer_run_reports_no_host_figures_as_its_own() {
     assert!(s.this_machine.is_some());
 }
 
-/// A run this machine served keeps every figure, and nothing is set apart.
 #[test]
 fn a_local_run_keeps_its_host_figures() {
     for snap in [served("managed", Some("submitting-machine")), served("endpoint", Some("submitting-machine"))] {
@@ -1720,11 +1474,7 @@ fn a_local_run_keeps_its_host_figures() {
     }
 }
 
-/// (Operator, 2026-11-17: "withhold those runs that don't have hardware")
-/// A run that did not record which machine served it (from before darkmux
-/// recorded it, or an endpoint that declared none) gets none of this
-/// machine's figures as its own: they are withheld, each with the reason,
-/// and kept apart under `this_machine`.
+/// Why: #3644.
 #[test]
 fn a_run_with_unrecorded_hardware_withholds_its_host_figures() {
     for s in [busy_run("m", None), busy_run("m", Some(served("endpoint", None)))] {
@@ -1740,9 +1490,7 @@ fn a_run_with_unrecorded_hardware_withholds_its_host_figures() {
     }
 }
 
-/// The run's model is found by id or identifier, with or without darkmux's
-/// namespace; a snapshot that names another model still decides when every
-/// entry agrees, and decides nothing when they disagree.
+/// Why: #3644.
 #[test]
 fn the_runs_model_is_found_in_the_snapshot() {
     use darkmux_types::Hardware::{SubmittingMachine, Unknown};
@@ -1763,8 +1511,6 @@ fn the_runs_model_is_found_in_the_snapshot() {
     assert_eq!(served_hardware(None, Some("a")), None);
 }
 
-/// With no telemetry in the window there is nothing of this machine's to
-/// keep apart, and nothing to list as withheld.
 #[test]
 fn a_hosted_run_without_telemetry_keeps_nothing_apart() {
     let mut s = stats("", 10_000);
@@ -1774,7 +1520,6 @@ fn a_hosted_run_without_telemetry_keeps_nothing_apart() {
     assert!(s.host_unmeasured.is_empty(), "{:?}", s.host_unmeasured);
 }
 
-/// With no telemetry, a run with no hardware has nothing to withhold.
 #[test]
 fn unrecorded_hardware_without_telemetry_withholds_nothing() {
     let mut s = stats("", 10_000);
@@ -1783,11 +1528,7 @@ fn unrecorded_hardware_without_telemetry_withholds_nothing() {
     assert!(s.host_unmeasured.is_empty(), "{:?}", s.host_unmeasured);
 }
 
-/// (#3644 review) A profile can list the same model twice: managed on this
-/// machine, and on a peer's endpoint. The wire name tells them apart
-/// (`darkmux:<id>` is the managed one, a bare name the endpoint's), so it is
-/// matched before the namespace is stripped; a run the peer served keeps
-/// none of this machine's watts.
+/// Why: #3644.
 #[test]
 fn the_wire_name_tells_a_managed_model_from_a_peers_of_the_same_name() {
     use darkmux_types::Hardware::{SubmittingMachine, Unknown};
@@ -1803,8 +1544,7 @@ fn the_wire_name_tells_a_managed_model_from_a_peers_of_the_same_name() {
     assert_eq!((here.pkg_w_busy, here.pkg_j_per_1k_tokens), (Some(47.0), Some(470.0)));
 }
 
-/// Several entries a name matches, with nothing to choose between them,
-/// decide nothing: the run's hardware is not recorded, and says so.
+/// Why: #3644.
 #[test]
 fn a_name_several_entries_match_decides_nothing() {
     let entry = |hardware: &str, endpoint: &str| {
@@ -1824,17 +1564,13 @@ fn a_name_several_entries_match_decides_nothing() {
     );
 }
 
-/// The `model_hardware` snapshot a run on profile `p` of `registry` records.
 fn snapshot_of(registry: serde_json::Value) -> serde_json::Value {
     let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(registry).unwrap();
     reg.materialize_endpoints();
     serde_json::to_value(crate::lab::manifest::model_hardware_of(&reg.profiles["p"])).unwrap()
 }
 
-/// (#3644 re-review) A profile may list one id twice. When every entry the
-/// name matches says the same machine, that is the answer: one hosted id
-/// on two providers, or one id on two peers, is still served elsewhere, and
-/// the same managed model listed twice is still this machine's.
+/// Why: #3644.
 #[test]
 fn entries_that_agree_decide_even_when_several_match() {
     use darkmux_types::Hardware::{SubmittingMachine, Unknown};
@@ -1862,9 +1598,7 @@ fn entries_that_agree_decide_even_when_several_match() {
     assert_eq!(here.pkg_w_busy, Some(47.0));
 }
 
-/// A run another machine served whose compactor ran on a model this
-/// machine served drew on this machine; its records say how many calls.
-/// A compactor model the snapshot does not name cannot be placed.
+/// Why: #3644.
 #[test]
 fn a_hosted_runs_compactor_calls_on_this_machine_are_counted() {
     let call = |model: &str| line(serde_json::json!({"type": "compaction.call", "generation": 1, "ts": 5, "requested_model": model}));
@@ -1882,9 +1616,7 @@ fn a_hosted_runs_compactor_calls_on_this_machine_are_counted() {
     assert_eq!(compactor_calls_here(&traj(&[]), None), Some(0), "no compaction, no local model work");
 }
 
-/// `compactor_calls_here` is read for a run this machine is not known to
-/// have served, and only there: a local run's model work is this
-/// machine's anyway.
+/// Why: #3644.
 #[test]
 fn compactor_calls_here_is_read_only_for_a_run_served_elsewhere() {
     let hosted = busy_run("m", Some(served("provider", Some("unknown"))));
@@ -1894,10 +1626,7 @@ fn compactor_calls_here_is_read_only_for_a_run_served_elsewhere() {
     assert_eq!(busy_run("m", None).compactor_calls_here, Some(0), "read for a run with no hardware too");
 }
 
-/// (#3644 third review) The runtime writes `compaction.call` only for a
-/// compactor call that got a reply. A local compaction that timed out,
-/// errored or was killed leaves only its `compaction.start`, and still drew
-/// on this machine: each start counts, placed by its `requested_model`.
+/// Why: #3644.
 #[test]
 fn a_compaction_that_got_no_reply_still_counts_as_work_here() {
     let start = |model: Option<&str>| {
@@ -1921,10 +1650,7 @@ fn a_compaction_that_got_no_reply_still_counts_as_work_here() {
     assert_eq!(compactor_calls_here(&call, Some(&snap)), Some(1), "a trajectory with replies and no starts");
 }
 
-/// (#3644 third review) A managed Flint server always answers to `flint`
-/// (rec has no `--name`), so a Flint run sends `flint`, never its snapshot
-/// entry's id. In a profile beside a hosted seat, that name is the managed
-/// entry's, and the run is this machine's, as `lab submit` reads it.
+/// Why: #3953.
 #[test]
 fn a_flint_run_is_its_managed_entry_beside_a_hosted_seat() {
     let snap = snapshot_of(serde_json::json!({

@@ -1,13 +1,4 @@
-//! `darkmux lab characterize` — opinionated single-command "QA my Mac" entry.
-//!
-//! Wraps `lab_run` against the `quick-q` smoke workload (or whatever the
-//! user names) on the active profile, then formats a single-screen verdict:
-//! wall clock, verify status, classification, suggested next step.
-//!
-//! This is the MVP shape — the v1 "characterize" command will run a small
-//! battery of workloads (smoke + bounded + open-ended) and produce a
-//! distribution. For now this is a thin polish layer over a single dispatch
-//! so a fresh user can answer *"does my Mac handle this?"* with one command.
+//! `darkmux lab characterize`: a verdict from a single smoke dispatch, not a distribution. Why: #3953.
 
 use crate::lab::dispatch_end::DispatchEnd;
 use crate::lab::run::{lab_run, RunOpts, RunOutcome};
@@ -33,11 +24,9 @@ pub fn characterize(opts: &CharacterizeOpts) -> Result<CharacterizeReport> {
         runs: 1,
         config_path: opts.config.clone(),
         quiet: true,
-        // characterize() is an internal utility operation — uses default
-        // runtime (internal, post-Phase-D).
-        // characterize() is not a loop-variation surface (#986).
+        // Not a loop-variation surface. Why: #986.
         loop_override: None,
-        // characterize() never injects engagement-context (#1004).
+        // Never injects engagement context. Why: #1004.
         inject_context: None,
     };
     let outcomes = lab_run(run_opts)?;
@@ -51,7 +40,6 @@ pub fn print_report(r: &CharacterizeReport) {
     print!("{}", render_report(r));
 }
 
-/// The text `lab characterize` prints.
 pub(crate) fn render_report(r: &CharacterizeReport) -> String {
     let mut out = String::new();
     p!(out, "darkmux characterize: workload `{}`", r.workload);
@@ -63,8 +51,7 @@ pub(crate) fn render_report(r: &CharacterizeReport) -> String {
             DispatchEnd::Failed => "✗",
         };
         p!(out, "  {} {}: {}", status, o.run_id, format_seconds(o.duration_ms));
-        // A note can quote what a verify command printed, which the model's
-        // code wrote: shown as text, never acted on by the terminal.
+        // A note can quote what model-written code printed, so the terminal must never act on it. Why: #3641.
         for note in &o.notes {
             p!(out, "      {}", darkmux_types::user_files::escape_text(note));
         }
@@ -87,10 +74,7 @@ pub(crate) fn render_report(r: &CharacterizeReport) -> String {
     out
 }
 
-/// The one-line verdict: a failed or errored dispatch dominates an escalated
-/// one, which dominates a failed
-/// verify, which dominates the wall-clock read of the runs that completed.
-/// `None` when there were no runs.
+/// Precedence: a failed dispatch, an escalated one, a failed verify, then the wall-clock read. Why: #3039.
 fn verdict(outcomes: &[RunOutcome]) -> Option<String> {
     if outcomes.is_empty() {
         return None;
@@ -132,9 +116,7 @@ fn format_seconds(duration_ms: u128) -> String {
     }
 }
 
-/// Rough first-pass classifier for a single quick-q-shaped dispatch on
-/// Apple Silicon. Bigger (multi-workload) characterization will replace
-/// this with comparison to shipped baselines.
+/// Rough cutoffs for a quick-q-shaped dispatch on Apple Silicon, not measured baselines. Why: #3953.
 fn classify_wall_clock(secs: u128) -> &'static str {
     match secs {
         0..=10 => "fast: single-turn dispatch in expected range for any modern Apple Silicon",
@@ -179,7 +161,6 @@ mod tests {
         CharacterizeReport { workload: "w".into(), outcomes }
     }
 
-    /// The whole report for one passing run, byte for byte.
     #[test]
     fn a_passing_run_renders_the_full_report() {
         let text = render_report(&report(vec![outcome("r1", true, None, 8)]));
@@ -193,8 +174,6 @@ mod tests {
         );
     }
 
-    /// A failed dispatch dominates a failed verify; a failed verify
-    /// dominates the timing read; a verify nothing declared is not a failure.
     #[test]
     fn the_verdict_names_the_worst_outcome() {
         let v = |o: Vec<RunOutcome>| verdict(&o).unwrap();
@@ -206,9 +185,7 @@ mod tests {
         assert_eq!(verdict(&[]), None);
     }
 
-    /// (F2) A deliberate escalation is not a failure: not marked failed, and
-    /// the verdict says the runtime handed the work up, never "dispatch failed".
-    /// A real failure beside it still dominates the verdict.
+    /// Why: #3039.
     #[test]
     fn an_escalated_run_is_not_marked_failed_and_the_verdict_says_escalated() {
         let mut esc = outcome("e", false, Some(false), 1);
@@ -224,8 +201,6 @@ mod tests {
         assert!(both.starts_with("at least one dispatch failed"), "{both}");
     }
 
-    /// Several runs: a failed dispatch is marked, and there is no re-run
-    /// hint and no verdict line when there are no runs.
     #[test]
     fn the_report_marks_failures_and_drops_the_rerun_hint_for_several_runs() {
         let text = render_report(&report(vec![outcome("a", false, None, 1), outcome("b", true, None, 1)]));
@@ -235,7 +210,6 @@ mod tests {
         assert!(!empty.contains("verdict:"), "{empty}");
     }
 
-    /// `characterize` runs the workload once, quietly, through `lab_run`.
     #[test]
     #[serial_test::serial]
     fn characterize_runs_the_workload_once() {
@@ -253,8 +227,7 @@ mod tests {
         assert_eq!(crate::lab::run::exit_code(&r.outcomes), 1, "a failed verify fails characterize");
     }
 
-    /// (#2986) A run whose provider errored is marked and names its error,
-    /// and the verdict is a failed dispatch.
+    /// Why: #2986.
     #[test]
     fn an_errored_run_is_marked_with_its_error() {
         let mut errored = outcome("r2", false, None, 0);
@@ -265,8 +238,7 @@ mod tests {
         assert!(text.contains("verdict: at least one dispatch failed"), "{text}");
     }
 
-    /// A verify note quoting command output that holds an OSC 0 title, a
-    /// screen clear and an OSC 52 clipboard write prints as text.
+    /// The note holds an OSC 0 title, a screen clear and an OSC 52 clipboard write. Why: #3641.
     #[test]
     fn a_hostile_note_prints_inert() {
         let mut o = outcome("r1", true, Some(false), 3);

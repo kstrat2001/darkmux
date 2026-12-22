@@ -1,6 +1,4 @@
-// Local parity-check helper (NOT for commit): dump the built-in bundler's
-// BundleSet as JSON for structural diff against bundler.py output.
-// Usage: cargo run -p darkmux-lab --example dump_bundles -- <worktree> <diff-file>
+// Dumps the built-in bundler's output as JSON, to diff against the Python reference's. Why: #1236.
 use darkmux_lab::lab::bundle::{build_bundles, source::FileSource};
 
 fn main() -> anyhow::Result<()> {

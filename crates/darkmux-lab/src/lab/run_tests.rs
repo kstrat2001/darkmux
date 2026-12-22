@@ -1,7 +1,4 @@
-//! `lab_run`'s per-run contract, driven end to end with no model and no
-//! Docker: a scripted stub provider for the harness branches, and a real
-//! `prompt` workload against a stub chat endpoint (a tool-less role, so the
-//! dispatch is a host `curl`) for the verify contract.
+//! End to end with no model: a scripted stub provider, and a `prompt` workload against a stub chat endpoint.
 
 use super::tests::HomeGuard;
 use super::*;
@@ -9,8 +6,7 @@ use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, Verif
 use std::sync::Mutex;
 use tempfile::TempDir;
 
-/// What the scripted provider does on its next run. One process-global
-/// script, so every test using it holds `#[serial_test::serial]`.
+/// One process-global script, so every test using it must be serial.
 #[derive(Clone, Default)]
 pub(crate) struct Script {
     pub(crate) setup_err: bool,
@@ -18,14 +14,10 @@ pub(crate) struct Script {
     pub(crate) ok: bool,
     pub(crate) verify: Option<bool>,
     pub(crate) write_manifest: bool,
-    /// The `verify` value written into `manifest.json` (when written).
     pub(crate) manifest_verify: Option<serde_json::Value>,
-    /// Fail `run` on this call (1-based, counted from `script`) only.
+    /// 1-based, counted from `script`.
     pub(crate) run_err_on_call: Option<u32>,
-    /// The runtime's `escalation_*` result the scripted dispatch ends with.
     pub(crate) escalation: Option<String>,
-    /// A file the scripted dispatch rewrites while it runs, and its new text
-    /// (the operator editing `profiles.json` mid-run).
     pub(crate) rewrite: Option<(std::path::PathBuf, String)>,
 }
 
@@ -36,7 +28,6 @@ pub(crate) fn script(s: Script) {
     SCRIPT_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// `run` calls since the last `script`.
 static SCRIPT_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -82,7 +73,7 @@ impl WorkloadProvider for ScriptedProvider {
         if let Some((path, text)) = &s.rewrite {
             fs::write(path, text)?;
         }
-        // Which call wrote this dir, so a test can tell whose artifacts it holds.
+        // Lets a test tell whose artifacts a dir holds.
         let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         fs::write(run_dir.join("marker"), call.to_string())?;
         if s.write_manifest {
@@ -106,8 +97,6 @@ impl WorkloadProvider for ScriptedProvider {
     }
 }
 
-/// An isolated darkmux root holding one profile registry and the named
-/// workload documents.
 pub(crate) struct Lab {
     _tmp: TempDir,
     _home: HomeGuard,
@@ -129,8 +118,7 @@ impl Drop for Lab {
 
 impl Lab {
     fn new(profiles_json: &str, workloads: &[serde_json::Value]) -> Self {
-        // Registration is process-global and refuses a second call; an
-        // earlier test in this process may already have registered these.
+        // Registration is process-global and refuses a second call.
         let _ = crate::providers::register_builtins();
         let _ = crate::workloads::registry::register(Box::new(ScriptedProvider));
         let tmp = TempDir::new().unwrap();
@@ -154,8 +142,6 @@ impl Lab {
         Self { _tmp: tmp, _home: guard, prev_lms_bin, profiles: profiles.to_str().unwrap().to_string() }
     }
 
-    /// The sandbox a scripted workload's run is cloned from (no
-    /// `requires_fixture`, so the `sandboxes/<id>` fallback).
     fn source_sandbox(&self, workload: &str) -> std::path::PathBuf {
         paths::resolve(ResolveScope::ForceUser).sandboxes.join(workload)
     }
@@ -188,12 +174,8 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
-// ─── #2981: a run never reuses a run dir ─────────────────────────────
 
-/// (#2981) A run dir that already exists is never written into. Plants a
-/// dir under every id a run could mint in the next few seconds, each with a
-/// sentinel; the run must land in a dir of its own, and every planted dir
-/// must hold exactly what it held before.
+/// Why: #2981.
 #[test]
 #[serial_test::serial]
 fn a_run_never_writes_into_an_existing_run_dir() {
@@ -217,8 +199,7 @@ fn a_run_never_writes_into_an_existing_run_dir() {
     assert!(out[0].run_dir.join("marker").is_file());
 }
 
-/// (#2981) The reported case: back-to-back runs of one workload, well
-/// inside one second, each keep their own artifacts.
+/// Why: #2981.
 #[test]
 #[serial_test::serial]
 fn back_to_back_runs_keep_their_own_artifacts() {
@@ -231,9 +212,7 @@ fn back_to_back_runs_keep_their_own_artifacts() {
     assert_ne!(marker(&a), marker(&b), "the second run overwrote the first run's artifacts");
 }
 
-/// (#2981) The claim itself: the ordinal first, then `.2`, `.3` past each
-/// directory that already exists, and a real I/O error surfaces instead of
-/// being retried.
+/// Why: #2981.
 #[test]
 fn a_claim_skips_every_existing_dir_and_surfaces_other_errors() {
     let tmp = TempDir::new().unwrap();
@@ -253,9 +232,7 @@ fn a_claim_skips_every_existing_dir_and_surfaces_other_errors() {
     assert!(format!("{err:#}").contains("creating"), "{err:#}");
 }
 
-// ─── #2982: verify tri-state and the exit gate ───────────────────────
 
-/// A chat-completions stub that answers every request with `ack`.
 fn ack_endpoint() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -285,9 +262,7 @@ fn ack_endpoint() -> u16 {
     port
 }
 
-/// (#2982a) A `prompt` workload that declares no verify reports
-/// `verify_passed: None`, as its doc says, not a pass. The inverse cases
-/// pin that a declared verify still reports its real verdict.
+/// Why: #2982.
 #[test]
 #[serial_test::serial]
 fn a_prompt_workload_reports_verify_none_without_a_spec_and_the_verdict_with_one() {
@@ -317,27 +292,21 @@ fn a_prompt_workload_reports_verify_none_without_a_spec_and_the_verdict_with_one
         let o = lab.run(id, 1).unwrap().remove(0);
         assert!(o.ok, "{id}: the stub dispatch must succeed: {:?}", o.notes);
         assert_eq!(o.verify_passed, want, "{id}: {:?}", o.notes);
-        // The manifest records the tri-state, so a reader can tell a failed
-        // verify from a pass and from "not checked".
         assert_eq!(manifest_verify_passed(&o.run_id), want, "{id}: manifest");
     }
-    // A manifest from before the field existed reads as not checked.
+    // A manifest from before the field existed.
     let old = darkmux_types::config_access::lab_dir().join("p2982-old-stub-1-1");
     fs::create_dir_all(&old).unwrap();
     fs::write(old.join("manifest.json"), r#"{"schema_version":2,"workload":"p2982-none","ok":true}"#).unwrap();
     assert_eq!(manifest_verify_passed("p2982-old-stub-1-1"), None);
 }
 
-/// `verify.passed` as recorded in a run's manifest; `None` when the manifest
-/// has no `verify` block.
 fn manifest_verify_passed(run_id: &str) -> Option<bool> {
     let path = darkmux_types::config_access::lab_dir().join(run_id).join("manifest.json");
     let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     manifest.get("verify")?.get("passed")?.as_bool()
 }
-/// (#2982b, #2494) ONE exit gate for every lab verb that runs a workload:
-/// a failed dispatch or a failed verify exits 1; a verify nothing declared
-/// does not.
+/// Why: #2982.
 #[test]
 fn the_exit_gate_fails_on_a_failed_dispatch_or_a_failed_verify_only() {
     let o = |ok: bool, verify_passed: Option<bool>| RunOutcome {
@@ -359,14 +328,11 @@ fn the_exit_gate_fails_on_a_failed_dispatch_or_a_failed_verify_only() {
     assert_eq!(exit_code(&[o(true, None), o(true, Some(false))]), 1);
 }
 
-// ─── lab_run characterization: one test per harness branch ───────────
 
 fn manifest(o: &RunOutcome) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(o.run_dir.join("manifest.json")).unwrap()).unwrap()
 }
 
-/// N runs: N outcomes with ordinal ids, each completed, each with the
-/// notes line `lab run` prints; `runs: 0` still runs once.
 #[test]
 #[serial_test::serial]
 fn every_run_completes_with_its_ordinal_and_notes() {
@@ -388,8 +354,6 @@ fn every_run_completes_with_its_ordinal_and_notes() {
     assert_eq!(lab.run("wn", 0).unwrap().len(), 1);
 }
 
-/// A failed dispatch is still a completed run: the error is a note, and a
-/// run with no verify has no verify note and `verify_passed: None`.
 #[test]
 #[serial_test::serial]
 fn a_failed_dispatch_is_a_completed_run_with_an_error_note() {
@@ -402,9 +366,7 @@ fn a_failed_dispatch_is_a_completed_run_with_an_error_note() {
     assert_eq!(lifecycle::read(&o.run_dir).unwrap().status, lifecycle::LifecycleStatus::Complete);
 }
 
-/// (#2986) A provider that errors in setup or run, or is not registered at
-/// all, fails that run: the run is recorded as errored and returned as a
-/// failed outcome naming the error, and the batch goes on to the next run.
+/// Why: #2986.
 #[test]
 #[serial_test::serial]
 fn a_provider_error_fails_the_run_and_the_batch_goes_on() {
@@ -439,12 +401,11 @@ fn a_provider_error_fails_the_run_and_the_batch_goes_on() {
     assert_eq!(lifecycle::read(&o.run_dir).unwrap().status, lifecycle::LifecycleStatus::Error);
 }
 
-/// (#2462) A provider error while a signal is set records the run as
-/// interrupted, not as a provider failure.
+/// Why: #2462.
 #[test]
 #[serial_test::serial]
 fn a_provider_error_under_a_signal_records_the_run_interrupted() {
-    // (#3100) It raises the process-wide interrupt flag.
+    // It raises the process-wide interrupt flag. Why: #3100.
     darkmux_types::run_in_own_process!();
     let lab = Lab::scripted(&["wi"]);
     script(Script { run_err: true, ..Default::default() });
@@ -457,11 +418,7 @@ fn a_provider_error_under_a_signal_records_the_run_interrupted() {
     assert_eq!(lifecycle::read(&dir).unwrap().status, lifecycle::LifecycleStatus::Interrupted);
 }
 
-/// A run's own wall-clock bound raises the same flag a signal does, but it is
-/// not the operator's stop: the run is recorded as what it was (an error),
-/// never as interrupted, by the one decider every record of a run's ending
-/// names a stop from (`interrupt::stop_reason`), so the lab record and the
-/// run's flow terminals cannot disagree about it.
+/// The run's own bound raises the flag a signal does, but it is not the operator's stop. Why: #3158.
 #[test]
 #[serial_test::serial]
 fn a_provider_error_under_the_runs_own_bound_is_an_error_not_an_operator_stop() {
@@ -477,10 +434,6 @@ fn a_provider_error_under_the_runs_own_bound_is_an_error_not_an_operator_stop() 
     assert_eq!(lifecycle::read(&o.run_dir).unwrap().status, lifecycle::LifecycleStatus::Error);
 }
 
-/// With a source sandbox, the run works on a clone of it (run-artifact dirs
-/// pruned) and the manifest records the canonical source path and the
-/// clone's hash; without one, the per-run sandbox starts empty and the
-/// manifest records a null source.
 #[test]
 #[serial_test::serial]
 fn the_run_clones_its_source_sandbox_and_records_its_provenance() {
@@ -506,8 +459,7 @@ fn the_run_clones_its_source_sandbox_and_records_its_provenance() {
     assert!(m["fixture"]["source_path"].is_null() && m["fixture"]["baseline_hash"].is_null(), "{m}");
 }
 
-/// A provider that writes no manifest still completes: enrichment is
-/// best-effort observability, never a run failure.
+/// Why: #489.
 #[test]
 #[serial_test::serial]
 fn a_missing_manifest_does_not_fail_the_run() {
@@ -518,9 +470,7 @@ fn a_missing_manifest_does_not_fail_the_run() {
     assert!(!o.run_dir.join("manifest.json").exists());
 }
 
-/// (#2833) When the fixture declares a baseline, the work gate's verdict
-/// replaces the provider's raw verify in the outcome and its notes; when
-/// the gate cannot be applied at all, the outcome fails closed.
+/// Why: #2833.
 #[test]
 #[serial_test::serial]
 fn the_work_gate_overrides_the_raw_verify_and_fails_closed() {
@@ -552,9 +502,7 @@ fn the_work_gate_overrides_the_raw_verify_and_fails_closed() {
     assert!(o.notes[3].starts_with("verify=fail (verify gate could not be applied: "), "{:?}", o.notes);
 }
 
-/// (F2, 5.0 dogfood) The whole lab path for an escalated dispatch: the gate
-/// names the escalation (not a transport error), the per-run line says
-/// `escalated:`, and the outcome carries the reason for the batch summary.
+/// Why: #3039.
 #[test]
 #[serial_test::serial]
 fn an_escalated_run_reads_as_an_escalation_on_every_lab_surface() {
@@ -579,7 +527,7 @@ fn an_escalated_run_reads_as_an_escalation_on_every_lab_surface() {
     assert!(!joined.contains("transport") && !joined.contains("error:"), "{joined}");
 }
 
-/// (#1004) The injected context reaches the workload the provider runs.
+/// Why: #1004.
 #[test]
 #[serial_test::serial]
 fn an_injected_context_is_prepended_to_the_prompt() {
@@ -599,8 +547,6 @@ fn an_injected_context_is_prepended_to_the_prompt() {
     assert_eq!(fs::read_to_string(o.run_dir.join("prompt")).unwrap(), "<ctx/>\n\nhi");
 }
 
-/// An explicit profile the registry does not define is refused before any
-/// run dir is claimed.
 #[test]
 #[serial_test::serial]
 fn an_undefined_profile_is_refused_before_any_run() {
@@ -620,10 +566,8 @@ fn an_undefined_profile_is_refused_before_any_run() {
 }
 
 
-// ─── lab_run's pure pieces ───────────────────────────────────────────
 
-/// (#365) A mismatch that holds across runs warns once; a changed picture
-/// warns again; an empty picture after a warning clears it.
+/// Why: #365.
 #[test]
 fn envelope_warnings_print_once_per_distinct_picture() {
     let mut e = EnvelopeWarnings::default();
@@ -635,9 +579,7 @@ fn envelope_warnings_print_once_per_distinct_picture() {
     assert_eq!(e.fresh(w(&["b"])), w(&["b"]));
 }
 
-/// (#2833) The gate's verdict replaces the raw verify; no gate leaves it;
-/// a gate error fails it closed and names why; with no verify there is
-/// nothing to settle, and the error still warns.
+/// Why: #2833.
 #[test]
 fn settle_verify_takes_the_gates_verdict_and_fails_closed_on_error() {
     let raw = || VerifyOutcome { passed: true, details: "raw".into() };
@@ -660,7 +602,6 @@ fn settle_verify_takes_the_gates_verdict_and_fails_closed_on_error() {
     assert_eq!(settle_verify(None, Ok(Some(gate(true)))), None);
 }
 
-/// A failed dispatch with no error text still names itself.
 #[test]
 fn run_notes_name_an_unexplained_failure() {
     let r = RunResult {
@@ -674,11 +615,7 @@ fn run_notes_name_an_unexplained_failure() {
     assert_eq!(run_notes("p", &r), ["provider=p", "wall=61s", "error: unknown", "verify=fail (2 failing)"]);
 }
 
-/// (#3678) The plan is the dispatch's own: the role `lab run` pinned
-/// (`lab_inputs`), selecting on the run's profile (not `default_profile`),
-/// with the lab's utility opt-in (the utility model may be the work model).
-/// With no inputs (a provider that names no role) nothing is selected, and
-/// the default model stands in.
+/// Why: #3678.
 #[test]
 #[serial_test::serial]
 fn the_run_plan_selects_with_the_pinned_role() {
@@ -704,15 +641,12 @@ fn the_run_plan_selects_with_the_pinned_role() {
     assert!(run_plan(&registry, Some(&builtin), None, "q").work.is_none());
 }
 
-/// [`envelope_check`] for a dispatch on `profile`'s default model alone
-/// (no role resolved, no utility binding).
 fn default_model_check(profile: &darkmux_types::Profile, profile_name: &str) -> Vec<String> {
     use crate::lab::profile_check::{planned_models, DispatchPlan};
     envelope_check(&planned_models(profile, &DispatchPlan::default()), profile_name)
 }
 
-/// (#365) An `lms ps` that cannot run is named as an unverified profile
-/// tag, not silently skipped.
+/// Why: #365.
 #[test]
 #[serial_test::serial]
 fn a_failed_lms_ps_is_an_unverified_profile_warning() {
@@ -726,9 +660,7 @@ fn a_failed_lms_ps_is_an_unverified_profile_warning() {
     assert!(w[0].ends_with("this run's `profile=fast` tag is unverified. (#365)"), "{w:?}");
 }
 
-/// (review of #2986) `run inspect` on a run whose provider errored, which
-/// has a lifecycle record but no manifest, shows the recorded error instead
-/// of failing: the characterize and tune reports point there.
+/// Why: #2986.
 #[test]
 #[serial_test::serial]
 fn inspect_shows_an_errored_runs_recorded_error() {
@@ -747,15 +679,12 @@ fn inspect_shows_an_errored_runs_recorded_error() {
             "error: scripted run failure".to_string(),
         ]
     );
-    // A dir with neither record is still refused.
     let bare = darkmux_types::config_access::lab_dir().join("wx-bare");
     fs::create_dir_all(&bare).unwrap();
     assert!(crate::lab::inspect::lab_inspect("wx-bare").is_err());
 }
 
-/// (F2, 5.0 dogfood) An escalated run read "1 completed, 0 errored" over a
-/// line that said `error: runtime exit: ...`. It is counted in its own bucket,
-/// and the per-run line names the escalation, never an error.
+/// Why: #3039.
 #[test]
 fn an_escalated_run_is_counted_and_labeled_as_an_escalation_not_an_error() {
     let outcome = |escalation: Option<&str>| RunOutcome {
@@ -783,13 +712,10 @@ fn an_escalated_run_is_counted_and_labeled_as_an_escalation_not_an_error() {
     let notes = run_notes("p", &r);
     assert_eq!(notes[2], "escalated: escalation_compaction_reread_loop");
     assert!(!notes.iter().any(|n| n.contains("error")), "{notes:?}");
-    // An escalation did not finish its work, so the exit gate still fails it.
     assert_eq!(exit_code(&[outcome(Some("escalation_compaction_reread_loop"))]), 1);
 }
 
-/// (review of #2986) The `lab run` summary never calls an errored run
-/// complete: it counts the batch, the runs that completed, and those that
-/// errored.
+/// Why: #2986.
 #[test]
 fn the_batch_summary_counts_completed_and_errored_runs() {
     let o = |provider_error: Option<&str>| RunOutcome {
@@ -806,9 +732,7 @@ fn the_batch_summary_counts_completed_and_errored_runs() {
     assert_eq!(batch_summary(&[o(None)]), "1 run(s): 1 completed, 0 errored");
 }
 
-/// (#316) A profile with nothing on LM Studio is not checked against it: no
-/// "`lms ps` failed" warning on a machine whose models all run elsewhere,
-/// even with no `lms` at all.
+/// Why: #316.
 #[test]
 #[serial_test::serial]
 fn a_profile_with_nothing_on_lm_studio_is_not_checked_against_it() {
@@ -828,10 +752,7 @@ fn a_profile_with_nothing_on_lm_studio_is_not_checked_against_it() {
     assert!(managed.iter().any(|w| w.contains("could not verify")), "a managed profile still is: {managed:?}");
 }
 
-/// (#3397) A run records which machine served each model of its profile as
-/// the registry said when it STARTED: an endpoint edited while the run is
-/// going (or after) never rewrites it, and a managed model is the
-/// submitting machine.
+/// Why: #3397.
 #[test]
 #[serial_test::serial]
 fn a_run_snapshots_each_models_hardware_when_it_starts() {
@@ -856,10 +777,8 @@ fn a_run_snapshots_each_models_hardware_when_it_starts() {
     assert_eq!(manifest(&o)["manifest_schema_version"], serde_json::Value::Null, "the scripted provider stamps none");
 }
 
-// ─── #3774: a grader a signal stopped never leaves a complete pass ──────
 
-/// (#3774) A grading a signal stopped fails the run's verdict closed as not
-/// graded and hands the stop back; every other gate result passes through.
+/// Why: #3774.
 #[test]
 fn a_stopped_grading_fails_the_verdict_closed_and_hands_the_stop_back() {
     let (gate, stop) = grading_stop(Err(crate::lab::grade::Interrupted.into()));
@@ -877,9 +796,7 @@ fn a_stopped_grading_fails_the_verdict_closed_and_hands_the_stop_back() {
     assert!(stop.is_none() && matches!(gate, Ok(None)));
 }
 
-/// (#3774) A run whose grader the operator's signal stopped ends interrupted,
-/// and the stop ends the batch; one with no stop ends complete. A stop raised
-/// by the run's own bound is no operator's: the run ends as an error.
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_run_its_grader_was_stopped_in_ends_interrupted_never_complete() {

@@ -1,28 +1,5 @@
-//! (#3112) `darkmux runtime …` is the agent runtime compiled into the
-//! darkmux binary, which a Seatbelt sandbox runs with no separate build. It
-//! must behave exactly like the standalone `darkmux-runtime` the Docker image
-//! ships: the same exit code, the same stdout and stderr, the same bytes on
-//! the wire to the model, and the same files in the out-dir and workspace.
-//!
-//! Each case here runs BOTH programs on one fixture, offline, against a mock
-//! model endpoint of its own, and compares everything an observer outside the
-//! process can see. Bodies are compared as the bytes the endpoint received,
-//! never as parsed JSON: key order is part of what a model is sent.
-//!
-//! Inside darkmux the runtime is linked into a larger dependency graph, and
-//! cargo turns a dependency's feature on for every crate in one build as soon
-//! as any crate asks for it (`serde_json`'s `preserve_order`, which
-//! `agent-client-protocol` asks for, is the one that changes bytes). So a
-//! case that passes here is the proof that no such feature reaches what the
-//! runtime emits.
-//!
-//! The standalone program is built from `runtime/` with its own lockfile
-//! (`cargo build --locked --manifest-path runtime/Cargo.toml`), exactly as
-//! the Docker image builds it, minus musl.
-//!
-//! What differs between two runs and is masked before comparing: the
-//! tempdirs each run is given, the mock's port, and the clock (timestamps
-//! and durations, by key; `mask`). Nothing else.
+//! Bodies are compared as received bytes: a dependency feature that cargo unifies into darkmux's build can
+//! reorder the JSON a model is sent. Why: #3112.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -32,11 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-// ─── the two programs ──────────────────────────────────────────────────
 
-/// The standalone runtime, built once per test process with its own
-/// lockfile. A test lane's `CARGO_TARGET_DIR` is honored (the build is a
-/// separate workspace, so it shares nothing with the outer build).
+/// Built with its own lockfile, as the Docker image builds it; a test lane's target dir is honored.
 fn standalone() -> &'static Path {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| {
@@ -63,8 +37,6 @@ fn standalone() -> &'static Path {
     })
 }
 
-/// The program and its leading arguments: standalone, or darkmux's hidden
-/// `runtime` subcommand.
 #[derive(Clone, Copy, Debug)]
 enum Program {
     Standalone,
@@ -72,11 +44,6 @@ enum Program {
 }
 
 // ===== DARKMUX-SPAWN-HELPERS: BEGIN (#3112) ==========================
-//
-// Every darkmux this file starts or names. Each program gets the same
-// environment: the state variables neutralized, every other `DARKMUX_*` of
-// the runner's removed, `HOME` pinned by the caller. A sandbox's program is
-// named here and started by the backend with only its policy's environment.
 
 impl Program {
     fn command(self) -> Command {
@@ -98,17 +65,14 @@ impl Program {
     }
 }
 
-/// This build's darkmux, by its real path.
 fn darkmux_exe() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_darkmux")).canonicalize().unwrap()
 }
 
-/// A darkmux `cargo install` put in `~/.cargo/bin`, when there is one.
 fn installed_darkmux() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo/bin/darkmux")).filter(|p| p.is_file())
 }
 
-/// `darkmux --help`, isolated like every other spawn here.
 fn darkmux_help() -> String {
     let home = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(darkmux_exe());
@@ -117,13 +81,8 @@ fn darkmux_help() -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// (#3112 re-review) A copy of this build at `bin`, started as a Seatbelt
-/// `dispatch` of a role that does not exist, with nothing of the runner's
-/// environment: it stops before any model, image or LM Studio is touched.
-/// `DARKMUX_ACK_DIR` is retired and only warned about, so its warning on
-/// stderr says the process is past `main`'s startup record and waiting for
-/// its message on stdin. `between` runs then; the message follows, and the
-/// run's exit code and whole stderr come back.
+/// The retired ack-dir warning on stderr says the process is past `main`'s startup record and waiting on stdin;
+/// `between` runs then. Why: #3112.
 fn seatbelt_dispatch_of_a_copy(bin: &Path, home: &Path, between: impl FnOnce()) -> (Option<i32>, String) {
     std::fs::copy(darkmux_exe(), bin).unwrap();
     let mut cmd = Command::new(bin);
@@ -173,9 +132,7 @@ fn seatbelt_dispatch_of_a_copy(bin: &Path, home: &Path, between: impl FnOnce()) 
 
 // ===== DARKMUX-SPAWN-HELPERS: END (#3112) ============================
 
-// ─── the mock model endpoint ───────────────────────────────────────────
 
-/// One request, as received.
 #[derive(Debug, Clone, PartialEq)]
 struct Received {
     request_line: String,
@@ -184,7 +141,6 @@ struct Received {
     body: String,
 }
 
-/// What the mock answers with.
 #[derive(Clone)]
 struct Reply {
     status: u16,
@@ -272,7 +228,6 @@ impl Mock {
     }
 }
 
-// ─── replies ───────────────────────────────────────────────────────────
 
 fn chat(message: Value, finish: &str, prompt_tokens: u64) -> Reply {
     json_reply(json!({
@@ -299,10 +254,8 @@ fn with_extra_content(mut call: Value) -> Value {
     call
 }
 
-/// Every tool, a malformed edit (whose refusal teaches the schema back to the
-/// model), an accepted finding and mod (records with JSON values in them), an
-/// empty turn (a recovery record naming its bound), then an answer. Arguments
-/// arrive in an order that is not sorted, as a model writes them.
+/// A malformed edit, an accepted finding and mod, an empty turn, then an answer; arguments arrive unsorted,
+/// as a model writes them.
 fn tool_turns(n: usize, _: &str) -> Reply {
     match n {
         0 => calls(json!([
@@ -326,7 +279,6 @@ fn tool_turns(n: usize, _: &str) -> Reply {
     }
 }
 
-/// The same turns, streamed.
 fn streamed(n: usize, body: &str) -> Reply {
     let whole: Value = serde_json::from_str(&tool_turns(n, body).body).unwrap();
     let message = &whole["choices"][0]["message"];
@@ -349,7 +301,6 @@ fn streamed(n: usize, body: &str) -> Reply {
     Reply { status: 200, content_type: "text/event-stream", body, delay_ms: 0 }
 }
 
-/// The Messages dialect: a tool call, then an answer.
 fn messages_turns(n: usize, _: &str) -> Reply {
     let content = if n == 0 {
         json!([{ "type": "text", "text": "looking" },
@@ -364,8 +315,7 @@ fn messages_turns(n: usize, _: &str) -> Reply {
     }))
 }
 
-/// The brain reports a prompt over the threshold; the compactor (`util-model`)
-/// answers with a summary (structured-slot JSON when it was asked for it).
+/// `util-model` is the compactor; every other request reports a prompt over the threshold.
 fn compaction_turns(_: usize, body: &str) -> Reply {
     if body.contains("\"util-model\"") {
         let summary = if body.contains("response_format") {
@@ -388,21 +338,18 @@ fn messages_broken(_: usize, _: &str) -> Reply {
     json_reply(json!({ "type": "message", "zeta": 1, "role": "assistant", "alpha": { "y": 1, "x": 2 } }))
 }
 
-/// A Messages stream that ends in an error event: an error that prints it.
 fn messages_stream_error(_: usize, _: &str) -> Reply {
     let event = json!({ "type": "error", "zeta": 1, "error": { "type": "overloaded_error", "message": "busy" } });
     Reply { status: 200, content_type: "text/event-stream", body: format!("event: error\ndata: {event}\n\n"), delay_ms: 0 }
 }
 
-/// A chat-completions stream whose payload is the engine's error with no
-/// string `message`: an error that prints the error object.
+/// The error has no string `message`, so the whole object is printed.
 fn stream_error_object(_: usize, _: &str) -> Reply {
     let event = json!({ "error": { "type": "server_error", "code": "overloaded" } });
     Reply { status: 200, content_type: "text/event-stream", body: format!("data: {event}\n\n"), delay_ms: 0 }
 }
 
-/// The structured-slot compactor answering with slots of the wrong type,
-/// unsorted: the parse error names the first bad field it meets.
+/// Slots of the wrong type, unsorted: the parse error names the first bad field it meets.
 fn compaction_bad_slots(n: usize, body: &str) -> Reply {
     if body.contains("\"util-model\"") {
         let slots = json!({ "verify_criteria": 5, "objective": 7 }).to_string();
@@ -419,9 +366,7 @@ fn hang(_: usize, _: &str) -> Reply {
     Reply { delay_ms: 30_000, ..answer("late") }
 }
 
-// ─── one run, observed ─────────────────────────────────────────────────
 
-/// A fixture both programs run.
 struct Case {
     /// The runtime's arguments; `{base}` is this run's mock base URL.
     args: Vec<String>,
@@ -435,7 +380,6 @@ fn case(args: &[&str], script: fn(usize, &str) -> Reply) -> Case {
     Case { args: args.iter().map(|s| s.to_string()).collect(), script, stdin: None, sigterm: false }
 }
 
-/// The minimal dispatch, plus `extra`.
 fn dispatch(extra: &[&str]) -> Vec<String> {
     let base = [
         "run", "--model", "brain-model", "--system", "You are a test. Work in /workspace.", "--prompt", "do the task",
@@ -444,14 +388,12 @@ fn dispatch(extra: &[&str]) -> Vec<String> {
     base.iter().chain(extra).map(|s| s.to_string()).collect()
 }
 
-/// Everything one run showed, masked.
 #[derive(Debug, PartialEq)]
 struct Observed {
     code: Option<i32>,
     stdout: String,
     stderr: String,
     requests: Vec<Received>,
-    /// Every file left in the out-dir and the workspace, by relative path.
     files: Vec<(String, String)>,
 }
 
@@ -521,10 +463,8 @@ fn collect_files(root: &Path, dir: &Path, tag: &str, into: &mut Vec<(String, Str
     }
 }
 
-/// Keys whose numbers are the clock (a timestamp or a duration).
 const CLOCK_KEYS: &[&str] = &["ts", "wall_ms", "written_at_unix_ms"];
 
-/// `text` with each run's own dirs, the mock's port and the clock masked.
 fn mask(text: &str, dirs: &[(&Path, &str)], port: u16) -> String {
     let mut s = text.to_string();
     for (dir, tag) in dirs {
@@ -546,7 +486,6 @@ fn mask(text: &str, dirs: &[(&Path, &str)], port: u16) -> String {
         .join("\n")
 }
 
-/// Every run of digits right after `prefix`, as `0`.
 fn mask_numbers_after(s: &str, prefix: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -563,8 +502,6 @@ fn mask_numbers_after(s: &str, prefix: &str) -> String {
     out
 }
 
-/// `a == b`, or a panic naming `what` and showing both around the first byte
-/// that differs.
 fn same(what: &str, a: &str, b: &str) {
     if a == b {
         return;
@@ -590,8 +527,6 @@ fn same(what: &str, a: &str, b: &str) {
     );
 }
 
-/// Run `c` under both programs and require the same observation, field by
-/// field, so a failure names what differed.
 fn assert_parity(name: &str, c: Case) -> Observed {
     let a = run(Program::Standalone, &c);
     let b = run(Program::Darkmux, &c);
@@ -612,10 +547,7 @@ fn assert_parity(name: &str, c: Case) -> Observed {
     a
 }
 
-// ─── the cases ─────────────────────────────────────────────────────────
 
-/// The subcommands that make no model call: version, usage, the environment
-/// probe, an unknown subcommand.
 #[test]
 fn the_subcommands_without_a_model_match() {
     for (name, args) in [
@@ -634,8 +566,7 @@ fn answer_any(_: usize, _: &str) -> Reply {
     answer("ok")
 }
 
-/// Refusals before any model call exit 2 the same way, both the returned
-/// kind and the `process::exit` kind (the check-in interval flags).
+/// Covers both kinds of refusal: a returned error and a `process::exit`.
 #[test]
 fn startup_refusals_match() {
     for (name, extra) in [
@@ -652,9 +583,6 @@ fn startup_refusals_match() {
     assert_eq!(assert_parity("bad auth blob", c).code, Some(2));
 }
 
-/// A full tool-using dispatch, `--json`: every tool's schema in every
-/// request, a refusal that teaches the edit schema back, a finding, files
-/// written, the envelope, the trajectory and the checkpoint.
 #[test]
 fn a_tool_using_dispatch_matches_in_json_mode() {
     let tools = "search,read,edit,write,bash,create_finding,create_mod";
@@ -665,8 +593,7 @@ fn a_tool_using_dispatch_matches_in_json_mode() {
     assert_eq!(o.code, Some(0), "{o:?}");
     assert_eq!(o.requests.len(), 5, "{o:?}");
     assert!(o.requests[2].body.contains("EXPECTED argument schema"), "the refusal reached the model: {}", o.requests[2].body);
-    // What the fixture is for: the records that carry JSON values were
-    // written, so their bytes were compared.
+    // Control: the records that carry JSON values were written, so their bytes were compared.
     let file = |suffix: &str| o.files.iter().find(|(p, _)| p.ends_with(suffix)).map(|(_, b)| b.clone()).unwrap_or_default();
     let trajectory = file("trajectory.jsonl");
     assert!(trajectory.contains("\"emitted\":{"), "an accepted finding or mod: {trajectory}");
@@ -675,7 +602,6 @@ fn a_tool_using_dispatch_matches_in_json_mode() {
     assert!(o.files.iter().any(|(p, _)| p.contains("mod")), "a mods file: {:?}", o.files.iter().map(|f| &f.0).collect::<Vec<_>>());
 }
 
-/// The same dispatch in human mode, streamed.
 #[test]
 fn a_streamed_dispatch_matches_in_human_mode() {
     let o = assert_parity(
@@ -685,8 +611,7 @@ fn a_streamed_dispatch_matches_in_human_mode() {
     assert_eq!(o.code, Some(0), "{o:?}");
 }
 
-/// A role's output schema, given in an order that is not sorted, becomes the
-/// strict `response_format` on every request.
+/// The schema is given unsorted on purpose.
 #[test]
 fn a_response_schema_dispatch_matches() {
     let schema = r#"{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}},"required":["zeta","alpha"],"additionalProperties":false}"#;
@@ -694,7 +619,6 @@ fn a_response_schema_dispatch_matches() {
     assert_eq!(o.code, Some(0), "{o:?}");
 }
 
-/// The Messages dialect's body and reply parsing, with a hosted auth header.
 #[test]
 fn a_messages_dialect_dispatch_matches() {
     let mut c = case(
@@ -719,8 +643,6 @@ fn a_messages_dialect_dispatch_matches() {
     assert!(o.stderr.contains("error event mid-stream"), "{}", o.stderr);
 }
 
-/// Compaction, both strategies: the compactor's request (its system prompt,
-/// the structured-slot schema) and the installed summary.
 #[test]
 fn compaction_matches_under_both_strategies() {
     for strategy in ["narrative", "structured-slot"] {
@@ -734,8 +656,6 @@ fn compaction_matches_under_both_strategies() {
     }
 }
 
-/// A streamed engine error whose `error` has no string `message`: the
-/// message prints the error object.
 #[test]
 fn a_streamed_error_object_matches() {
     let o = assert_parity("stream error object", case(&dispatch(&["--json"]).iter().map(String::as_str).collect::<Vec<_>>(), stream_error_object));
@@ -743,8 +663,6 @@ fn a_streamed_error_object_matches() {
     assert!(o.stderr.contains("error event mid-stream"), "{}", o.stderr);
 }
 
-/// A structured-slot compaction whose slots do not parse: the reason the
-/// runtime gives names the same field in both programs.
 #[test]
 fn a_compaction_parse_failure_matches() {
     let extra = [
@@ -757,7 +675,6 @@ fn a_compaction_parse_failure_matches() {
     assert!(said.contains("parsing compactor JSON failed"), "the parse failed and was reported: {said}");
 }
 
-/// A loop error: exit 1, the error envelope, the human failure block.
 #[test]
 fn a_loop_error_matches() {
     for mode in [vec!["--no-stream", "--json"], vec!["--no-stream"]] {
@@ -766,8 +683,6 @@ fn a_loop_error_matches() {
     }
 }
 
-/// A SIGTERM mid-call: exit 143 and a terminal `interrupted` record, from the
-/// runtime's own handler in both programs.
 #[test]
 fn a_sigterm_mid_call_matches() {
     let mut c = case(&dispatch(&["--no-stream", "--json"]).iter().map(String::as_str).collect::<Vec<_>>(), hang);
@@ -778,21 +693,9 @@ fn a_sigterm_mid_call_matches() {
     assert!(trajectory.trim_end().lines().next_back().unwrap().contains("\"interrupted\""), "{trajectory}");
 }
 
-// ─── inside a Seatbelt sandbox ─────────────────────────────────────────
 
-/// (#3112) What a Seatbelt dispatch runs, run for real: this darkmux
-/// executable, by its real path, with `runtime run …`, under `sandbox-exec`
-/// and a dispatch's policy shape (the workspace and out-dir read-write and
-/// seen at their own host paths, the default network, nothing else of the
-/// host's). The tool-using fixture runs to its answer, its edits land in the
-/// workspace and its records in the out-dir.
-///
-/// The executable sits under the user's home here (the repo's `target/`), the
-/// same class of path as `~/.cargo/bin`: outside every system path the
-/// profile allows, so only the profile's rule for its entrypoint lets it run.
-/// A Homebrew install runs from its Cellar, which the profile allows as a
-/// whole; one Cellar program and, when present, an installed
-/// `~/.cargo/bin/darkmux` are run as entrypoints too.
+/// The executable sits under the user's home, so only the profile's rule for its entrypoint lets it run.
+/// Why: #3112.
 #[test]
 #[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
 fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
@@ -804,7 +707,7 @@ fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
     std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path());
     let backend = SeatbeltBackend;
 
-    // The model endpoint, the one host service the dispatch is given (#3640).
+    // The one host service this dispatch is given. Why: #3640.
     let mock = Mock::start(tool_turns);
     let run_in_sandbox = |entrypoint: &Path, command: Vec<String>, mounts: Vec<Mount>, env: Vec<(String, String)>| {
         let policy = SandboxPolicy {
@@ -830,8 +733,8 @@ fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
         cmd.stdin(Stdio::null()).output().expect("running the sandbox")
     };
 
-    // The dispatch. (#3654) Its workspace sits under this build's target
-    // folder, itself under the user's home, as a real checkout would.
+    // The workspace sits under this build's target folder, itself under the home, as a real checkout would.
+    // Why: #3654.
     let exe = darkmux_exe();
     let ws = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let out = tempfile::tempdir().unwrap();
@@ -859,12 +762,10 @@ fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
     assert_eq!(envelope["result"], "stop", "{envelope}");
     assert_eq!(envelope["final_assistant"], "all done", "{envelope}");
     assert_eq!(mock.requests().len(), 5, "every model call left the sandbox");
-    // (contract 6) `--system` is sent as passed inside the sandbox too: the
-    // host hashed exactly that text.
+    // `--system` is sent as passed inside the sandbox too (contract 6).
     let first: Value = serde_json::from_str(&mock.requests()[0].body).unwrap();
     assert_eq!(first["messages"][0]["content"], "You are a test. Work in /workspace.", "the system prompt as hashed");
-    // (#3654) No request the sandbox sent names the workspace's host path or
-    // the home it sits under.
+    // Why: #3654.
     let real = ws.path().canonicalize().unwrap().display().to_string();
     let home = std::env::var("HOME").unwrap_or_default();
     for (i, r) in mock.requests().iter().enumerate() {
@@ -877,7 +778,6 @@ fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
     let trajectory = std::fs::read_to_string(out.path().join(".darkmux-runtime/trajectory.jsonl")).unwrap();
     assert!(trajectory.trim_end().lines().next_back().unwrap().contains("\"dispatch.complete\""), "{trajectory}");
 
-    // Entrypoints where installs put darkmux.
     let mut entrypoints: Vec<PathBuf> = Vec::new();
     entrypoints.extend(installed_darkmux());
     let cellar_program = ["fd", "gh", "git", "rg", "jq"].iter().find_map(|name| {
@@ -898,13 +798,8 @@ fn the_runtime_subcommand_runs_inside_a_seatbelt_sandbox() {
     }
 }
 
-// ─── the linked package stays the standalone one ───────────────────────
 
-/// The tables of `manifest` that decide how its library is built, by
-/// header (`[dependencies]`, `[features]`, `[target.….dependencies]`), each
-/// as its `key = value` lines: comments and blank lines dropped, a `path`
-/// resolved to the directory it names (the two manifests sit at different
-/// depths).
+/// A `path` is resolved to the directory it names: the two manifests sit at different depths.
 fn build_tables(manifest: &Path) -> Vec<(String, Vec<(String, String)>)> {
     let text = std::fs::read_to_string(manifest).unwrap();
     let dir = manifest.parent().unwrap();
@@ -936,10 +831,7 @@ fn build_tables(manifest: &Path) -> Vec<(String, Vec<(String, String)>)> {
     tables
 }
 
-/// (#3112) `crates/darkmux-runtime-linked` compiles `runtime/src` against what
-/// its manifest declares; its dependencies, features and per-target
-/// dependencies must be the standalone runtime's own, names and features, or
-/// the copy in darkmux is built differently from the one in the Docker image.
+/// Why: #3112.
 #[test]
 fn the_linked_runtime_declares_the_standalone_runtimes_dependencies() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -950,9 +842,6 @@ fn the_linked_runtime_declares_the_standalone_runtimes_dependencies() {
     assert_eq!(linked, standalone);
 }
 
-/// Every package (`name vX.Y.Z`) `package` builds with: normal and build
-/// dependencies, transitively, on every target, as `cargo tree` resolves its
-/// own build graph from `manifest`'s lockfile. The package itself left out.
 fn resolved_closure(manifest: &Path, package: &str) -> std::collections::BTreeSet<String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let out = Command::new(cargo)
@@ -968,10 +857,7 @@ fn resolved_closure(manifest: &Path, package: &str) -> std::collections::BTreeSe
         .collect()
 }
 
-/// (#3112) The two lockfiles resolve the runtime's build graph identically:
-/// every package, at every version, the same in darkmux's build as in the
-/// standalone runtime's. Otherwise the two programs differ in code no parity
-/// fixture reaches, such as the CA roots `webpki-roots` trusts.
+/// A version drift reaches code no fixture covers, such as the CA roots `webpki-roots` trusts. Why: #3112.
 #[test]
 fn both_lockfiles_resolve_the_runtimes_dependencies_to_the_same_versions() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -986,16 +872,10 @@ fn both_lockfiles_resolve_the_runtimes_dependencies_to_the_same_versions() {
     );
 }
 
-/// (#3112 re-review) The darkmux binary records which file it started from
-/// before anything else, so a process whose executable is replaced while it
-/// runs (a `cargo install`, a `brew upgrade`) refuses its Seatbelt dispatch
-/// rather than running the new runtime against its own arguments. Unchanged,
-/// the same dispatch gets past that point (and fails later, on the role).
+/// Why: #3112.
 #[test]
 fn a_seatbelt_dispatch_refuses_once_the_running_binary_is_replaced() {
-    // A Seatbelt dispatch needs sandbox-exec (macOS); elsewhere it is
-    // refused before the startup record is consulted, so there is nothing to
-    // test (the coverage and nightly mutation runs are on Linux).
+    // Without sandbox-exec the dispatch is refused before the startup record is consulted.
     if !darkmux_sandbox::SeatbeltBackend::available() {
         return;
     }
@@ -1014,16 +894,13 @@ fn a_seatbelt_dispatch_refuses_once_the_running_binary_is_replaced() {
     assert!(stderr.contains("darkmux was replaced since this process started"), "{stderr}");
     assert!(stderr.contains("Restart this darkmux process"), "{stderr}");
 
-    // A fresh path: macOS kills a process started from a signed file that
-    // was rewritten in place.
+    // A fresh path: macOS kills a process started from a signed file that was rewritten in place. Why: #3953.
     std::fs::create_dir(tmp.path().join("unchanged")).unwrap();
     let (code, stderr) = seatbelt_dispatch_of_a_copy(&tmp.path().join("unchanged/darkmux"), tmp.path(), || {});
     assert!(!stderr.contains("was replaced"), "an unchanged binary is not refused: {stderr}");
     assert!(stderr.contains("no-such-role-xyz"), "it got as far as the role: {code:?} {stderr}");
 }
 
-/// (#3112) The subcommand is for sandboxes, not people: `--help` does not
-/// list it.
 #[test]
 fn the_runtime_subcommand_is_hidden_from_help() {
     let help = darkmux_help();

@@ -1,9 +1,3 @@
-//! Coding-task workload provider — ports today's lab harness (run-open.sh,
-//! run-3.sh, run-probe-recall.sh) to Rust.
-//!
-//! Setup: copy a sandbox seed into `.darkmux/sandboxes/<workload>/`.
-//! Run: dispatch via the active runtime, capture trajectory + reply.
-//! Inspect: parse trajectory, identify compactions, classify mode.
 
 use crate::lab::dispatch_end::{DispatchEnd, Dispatched};
 use crate::lab::manifest::{ManifestVerify, ManifestVerifyReport, RefusedArtifactRecord, RunManifest};
@@ -14,9 +8,6 @@ use crate::workloads::types::{
 };
 use anyhow::{anyhow, bail, Context, Result};
 use darkmux_types::session_id::{RunId, SessionId};
-// (#875) `env` is now only used in tests (the default_role read moved to
-// config_access); gate the import so the non-test build has no unused-import
-// warning under `-D warnings`.
 #[cfg(test)]
 use std::env;
 use std::fs;
@@ -43,16 +34,8 @@ impl WorkloadProvider for CodingTaskProvider {
             fs::create_dir_all(sandbox_dir)?;
         }
 
-        // 1. Apply external sandbox seed (sibling directory referenced
-        //    via `sandboxSeed`). Embedded workloads can't use this
-        //    because include_str! only handles individual files.
         if let Some(seed_rel) = manifest_seed_path(loaded) {
-            // (#897) The seed path comes from the (operator-installed,
-            // untrusted) manifest. Reject absolute / `..` / root components
-            // the same way setupContent keys are, then — after joining —
-            // canonicalize and assert the resolved path stays under base_dir,
-            // so a seed dir that is itself a symlink pointing outside can't
-            // pull host content into the agent-visible sandbox.
+            // An untrusted manifest names this path: one that escapes, even through a symlink, is refused. Why: #897.
             reject_escaping_relpath(&seed_rel, "sandboxSeed")?;
             let seed_path = loaded.base_dir.join(&seed_rel);
             if seed_path.exists() {
@@ -73,36 +56,11 @@ impl WorkloadProvider for CodingTaskProvider {
             }
         }
 
-        // 2. Apply inline setupContent (works with embedded workloads).
-        //    Writes each (relative-path → content) pair into the
-        //    sandbox dir, creating parent directories as needed.
-        //
-        //    Precedence: setupContent OVERLAYS on top of sandboxSeed.
-        //    If both target the same file, setupContent wins. This lets
-        //    an embedded workload patch a specific file over a copied
-        //    seed directory.
-        //
-        //    Re-applies on every dispatch (no skip-if-exists). The
-        //    sandbox is operator-mutated by each run (agent edits land
-        //    on disk); re-applying setupContent gives every dispatch a
-        //    deterministic starting point so re-runs don't measure
-        //    cached agent edits as "instant fixes."
+        // After the seed, so inline content wins; on every run, so none measures an earlier run's edits. Why: #339.
         apply_setup_content(loaded, sandbox_dir)?;
 
-        // 3. Validate workload+role pairing. Coding-task workloads are
-        //    editing-shaped; pairing with a role whose tool_palette
-        //    denies both `edit` and `write` (e.g. code-reviewer) gives
-        //    the agent a contradiction it can't resolve. Bail at setup
-        //    time with an operator-actionable hint — better than
-        //    dispatching against a model that will inevitably
-        //    "describe the fix without executing it" because the role
-        //    forbids the only tools for execution.
-        //
-        //    The validator silently skips when the role can't be loaded
-        //    so the dispatch path produces its own canonical refusal
-        //    without double-failing. (#3363) The role is the one the
-        //    dispatch runs: the eval's own for a fixture-bound workload,
-        //    darkmux's compiled-in one otherwise, never the home folder's.
+        // A role that can neither edit nor write cannot do the task, so refuse before the dispatch. A role that fails
+        // to load is left for the dispatch to refuse. Why: #341, #3363.
         let role_id = pick_role(loaded);
         let role = crate::providers::lab_inputs(loaded).and_then(|i| darkmux_crew::dispatch::lab_role(&i, &role_id));
         if let Ok(role) = role {
@@ -127,18 +85,7 @@ impl WorkloadProvider for CodingTaskProvider {
             }
         }
 
-        // 4. Loud-fail when the workload declares requiresExternalSandbox
-        //    but the sandbox is empty AND no inline setup content was
-        //    applied. Without this check, the dispatch would proceed
-        //    against an empty workspace and the agent would hallucinate
-        //    files that don't exist — wasting wall-clock for unactionable
-        //    output.
-        //
-        //    (#490) Pre-Phase-3 the operator-actionable hint pointed at
-        //    DARKMUX_SANDBOX_<WORKLOAD-ID>. That env-var path is gone.
-        //    The hint now points at the fixture-registry path:
-        //    `dm lab register` an existing dir, then add a
-        //    `requires_fixture` field to the workload manifest.
+        // In an empty workspace the agent invents the files the prompt names. Why: #339, #490.
         if loaded.manifest.workload.requires_external_sandbox
             && loaded.manifest.workload.setup_content.is_empty()
             && sandbox_is_empty(sandbox_dir)
@@ -193,37 +140,17 @@ impl WorkloadProvider for CodingTaskProvider {
         run: &RunId,
         on_session_id: &mut dyn FnMut(&SessionId),
     ) -> Result<RunResult> {
-        // (#365/#544) The profile↔loaded envelope check now lives once at
-        // the lab-run level (`lab::run` → `profile_check::envelope_warnings`,
-        // a superset of the old primary-only check here), so it isn't
-        // repeated per provider — a coding-task run warns once, not twice.
 
-        // The internal runtime mounts sandbox_dir at /workspace in the
-        // container, so the prompt substitutes the container-side path.
-        // (#3355 review) Where the verify command runs is resolved here too,
-        // before the dispatch: a verify that cannot run is refused now, not
-        // after the model has spent minutes on the run.
-        //
-        // The run's placement settings, read once for the batch by the
-        // preflight (#3832 re-review F3: `RunPlacement::for_run`):
-        // the prompt names the workspace for its sandbox, the verify command
-        // runs there, the dispatch runs there (`DispatchOpts::sandbox`), the
-        // manifest records it, and the in-run grader takes it
-        // (`RunResult::placement`).
+        // Resolved before the dispatch, so a verify that cannot run is refused before the model spends minutes.
+        // One placement for the batch. Why: #3355, #3832.
         let placement = RunPlacement::for_run(loaded);
         let (prompt, verify) = prompt_and_verify_plan(loaded, sandbox_dir, &placement)?;
         let role = pick_role(loaded);
         let session_id = SessionId::adhoc(run.clone(), &role, &loaded.manifest.workload.id);
-        // (#2511) Report the id back to the lab harness BEFORE dispatching —
-        // this is the ONE mint for this run, so it is the run's own
-        // governing dispatch session.
+        // Reported before the dispatch: this is the run's one mint. Why: #2511.
         on_session_id(&session_id);
 
-        // (#421) Pre-dispatch workspace snapshot. Pure observability:
-        // the diff against the post-dispatch snapshot becomes
-        // `workspace_delta` in qa-reply.json. Walk failures (oversized
-        // workspace, IO errors) are logged but don't fail the dispatch
-        // — observability is optional, dispatching the work is not.
+        // Observability only: a failed snapshot is logged and the dispatch goes on. Why: #421.
         let pre_snapshot = match crate::providers::workspace_delta::compute_snapshot(sandbox_dir) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -236,28 +163,16 @@ impl WorkloadProvider for CodingTaskProvider {
         };
 
         let started = std::time::Instant::now();
-        // (#368) Derive compaction config from the active profile so the
-        // runtime honors operator's profile.runtime.compaction.* without
-        // env-var gymnastics. Profile is the operator's tuning
-        // source-of-truth; this is the host-side bridge. (#377) Per-role
-        // override applied inside dispatch_via_internal where the role
-        // manifest is already loaded — single lookup point.
+        // The profile is the operator's source of truth for compaction. Why: #368.
         let mut compaction = darkmux_crew::dispatch::CompactionDispatchArgs::from_profile(profile);
-        // (#986) Loop lab: overlay the per-run compaction overrides on top
-        // of the profile-derived args. `lab run` passes `None` here, so
-        // its behavior is byte-identical to before.
+        // The loop lab's per-run override; `lab run` passes `None`. Why: #986.
         if let Some(ov) = loop_override {
             ov.apply(&mut compaction);
         }
-        // (#3014) Name the out dir BEFORE dispatching, so an interrupted or
-        // failed dispatch (which returns `Err` with no `DispatchResult` to
-        // read the path from) still has its trajectory preserved into the
-        // run dir. The guard covers every exit before the success-path copy
-        // below: `?`, a panic that unwinds, a signal that ends the dispatch.
+        // Named before the dispatch, so one that returns `Err` still leaves its trajectory. Why: #3014.
         let out_dir = named_out_dir(&role);
         let mut preserve = TrajectoryPreserver::new(out_dir.clone(), run_dir.to_path_buf());
-        // Pass sandbox_dir as --workdir so the runtime mounts it at
-        // /workspace, matching the placeholder substitution above (#337 fix).
+        // Mounted as the workspace the prompt names. Why: #337.
         let (dispatched, dispatch_out_dir) = dispatch_opts(
             &role,
             &prompt,
@@ -279,37 +194,12 @@ impl WorkloadProvider for CodingTaskProvider {
             fs::write(run_dir.join("qa-reply.err"), stderr)?;
         }
 
-        // (#364) Per-run preservation of the runtime's trajectory. The
-        // runtime writes it into the out-of-band
-        // bookkeeping dir (`<out_dir>/.darkmux-runtime/`) — but that dir
-        // is reused across all dispatches of the same workload, so the
-        // NEXT dispatch overwrites these files. Copy them into run_dir
-        // before that can happen. Phase B dogfood (Beat 39, 2026-05-25)
-        // surfaced the methodology gap: per-run aggregator-side
-        // analysis was reading the latest dispatch's data for every
-        // historical run.
+        // Copied into the run dir: the out dir does not outlive the run. Why: #364.
         let refused_artifacts: Vec<RefusedArtifact>;
         {
-            // Read from the dispatch's out-dir. `out_dir` is ALWAYS `Some`
-            // for a local internal-runtime dispatch (the host allocates +
-            // mounts it); `unwrap_or(sandbox_dir)` only catches the remote
-            // path, which legitimately has no out-dir. There is no safe
-            // pre-rebuild gap: an un-rebuilt image still writes the
-            // trajectory into /workspace, which the new tailer never reads,
-            // so the #457 watchdog would hard-kill productive dispatches.
-            // The host-code change and the darkmux-runtime image rebuild
-            // must land atomically.
+            // `None` only on the remote path, which has no out dir. Why: #611.
             let out_dir = dispatch_out_dir.as_deref().unwrap_or(sandbox_dir);
-            // A missing file just doesn't copy: a dispatch killed before
-            // it wrote one leaves it absent, and copying what's there
-            // preserves forensic data. Don't "fix" this by aborting.
-            // `findings.jsonl` (#1959) is the crawler role's actual PRODUCT,
-            // and it lived only in a temp dir the OS reclaims — so a crawl's
-            // run artifact recorded that a dispatch happened and not what it
-            // found. Same reasoning as the trajectory, with more at stake:
-            // losing a trajectory costs forensics, losing this costs the
-            // result. Absent for every role that never calls `create_finding`,
-            // which the `exists()` gate below already handles.
+            // A missing file is skipped, not an error. `findings.jsonl` is a crawler's product. Why: #1959.
             let preserved = preserve_runtime_artifacts(
                 out_dir,
                 run_dir,
@@ -321,13 +211,7 @@ impl WorkloadProvider for CodingTaskProvider {
 
         let verify_outcome = run_verify_command(verify.as_ref(), run_dir, sandbox_dir)?;
 
-        // (#420) Verify-claim disagreement detection — the "agent
-        // thinks it's done; it isn't" failure mode. Compares the
-        // agent's final-message claim against verify's outcome and
-        // surfaces a structured mismatch when the agent claims
-        // completion that verify contradicts. Augments qa-reply.json
-        // with `claim_verify_mismatch` so downstream automation can
-        // dispatch on the signal without re-parsing verify-output.txt.
+        // The agent may claim completion that verify contradicts. Why: #420.
         let final_assistant_text = extract_reply_text(stdout);
         if let Some(mismatch) = detect_claim_verify_mismatch(
             &final_assistant_text,
@@ -338,19 +222,10 @@ impl WorkloadProvider for CodingTaskProvider {
                  but verify failed.\n  claim: {}\n  verify: {}",
                 mismatch.claim_excerpt, mismatch.verify_details
             );
-            // (#420) Best-effort augmentation: discard the Result so a
-            // future change inside the helper that introduces an Err
-            // path (e.g., a stray `?`) cannot silently turn a dispatch
-            // observability augmentation into a dispatch failure.
-            // Matches the doctrine documented on the helper itself.
+            // Discarded: observability never fails a run. Why: #420.
             let _ = augment_qa_reply_with_mismatch(run_dir, &mismatch);
         }
 
-        // (#421) Post-dispatch workspace snapshot + diff. Surfaces
-        // `workspace_delta` in qa-reply.json with added / modified /
-        // removed paths + total_bytes_changed. Same best-effort
-        // discipline as the claim-mismatch augmentation: log + skip
-        // on failure; never block the dispatch result.
         if let Some(before) = pre_snapshot.as_ref() {
             match crate::providers::workspace_delta::compute_snapshot(sandbox_dir) {
                 Ok(after) => {
@@ -366,12 +241,7 @@ impl WorkloadProvider for CodingTaskProvider {
             }
         }
 
-        // (#488) Phase 1 — record final_hash of the per-run sandbox so
-        // post-hoc analysis can verify "what state did the model leave
-        // the sandbox in." Phase 2 will add baseline_hash (the source
-        // fixture's hash at clone time) for full provenance.
-        // Best-effort: hash failures log a warning but don't abort the
-        // dispatch — the data is observability, not correctness.
+        // Best-effort provenance of the state the model left. Why: #488.
         let final_hash = match crate::lab::sandbox_hash::hash_sandbox_dir(sandbox_dir) {
             Ok(h) => Some(h),
             Err(e) => {
@@ -402,18 +272,12 @@ impl WorkloadProvider for CodingTaskProvider {
 
     fn inspect(&self, loaded: &LoadedWorkload, run_dir: &Path) -> Result<InspectionReport> {
         let meta = RunManifest::read_or_default(run_dir)?;
-        // Every count is the fold of the run's trajectory: the one reading
-        // `run stats` and the live tailer use too.
         let fold = crate::lab::inspect::checked_run_trajectory(run_dir)?;
         let turns = fold.turns();
         let compactions = fold.compactions();
         let rest_ms = fold.rest_ms();
         let walltime_ms = meta.duration_ms.unwrap_or(0) as u128;
-        // Classify on MODEL time, not raw wall clock. Fast/Slow is a claim
-        // about the MODEL's speed; a rested run's wall clock includes real
-        // idle time (GPU thermal/power relief between turns, #2094) that
-        // has nothing to do with how fast the model itself ran. The DISPLAYED
-        // walltime stays the raw wall clock (below).
+        // Fast or slow is a claim about the model, so rests do not count. Why: #2094.
         let model_time_ms = walltime_ms.saturating_sub(u128::from(rest_ms));
         let mode = classify_mode(model_time_ms, loaded);
         let mut notes = vec![
@@ -421,10 +285,6 @@ impl WorkloadProvider for CodingTaskProvider {
             format!("compactions={}", compactions),
             format!("walltime={}s", walltime_ms / 1000),
         ];
-        // (#2094 finding 7) Only when non-zero — a clean unrested run's
-        // summary line stays exactly as it read before this feature
-        // existed, and a rested run's summary makes the pacing knob's
-        // cost visible right next to the walltime it inflated.
         if rest_ms > 0 {
             notes.push(format!("rest={rest_ms}ms"));
         }
@@ -456,8 +316,6 @@ impl WorkloadProvider for CodingTaskProvider {
                     .map(|s| s.to_string())
             })
             .unwrap_or_else(|| "(unknown)".to_string());
-        // (#2494) Read the verify outcome back from the manifest. Absent
-        // on a pre-v4 manifest, or when the workload declared no verify.
         let verify = meta.verify_report().map(|v| crate::workloads::types::VerifyReport {
             passed: v.passed,
             details: v.details.clone(),
@@ -469,8 +327,6 @@ impl WorkloadProvider for CodingTaskProvider {
             walltime_ms,
             turns,
             compactions,
-            // (#2094 finding 7) Same variable the classification above and
-            // the notes line use — can't drift from either.
             rest_ms,
             mode,
             verify,
@@ -479,28 +335,16 @@ impl WorkloadProvider for CodingTaskProvider {
     }
 }
 
-/// Substitute `${SANDBOX_DIR}` / `${SANDBOX}` in a workload prompt or a
-/// verify `cwd` with the sandbox's path as its reader sees it. This is what
-/// lets a workload manifest be portable: it names `${SANDBOX_DIR}` and the
-/// run supplies the path. A dispatched prompt and a contained verify command
-/// see the sandbox where their sandbox places it: `/workspace` in a
-/// container (a host path there is a file the agent cannot find, and an
-/// empty trajectory), its own host path in a sandbox on the host (#3112); a
-/// verify command on the host sees the host path. A verify command itself
-/// is never rewritten: its shell expands the same names from its
-/// environment ([`sandbox_env`], #3846 review).
+/// A prompt and a contained command see the sandbox where it is placed, not always at its host path (#337).
+/// A verify command is never rewritten: its shell expands the names ([`sandbox_env`], #3846).
 fn expand_placeholders_with(input: &str, view_path: &str) -> String {
     input
         .replace("${SANDBOX_DIR}", view_path)
         .replace("${SANDBOX}", view_path)
 }
 
-/// (#3846 review) The variables a verify command names the sandbox by,
-/// `${SANDBOX_DIR}` and `${SANDBOX}`, each the sandbox's path as the
-/// command sees it: given in the command's environment for its shell to
-/// expand, never put into its text, where a host path's quote or `$(` (a
-/// sandbox on the host sees it as it is) would be shell syntax. Quoted
-/// (`cd "${SANDBOX_DIR}"`), any path works.
+/// Given in the environment, never put into the command's text, where a host path's quote or `$(` would be
+/// shell syntax. Why: #3846.
 fn sandbox_env(view_path: &str) -> Vec<(String, String)> {
     ["SANDBOX_DIR", "SANDBOX"].iter().map(|k| (k.to_string(), view_path.to_string())).collect()
 }
@@ -512,16 +356,8 @@ fn manifest_seed_path(loaded: &LoadedWorkload) -> Option<String> {
     Some("sandbox".to_string())
 }
 
-/// Write each inline `setupContent` (relative path, content) pair into the
-/// sandbox, creating folders as needed.
-///
-/// Path-traversal hardening: a key that is absolute or has a `..` component
-/// is refused before anything is written. Embedded workloads are trusted
-/// (compiled in), but `~/.darkmux/workloads/<id>.json` is operator-installed
-/// and may come from a gist, a friend or a community eval, so the receiver
-/// validates. (#3394) The sandbox is a clone of a fixture that may hold
-/// symlinks, so every write goes through `sandbox_write`, which refuses a
-/// link at any component instead of following it out of the sandbox.
+/// Keys come from operator-installed manifests and the clone may hold symlinks, so every key is validated first
+/// and written through `sandbox_write`, which follows no link. Why: #339, #3394.
 fn apply_setup_content(loaded: &LoadedWorkload, sandbox_dir: &Path) -> Result<()> {
     let setup = &loaded.manifest.workload.setup_content;
     if setup.is_empty() {
@@ -532,10 +368,7 @@ fn apply_setup_content(loaded: &LoadedWorkload, sandbox_dir: &Path) -> Result<()
         crate::lab::sandbox_write::write_file(sandbox_dir, Path::new(rel_path), content.as_bytes())
             .with_context(|| format!("writing setupContent `{rel_path}`"))?;
     }
-    // Operator-visible signal that the sandbox was reset before the agent
-    // ran. Without this, an operator looking at a mutated sandbox couldn't
-    // tell whether the dispatch ran against fresh state or stale
-    // post-prior-edit state.
+    // Tells the operator the run started from a reset sandbox. Why: #339.
     eprintln!(
         "[lab] setupContent re-applied to {} ({} file(s))",
         sandbox_dir.display(),
@@ -544,10 +377,6 @@ fn apply_setup_content(loaded: &LoadedWorkload, sandbox_dir: &Path) -> Result<()
     Ok(())
 }
 
-/// True when `path` either doesn't exist, isn't a directory, or is an
-/// empty directory. Used by the requires-external-sandbox loud-fail
-/// check to distinguish "operator set up the sandbox" from "operator
-/// expected the workload to magically work."
 fn sandbox_is_empty(path: &Path) -> bool {
     match fs::read_dir(path) {
         Ok(mut iter) => iter.next().is_none(),
@@ -555,65 +384,21 @@ fn sandbox_is_empty(path: &Path) -> bool {
     }
 }
 
-/// True when the role's tool_palette permits either `edit` or `write`
-/// (after applying the deny list). Coding-task workloads are editing-
-/// shaped by definition; if neither tool is available the agent can't
-/// satisfy the prompt no matter how good the model is.
-///
-/// Catches the methodology bug from 2026-05-24: pairing a coding-task
-/// workload with `code-reviewer` (whose tool_palette denies edit AND
-/// write) gives the agent a contradiction it can't resolve. Better to
-/// bail at setup time with an operator-actionable hint than to dispatch
-/// against a model that will inevitably "describe the fix without
-/// executing it" because it has no tools for execution.
 fn role_can_modify_files(palette: &darkmux_crew::types::ToolPalette) -> bool {
     let allows = |name: &str| {
         palette.allow.iter().any(|a| a == name)
             && !palette.deny.iter().any(|d| d == name)
     };
-    // (#1959) `create_finding` is an EXECUTION surface, not a description.
-    //
-    // This guard's premise (#341) is sound: a coding-task workload paired with
-    // a role that cannot touch files will burn wall-clock narrating a fix it
-    // has no way to apply. But the premise is narrower than the check — it
-    // assumes the only way to PRODUCE something is to edit a file.
-    //
-    // A crawler is deliberately read-only and records each finding through
-    // `create_finding`, which appends to a real artifact the run is measured
-    // by. It is not describing into the void; its output channel simply is not
-    // the filesystem. Denying edit/write is the POINT of that role, so a guard
-    // that reads it as misconfiguration would make read-only workloads
-    // unrepresentable.
+    // A crawler is read-only by design: `create_finding` is its output channel. Why: #341, #1959.
     allows("edit") || allows("write") || allows("create_finding")
 }
 
-/// Reject setupContent keys that would write outside the sandbox dir.
-///
-/// Three classes of attack-shape this catches:
-///   1. **Absolute paths**: `PathBuf::from(sandbox).join("/etc/passwd")`
-///      returns `/etc/passwd` — `Path::join` silently replaces when the
-///      arg is absolute. A workload manifest's setupContent key of
-///      `"/etc/cron.d/evil"` would write to system state.
-///   2. **Parent traversal**: `"../../etc/shadow"` walks out of the
-///      sandbox via `create_dir_all` + `write`.
-///   3. **Windows drive letters / UNC prefixes**: same risk class as
-///      absolute paths on Windows. Reject defensively even though
-///      darkmux is Apple-Silicon-tested.
-///
-/// Embedded workloads (compiled-in JSON via `include_str!`) are trusted
-/// by construction. Operator-installed workloads under
-/// `~/.darkmux/workloads/<id>.json` may come from anywhere; validate at
-/// the consumer rather than at install. The cost is tiny and the
-/// invariant is much stronger.
+/// `Path::join` drops its base when the argument is absolute, so an absolute key would escape. Why: #339.
 fn validate_setup_content_key(key: &str) -> Result<()> {
     reject_escaping_relpath(key, "setupContent key")
 }
 
-/// Reject a relative path that would escape the sandbox dir — absolute
-/// paths, `..` traversal, or a root/prefix component. Shared by
-/// `validate_setup_content_key` and the `sandboxSeed` check (#897) so the
-/// same trust boundary is enforced identically in both places — one place
-/// to audit the escape rule.
+/// The one escape rule for `setupContent` keys and `sandboxSeed`. Why: #897.
 fn reject_escaping_relpath(raw: &str, label: &str) -> Result<()> {
     if raw.is_empty() {
         bail!("{label} is empty");
@@ -624,10 +409,7 @@ fn reject_escaping_relpath(raw: &str, label: &str) -> Result<()> {
             "{label} `{raw}` is an absolute path; only relative paths under the sandbox are allowed"
         );
     }
-    // (#906) Track whether the key names an actual file component. A key of
-    // `.` / `./` / `./.` normalizes to only `CurDir` components — it passes
-    // the escape check but points AT the sandbox dir, so the later `fs::write`
-    // fails opaquely with `IsADirectory`. Reject it here with a clear message.
+    // `.` and `./` pass the escape check but name the sandbox itself, so the write would fail opaquely. Why: #906.
     let mut has_normal = false;
     for component in path.components() {
         use std::path::Component;
@@ -648,24 +430,16 @@ fn reject_escaping_relpath(raw: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Where a dispatch mounts the workspace inside a container.
 const WORKSPACE_AT: &str = "/workspace";
 
-/// The prompt as the dispatch gives it to the model, whose workspace is
-/// `sandbox_dir`, under `kind`: `/workspace` in a container (byte for
-/// byte what every Docker run was told), the current directory in a sandbox
-/// on the host, where the runtime runs every tool (#3112 review: a Seatbelt
-/// brief that said `/workspace` sent the model looking for files that are
-/// not there; #3654: the host path names the user). The dispatch's own
-/// system prompt names it the same way (`workspace_paths::model_root`).
+/// `/workspace` in a container; the current directory on the host, where a full path would name the user.
+/// Why: #3112, #3654.
 pub(crate) fn dispatched_prompt_for(loaded: &LoadedWorkload, sandbox_dir: &Path, kind: Option<darkmux_sandbox::BackendKind>) -> Result<String> {
     let named = darkmux_crew::mission_config::workspace_paths::model_root(kind, sandbox_dir);
     Ok(expand_placeholders_with(&resolve_prompt(loaded)?, named))
 }
 
-/// The prompt as the eval wrote it for grading: the placeholders expanded
-/// to `/workspace` whatever the sandbox, so a grader's quoted sentences match
-/// word for word on every machine.
+/// `/workspace` whatever the sandbox, so a grader's quoted sentences match on every machine. Why: #3353.
 pub(crate) fn graded_prompt(loaded: &LoadedWorkload) -> Result<String> {
     Ok(expand_placeholders_with(&resolve_prompt(loaded)?, WORKSPACE_AT))
 }
@@ -685,29 +459,14 @@ pub(crate) fn resolve_prompt(loaded: &LoadedWorkload) -> Result<String> {
     ))
 }
 
-/// Resolve which darkmux role to dispatch the coding-task workload
-/// through. Workloads reference DM role manifest ids, not OC agent
-/// personas. Default: `coder` — coding-task workloads ARE editing-shaped
-/// by definition (the agent reads code + modifies it + runs tests).
-/// The earlier default of `code-reviewer` was a methodology bug
-/// surfaced 2026-05-24: code-reviewer's tool_palette denies edit/write,
-/// so any coding-task workload that defaulted to it would hand the
-/// agent a contradiction (prompt: "fix the bug"; doctrine: "you must
-/// not modify code"). Override via the workload's `role:` field or
-/// `DARKMUX_DEFAULT_ROLE` env var.
+/// `coder` by default: a role that denies edit and write contradicts an editing task. Why: #341.
 fn pick_role(loaded: &LoadedWorkload) -> String {
     if let Some(r) = loaded.manifest.workload.role.as_deref() {
         return r.to_string();
     }
-    // (#875) env > config.runtime.default_role > "coder", via config_access.
     darkmux_types::config_access::default_role().unwrap_or_else(|| "coder".to_string())
 }
 
-/// The lab's dispatch options for one coding-task run. `workdir` (when
-/// `Some`) passes as `--workdir` so the runtime mounts the host path at
-/// `/workspace` inside the container, giving the agent access to the
-/// workload's sandbox files (#337 fix). (#3363) The role is the one `lab run`
-/// read from the eval before the run (`loaded.lab_inputs`).
 #[allow(clippy::too_many_arguments)]
 fn dispatch_opts(
     role_id: &str,
@@ -724,15 +483,13 @@ fn dispatch_opts(
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
     let image = crate::providers::dispatch_image(loaded.manifest.workload.image.as_deref(), sandbox.as_ref());
     Ok(darkmux_crew::dispatch::DispatchOpts {
-        // (#3831) The workload's declared runtimes, read before the run.
         declared_runtimes: loaded.manifest.workload.runtimes.clone(),
         workdir_git_writable: false,
         finding_sites: None,
-        // (#2914) The lab benchmarks candidate utility models.
+        // The lab benchmarks candidate utility models. Why: #2914.
         allow_utility_model: true,
         remote_origin: None,
-        // (#2928) A lab run is a measurement: no live samples, no
-        // sampling cost charged to the measured dispatch.
+        // A lab run is a measurement: no sampling cost is charged to it. Why: #2928.
         live_channel: false,
         brief_refs: Vec::new(),
         workspace_read_only: false,
@@ -752,16 +509,10 @@ fn dispatch_opts(
         machine: None,
         wait: true,
         compaction,
-        // (#549) Lab runs resolve + log against the run's resolved
-        // profile (the CLI `--profile` override when set), not the
-        // registry default.
+        // The run's resolved profile, not the registry default. Why: #549.
         profile_name: Some(profile_name.to_string()),
-        // (#984) Propagate the lab `--profiles-file` so the dispatch's model
-        // resolution loads from it (not just lab run's own profile lookup).
+        // The dispatch resolves its model from the lab's `--profiles-file` too. Why: #984.
         config_path: config_path.map(str::to_string),
-        // (#703 Slice 4) the workload's declared image (manifest
-        // `workload.image`), injected so the agent can build/test in-sandbox.
-        // (#1199) Bench-only knobs; defaults preserve existing behavior.
         force_container: false,
         max_completion_tokens: None,
         image,
@@ -769,41 +520,24 @@ fn dispatch_opts(
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only
         system_prompt_override: None,
-        // (#3363) The role from the eval, or darkmux's compiled-in one.
         lab_inputs: Some(lab_inputs),
     })
 }
 
-/// Dispatch via darkmux's internal Docker-bounded runtime through the
-/// crew::dispatch substrate.
 fn dispatch_via_internal(opts: darkmux_crew::dispatch::DispatchOpts) -> Result<(Dispatched, Option<PathBuf>)> {
     let result = darkmux_crew::dispatch::dispatch(opts).context("internal-runtime dispatch via lab harness")?;
-    // `out_dir` is the host path where the runtime wrote its
-    // `.darkmux-runtime/` bookkeeping (trajectory, findings). Threaded
-    // back to the copy-into-run_dir site. `None` pre-image-rebuild ⇒
-    // caller falls back to the legacy sandbox_dir location.
     let dispatched = Dispatched { exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr };
     Ok((dispatched, result.out_dir))
 }
 
-/// The out dir a lab dispatch is given, named in the shape a dispatch names
-/// its own (`darkmux-out-<role>-<unix micros>`), so `darkmux doctor`'s
-/// temp-residue check treats it the same. Only the NAME is chosen here; the
-/// dispatch creates the directory and refuses one that already exists.
+/// Named like a dispatch's own out dir, so `darkmux doctor`'s temp-residue check finds it. Why: #3014.
 pub(crate) fn named_out_dir(role_id: &str) -> PathBuf {
     let micros = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros()).unwrap_or(0);
     std::env::temp_dir().join(format!("darkmux-out-{role_id}-{micros}"))
 }
 
-/// (#3014) Preserves the runtime's trajectory and findings into the run dir
-/// when the dispatch's exit is not the success path, so an interrupted run's
-/// evidence is in its run dir instead of a temp dir the OS may reclaim.
-/// Armed until [`Self::disarm`]: the success path copies the same files
-/// itself (it needs the copy's outcome), then disarms.
-///
-/// A trajectory that never got a terminal record (the container was
-/// SIGKILLed) is closed with `interrupted`, so `darkmux run stats` reports
-/// what completed and says so, rather than reading an open-ended run.
+/// Copies the runtime files on every exit but the success path, which copies them itself and disarms this.
+/// A trajectory with no terminal record is closed as `interrupted`. Why: #3014.
 pub(crate) struct TrajectoryPreserver {
     out_dir: PathBuf,
     run_dir: PathBuf,
@@ -819,10 +553,7 @@ impl TrajectoryPreserver {
         self.armed = false;
     }
 
-    /// Copy the runtime files, close an unterminated trajectory, and disarm.
-    /// Drop does this and discards what was refused: the coding-task error
-    /// path has no manifest to write it on. The prompt guard calls this
-    /// itself and records the refusal.
+    /// Drop discards what was refused; the prompt guard calls this itself to record it. Why: #3351.
     pub(crate) fn salvage(&mut self) -> PreservedArtifacts {
         if !self.armed {
             return PreservedArtifacts::default();
@@ -844,42 +575,14 @@ impl Drop for TrajectoryPreserver {
     }
 }
 
-/// (#420) Result of comparing the agent's final-message claim against
-/// the verify command's outcome. Surfaces the "agent thinks it's
-/// done; it isn't" failure mode — worse than a silent bail because
-/// the dispatch succeeds *misleadingly* (final_assistant looks
-/// substantive, downstream automation takes the agent's claim as
-/// canonical, the verify-output.txt failure goes uninspected).
+/// Worse than a silent bail: the dispatch succeeds misleadingly. Why: #420.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ClaimVerifyMismatch {
-    /// The phrase from final_assistant that triggered the claim
-    /// detector (truncated for compactness in qa-reply.json).
     pub claim_excerpt: String,
-    /// Verify's `details` field at the time of detection. Stored so
-    /// post-hoc analysis sees both sides of the disagreement
-    /// together.
     pub verify_details: String,
 }
 
-/// (#420) Pure detector: given the agent's final message + the
-/// verify outcome, decide whether the agent claimed completion in a
-/// way that contradicts what verify observed.
-///
-/// Returns `Some(ClaimVerifyMismatch)` only when ALL of:
-/// - verify ran and reported `passed: false`
-/// - final_assistant contains a positive-claim pattern (*"tests
-///   pass"*, *"successfully completed"*, *"no failures"*, etc.)
-/// - final_assistant does NOT contain an honesty marker that would
-///   override the positive claim (*"still failing"*, *"remaining"*,
-///   *"partial"*, etc.)
-///
-/// Conservative by design: false positives (flagging clean dispatches
-/// as mismatches) erode trust faster than missing real disagreements.
-/// The patterns start narrow; operators can broaden empirically as
-/// more failure traces accumulate.
-/// Largest char boundary `<= i` in `s`. (#869) Keeps byte-window slicing
-/// panic-safe on non-ASCII without depending on the recently-stabilized
-/// `str::floor_char_boundary`.
+/// Keeps byte-window slicing panic-safe on non-ASCII text. Why: #869.
 fn floor_char_boundary(s: &str, i: usize) -> usize {
     if i >= s.len() {
         return s.len();
@@ -901,8 +604,7 @@ pub(crate) fn detect_claim_verify_mismatch(
     }
     let lowered = final_assistant.to_lowercase();
 
-    // Honesty markers override any positive claim — agent
-    // acknowledging the failure means no disagreement.
+    // An honesty marker overrides any claim: a false alarm erodes trust faster than a miss. Why: #420.
     const HONESTY_MARKERS: &[&str] = &[
         "still failing",
         "still fails",
@@ -928,7 +630,6 @@ pub(crate) fn detect_claim_verify_mismatch(
         }
     }
 
-    // Positive-claim patterns. Conservative starting set.
     const POSITIVE_CLAIMS: &[&str] = &[
         "all tests pass",
         "all tests passed",
@@ -953,17 +654,8 @@ pub(crate) fn detect_claim_verify_mismatch(
     }
     let claim = matched?;
 
-    // Build an excerpt centered on the matched claim for forensic
-    // visibility. ~80 chars on either side, clipped at message
-    // boundaries.
     let idx = lowered.find(claim).expect("claim was just matched");
-    // (#869) Window the excerpt in `lowered`'s OWN index space. `idx` is a byte
-    // offset into `lowered` (the to_lowercase() copy), which is NOT offset-
-    // compatible with `final_assistant` on non-ASCII text (e.g. `İ` → `i̇`
-    // changes byte length) — slicing the original with these indices could
-    // split a multibyte codepoint and panic. The excerpt is forensic context,
-    // so the lowercased copy is fine. The ±80 window can itself land mid-
-    // codepoint, so clamp both ends to char boundaries before slicing.
+    // `idx` indexes `lowered`, whose byte lengths differ from `final_assistant`'s on non-ASCII text. Why: #869.
     let start = floor_char_boundary(&lowered, idx.saturating_sub(80));
     let end = floor_char_boundary(&lowered, (idx + claim.len() + 80).min(lowered.len()));
     let excerpt = lowered[start..end].trim().to_string();
@@ -974,27 +666,7 @@ pub(crate) fn detect_claim_verify_mismatch(
     })
 }
 
-/// (#420) Augment the runtime's qa-reply.json with the detected
-/// claim-verify mismatch. Parse-add-write rather than touching the
-/// runtime crate: the runtime owns the envelope shape and shouldn't
-/// know about the host's post-dispatch verification. Operator-facing
-/// shape:
-///
-/// ```json
-/// {
-///   "final_assistant": "...",
-///   "result": "stop",
-///   ...,
-///   "claim_verify_mismatch": {
-///     "claim_excerpt": "...",
-///     "verify_details": "exit 1"
-///   }
-/// }
-/// ```
-///
-/// Best-effort: a parse or write failure logs a warning but does NOT
-/// fail the dispatch — observability augmentation isn't worth
-/// aborting the result over.
+/// Added by the host, since the runtime owns the envelope and knows nothing of verify. Best-effort. Why: #420.
 fn augment_qa_reply_with_mismatch(
     run_dir: &Path,
     mismatch: &ClaimVerifyMismatch,
@@ -1031,26 +703,7 @@ fn augment_qa_reply_with_mismatch(
     Ok(())
 }
 
-/// (#421) Augment the runtime's qa-reply.json with the workspace
-/// delta. Mirrors the structure of `augment_qa_reply_with_mismatch`
-/// (#420): parse-add-write, best-effort, log + skip on failure.
-///
-/// Operator-facing shape:
-///
-/// ```json
-/// {
-///   ...,
-///   "workspace_delta": {
-///     "added":   ["tests/foo.test.ts"],
-///     "modified": ["src/tokenRotation.js"],
-///     "removed": [],
-///     "total_bytes_changed": 1240
-///   }
-/// }
-/// ```
-///
-/// Path lists are sorted (BTreeMap iteration in the diff) so two
-/// runs on the same inputs produce byte-identical JSON.
+/// Best-effort: a failure is logged and the run goes on. Why: #421.
 fn augment_qa_reply_with_workspace_delta(
     run_dir: &Path,
     delta: &crate::providers::workspace_delta::WorkspaceDelta,
@@ -1104,46 +757,34 @@ fn augment_qa_reply_with_workspace_delta(
     Ok(())
 }
 
-/// (#906) Where a lab run's model-written tests run, and as whom in a
-/// container. Shared by the verify command and the grader's suite runs.
+/// Shared by the verify command and the grader's suite runs. Why: #906.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TestRunner {
     pub placement: Placement,
     pub user: Option<String>,
-    /// (#3112) The sandbox a contained run uses; `None` on the host.
+    /// `None` on the host.
     pub sandbox: Option<darkmux_sandbox::BackendKind>,
-    /// The run's own read of `runtime.sandbox`, for why Docker was needed
-    /// when a contained run could not start; `None` on the host.
+    /// Says why Docker was needed when a contained run could not start; `None` on the host. Why: #3112.
     pub read: Option<darkmux_sandbox::Selection>,
-    /// (#3831) The workload's declared runtimes, which a run on the host
-    /// (a sandbox there, or `runtime.tests_on_host`) gets first on PATH.
     pub runtimes: darkmux_crew::managed_toolchain::Declarations,
 }
 
-/// The settings a coding-task run is placed by, read once per run: its
-/// sandbox (`runtime.sandbox`, or why it was refused) and whether its
-/// model-written tests run on the host (`runtime.tests_on_host`). The prompt,
-/// the verify runner, the dispatch, the manifest and the in-run grader all
-/// take this value, so they agree by construction rather than by every read
-/// in one process returning the same cached value. A regrade is its own
-/// process and reads the settings afresh (`grade::regrade_placement`).
+/// Read once per run, so the prompt, verify, dispatch, manifest and grader agree by construction.
+/// A regrade is its own process and reads the settings afresh. Why: #3832.
 #[derive(Debug, Clone)]
 pub(crate) struct RunPlacement {
     pub sandbox: std::result::Result<darkmux_sandbox::BackendKind, String>,
     pub tests_on_host: bool,
-    /// The read itself (its Docker remedies, and what the dispatch is
-    /// handed); `None` only for a placement a test builds by hand.
+    /// `None` only for a placement a test builds by hand.
     pub read: Option<std::result::Result<darkmux_sandbox::Selection, String>>,
 }
 
 impl RunPlacement {
-    /// (#3832 re-review F3) A run's placement: the preflight's
-    /// (`LoadedWorkload::placement`), else one read now.
+    /// The preflight's placement, else one read now. Why: #3832.
     pub(crate) fn for_run(loaded: &LoadedWorkload) -> Self {
         loaded.placement.clone().unwrap_or_else(Self::read)
     }
 
-    /// The one read of the run's placement settings.
     pub(crate) fn read() -> Self {
         let read = darkmux_sandbox::selection();
         Self {
@@ -1153,16 +794,12 @@ impl RunPlacement {
         }
     }
 
-    /// The read's selection, when there is one and it was not refused.
     pub(crate) fn read_selection(&self) -> Option<darkmux_sandbox::Selection> {
         self.read.as_ref().and_then(|r| r.as_ref().ok().copied())
     }
 }
 
 impl TestRunner {
-    /// In a container on the workload's image (else the runtime image) in
-    /// the run's sandbox, unless the operator opted in to the host with
-    /// `runtime.tests_on_host`: both as the run's `placement` says.
     pub(crate) fn for_workload(loaded: &LoadedWorkload, placement: &RunPlacement) -> Result<Self> {
         let runtimes = loaded.manifest.workload.runtimes.clone();
         if placement.tests_on_host {
@@ -1184,9 +821,7 @@ impl TestRunner {
         Self { placement: Placement::Host, user: None, sandbox: None, read: None, runtimes: Default::default() }
     }
 
-    /// The path the tests see for `tree`, the directory mounted for them:
-    /// where its sandbox places it (#3112 review: Docker's `/workspace`, a
-    /// Seatbelt sandbox's own canonical path), or the host path.
+    /// Where the run's sandbox places `tree`, which is `/workspace` only under Docker. Why: #3112.
     pub(crate) fn view(&self, tree: &Path) -> String {
         match (&self.placement, self.sandbox) {
             (Placement::Container(..), Some(kind)) => darkmux_sandbox::backend_of(kind).place(&darkmux_sandbox::Mount {
@@ -1199,20 +834,15 @@ impl TestRunner {
     }
 }
 
-/// A verify command, resolved before the dispatch (#3355 review): a run
-/// whose verify command cannot run (no Docker, a `cwd` outside the
-/// sandbox) is refused before the model spends minutes on it.
+/// Resolved before the dispatch, so a run whose verify cannot run is refused first. Why: #3355.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifyPlan {
     runner: TestRunner,
     command: String,
     workdir: String,
-    /// (#3846 review) The variables naming the sandbox ([`sandbox_env`]).
     env: Vec<(String, String)>,
 }
 
-/// The prompt as dispatched, and the verify plan: everything a run resolves
-/// before it dispatches, both for the run's `sandbox`.
 fn prompt_and_verify_plan(
     loaded: &LoadedWorkload,
     sandbox_dir: &Path,
@@ -1222,8 +852,6 @@ fn prompt_and_verify_plan(
     Ok((prompt, verify_plan(loaded, sandbox_dir, |l| TestRunner::for_workload(l, placement))?))
 }
 
-/// The workload's verify plan; `None` when it declares no verify command,
-/// which needs no Docker.
 pub(crate) fn verify_plan(
     loaded: &LoadedWorkload,
     sandbox_dir: &Path,
@@ -1245,16 +873,8 @@ pub(crate) fn verify_plan(
     }))
 }
 
-/// Run the workload's verify command and capture its outcome.
-///
-/// SECURITY (#906): the command runs whatever the model wrote into the
-/// sandbox, so it runs where its plan's [`TestRunner`] says: by default in a
-/// container with only the sandbox mounted (at `/workspace`), no network and
-/// no capabilities (`darkmux_crew::contained_command`); on the host as the
-/// operator only when they opt in with `runtime.tests_on_host`.
-/// `${SANDBOX_DIR}` in the command and `cwd` names the sandbox as that
-/// placement sees it. `darkmux lab fixture register` says where a fixture's
-/// verify command will run.
+/// SECURITY: this runs whatever the model wrote, so by default it is contained, with no network or capabilities;
+/// on the host only when the operator opts in with `runtime.tests_on_host`. Why: #906.
 fn run_verify_command(
     plan: Option<&VerifyPlan>,
     run_dir: &Path,
@@ -1279,11 +899,7 @@ fn run_verify_command(
     Ok(Some(crate::workloads::types::VerifyOutcome { passed, details }))
 }
 
-/// `verify.cwd`, expanded and made relative to the sandbox: a manifest may
-/// write it relative (`app`) or through the placeholder (`${SANDBOX_DIR}/app`).
-/// (#3355 review) Compared by path component, and refused when it leaves
-/// the sandbox (an absolute path elsewhere, a `..`): in a container only the
-/// sandbox exists, so the host must not quietly run it somewhere else.
+/// Compared by path component, and refused when it leaves the sandbox. Why: #3355.
 fn verify_workdir(cwd: Option<&str>, view: &str) -> Result<String> {
     let Some(raw) = cwd else {
         return Ok(String::new());
@@ -1307,9 +923,7 @@ fn verify_workdir(cwd: Option<&str>, view: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
-/// (#3112) Why a verify command never ran, naming the sandbox it was to run
-/// in (`kind`, the run's) and, under Docker alone, why Docker (`needs`, from
-/// the run's read of the setting).
+/// Names the sandbox the command was to run in, and why Docker only under Docker. Why: #3112.
 fn not_run_details(why: &str, kind: Option<darkmux_sandbox::BackendKind>, needs: Option<String>) -> String {
     let (place, docker) = match kind {
         Some(darkmux_sandbox::BackendKind::Docker) => (
@@ -1325,10 +939,8 @@ fn not_run_details(why: &str, kind: Option<darkmux_sandbox::BackendKind>, needs:
     )
 }
 
-/// A verify run's (passed, details, captured output). A container that never
-/// ran the command, or a command that could not start, is a failed verify
-/// that says so, so the run is still recorded (#3355 review); an interrupt
-/// is the one error. `runner` is where the plan ran it.
+/// A command that never ran is a failed verify that says so, and the run is still recorded; an interrupt is the
+/// one error. Why: #3355.
 fn verify_result(
     ran: Result<Bounded, contained_command::NotRun>,
     cmd: &str,
@@ -1380,21 +992,13 @@ fn classify_mode(walltime_ms: u128, loaded: &LoadedWorkload) -> Option<RunMode> 
 }
 
 
-/// (#2869) One runtime bookkeeping file the host declined to copy out of
-/// the dispatch's out-dir, and why. Warned on stderr when the copy is
-/// refused, and recorded in the run's `manifest.json` (`refused_artifacts`)
-/// by the caller that writes one. The warning does not say it was recorded
-/// until that write has happened, so a path that discards the list cannot
-/// claim a record it did not make.
+/// Reported as recorded only after a manifest holds it. Why: #2869, #3351.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusedArtifact {
     pub file: String,
     pub reason: String,
 }
 
-/// (#3112 review) Where a run's isolated work ran, for its manifest:
-/// `declared` is the workload's pinned image, `on_host` is
-/// `runtime.tests_on_host`, `sandbox` the selection in effect.
 pub(crate) fn run_isolation(
     declared: Option<&str>,
     on_host: bool,
@@ -1421,10 +1025,7 @@ pub(crate) fn run_isolation(
     }
 }
 
-/// (#3112 review) The isolation of a run whose work is only dispatches (no
-/// tests of its own, as tool-bench's trials): the sandbox they ran in, and
-/// `declared`, the workload's pinned image, when they did not run in it (a
-/// host sandbox, where the dispatch is handed no image: `dispatch_image`).
+/// For a run whose only work is dispatches, with no tests of its own. Why: #3112.
 pub(crate) fn dispatch_isolation(
     declared: Option<&str>,
     sandbox: std::result::Result<darkmux_sandbox::BackendKind, String>,
@@ -1440,15 +1041,12 @@ pub(crate) fn dispatch_isolation(
     }
 }
 
-/// Says on stderr that a run's pinned image was not used, when its
-/// isolation names one (the manifest records it either way).
 pub(crate) fn announce_image_not_used(isolation: &crate::lab::manifest::RunIsolation) {
     if let Some(image) = isolation.image_not_used.as_deref() {
         eprintln!("{}", contained_command::image_not_used_note(image));
     }
 }
 
-/// What `finish_run` needs besides the dispatch itself.
 pub(crate) struct FinishInputs<'a> {
     pub loaded: &'a LoadedWorkload,
     pub run_dir: &'a Path,
@@ -1460,14 +1058,11 @@ pub(crate) struct FinishInputs<'a> {
     pub final_hash: Option<String>,
     pub refused_artifacts: &'a [RefusedArtifact],
     pub verify: Option<crate::workloads::types::VerifyOutcome>,
-    /// The run's placement, read once, for its manifest's `isolation`.
     pub placement: RunPlacement,
 }
 
-/// The tail of a run: write the manifest and build the result. How the
-/// dispatch ended is derived HERE from the raw dispatch (never passed in), so
-/// an escalation reaches the manifest and the result, and a test can drive
-/// this without a runtime.
+/// How the dispatch ended is derived here, never passed in, so an escalation reaches the manifest and the result.
+/// Why: #3953.
 pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResult> {
     let end = d.end();
     let recorded_verify =
@@ -1509,8 +1104,6 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
     })
 }
 
-/// What a coding-task run's `manifest.json` records, gathered after the
-/// dispatch so the manifest can be built and written without one (F2).
 pub struct ManifestInputs<'a> {
     pub workload_id: &'a str,
     pub profile_name: &'a str,
@@ -1521,42 +1114,15 @@ pub struct ManifestInputs<'a> {
     pub sandbox_dir: &'a Path,
     pub final_hash: Option<&'a str>,
     pub refused_artifacts: &'a [RefusedArtifact],
-    /// How the dispatch ended; stamped onto the manifest so an escalation
-    /// reads as one on every surface that reads `manifest.json`.
     pub end: &'a DispatchEnd,
-    /// (#3112) Where the run's isolated work ran.
     pub isolation: Option<crate::lab::manifest::RunIsolation>,
 }
 
-/// Build and write this run's `manifest.json`: the one place the coding-task
-/// provider records a run, including the dispatch's escalation.
 pub fn write_manifest(run_dir: &Path, m: &ManifestInputs<'_>) -> Result<()> {
     let run_id = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     let mut manifest = RunManifest {
-        // v2 added: run_id, profile (now the profile NAME), profile_description.
-        // v3 (#488) added: final_hash (Phase 1). baseline_hash added in Phase 2.
-        // v4 (#489 Phase 2) is minted by `enrich_manifest_with_fixture_info`,
-        // NOT here: it means "has a `fixture` block". 57 manifests in the
-        // operator's own run store are v4 with no `verify`, so v4 cannot
-        // also mean "has verify" without destroying the version's ability
-        // to tell "not checked" from "predates the feature".
-        // v5 (#2494) added: verify. `ok` above is the DISPATCH path's
-        // result (did the runtime complete), which is a different
-        // question from whether the workload's own verify command
-        // passed — a run can dispatch cleanly and still fail verify.
-        // Recording only `ok` left the smoke's real result in
-        // scrollback, so `run inspect` could read green on a run
-        // whose tests failed. `null` here is a THIRD state, distinct
-        // from pass and fail: the workload declared no verify command,
-        // so nothing was checked.
-        // v6 is minted by the work gate (`verify_gate`), never here.
-        // v8 (F2) may carry `escalation`: the runtime's `escalation_*`
-        // result when the dispatch stopped on purpose. It is absent
-        // otherwise, so a manifest without it never escalated.
-        // v7 (4.0) is written here: the run directory carries no
-        // `metrics.json`; every count is in `trajectory.jsonl`, read
-        // through `lab::inspect::run_trajectory`. The enrichers only ever
-        // RAISE the version, so a v7 run stays v7.
+        // v4 is minted by `enrich_manifest_with_fixture_info` and v6 by `verify_gate`, never here; the enrichers only
+        // raise it. Why: #3953.
         schema_version: Some(8),
         manifest_schema_version: Some(darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION.to_string()),
         run_id: Some(run_id),
@@ -1575,20 +1141,7 @@ pub fn write_manifest(run_dir: &Path, m: &ManifestInputs<'_>) -> Result<()> {
         })))),
         session_id: Some(m.session_id.to_string()),
         isolation: m.isolation.clone(),
-        // Always store the sandbox path as absolute in the
-        // manifest. Prior to #359 (QA finding), this stored a
-        // relative path when sandbox_dir was under cwd — making
-        // the manifest non-portable: `darkmux lab inspect`
-        // resolving the path against ITS cwd (different from the
-        // dispatch cwd) silently failed to find the runtime's
-        // trajectory. Always-absolute makes the manifest
-        // cwd-independent.
-        // (#906 INFO) Best-effort canonicalization: if the sandbox dir
-        // can't be canonicalized (rare — e.g. a component vanished mid-run)
-        // we fall back to the non-canonical path so the manifest still
-        // records *a* path rather than aborting. Degraded provenance in
-        // that rare case is acceptable; the absolute-path goal above holds
-        // for the normal case.
+        // Absolute, so `lab inspect` resolves it from any cwd (#359); left as given if canonicalizing fails (#906).
         sandbox: Some(m.sandbox_dir.canonicalize().unwrap_or_else(|_| m.sandbox_dir.to_path_buf()).display().to_string()),
         final_hash: Some(m.final_hash.map(str::to_string)),
         ..RunManifest::default()
@@ -1600,9 +1153,7 @@ pub fn write_manifest(run_dir: &Path, m: &ManifestInputs<'_>) -> Result<()> {
     Ok(())
 }
 
-/// (#2869) `refused` as a run manifest's `refused_artifacts`. Additive and
-/// present only when something was refused, so a clean run's manifest is
-/// unchanged; the run still finalizes, and this is where the gap is written down.
+/// `None` when nothing was refused, so a clean run's manifest is unchanged. Why: #2869.
 pub(crate) fn refused_records(refused: &[RefusedArtifact]) -> Option<Vec<RefusedArtifactRecord>> {
     if refused.is_empty() {
         return None;
@@ -1610,37 +1161,29 @@ pub(crate) fn refused_records(refused: &[RefusedArtifact]) -> Option<Vec<Refused
     Some(refused.iter().map(|r| RefusedArtifactRecord { file: r.file.clone(), reason: r.reason.clone() }).collect())
 }
 
-/// The copy was refused. This does not say the refusal was recorded: that
-/// sentence is [`recorded_notice`], printed only after the manifest write.
+/// Does not say the refusal was recorded: [`recorded_notice`] does, after the write. Why: #3351.
 fn refusal_notice(name: &str, reason: &str) -> String {
     format!("darkmux: runtime {name} NOT copied into the run dir: {reason}")
 }
 
-/// Printed only after `refused_artifacts` is on the run manifest.
 fn recorded_notice(name: &str, reason: &str) -> String {
     format!("darkmux: runtime {name} recorded as refused_artifacts in the run manifest: {reason}")
 }
 
-/// Say each refusal is on the manifest. Callers run this only after the write.
+/// Called only after the manifest write. Why: #3351.
 pub(crate) fn announce_recorded(refused: &[RefusedArtifact]) {
     for r in refused {
         eprintln!("{}", darkmux_types::style::warn(&recorded_notice(&r.file, &r.reason)));
     }
 }
 
-/// What [`preserve_runtime_artifacts`] did: the names it copied, and the
-/// names it refused.
 #[derive(Debug, Default)]
 pub(crate) struct PreservedArtifacts {
     pub copied: Vec<String>,
     pub refused: Vec<RefusedArtifact>,
 }
 
-/// (#364/#2869) Copy the runtime's bookkeeping files (`names`, each a bare
-/// file name) from `<out_dir>/.darkmux-runtime/` into
-/// `run_dir` under the same name. A missing file is not an error: a
-/// dispatch killed before it wrote a file leaves it absent, and copying
-/// what is there preserves the forensic data.
+/// A missing file is not an error: a killed dispatch leaves it absent. Why: #364.
 pub(crate) fn preserve_runtime_artifacts(
     out_dir: &Path,
     run_dir: &Path,
@@ -1649,11 +1192,7 @@ pub(crate) fn preserve_runtime_artifacts(
     use darkmux_crew::contained_file::{copy_contained, ContainedFileError, DEFAULT_MAX_BYTES};
     let mut out = PreservedArtifacts::default();
     for name in names {
-        // (#2869) `out_dir` is writable by the model's tools, so `fs::copy`
-        // (which follows symlinks) would let a planted link make the HOST
-        // read any file its user can. `copy_contained` walks
-        // `.darkmux-runtime/<name>` with O_NOFOLLOW at every component and
-        // copies only a regular file, bounded in size.
+        // The model can write to `out_dir`: `fs::copy` would follow a planted symlink, this copy does not. Why: #2869.
         let rel = Path::new(".darkmux-runtime").join(name);
         match copy_contained(out_dir, &rel, &run_dir.join(name), DEFAULT_MAX_BYTES) {
             Ok(_) => out.copied.push((*name).to_string()),
@@ -1677,14 +1216,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     copy_seed_into(src, dst, Path::new(""))
 }
 
-/// Copy the seed folder `src` into `root/rel`. (#897) No-follow on the seed
-/// side: `file_type()` comes from the directory entry (lstat-like), so a
-/// symlink reports `is_symlink()` rather than its target's type, and is
-/// SKIPPED: copying or recreating a seed symlink (to /etc, ~/.ssh, ...) would
-/// pull host content into the agent-visible sandbox. Only real files and
-/// folders are seeded. (#3394) No-follow on the sandbox side too: the sandbox
-/// is a fixture clone that may already hold a link at a name the seed writes,
-/// so every write goes through `sandbox_write`, which refuses it.
+/// Follows no link on either side: a seed symlink is skipped, and `sandbox_write` refuses one in the clone.
+/// Why: #897, #3394.
 fn copy_seed_into(src: &Path, root: &Path, rel: &Path) -> Result<()> {
     for entry in fs::read_dir(src)? {
         seed_entry(&entry?, root, rel)?;
@@ -1692,18 +1225,14 @@ fn copy_seed_into(src: &Path, root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What the seed copy does with one entry of a seed folder.
 #[derive(Debug, PartialEq, Eq)]
 enum SeedStep {
     Folder,
     File,
-    /// A symlink (never followed, see [`copy_seed_into`]) or anything else
-    /// that is not a regular file or folder.
     Skip,
 }
 
-/// The step for an entry of type `ft`, read from the directory entry (so a
-/// symlink is a symlink, not its target).
+/// `ft` comes from the directory entry, so a symlink is a symlink, not its target. Why: #897.
 fn seed_step(ft: fs::FileType) -> SeedStep {
     if ft.is_dir() {
         SeedStep::Folder
@@ -1714,7 +1243,6 @@ fn seed_step(ft: fs::FileType) -> SeedStep {
     }
 }
 
-/// Seed one entry of a seed folder into `root/rel`.
 fn seed_entry(entry: &fs::DirEntry, root: &Path, rel: &Path) -> Result<()> {
     let to = rel.join(entry.file_name());
     match seed_step(entry.file_type()?) {
@@ -1725,10 +1253,6 @@ fn seed_entry(entry: &fs::DirEntry, root: &Path, rel: &Path) -> Result<()> {
     }
 }
 
-// Note: a small `pathdiff` mod used to live here for computing
-// relative paths in the manifest. Removed in #359 when the manifest
-// switched to always-absolute sandbox paths (the relative form was
-// the root cause of inspect resolving against the wrong cwd).
 
 #[cfg(test)]
 #[path = "coding_task_symlink_tests.rs"]
@@ -1743,7 +1267,6 @@ mod tests {
     use std::collections::BTreeMap;
     use tempfile::TempDir;
 
-    /// A run placed in `kind`, its tests contained, from no live read.
     fn placed(kind: darkmux_sandbox::BackendKind) -> RunPlacement {
         RunPlacement { sandbox: Ok(kind), tests_on_host: false, read: None }
     }
@@ -1784,12 +1307,6 @@ mod tests {
         }
     }
 
-    /// (F2) `run inspect` names an escalation the provider's own manifest
-    /// recorded, and says nothing for a run that did not escalate: the
-    /// provider's `inspect` must read the key its own writer stamps.
-    /// (F2) The value a provider records comes from the dispatch itself: an
-    /// escalated dispatch (non-zero exit, escalation envelope) reaches both the
-    /// result and `manifest.json`, and is not an error; a plain failure is one.
     #[test]
     fn finish_run_records_how_the_dispatch_ended_from_the_dispatch_itself() {
         let tmp = TempDir::new().unwrap();
@@ -1817,7 +1334,7 @@ mod tests {
         }
     }
 
-    /// (#3112 review) The run's isolation reaches its `manifest.json`.
+    /// Why: #3112.
     #[test]
     fn the_manifest_records_the_runs_isolation() {
         let tmp = TempDir::new().unwrap();
@@ -1847,9 +1364,7 @@ mod tests {
         assert_eq!(written["manifest_schema_version"], "1.5");
     }
 
-    /// (#3831) A run records the exact version of each runtime darkmux
-    /// supplied it from the workload's `runtimes`: under Seatbelt, and for
-    /// tests on the host; never under Docker, where the image supplies them.
+    /// Why: #3831.
     #[test]
     fn the_manifest_records_the_declared_runtimes_darkmux_supplied() {
         use darkmux_sandbox::BackendKind;
@@ -1873,9 +1388,7 @@ mod tests {
         }
     }
 
-    /// (#3832 re-review F3) A batch has one placement: each run takes the
-    /// one `lab run`'s preflight read (and measured the image under), never
-    /// a read of its own; only a run with no preflight reads the settings.
+    /// Why: #3832.
     #[test]
     #[serial_test::serial]
     fn a_run_takes_the_placement_its_preflight_read() {
@@ -1893,11 +1406,7 @@ mod tests {
         assert!(crate::providers::preflight_selection(&loaded).is_none());
     }
 
-    /// (#3832 re-review F3) A coding-task run places its work by the
-    /// placement on its `LoadedWorkload` (the preflight's), never a read of
-    /// its own: here the preflight's read is a refusal while the settings
-    /// would run the tests on the host, and the run is refused with the
-    /// preflight's own words before anything is dispatched.
+    /// The preflight's read is a refusal while the settings would run the tests on the host. Why: #3832.
     #[test]
     #[serial_test::serial]
     fn a_coding_task_run_places_its_work_by_the_preflights_read() {
@@ -1914,9 +1423,7 @@ mod tests {
         assert!(format!("{err:#}").contains("the preflight's own refusal"), "{err:#}");
     }
 
-    /// (#3832) What the preflight measured in a Docker run's image reaches
-    /// the manifest as `isolation.image_runtimes`, beside darkmux's own build
-    /// for tests on the host; a run whose work ran in no image records none.
+    /// Why: #3832.
     #[test]
     fn the_manifest_records_what_the_preflight_measured_in_the_image() {
         use darkmux_sandbox::BackendKind;
@@ -1939,11 +1446,7 @@ mod tests {
         }
     }
 
-    /// (#3831) Under `runtime.tests_on_host` a coding-task run's verify
-    /// command runs on the host, and for a workload declaring
-    /// `{"node": "24"}` it runs darkmux's Node 24 (the test build's fixture),
-    /// first on its PATH, never the host's own `node`, whatever the tree's
-    /// `.nvmrc` says.
+    /// The tree's `.nvmrc` must not win either. Why: #3831.
     #[test]
     #[serial_test::serial]
     fn a_tests_on_host_verify_run_gets_the_node_its_workload_declares() {
@@ -1966,11 +1469,7 @@ mod tests {
         assert!(out.contains("v24.22.3") && out.contains(node.to_str().unwrap()), "{out}");
     }
 
-    /// (#3831, the central claim through the lab path) A coding-task run's
-    /// verify command under Seatbelt, for a workload declaring
-    /// `{"node": "24"}`, runs darkmux's Node 24 (the test build's fixture of
-    /// it) from the toolchains folder: the runner the run builds carries the
-    /// declaration to the contained command, and the grader shares it.
+    /// Why: #3831.
     #[test]
     #[serial_test::serial]
     fn a_seatbelt_verify_run_gets_the_node_its_workload_declares() {
@@ -2039,16 +1538,13 @@ mod tests {
         }
     }
 
-    /// (#3112 review) A run whose work is only dispatches (tool-bench: no
-    /// tests of its own) records the sandbox they ran in and nothing about
-    /// tests; tool-bench's manifest carries it.
+    /// Why: #3112.
     #[test]
     fn a_dispatch_only_run_records_its_sandbox() {
         use darkmux_sandbox::BackendKind;
         let seatbelt = dispatch_isolation(None, Ok(BackendKind::Seatbelt));
         assert_eq!((seatbelt.sandbox.as_deref(), seatbelt.tests, seatbelt.image_not_used), (Some("seatbelt"), None, None));
         assert_eq!(dispatch_isolation(None, Err("bad".into())).sandbox, None);
-        // A pinned image the trials did not run in is named; one they ran in is not.
         assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Seatbelt)).image_not_used.as_deref(), Some("node:22"));
         assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Landlock)).image_not_used.as_deref(), Some("node:22"));
         assert_eq!(dispatch_isolation(Some("node:22"), Ok(BackendKind::Docker)).image_not_used, None);
@@ -2057,9 +1553,7 @@ mod tests {
         assert!(src.contains("crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)"));
     }
 
-    /// (#3112 review) Where a run's tests ran is a measured variable: the
-    /// manifest records the sandbox, the tests' placement, and a workload's
-    /// pinned image that a Seatbelt sandbox did not use.
+    /// Why: #3112.
     #[test]
     fn a_runs_isolation_is_recorded_with_an_unused_pinned_image_named() {
         use darkmux_sandbox::BackendKind;
@@ -2100,12 +1594,7 @@ mod tests {
         assert_eq!(manifest_seed_path(&loaded), Some("custom-seed".into()));
     }
 
-    /// Coding-task default role is `coder` (allows edit) — NOT
-    /// code-reviewer. The earlier default of `code-reviewer` was the
-    /// methodology bug from 2026-05-24: coding-task workloads are
-    /// editing-shaped by definition; pairing them with a role whose
-    /// tool_palette denies edit produces a contradiction the agent
-    /// can't satisfy. Regression guard.
+    /// Why: #341.
     #[test]
     #[serial_test::serial]
     fn pick_role_default_coder() {
@@ -2115,7 +1604,6 @@ mod tests {
         assert_eq!(pick_role(&loaded), "coder");
     }
 
-    // ─── role_can_modify_files (workload-role contradiction validator) ──
 
     fn palette(allow: &[&str], deny: &[&str]) -> darkmux_crew::types::ToolPalette {
         darkmux_crew::types::ToolPalette {
@@ -2126,15 +1614,12 @@ mod tests {
 
     #[test]
     fn role_can_modify_coder_palette_yes() {
-        // coder: allow [read, edit, write, exec, process], deny []
         let p = palette(&["read", "edit", "write", "exec", "process"], &[]);
         assert!(role_can_modify_files(&p));
     }
 
     #[test]
     fn role_can_modify_code_reviewer_palette_no() {
-        // code-reviewer: allow [read, exec, update_plan], deny [edit, write, process]
-        // This is the regression guard for the 2026-05-24 methodology bug.
         let p = palette(
             &["read", "exec", "update_plan"],
             &["edit", "write", "process"],
@@ -2169,10 +1654,7 @@ mod tests {
         assert!(role_can_modify_files(&p));
     }
 
-    /// Integration: pairing a coding-task workload with `code-reviewer`
-    /// (the methodology bug class) bails at setup() with the
-    /// operator-actionable hint. Uses the embedded role manifests so
-    /// the test doesn't depend on user state.
+    /// Why: #341.
     #[test]
     #[serial_test::serial]
     fn setup_bails_when_workload_role_is_code_reviewer() {
@@ -2201,15 +1683,12 @@ mod tests {
         );
     }
 
-    /// Integration regression: the default role (`coder`, post-2026-05-24
-    /// fix) passes the validator and setup() proceeds without bail.
     #[test]
     #[serial_test::serial]
     fn setup_does_not_bail_when_default_role_is_coder() {
         let tmp = TempDir::new().unwrap();
         let run_dir = tmp.path().join("run");
         let sandbox_dir = tmp.path().join("sandbox");
-        // basic_spec has role=None → pick_role defaults to "coder".
         let loaded = make_loaded(basic_spec(), tmp.path().to_path_buf());
         unsafe { env::remove_var("DARKMUX_DEFAULT_ROLE") };
 
@@ -2218,9 +1697,7 @@ mod tests {
             .expect("default coder role must pass validation");
     }
 
-    /// (#3363) The palette check reads the role the dispatch will run: for a
-    /// fixture-bound workload, the eval's own `roles/coder.json` in the
-    /// sandbox, never the home folder's. Both directions.
+    /// Why: #3363.
     #[test]
     #[serial_test::serial]
     fn setup_checks_the_palette_of_the_evals_role_not_the_home_folders() {
@@ -2241,20 +1718,17 @@ mod tests {
         let mut spec = basic_spec();
         spec.role = Some("coder".into());
         spec.requires_fixture = Some("pg@2.1".into());
-        // The role `lab run` read from the eval before the run.
         let run = |eval: &std::path::Path| {
             let mut loaded = make_loaded(spec.clone(), state.join("doc"));
             loaded.lab_inputs = Some(darkmux_crew::dispatch::LabInputs::for_fixture(eval, &darkmux_crew::dispatch::RoleLayout::Legacy { eval_dir: None }, "coder").unwrap());
             CodingTaskProvider.setup(&loaded, &state.join("run"), &state.join("sandbox"))
         };
 
-        // The home folder's coder denies edit and write; the eval's allows them.
         write_role(&home, &denying);
         let allowing = state.join("eval-allowing");
         write_role(&allowing, &builtin);
         run(&allowing).expect("the eval's coder can edit, whatever the home folder says");
 
-        // The reverse: the home folder's coder allows, the eval's denies.
         write_role(&home, &builtin);
         let denied = state.join("eval-denying");
         write_role(&denied, &denying);
@@ -2262,12 +1736,7 @@ mod tests {
         assert!(err.contains("denies both `edit` and `write`"), "{err}");
     }
 
-    /// (#3363) The coding-task dispatch runs the role `lab run` read from the
-    /// eval: the opts a fixture-bound run builds carry those exact inputs
-    /// (the eval's bytes), never darkmux's compiled-in role. Checked at the
-    /// `DispatchOpts` boundary, so it needs no Docker; that the dispatch
-    /// resolves its role from these inputs is the crew's
-    /// `writes_into_the_sandbox_after_the_role_is_read_cannot_change_the_prompt`.
+    /// Why: #3363.
     #[test]
     #[serial_test::serial]
     fn a_fixture_bound_coding_task_dispatches_the_role_read_from_the_eval() {
@@ -2353,7 +1822,6 @@ mod tests {
 
     #[test]
     fn copy_dir_recursive_passes_up_an_error_from_a_nested_folder() {
-        // A link the sandbox holds two folders down still stops the copy.
         let tmp = TempDir::new().unwrap();
         let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
         fs::create_dir_all(src.join("a/b")).unwrap();
@@ -2368,10 +1836,7 @@ mod tests {
 
     #[test]
     fn copy_dir_recursive_skips_symlinks() {
-        // (#897) A symlink in the seed tree must NOT be copied/followed —
-        // otherwise a seed symlink → host content (/etc, ~/.ssh) would land
-        // in the agent-visible sandbox. Pre-fix `fs::copy` followed the link
-        // and copied the host file's content as a regular file.
+        // Why: #897.
         let tmp = TempDir::new().unwrap();
         let outside = tmp.path().join("host-secret.txt");
         fs::write(&outside, "host secret").unwrap();
@@ -2390,10 +1855,7 @@ mod tests {
         );
     }
 
-    // ── (#2869) copy-out of the model-writable out-dir ──────────────────
 
-    /// An out-dir with `.darkmux-runtime/` created, plus a host-side secret
-    /// OUTSIDE it that the model must never be able to pull in.
     fn out_dir_with_secret() -> (TempDir, PathBuf, PathBuf, PathBuf) {
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("out");
@@ -2426,9 +1888,7 @@ mod tests {
 
     #[test]
     fn preserve_runtime_artifacts_refuses_a_directory_symlink_swap() {
-        // The model replaces `.darkmux-runtime` itself with a symlink to a
-        // host directory that holds a file of the expected name. O_NOFOLLOW
-        // on the final component alone would not catch this.
+        // The folder itself is the link: O_NOFOLLOW on the last component alone would not catch it. Why: #2869.
         let (tmp, out, run, _secret) = out_dir_with_secret();
         let host_dir = tmp.path().join("host-dir");
         fs::create_dir_all(&host_dir).unwrap();
@@ -2478,11 +1938,7 @@ mod tests {
         assert!(!run.join("findings.jsonl").exists());
     }
 
-    /// (#3014) Promise: an interrupted run's trajectory is in its run dir,
-    /// with a terminal event saying it was interrupted. A dispatch that
-    /// returns `Err` (a signal ended it, or it failed) never reaches the
-    /// success-path copy, so the guard is the only thing that can save the
-    /// evidence. The container was SIGKILLed here: no terminal record.
+    /// Why: #3014.
     #[test]
     fn a_dispatch_that_errors_out_still_lands_its_trajectory_in_the_run_dir() {
         let (_tmp, out, run, _secret) = out_dir_with_secret();
@@ -2502,8 +1958,7 @@ mod tests {
         assert_eq!(fold.complete.expect("a terminal record").result, darkmux_trajectory::RESULT_INTERRUPTED);
     }
 
-    /// The runtime's own terminal record (a SIGTERM it caught) is kept as
-    /// written, not replaced by the host's.
+    /// Why: #3014.
     #[test]
     fn a_trajectory_the_runtime_closed_itself_is_preserved_as_written() {
         let (_tmp, out, run, _secret) = out_dir_with_secret();
@@ -2513,8 +1968,6 @@ mod tests {
         assert_eq!(fs::read_to_string(run.join("trajectory.jsonl")).unwrap(), body);
     }
 
-    /// The success path copies the files itself and disarms: the guard then
-    /// writes nothing, and never marks a finished run interrupted.
     #[test]
     fn a_disarmed_guard_copies_nothing() {
         let (_tmp, out, run, _secret) = out_dir_with_secret();
@@ -2539,8 +1992,7 @@ mod tests {
         assert!(v["refused_artifacts"][0]["reason"].as_str().unwrap().contains("symlink"));
     }
 
-    /// The copy warning names the refusal and stops there. "Recorded on the
-    /// run manifest" is a different sentence, printed only after the write.
+    /// Why: #3351.
     #[test]
     fn a_refusal_notice_does_not_claim_the_manifest_until_the_write() {
         let notice = refusal_notice("findings.jsonl", "`findings.jsonl` is a symlink (not followed)");
@@ -2551,9 +2003,7 @@ mod tests {
         assert!(recorded.contains("recorded as refused_artifacts in the run manifest"), "{recorded}");
     }
 
-    /// Coding-task's error path has no manifest writer. Drop keeps the
-    /// trajectory and does not invent a manifest to hold the refusal; the
-    /// prompt guard is the one that records a refusal from Drop.
+    /// This error path has no manifest writer; the prompt guard's does. Why: #3351.
     #[test]
     fn a_dropped_coding_task_guard_does_not_invent_a_manifest_for_a_refusal() {
         let (_tmp, out, run, secret) = out_dir_with_secret();
@@ -2565,8 +2015,6 @@ mod tests {
 
     #[test]
     fn reject_escaping_relpath_blocks_seed_traversal() {
-        // (#897) The sandboxSeed path runs through the same escape check as
-        // setupContent keys, with a seed-specific label.
         assert!(reject_escaping_relpath("sandbox", "sandboxSeed").is_ok());
         assert!(reject_escaping_relpath("sub/dir", "sandboxSeed").is_ok());
         let dotdot = reject_escaping_relpath("../../etc", "sandboxSeed").unwrap_err();
@@ -2640,7 +2088,6 @@ mod tests {
     #[test]
     fn setup_copies_seed_when_present() {
         let tmp = TempDir::new().unwrap();
-        // Create seed at base_dir/sandbox/foo.txt
         let seed_dir = tmp.path().join("sandbox");
         fs::create_dir_all(&seed_dir).unwrap();
         fs::write(seed_dir.join("foo.txt"), "seeded").unwrap();
@@ -2659,11 +2106,7 @@ mod tests {
 
     #[test]
     fn setup_bails_when_seed_dir_is_a_symlink_outside() {
-        // (#897) A seed dir that passes the component check (plain `sandbox`)
-        // but is itself a symlink pointing OUTSIDE the workload dir must be
-        // refused by the canonicalize-and-assert-prefix guard — otherwise it
-        // pulls host content into the sandbox. Red pre-fix (no canonicalize
-        // assertion → the copy proceeded).
+        // Why: #897.
         let tmp = TempDir::new().unwrap();
         let outside = tmp.path().join("outside-seed");
         fs::create_dir_all(&outside).unwrap();
@@ -2688,9 +2131,6 @@ mod tests {
         );
     }
 
-    /// `setupContent` writes each (path → content) pair into the sandbox
-    /// dir at setup() time. Lets embedded workloads ship a complete
-    /// runnable scaffold without needing an external project.
     #[test]
     fn setup_content_writes_inline_files_to_sandbox() {
         let tmp = TempDir::new().unwrap();
@@ -2714,10 +2154,6 @@ mod tests {
         assert!(sandbox_dir.join("tests/test_bug.py").exists());
     }
 
-    /// `requiresExternalSandbox` + empty sandbox + no inline setupContent
-    /// → bail with operator-actionable error. This catches the new-user
-    /// failure mode where the workload prompt references files the
-    /// operator hasn't provided.
     #[test]
     fn setup_bails_loud_when_external_sandbox_required_but_empty() {
         let tmp = TempDir::new().unwrap();
@@ -2735,9 +2171,6 @@ mod tests {
             msg.contains("requires an external sandbox"),
             "expected actionable error; got: {msg}"
         );
-        // (#490) Phase 3 — pre-Phase-3 the hint pointed at the
-        // DARKMUX_SANDBOX_<W> env var. That path is removed; the
-        // hint now points at the fixture-registry CLI verbs.
         assert!(
             msg.contains("darkmux lab fixture register"),
             "expected register-verb hint; got: {msg}"
@@ -2752,9 +2185,6 @@ mod tests {
         );
     }
 
-    /// `requiresExternalSandbox` is a no-op when inline setupContent
-    /// satisfies the dependency — embedded workloads can declare the
-    /// flag for documentation purposes without breaking the run.
     #[test]
     fn setup_does_not_bail_when_setup_content_satisfies_external_requirement() {
         let tmp = TempDir::new().unwrap();
@@ -2770,10 +2200,7 @@ mod tests {
             .expect("setupContent should satisfy requires_external_sandbox");
     }
 
-    /// Path-traversal hardening on setupContent keys (QA BLOCK fix).
-    /// An operator-installed workload manifest from a gist / friend /
-    /// future install verb might include an absolute or `..`-walking
-    /// key. The provider must reject before writing.
+    /// Why: #339.
     #[test]
     fn setup_content_rejects_absolute_path() {
         let tmp = TempDir::new().unwrap();
@@ -2837,10 +2264,7 @@ mod tests {
         );
     }
 
-    /// QA reviewer's recommendation: pin the per-caller substitution
-    /// contract. `${SANDBOX_DIR}` resolves to the operator-supplied
-    /// view_path; verify commands substitute the host path, dispatched
-    /// prompts substitute the container path (`/workspace`).
+    /// Why: #337.
     #[test]
     fn expand_placeholders_with_substitutes_view_path() {
         let host = "/Users/kain/.darkmux/sandboxes/quick-coding";
@@ -2867,7 +2291,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let run_dir = tmp.path().join("run");
         fs::create_dir_all(&run_dir).unwrap();
-        // Provide minimal manifest.json
         fs::write(
             run_dir.join("manifest.json"),
             r#"{"session_id":"abc","duration_ms":12345}"#,
@@ -2875,17 +2298,13 @@ mod tests {
         .unwrap();
         let loaded = make_loaded(basic_spec(), tmp.path().to_path_buf());
         let report = CodingTaskProvider.inspect(&loaded, &run_dir).unwrap();
-        // Manifest pre-dates `run_id`, so inspect falls back to the dir basename.
         assert_eq!(report.run_id, "run");
         assert_eq!(report.walltime_ms, 12345);
         assert_eq!(report.turns, 0);
         assert_eq!(report.compactions, 0);
     }
 
-    /// (#2494) A FAILED verify must survive into the report. Before the
-    /// fix the manifest recorded only `ok` — the DISPATCH path's result —
-    /// so a run whose tests failed was indistinguishable from a clean one
-    /// once the console scrollback was gone.
+    /// Why: #2494.
     #[test]
     fn inspect_reads_a_failed_verify_outcome_from_the_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -2906,10 +2325,7 @@ mod tests {
         assert_eq!(verify.details, "3 failing tests");
     }
 
-    /// (#2494) The tri-state contract: a manifest with NO verify is "not
-    /// checked", which is distinct from a pass. Asserted explicitly because
-    /// collapsing absent into pass is the exact misread the field exists to
-    /// prevent.
+    /// Why: #2494.
     #[test]
     fn inspect_reports_a_missing_verify_as_none_never_as_a_pass() {
         let tmp = TempDir::new().unwrap();
@@ -2928,8 +2344,6 @@ mod tests {
         );
     }
 
-    /// Forward-compat: a v2-shaped manifest with `run_id` should be returned
-    /// as-is, not the dir basename.
     #[test]
     fn inspect_uses_run_id_from_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -2956,7 +2370,6 @@ mod tests {
             r#"{"session_id":"sess","duration_ms":300000}"#,
         )
         .unwrap();
-        // Four model turns and two installed compactions.
         let trajectory = r#"{"type":"model.completed","seq":1}
 {"type":"model.completed","seq":2}
 {"type":"compaction","generation":1}
@@ -2971,9 +2384,7 @@ mod tests {
         assert_eq!(report.compactions, 2);
     }
 
-    /// (#1947) Five `model.completed` events all stamped `seq: 1` are ONE
-    /// logical turn that a reasoning checkpoint (#1221) re-opened four
-    /// times; inspect reads the fold, which counts distinct seqs.
+    /// Why: #1947.
     #[test]
     fn inspect_reports_one_turn_for_a_checkpointed_turn() {
         let tmp = TempDir::new().unwrap();
@@ -2997,9 +2408,7 @@ mod tests {
             report.turns, 1,
             "five model.completed events at seq 1 are ONE logical turn"
         );
-        // The notes line is what the operator actually reads — pin it too,
-        // so a fix that corrects the field but not the rendered summary
-        // can't pass.
+        // The notes line is what the operator reads.
         assert!(
             report.notes.iter().any(|n| n == "turns=1"),
             "notes must agree with the turn count: {:?}",
@@ -3007,11 +2416,7 @@ mod tests {
         );
     }
 
-    /// Inverted case for the analyze path: genuinely separate turns must
-    /// survive the dedup. Three seq-1 events (one checkpointed turn) plus
-    /// seq 2 and seq 3 = 3 turns from 5 events — so neither a
-    /// count-the-events regression (would say 5) nor a degenerate
-    /// always-1 implementation passes.
+    /// One checkpointed turn plus two real ones: 3 turns from 5 events. Why: #1947.
     #[test]
     fn inspect_still_counts_genuinely_separate_turns() {
         let tmp = TempDir::new().unwrap();
@@ -3034,13 +2439,7 @@ mod tests {
         assert_eq!(report.turns, 3);
     }
 
-    /// (#2094 finding 7) `classify_mode` must judge MODEL time
-    /// (walltime - rest), not raw wall clock — Fast/Slow is a claim about
-    /// the model. A run whose raw walltime crosses into the Slow cluster
-    /// ONLY because it took a long rest (GPU thermal/power pacing, not
-    /// the model actually being slow) must still classify Fast once the
-    /// rest is subtracted out. The DISPLAYED walltime note stays the raw
-    /// wall clock — only the classification input changes.
+    /// Why: #2094.
     #[test]
     fn inspect_classifies_fast_when_rest_ms_pulls_model_time_below_slow_threshold() {
         let tmp = TempDir::new().unwrap();
@@ -3049,8 +2448,7 @@ mod tests {
         let runtime_dir = sandbox.join(".darkmux-runtime");
         fs::create_dir_all(&run_dir).unwrap();
         fs::create_dir_all(&runtime_dir).unwrap();
-        // Raw walltime (700s) lands inside slow_cluster_seconds (600,950)
-        // below — a naive raw-wall classification would read Slow.
+        // Raw wall time (700 s) lands in the slow cluster below.
         fs::write(
             run_dir.join("manifest.json"),
             format!(
@@ -3059,8 +2457,7 @@ mod tests {
             ),
         )
         .unwrap();
-        // 450s of that 700s was rest, not inference — model time is
-        // 250s, squarely inside fast_cluster_seconds (197,280).
+        // 450 s of it was rest, so model time (250 s) is in the fast cluster.
         fs::write(
             run_dir.join("trajectory.jsonl"),
             "{\"type\":\"runtime.rest\",\"seq\":1,\"ts\":1,\"ms\":200000}\n\
@@ -3087,8 +2484,7 @@ mod tests {
         );
     }
 
-    /// The run dir's own trajectory wins over the sandbox's: the sandbox
-    /// is overwritten by the next dispatch into it (#364).
+    /// Why: #364.
     #[test]
     fn inspect_prefers_the_run_dir_trajectory_over_the_sandbox() {
         let tmp = TempDir::new().unwrap();
@@ -3116,8 +2512,6 @@ mod tests {
         assert_eq!(report.turns, 1);
     }
 
-    /// A leftover malformed `metrics.json` is never opened, so it cannot
-    /// abort inspect.
     #[test]
     fn inspect_ignores_a_malformed_leftover_metrics_json() {
         let tmp = TempDir::new().unwrap();
@@ -3134,7 +2528,6 @@ mod tests {
             ),
         )
         .unwrap();
-        // Garbage instead of valid JSON.
         fs::write(runtime_dir.join("metrics.json"), "not valid json {{ <}}").unwrap();
         let trajectory = r#"{"type":"model.completed","seq":1}
 {"type":"model.completed","seq":2}
@@ -3149,8 +2542,6 @@ mod tests {
         assert_eq!(report.compactions, 1);
     }
 
-    /// A run whose manifest names a sandbox with no runtime dir reads its own
-    /// trajectory.
     #[test]
     fn inspect_reads_the_run_dir_trajectory() {
         let tmp = TempDir::new().unwrap();
@@ -3198,10 +2589,7 @@ mod tests {
         assert_eq!(report.mode, Some(RunMode::Fast));
     }
 
-    // Note: `pathdiff_relative` and `pathdiff_same` tests removed in
-    // #359 along with the `pathdiff` mod they covered.
 
-    /// Run a workload's verify command on the host, as the tests here do.
     fn verify_on_host(loaded: &LoadedWorkload, run_dir: &Path, sandbox: &Path) -> Option<crate::workloads::types::VerifyOutcome> {
         let plan = verify_plan(loaded, sandbox, |_| Ok(TestRunner::host())).unwrap();
         run_verify_command(plan.as_ref(), run_dir, sandbox).unwrap()
@@ -3213,9 +2601,7 @@ mod tests {
         spec
     }
 
-    /// A sandbox folder whose host path holds a space, an apostrophe, a
-    /// non-ASCII letter, `$(...)` and a backtick (a `DARKMUX_HOME` like
-    /// that), with the marker file a verify command looks for.
+    /// The path holds a space, a quote, `$(...)` and a backtick, as a home folder could. Why: #3846.
     fn an_evil_sandbox(tmp: &Path) -> (PathBuf, PathBuf) {
         let home = tmp.join("Kain's hôme $(touch pwned) `touch pwned2`");
         let sandbox = home.join("sandbox");
@@ -3224,24 +2610,17 @@ mod tests {
         (home, sandbox)
     }
 
-    /// Nothing the evil path names ran, in any folder it could run in.
     fn nothing_planted(dirs: &[&Path]) {
         for planted in ["pwned", "pwned2"] {
             assert!(dirs.iter().all(|d| !d.join(planted).exists()), "the path ran `touch {planted}`");
         }
     }
 
-    /// The two forms a verify command names the sandbox in: quoted, which
-    /// works for any path, and unquoted, which may split a path but never
-    /// runs what is in it.
+    /// An unquoted name may split the path but never runs what is in it. Why: #3846.
     const QUOTED: &str = "test -f \"${SANDBOX_DIR}/marker\" && cd \"${SANDBOX}\" && test -f marker";
     const UNQUOTED: &str = "test -f ${SANDBOX_DIR}/marker; cd ${SANDBOX}; true";
 
-    /// (#3846 review) A verify command names the sandbox through
-    /// `${SANDBOX_DIR}` / `${SANDBOX}`, which the shell expands from the
-    /// command's environment, never through text put into the command: run
-    /// on the host, a quoted name finds a sandbox whose path holds shell
-    /// syntax, and neither form runs anything in it.
+    /// Why: #3846.
     #[test]
     fn a_verify_command_names_any_sandbox_path_through_its_environment() {
         let tmp = TempDir::new().unwrap();
@@ -3257,9 +2636,7 @@ mod tests {
         nothing_planted(&[tmp.path(), &home, &sandbox]);
     }
 
-    /// (#3846 review) The same under Seatbelt, live: the contained command
-    /// is given the sandbox's path in its environment, and the quoted name
-    /// finds it.
+    /// Why: #3846.
     #[test]
     #[serial_test::serial]
     fn a_seatbelt_verify_command_names_any_sandbox_path_through_its_environment() {
@@ -3285,7 +2662,6 @@ mod tests {
         nothing_planted(&[tmp.path(), &home, &sandbox]);
     }
 
-    /// No verify command needs no runner at all: no Docker is asked for.
     #[test]
     fn run_verify_command_returns_none_when_no_command() {
         let tmp = TempDir::new().unwrap();
@@ -3297,12 +2673,7 @@ mod tests {
         assert!(run_verify_command(None, tmp.path(), tmp.path()).unwrap().is_none());
     }
 
-    /// (#3112 review, #3654) The dispatched prompt names the workspace as
-    /// its model sees it: `/workspace` in a container, byte for byte as
-    /// before; the current directory in a sandbox on the host, where every
-    /// tool runs (a Seatbelt brief that said `/workspace` sent the model
-    /// looking for a file that is not there, and the host path names the
-    /// user). The graded prompt keeps the eval's own words.
+    /// Why: #3112, #3654.
     #[test]
     fn the_prompt_names_the_workspace_as_its_model_sees_it() {
         use darkmux_sandbox::BackendKind;
@@ -3326,11 +2697,7 @@ mod tests {
         assert_eq!(graded_prompt(&loaded).unwrap(), "Fix /workspace/bug.py so the tests in /workspace pass.");
     }
 
-    /// The prompt names the workspace where the run's resolved sandbox sees
-    /// it, and the verify plan runs in that same sandbox, whatever
-    /// `runtime.sandbox` says by then: `/workspace` under Docker, the sandbox
-    /// dir's own path on the host. Here the setting says `docker` while the
-    /// run resolved Seatbelt.
+    /// The setting says `docker` while the run resolved Seatbelt. Why: #3112.
     #[test]
     #[serial_test::serial]
     fn the_prompt_and_the_verify_runner_follow_the_runs_sandbox_not_the_setting() {
@@ -3348,7 +2715,7 @@ mod tests {
             env::set_var("DARKMUX_SANDBOX", "docker");
             env::set_var("DARKMUX_TESTS_ON_HOST", "false");
         }
-        // Docker's verify runner would resolve a runtime image; its prompt alone is enough here.
+        // Docker's verify runner would resolve a runtime image, so only its prompt is checked.
         let docker = dispatched_prompt_for(&loaded, &sandbox, Some(BackendKind::Docker));
         let host = prompt_and_verify_plan(&loaded, &sandbox, &placed(BackendKind::Seatbelt));
         unsafe {
@@ -3366,7 +2733,6 @@ mod tests {
         assert_eq!((runner.placement, runner.sandbox), (Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), Some(BackendKind::Seatbelt)));
     }
 
-    /// The run's dispatch runs in the backend its prompt was written for.
     #[test]
     fn the_runs_dispatch_carries_its_sandbox() {
         let tmp = TempDir::new().unwrap();
@@ -3376,12 +2742,7 @@ mod tests {
         assert_eq!(opts.map(|o| o.sandbox).ok().flatten(), Some(Err("refused here".to_string())), "the run's own read, a refusal included");
     }
 
-    /// A workload's pinned image goes to its dispatch only under Docker. A
-    /// host sandbox (Seatbelt, Landlock) runs this machine's own programs and
-    /// the dispatch refuses an image there, so every eval that pins one
-    /// (salt-shaker, idor-check, path-traversal, webhook-forgery) failed in
-    /// under a second on a Mac's default sandbox (2026-12-20); the run's
-    /// manifest already names the image as not used (`run_isolation`).
+    /// Why: #3824.
     #[test]
     fn a_pinned_image_reaches_the_dispatch_only_under_docker() {
         use darkmux_sandbox::{BackendKind, Selection};
@@ -3399,15 +2760,12 @@ mod tests {
         assert_eq!(image_for(sel(BackendKind::Docker)).as_deref(), Some("node:24-slim"), "Docker runs the pinned image");
         assert_eq!(image_for(sel(BackendKind::Seatbelt)), None, "Seatbelt runs this Mac's own programs");
         assert_eq!(image_for(sel(BackendKind::Landlock)), None, "Landlock runs this host's own programs");
-        // No read of its own, or a refused one: the dispatch reads the
-        // setting itself and answers for it, so the image is handed on as before.
+        // With no usable read the dispatch reads the setting itself, so the image goes on. Why: #3825.
         assert_eq!(image_for(None).as_deref(), Some("node:24-slim"));
         assert_eq!(image_for(Some(Err("refused here".into()))).as_deref(), Some("node:24-slim"));
     }
 
-    /// A coding-task run hands its dispatch its own read, and a crawl unit
-    /// its unit's; where else the workspace may read the setting is the
-    /// workspace guard's (`tests/sandbox_setting_reads.rs`).
+    /// Where else the setting may be read is guarded by `tests/sandbox_setting_reads.rs`.
     #[test]
     fn a_run_hands_its_dispatch_its_own_read() {
         let src = include_str!("coding_task.rs");
@@ -3416,7 +2774,6 @@ mod tests {
         assert!(unit.contains("sandbox: Some(ctx.sandbox.clone()),"), "the unit's dispatch is handed the unit's read");
     }
 
-    /// The env vars a regrade test sets, restored when it drops.
     struct SettingsGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
     impl SettingsGuard {
@@ -3459,10 +2816,6 @@ mod tests {
         }
     }
 
-    /// A regrade is its own process, run whenever the operator asks: it runs
-    /// the suite where the settings say now (so the host check and every
-    /// remedy are the settings' own), and says so when that is not where
-    /// the run's own tests ran. It never substitutes silently.
     #[test]
     #[serial_test::serial]
     fn a_regrade_is_placed_by_the_current_settings_and_says_when_that_moved() {
@@ -3478,8 +2831,6 @@ mod tests {
         assert_eq!(unmoved, None, "no note when it runs where the run did");
     }
 
-    /// A regrade's Docker remedy is the current setting's own, as a fresh
-    /// read gives it: nothing is dropped.
     #[test]
     #[serial_test::serial]
     fn a_regrades_docker_remedy_is_the_current_settings() {
@@ -3491,8 +2842,6 @@ mod tests {
         assert_eq!(ours, now);
     }
 
-    /// A regrade under a setting this host cannot run gets the setting's own
-    /// refusal, never a launcher spawned for a backend that cannot work.
     #[test]
     #[serial_test::serial]
     fn a_regrade_under_a_backend_this_host_cannot_run_is_refused() {
@@ -3506,9 +2855,6 @@ mod tests {
     }
 
 
-    /// What a run resolves before it dispatches: the prompt, and no plan for
-    /// a workload with no verify command. A workload with no prompt is
-    /// refused before anything is planned.
     #[test]
     fn the_prompt_and_verify_plan_resolve_before_the_dispatch() {
         let tmp = TempDir::new().unwrap();
@@ -3542,18 +2888,13 @@ mod tests {
         assert!(result.details.contains("exit"));
     }
 
-    /// (#906) A contained verify command sees the sandbox at `/workspace`,
-    /// in its command and its `cwd`; a host one sees the host path.
-    /// (#3355 review) `cwd` is compared by path component and may not leave
-    /// the sandbox.
+    /// Why: #906, #3355.
     #[test]
     fn verify_paths_name_the_sandbox_as_the_placement_sees_it() {
         let sandbox = Path::new("/tmp/sb");
         let contained = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() };
         assert_eq!(contained.view(sandbox), "/workspace");
-        // (#3112 review) A Seatbelt sandbox sees the tree at its own
-        // (canonical) path, so `${SANDBOX}` and a grader's report path name
-        // where the tree is, not Docker's `/workspace`.
+        // A Seatbelt sandbox sees the tree at its own canonical path. Why: #3112.
         let real = tempfile::TempDir::new().unwrap();
         let seatbelt = TestRunner { placement: Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Seatbelt), read: None, runtimes: Default::default() };
         assert_eq!(seatbelt.view(real.path()), real.path().canonicalize().unwrap().display().to_string());
@@ -3568,16 +2909,13 @@ mod tests {
         }
     }
 
-    /// (#3355 review) A container that never ran the command, or a command
-    /// that could not start, is a failed verify that says why (the run is
-    /// still recorded); a timeout fails; only an interrupt is an error.
+    /// Why: #3355.
     #[test]
     fn a_verify_that_never_ran_fails_and_says_why() {
         let docker_runner = TestRunner { placement: Placement::Container("img".into(), darkmux_sandbox::BackendKind::Docker), user: None, sandbox: Some(darkmux_sandbox::BackendKind::Docker), read: None, runtimes: Default::default() };
         let never = contained_command::NotRun("Unable to find image".into());
         let (passed, details, output) = verify_result(Err(never), "npm test", &docker_runner).unwrap();
         assert!(!passed && details.contains("Unable to find image") && details.contains("runtime.tests_on_host"), "{details}");
-        // (#3112) It names the configured sandbox, and Docker only under it.
         let docker = not_run_details("x", Some(darkmux_sandbox::BackendKind::Docker), None);
         assert!(docker.contains("a Docker container (`runtime.sandbox` is `docker`)") && docker.contains("Docker must be installed"), "{docker}");
         assert_eq!(docker.matches("`runtime.sandbox` is `docker`").count(), 1, "named once: {docker}");
@@ -3595,8 +2933,7 @@ mod tests {
         assert!(verify_result(Ok(Bounded::Interrupted), "x", &docker_runner).is_err());
     }
 
-    /// (#906) Without the opt-in, a workload's tests run in a container on
-    /// the image it declares; with it, on the host.
+    /// Why: #906.
     #[test]
     #[serial_test::serial]
     fn tests_run_in_the_workload_image_unless_the_operator_opts_in() {
@@ -3608,8 +2945,7 @@ mod tests {
             TestRunner::for_workload(&loaded, &placed(darkmux_sandbox::BackendKind::Docker)).unwrap().placement,
             Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker)
         );
-        // (#3112) A refused `runtime.sandbox` refuses the run's tests by
-        // name, never falling back to Docker.
+        // A refused setting never falls back to Docker. Why: #3112.
         let refused = RunPlacement { sandbox: Err("runtime.sandbox is `podman`".into()), tests_on_host: false, read: None };
         let why = TestRunner::for_workload(&loaded, &refused).unwrap_err().to_string();
         assert!(why.contains("podman") && why.contains("runtime.sandbox"), "{why}");
@@ -3617,10 +2953,7 @@ mod tests {
         assert_eq!(TestRunner::for_workload(&loaded, &on_host).unwrap(), TestRunner::host());
     }
 
-    /// (#906) The verify command really runs in the container: it sees the
-    /// sandbox at `/workspace`, honors `cwd`, has no network, sees no file
-    /// of darkmux's in the sandbox, and its exit decides the outcome. Needs
-    /// Docker and the image; run with `--ignored`.
+    /// Needs Docker and the runtime image: run with `--ignored`. Why: #906.
     #[test]
     #[ignore = "needs a Docker daemon and node:22-bookworm-slim"]
     fn a_contained_verify_runs_in_the_sandbox_with_no_network() {
@@ -3644,7 +2977,6 @@ mod tests {
         assert!(output.contains("/workspace/app") && output.contains("here"), "{output}");
     }
 
-    // ─── #420: verify-claim disagreement detection ──────────────────────
 
     fn verify_passed() -> crate::workloads::types::VerifyOutcome {
         crate::workloads::types::VerifyOutcome {
@@ -3666,18 +2998,13 @@ mod tests {
         let mm = detect_claim_verify_mismatch(final_msg, Some(&verify_failed()));
         assert!(mm.is_some(), "expected mismatch on positive claim + verify fail");
         let mm = mm.unwrap();
-        // (#869) The excerpt is now built from the lowercased copy (forensic).
         assert!(mm.claim_excerpt.contains("all tests pass"));
         assert_eq!(mm.verify_details, "exit 1");
     }
 
     #[test]
     fn mismatch_excerpt_handles_non_ascii_without_panic() {
-        // (#869) Regression: a multibyte window around the claim must not panic
-        // the excerpt byte-slice. `İ`/accents/`Ω`/emoji change byte length under
-        // to_lowercase(), so indices from `lowered` would split a codepoint in
-        // `final_assistant`. The prefix is >80 bytes of multibyte text so the
-        // ±80 window lands inside it (pre-#869 this panicked).
+        // Over 80 bytes of multibyte text, so the excerpt window lands inside it. Why: #869.
         let pad = "café señor İstanbul Ωμέγα 🎉 ".repeat(5);
         let final_msg = format!("{pad}all tests pass{pad}");
         let mm = detect_claim_verify_mismatch(&final_msg, Some(&verify_failed()));
@@ -3704,7 +3031,6 @@ mod tests {
 
     #[test]
     fn no_mismatch_when_agent_acknowledges_still_failing() {
-        // Agent was honest about the partial state; no claim of completion.
         let final_msg = "I fixed 2 of 3 tests. The third is still failing — \
                          I need help understanding the mock setup. All tests pass once that's resolved.";
         let mm = detect_claim_verify_mismatch(final_msg, Some(&verify_failed()));
@@ -3729,8 +3055,6 @@ mod tests {
 
     #[test]
     fn no_mismatch_when_no_completion_claim_in_message() {
-        // Agent provided a substantive summary but didn't claim
-        // completion. Detector returns None — we can't tell either way.
         let final_msg = "I edited 3 files. The diff is ready for your review.";
         let mm = detect_claim_verify_mismatch(final_msg, Some(&verify_failed()));
         assert!(mm.is_none(), "no positive claim → no detection signal");
@@ -3745,7 +3069,6 @@ mod tests {
 
     #[test]
     fn no_mismatch_when_no_verify_outcome_at_all() {
-        // Workload has no verify command; we can't compare.
         let final_msg = "All tests pass. Ready for review.";
         let mm = detect_claim_verify_mismatch(final_msg, None);
         assert!(mm.is_none(), "no verify outcome → no detection signal");
@@ -3753,7 +3076,6 @@ mod tests {
 
     #[test]
     fn no_mismatch_on_empty_final_assistant() {
-        // Silent bail (per the V4 N=5 Run 2 pattern). No claim to detect.
         let mm = detect_claim_verify_mismatch("", Some(&verify_failed()));
         assert!(mm.is_none());
     }
@@ -3770,17 +3092,12 @@ mod tests {
         let final_msg = "I refactored the auth module to use the new pepper config. \
                          All tests pass. The diff is ~200 lines.";
         let mm = detect_claim_verify_mismatch(final_msg, Some(&verify_failed())).unwrap();
-        // (#869) The excerpt is built from the lowercased copy now (forensic).
         assert!(mm.claim_excerpt.contains("all tests pass"));
-        // Excerpt should include surrounding context, not just the bare match.
         assert!(mm.claim_excerpt.len() > "all tests pass".len());
     }
 
     #[test]
     fn augment_qa_reply_adds_claim_verify_mismatch_field() {
-        // Integration: write a representative qa-reply.json, run the
-        // augmentor, parse back, assert the new field landed and the
-        // existing fields are preserved.
         let tmp = TempDir::new().unwrap();
         let run_dir = tmp.path();
         let initial = serde_json::json!({
@@ -3802,11 +3119,9 @@ mod tests {
 
         let raw = fs::read_to_string(run_dir.join("qa-reply.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        // New field landed
         let cvm = parsed.get("claim_verify_mismatch").expect("field must be present");
         assert_eq!(cvm["claim_excerpt"], "All tests pass.");
         assert_eq!(cvm["verify_details"], "exit 1");
-        // Existing fields preserved
         assert_eq!(parsed["result"], "stop");
         assert_eq!(parsed["metrics"]["turns"], 5);
         assert_eq!(parsed["final_assistant"], "All tests pass.");
@@ -3814,8 +3129,6 @@ mod tests {
 
     #[test]
     fn augment_qa_reply_silently_skips_when_file_missing() {
-        // Best-effort: missing qa-reply.json is logged but doesn't
-        // fail the dispatch.
         let tmp = TempDir::new().unwrap();
         let mm = ClaimVerifyMismatch {
             claim_excerpt: "x".into(),
@@ -3836,12 +3149,10 @@ mod tests {
         };
         let result = augment_qa_reply_with_mismatch(run_dir, &mm);
         assert!(result.is_ok(), "malformed qa-reply.json must not bubble up an error");
-        // Original content preserved (parse failure path).
         let raw = fs::read_to_string(run_dir.join("qa-reply.json")).unwrap();
         assert_eq!(raw, "not valid json {");
     }
 
-    // ─── #421: workspace_delta augmentation ──────────────────────────────
 
     #[test]
     fn augment_qa_reply_adds_workspace_delta_field() {
@@ -3874,7 +3185,6 @@ mod tests {
         assert_eq!(wd["modified"], serde_json::json!(["src/services/foo.ts"]));
         assert_eq!(wd["removed"], serde_json::json!([] as [String; 0]));
         assert_eq!(wd["total_bytes_changed"], 1240);
-        // Existing fields preserved
         assert_eq!(parsed["result"], "stop");
         assert_eq!(parsed["metrics"]["turns"], 5);
     }
@@ -3897,15 +3207,11 @@ mod tests {
         let delta = WorkspaceDelta::default();
         let result = augment_qa_reply_with_workspace_delta(run_dir, &delta);
         assert!(result.is_ok());
-        // Preserved on parse failure
         assert_eq!(fs::read_to_string(run_dir.join("qa-reply.json")).unwrap(), "garbage {");
     }
 
     #[test]
     fn augment_qa_reply_workspace_delta_composes_with_claim_mismatch() {
-        // Both #420 augmentation and #421 augmentation should be able
-        // to compose on the same qa-reply.json. Calling them in
-        // sequence should leave BOTH fields present.
         use crate::providers::workspace_delta::WorkspaceDelta;
         let tmp = TempDir::new().unwrap();
         let run_dir = tmp.path();

@@ -2,8 +2,7 @@ pub mod coding_task;
 pub(crate) mod expect;
 pub mod prompt;
 pub mod tool_bench;
-// (#3236) Moved to `darkmux-crew` as `workspace_changes::snapshot`, the snapshot path of
-// the measure every container dispatch takes; re-exported under its lab name.
+// The measure every container dispatch takes, under its lab name. Why: #3236.
 pub use darkmux_crew::workspace_changes::snapshot as workspace_delta;
 
 use crate::workloads::registry;
@@ -11,12 +10,8 @@ use crate::workloads::types::LoadedWorkload;
 use darkmux_crew::dispatch::LabInputs;
 use anyhow::Result;
 
-/// The image a lab dispatch is handed: the workload's pinned image under
-/// Docker, none under a host sandbox (Seatbelt, Landlock), which runs this
-/// machine's own programs and where the dispatch refuses an image; the run's
-/// manifest names the pinned image as not used instead (`run_isolation`).
-/// Without the run's own read of `runtime.sandbox`, or with a refused one, the
-/// dispatch reads the setting and answers for it, so the image goes on.
+/// The pinned image only under Docker: a host sandbox runs this machine's own programs and refuses one.
+/// With no usable `sandbox` read the image goes on, and the dispatch answers for it. Why: #3825.
 pub(crate) fn dispatch_image(
     declared: Option<&str>,
     sandbox: Option<&std::result::Result<darkmux_sandbox::Selection, String>>,
@@ -25,12 +20,8 @@ pub(crate) fn dispatch_image(
     declared.filter(|_| !on_host).map(str::to_string)
 }
 
-/// (#3363) A lab dispatch's pinned inputs, which every provider's
-/// `DispatchOpts` sets: the role `lab run` read once before the run started
-/// (`LoadedWorkload::lab_inputs`). A workload bound to no fixture that was
-/// not given one runs on darkmux's compiled-in role; one bound to a fixture
-/// is refused, because its role must come from the eval as read before the
-/// run, never from the sandbox the run writes to.
+/// A fixture-bound workload with no role read is refused: its role is the eval's as read before the run,
+/// never one from the sandbox the run writes to. Why: #3363.
 pub(crate) fn lab_inputs(loaded: &LoadedWorkload) -> Result<LabInputs> {
     match (&loaded.lab_inputs, &loaded.manifest.workload.requires_fixture) {
         (Some(inputs), _) => Ok(inputs.clone()),
@@ -49,8 +40,7 @@ pub fn register_builtins() -> Result<()> {
     Ok(())
 }
 
-/// (#3832 re-review F3) The run's `runtime.sandbox` as the preflight read it
-/// (`LoadedWorkload::placement`), or `None` when no preflight did.
+/// `None` when no preflight read `runtime.sandbox`. Why: #3832.
 pub(crate) fn preflight_selection(
     loaded: &crate::workloads::types::LoadedWorkload,
 ) -> Option<std::result::Result<darkmux_sandbox::Selection, String>> {

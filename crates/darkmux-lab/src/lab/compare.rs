@@ -1,10 +1,8 @@
-//! `darkmux run compare <run-A> <run-B>` — diff two runs.
 
 use crate::lab::inspect::{lab_inspect, resolve_run_path};
 use crate::workloads::types::InspectionReport;
 use anyhow::Result;
 
-/// Result of `darkmux run compare`.
 #[derive(Debug)]
 pub struct CompareResult {
     pub a: InspectionReport,
@@ -60,15 +58,11 @@ pub fn lab_compare(run_a: &str, run_b: &str) -> Result<CompareResult> {
     })
 }
 
-/// (F3) The profile a run's manifest records as requested, when it records one.
 fn run_profile(run: &str) -> Option<String> {
     crate::lab::manifest::RunManifest::read_lenient(&resolve_run_path(run))?.profile
 }
 
-/// (F3) What differs between the two runs besides the thing under test: a
-/// delta across different workloads or profiles is not a like-for-like
-/// comparison, and the reader is told before the numbers. A profile missing
-/// from either manifest is unknown, not a difference.
+/// A profile missing from either manifest is unknown, not a difference. Why: #3038.
 fn differences(workloads: (&str, &str), profiles: (Option<&str>, Option<&str>)) -> Vec<String> {
     let mut out = Vec::new();
     if workloads.0 != workloads.1 {
@@ -113,7 +107,6 @@ mod tests {
         let b = tmp.path().join("b");
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
-        // Both missing manifest.json -> inspect errors -> compare errors.
         let err = lab_compare(a.to_str().unwrap(), b.to_str().unwrap()).unwrap_err();
         assert!(err.to_string().contains("no run manifest"));
     }

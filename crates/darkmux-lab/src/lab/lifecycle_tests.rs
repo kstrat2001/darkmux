@@ -1,12 +1,4 @@
-//! Exit-path coverage for [`RunLifecycle`].
-//!
-//! A lifecycle function is done when EVERY exit path is covered, not when the
-//! suite is green — partial coverage here leaves a corrupted record, which is
-//! worse than a crash because nothing reports it. So there is one test per
-//! path a process can actually observe: explicit completion, explicit error,
-//! an early `return`, a `?` propagation, and an unwinding panic. The paths
-//! `Drop` genuinely cannot reach (`SIGKILL`, `panic = "abort"`) are named in
-//! the module doc rather than pretended away.
+//! One test per exit path a process can observe: a corrupted record is worse than a crash, since nothing reports it.
 
 use super::*;
 use tempfile::TempDir;
@@ -54,9 +46,7 @@ fn explicit_error_records_the_reason() {
     );
 }
 
-/// (review of #2986) The lifecycle record is the only durable trace of why
-/// an errored run failed, so it keeps the whole cause chain, not just the
-/// outermost context, on one line, bounded in size. Same for an interrupt.
+/// Why: #2986.
 #[test]
 fn an_error_record_keeps_the_cause_chain_on_one_bounded_line() {
     let tmp = TempDir::new().unwrap();
@@ -75,11 +65,7 @@ fn an_error_record_keeps_the_cause_chain_on_one_bounded_line() {
     assert!(rec.ends_with('…') && rec.starts_with("éé"), "{rec}");
 }
 
-/// (#2462) The explicit signal-interrupted path — distinct from BOTH
-/// `finish_error` (would misclassify a signal-caused failure as "the
-/// endpoint broke") and the bare `Drop` path (which knows a run didn't
-/// finish, but not why). `finish_interrupted` records the SAME status
-/// `Drop` would, but keeps the reason a caller already worked out.
+/// Why: #2462.
 #[test]
 fn explicit_interrupted_records_the_reason() {
     let tmp = TempDir::new().unwrap();
@@ -102,17 +88,12 @@ fn explicit_interrupted_records_the_reason() {
     assert!(rec.ended_at_ms.is_some());
 }
 
-// ── session-id join (#2511) ───────────────────────────────────────────────
 
-/// A dispatch session `nonce` in lab run `r`.
 fn lab_session(nonce: &str) -> darkmux_types::session_id::SessionId {
     darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::lab("r").unwrap(), "coder", nonce)
 }
 
-/// A provider that has minted its dispatch session id reports it back
-/// mid-run, WHILE the record is still `Running` — this is the whole point:
-/// a live row must be joinable to its own flow session before it finishes,
-/// not only afterward.
+/// Why: #2511.
 #[test]
 fn set_session_id_attaches_it_while_still_running() {
     let tmp = TempDir::new().unwrap();
@@ -125,10 +106,6 @@ fn set_session_id_attaches_it_while_still_running() {
     std::mem::forget(lc); // this test is about the mid-run write only
 }
 
-/// The id set mid-run must survive the terminal write — `terminate()` only
-/// touches `status`/`ended_at_ms`/`error`; a session id already on the
-/// in-memory record must not be clobbered back to `None` by the final
-/// serialize.
 #[test]
 fn set_session_id_survives_the_terminal_write() {
     let tmp = TempDir::new().unwrap();
@@ -145,10 +122,7 @@ fn set_session_id_survives_the_terminal_write() {
     );
 }
 
-/// The inverted case (required alongside the positive one): a run whose
-/// provider never calls `set_session_id` — `tool-bench`'s real shape, and
-/// any run that fails before minting one — must NOT gain a fabricated id
-/// anywhere along the way, including at the terminal write.
+/// Why: #2511.
 #[test]
 fn a_run_that_never_mints_a_session_id_never_gains_one() {
     let tmp = TempDir::new().unwrap();
@@ -163,16 +137,7 @@ fn a_run_that_never_mints_a_session_id_never_gains_one() {
     );
 }
 
-/// (#2511 review CONSIDER 5) The trait's own doc says `on_session_id` is
-/// "Called AT MOST ONCE" — this is the loud, debug-time half of enforcing
-/// that, so a provider bug (or a future caller that doesn't honor the
-/// contract) is caught where the mistake was made, not silently tolerated.
-///
-/// `#[cfg(debug_assertions)]`, not just `#[should_panic]`: `debug_assert!`
-/// COMPILES OUT under `--release`, so in that profile there is no panic to
-/// expect and the test fails on its own expectation rather than on any
-/// behavior. The release half of this contract is covered by the test
-/// below, which asserts the invariant that survives in BOTH profiles.
+/// Debug builds only: `debug_assert!` compiles out under `--release`. Why: #2847.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "AT MOST ONCE")]
@@ -184,13 +149,7 @@ fn set_session_id_called_twice_panics_in_a_debug_build() {
     std::mem::forget(lc);
 }
 
-/// (#2511 review CONSIDER 5) The other half: a caller that ignores the
-/// debug assertion above (or a release build where `debug_assert!` compiles
-/// out) must still keep the FIRST value, never silently adopt the second —
-/// a session already claimed by a flow-session consumer must not be
-/// re-pointed at a different one out from under it. Exercises the same
-/// double-call the test above proves panics, but continues past the panic
-/// (`catch_unwind`) to inspect the record the debug assertion guards.
+/// Why: #2511.
 #[test]
 fn set_session_id_called_twice_keeps_the_first_value_past_the_assertion() {
     let tmp = TempDir::new().unwrap();
@@ -199,12 +158,7 @@ fn set_session_id_called_twice_keeps_the_first_value_past_the_assertion() {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         lc.set_session_id(&lab_session("darkmux-coding-second-2"));
     }));
-    // The PANIC is profile-dependent; the INVARIANT below is not. Asserting
-    // `is_err()` unconditionally is what made this test fail under
-    // `--release`, where `debug_assert!` compiles out and the second call
-    // returns normally. Both profiles are asserted here rather than one
-    // being skipped, so this is the release build's real coverage of the
-    // production path: no panic, and the first value still stands.
+    // The panic depends on the profile; the first value standing does not. Why: #2847.
     if cfg!(debug_assertions) {
         assert!(result.is_err(), "the debug build must have asserted on the second call");
     } else {
@@ -218,13 +172,10 @@ fn set_session_id_called_twice_keeps_the_first_value_past_the_assertion() {
     std::mem::forget(lc);
 }
 
-// ── the paths nobody writes on purpose ────────────────────────────────────
 
 #[test]
 fn early_return_leaves_interrupted_not_running() {
-    // `needless_return` is correct in general and wrong here: the bare
-    // `return` IS the exit path under test. Rewriting it to satisfy the lint
-    // would leave a test that no longer exercises what its name claims.
+    // The bare `return` is the exit path under test, so `needless_return` is wrong here.
     #[allow(clippy::needless_return)]
     fn bails_out(dir: &Path) {
         let _lc = RunLifecycle::start(dir, "r", "w", "p").unwrap();
@@ -243,8 +194,7 @@ fn early_return_leaves_interrupted_not_running() {
 fn question_mark_propagation_leaves_interrupted() {
     fn fails(dir: &Path) -> Result<()> {
         let _lc = RunLifecycle::start(dir, "r", "w", "p")?;
-        // The real shape: `with_provider(..)??` propagates straight out of
-        // `lab_run`, skipping every write below it.
+        // The real shape: `with_provider(..)??` propagates straight out of `lab_run`.
         Err(anyhow::anyhow!("provider blew up"))?;
         unreachable!()
     }
@@ -279,7 +229,6 @@ fn a_finished_run_is_not_reopened_by_drop() {
     assert_eq!(rec.error.as_deref(), Some("real cause"), "nor erase the reason");
 }
 
-// ── reader leniency ───────────────────────────────────────────────────────
 
 #[test]
 fn a_malformed_record_reads_as_absent_rather_than_failing_the_scan() {

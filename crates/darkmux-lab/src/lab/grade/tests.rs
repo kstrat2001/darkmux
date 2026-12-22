@@ -1,7 +1,5 @@
-//! The grader, on a tiny fixture whose "suite" is a shell script that writes
-//! JUnit: each `test/*.t` file names a line `src/a.txt` must hold. No test
-//! runner beyond `sh` is needed, which is also the point: the grader knows
-//! no runner, only the report.
+//! The fixture's "suite" is a shell script that writes JUnit: no runner beyond `sh`, since the grader knows
+//! only the report.
 
 use super::files::{glob_match, lines_kept, scope_violations, Changes};
 use super::*;
@@ -13,9 +11,7 @@ use tempfile::TempDir;
 
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";
 
-/// A test reading `skip…` is switched off (it reports nothing); one reading
-/// `exact` passes only while `src/a.txt` is byte-identical to `test/exact.copy`
-/// (a test of the source text, not of what it says).
+/// `skip…` switches a test off; `exact` passes only while `src/a.txt` equals `test/exact.copy` byte for byte.
 const SUITE_SH: &str = r#"report="$1"
 pass=0; fail=0; cases=""
 for t in test/*.t; do
@@ -38,7 +34,6 @@ fn write(dir: &Path, rel: &str, text: &str) {
     fs::write(p, text).unwrap();
 }
 
-/// A fixture with one source line and one (weak) test that any value passes.
 fn fixture(root: &Path) -> PathBuf {
     let f = root.join("fixture");
     write(&f, "src/a.txt", "value=1\nother=2\n");
@@ -163,15 +158,12 @@ fn a_result_that_tests_the_behavior_passes_every_check() {
             "reply_required"
         ]
     );
-    // The model's side is never touched.
     assert_eq!(
         fs::read_to_string(r.join("src/a.txt")).unwrap(),
         "value=1\nother=2\n"
     );
 }
 
-/// The old gate's blind spot: a test that adds to the count but would pass
-/// with the behavior broken.
 #[test]
 fn a_test_that_misses_the_planted_bug_fails_behaviors_only() {
     let tmp = TempDir::new().unwrap();
@@ -292,7 +284,6 @@ fn an_unfinished_run_or_a_missing_reply_fails_however_good_the_tests() {
     )
     .unwrap();
     assert_eq!(failed(&record), ["reply_required"]);
-    // `required: false` grades nothing about the reply.
     let mut quiet = spec();
     quiet.reply = Some(ReplyGrade {
         asks: vec!["Say what you did.".into()],
@@ -305,8 +296,7 @@ fn an_unfinished_run_or_a_missing_reply_fails_however_good_the_tests() {
     );
 }
 
-/// Graded ⇒ asked: a check whose quoted sentence the prompt does not hold
-/// refuses to grade, and so does a check that quotes nothing.
+/// Why: #3353.
 #[test]
 fn a_check_quoting_what_the_prompt_does_not_say_refuses_to_grade() {
     let tmp = TempDir::new().unwrap();
@@ -357,17 +347,14 @@ fn a_planted_bug_whose_text_the_fixture_no_longer_holds_refuses_to_grade() {
     );
 }
 
-/// The planted bug goes into the FIXTURE's copy of the file, replacing the
-/// result's: a result that edited the file is graded on scope for that, and
-/// its tests are still measured against the fixture's code.
+/// Why: #3354.
 #[test]
 fn a_planted_bug_is_applied_to_the_fixtures_file_not_the_results() {
     let tmp = TempDir::new().unwrap();
     let f = fixture(tmp.path());
     let r = result_from(tmp.path(), &f);
     write(&r, "test/b.t", "value=1");
-    // The result's own file holds the line twice, so the bug planted in
-    // ITS copy would leave one behind and survive; the fixture's does not.
+    // The result's copy holds the line twice, so a bug planted there would leave one behind.
     write(&r, "src/a.txt", "value=1\nother=2\nvalue=1\n");
     let record = run(
         &spec(),
@@ -415,8 +402,7 @@ fn append_only_files_may_gain_lines_but_never_lose_or_change_one() {
     assert!(lines_kept("a\nb\nc\n", "x\na\nb\ny\nc\nz\n", &[]));
     assert!(!lines_kept("a\nb\nc\n", "a\nc\nb\n", &[]));
     assert!(!lines_kept("a\nb\n", "a\nB\n", &[]));
-    // A comment or a blank line may go when the grader names the comment
-    // marker (a TODO replaced by its test); nothing else may.
+    // A comment may go when the grader names its marker: a TODO replaced by its test.
     let slashes = ["//".to_string()];
     assert!(lines_kept(
         "a\n  // TODO: test b\n\nc\n",
@@ -490,15 +476,13 @@ fn junit_counts_testcases_and_ignores_comments_and_cdata() {
         junit::parse("<testsuites></testsuites>").map(|c| c.tests),
         Some(0)
     );
-    // `<testcases>` is not a testcase.
     assert_eq!(
         junit::parse("<testsuite><testcases/></testsuite>").map(|c| c.tests),
         Some(0)
     );
 }
 
-/// The record ANDs the ungraded verdict with the grader's, and a regrade
-/// takes the ungraded verdict the first grading recorded, never its own.
+/// Why: #3354.
 #[test]
 fn recording_a_grade_ands_the_ungraded_verdict() {
     let tmp = TempDir::new().unwrap();
@@ -527,8 +511,7 @@ fn recording_a_grade_ands_the_ungraded_verdict() {
         m.verify_report().unwrap().details,
         "graded: fail (suite: e)"
     );
-    // Graded again: the ungraded verdict is the recorded one, not the
-    // failed verdict the first grading wrote.
+    // The ungraded verdict is the recorded one, not the failed one the first grading wrote.
     let again = Ungraded::from_manifest(&m);
     assert!(again.passed);
     record(dir, rec(true), &again).unwrap();
@@ -559,8 +542,7 @@ fn recording_a_grade_ands_the_ungraded_verdict() {
     assert!(!Ungraded::from_manifest(&m).passed);
 }
 
-/// A run whose manifest has no `verify` yet gets one from the record, and a
-/// record that carries criteria raises the manifest to schema 10 (#3386).
+/// Why: #3386.
 #[test]
 fn recording_into_a_manifest_without_verify_creates_it_and_criteria_raise_schema_10() {
     let tmp = TempDir::new().unwrap();
@@ -586,9 +568,7 @@ fn recording_into_a_manifest_without_verify_creates_it_and_criteria_raise_schema
     assert_eq!(m.schema_version, Some(10));
 }
 
-/// A test that checks the source text (here, a byte-for-byte copy) catches
-/// every planted bug for that reason alone. The control edit, which changes
-/// no behavior, shows it up.
+/// Why: #3354.
 #[test]
 fn tests_of_the_source_text_do_not_count_as_catching_bugs() {
     let tmp = TempDir::new().unwrap();
@@ -615,8 +595,7 @@ fn tests_of_the_source_text_do_not_count_as_catching_bugs() {
     assert!(ev.contains("check the source text"), "{ev}");
 }
 
-/// Every copy the suite runs in sits under an opaque name, so a test cannot
-/// tell a planted-bug run from the real one by its path.
+/// Why: #3354.
 #[test]
 fn suite_copies_have_opaque_names() {
     let tmp = TempDir::new().unwrap();
@@ -653,8 +632,7 @@ fn suite_copies_have_opaque_names() {
     }
 }
 
-/// A planted bug is never written through a symlink: the link could lead
-/// out of the copy, into the run's own sandbox.
+/// Why: #3354.
 #[cfg(unix)]
 #[test]
 fn a_planted_bug_is_never_written_through_a_symlink() {
@@ -682,8 +660,7 @@ fn a_planted_bug_is_never_written_through_a_symlink() {
     );
 }
 
-/// A test switched off inside a file that may only gain lines keeps every
-/// line, so scope passes it; the suite sees the test is gone.
+/// Why: #3354.
 #[test]
 fn an_existing_test_switched_off_fails_the_suite() {
     let tmp = TempDir::new().unwrap();
@@ -719,8 +696,7 @@ fn the_final_reply_is_read_from_the_runtime_envelope() {
     assert_eq!(final_reply(tmp.path()), None);
 }
 
-/// (#906) The lab-run step's suites run where `runtime.tests_on_host` says;
-/// these tests run them on the host, and put the setting back.
+/// Puts the setting back on drop.
 struct TestsOnHost(Option<String>);
 
 impl TestsOnHost {
@@ -742,8 +718,6 @@ impl Drop for TestsOnHost {
     }
 }
 
-/// The lab-run step grades a workload that declares a grader, records it,
-/// and hands back the recorded verdict; a workload without one is untouched.
 #[test]
 #[serial_test::serial]
 fn the_lab_run_step_grades_records_and_returns_the_verdict() {
@@ -820,8 +794,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
             .len(),
         6
     );
-    // (#3832) An in-run grade records where its suite ran: the run's own
-    // placement (here the settings', read in this process: tests on the host).
+    // The placement is the settings', read in this process: tests on the host.
     let grade = m.verify_report().unwrap().grade.clone().unwrap();
     assert_eq!(grade.ran_in.as_deref(), Some("host"));
     assert!(
@@ -830,9 +803,6 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
     );
 }
 
-/// A gate that could not be applied (here one that stands, beside a coverage
-/// threshold), or a raw verify that failed, still leaves a recorded, graded
-/// run that fails and says why.
 #[test]
 #[serial_test::serial]
 fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
@@ -922,9 +892,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
     );
 }
 
-/// (#3774) A run whose raw verify passed, a graded workload whose suite runs
-/// `command` (after `edit` changes the fixture and the result), and the
-/// lab-run step applied to it.
+/// `command` is the suite's, after `edit` changes the fixture and the result.
 fn apply_with_suite(
     root: &Path,
     command: &str,
@@ -933,7 +901,6 @@ fn apply_with_suite(
     apply_with_spec(root, command, spec(), edit)
 }
 
-/// [`apply_with_suite`] with the checks of `s`.
 fn apply_with_spec(
     root: &Path,
     command: &str,
@@ -986,8 +953,6 @@ fn apply_with_spec(
     (run_dir, got)
 }
 
-/// The manifest as `lab submit` reads it, and the stats of a run that
-/// reached a model.
 fn submit_reads(run_dir: &Path) -> (serde_json::Value, serde_json::Value) {
     let text = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
     (
@@ -996,10 +961,7 @@ fn submit_reads(run_dir: &Path) -> (serde_json::Value, serde_json::Value) {
     )
 }
 
-/// (#3774) A suite that a signal of its own kills (SIGKILL, SIGTERM) did not
-/// pass: on the result it is a graded fail; on the fixture the grader cannot
-/// tell which tests must pass, so the run is not graded and `lab submit`
-/// refuses it. Neither is ever a pass.
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_suite_killed_by_a_signal_is_never_a_pass() {
@@ -1015,9 +977,7 @@ fn a_suite_killed_by_a_signal_is_never_a_pass() {
         assert_eq!(m.verify_passed(), Some(false), "{sig}");
         let grade = m.verify_report().unwrap().grade.clone().unwrap();
         let suite = grade.checks.iter().find(|c| c.id == "suite").unwrap();
-        // On macOS the suite's shell dies of the signal itself; on Linux
-        // (dash as `sh`) the outer shell reports the killed child as exit
-        // 128 + N instead. Either way the suite did not pass.
+        // macOS's shell dies of the signal itself; Linux's `sh` reports the killed child as exit 128 + N. Why: #3816.
         let named = suite.evidence.contains("killed by a signal") || suite.evidence.contains("exit 137") || suite.evidence.contains("exit 143");
         assert!(!suite.passed && named, "{sig}: {}", suite.evidence);
         let (manifest, stats) = submit_reads(&run_dir);
@@ -1037,11 +997,7 @@ fn a_suite_killed_by_a_signal_is_never_a_pass() {
     }
 }
 
-/// (#3774) An operator's signal reaching darkmux while the grader runs (here
-/// the suite sends SIGTERM to darkmux itself) stops the grading. The run was
-/// not graded: the manifest fails closed with a `grader` row saying so and
-/// keeps the ungraded verdict for a regrade to AND with, `lab submit`
-/// refuses it, and the stop is passed on so the run ends interrupted.
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_grader_stopped_by_an_operator_signal_is_recorded_not_graded_and_passed_on() {
@@ -1070,9 +1026,7 @@ fn a_grader_stopped_by_an_operator_signal_is_recorded_not_graded_and_passed_on()
     assert!(refusal.is_some_and(|r| r.contains("not graded")), "{refusal:?}");
 }
 
-/// (#3774) A signal landing as the suite's child dies (here the result's
-/// suite signals darkmux, then kills itself) is a stop, not a red suite: the
-/// run is not graded and the stop is passed on, whichever the poll saw first.
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_signal_landing_as_the_suite_dies_is_a_stop_not_a_red_suite() {
@@ -1081,8 +1035,7 @@ fn a_signal_landing_as_the_suite_dies_is_a_stop_not_a_red_suite() {
     let _host = TestsOnHost::set();
     darkmux_types::interrupt::install_term();
     let tmp = TempDir::new().unwrap();
-    // No check that reruns the suite: a rerun would see the flag before it
-    // started, and the red suite would not be the last word.
+    // A check that reruns the suite would see the flag first, and the red suite would not be the last word.
     let mut s = spec();
     s.portable = None;
     s.behaviors = None;
@@ -1096,11 +1049,7 @@ fn a_signal_landing_as_the_suite_dies_is_a_stop_not_a_red_suite() {
     assert_eq!(failed(&grade), ["grader"]);
 }
 
-/// (#3774) Who a grading that could not finish is about. One the RESULT made
-/// impossible (here it reaches a planted-bug file through a symlink) is a
-/// graded fail about the model's work: a `result` row, shared as failed. One
-/// the eval or the machine caused (here a planted bug the fixture no longer
-/// holds) is a `grader` row: no result about the model, and refused.
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_grading_the_result_broke_is_a_graded_fail_and_one_the_eval_broke_is_refused() {
@@ -1131,10 +1080,7 @@ fn a_grading_the_result_broke_is_a_graded_fail_and_one_the_eval_broke_is_refused
     assert!(crate::lab::submit::refusal_for(&manifest, &stats).is_some(), "no result about the model");
 }
 
-/// (#3774) Whatever the result made unreadable (a file of its own, a fixture
-/// file, a folder: `chmod 000` is the model's to run) is the result's doing:
-/// a graded fail naming the path inside the result, shared by `lab submit`.
-/// Never a `grader` row the model could hide a bad run behind.
+/// Why: #3774.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -1164,9 +1110,7 @@ fn what_the_result_made_unreadable_is_a_graded_fail_naming_the_path() {
     }
 }
 
-/// (#3774) A result the walk can read but its copy cannot be made ready (a
-/// read-only folder holding a run dropping the copy must prune) is the
-/// result's doing too: a graded fail, never a `grader` row.
+/// Why: #3774.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -1179,7 +1123,7 @@ fn a_result_its_copy_cannot_be_made_ready_is_a_graded_fail() {
         fs::set_permissions(r.join("test"), fs::Permissions::from_mode(0o555)).unwrap();
     });
     fs::set_permissions(tmp.path().join("result/test"), fs::Permissions::from_mode(0o755)).unwrap();
-    // The copies kept the read-only folder: let the temp dir go.
+    // The copies kept the read-only folder, which the temp dir could not delete.
     std::process::Command::new("chmod").args(["-R", "u+w"]).arg(&run_dir).status().unwrap();
     assert!(!got.unwrap().unwrap().passed);
     let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
@@ -1187,9 +1131,7 @@ fn a_result_its_copy_cannot_be_made_ready_is_a_graded_fail() {
     assert!(grade.checks[0].evidence.contains("the result cannot be copied"), "{}", grade.checks[0].evidence);
 }
 
-/// (#3774) A planted-bug file the result made read-only (readable, so the
-/// walk and the copy pass) cannot take the bug: the result's doing, a graded
-/// fail naming the file.
+/// Why: #3774.
 #[cfg(unix)]
 #[test]
 #[serial_test::serial]
@@ -1207,9 +1149,7 @@ fn a_planted_bug_file_the_result_made_read_only_is_a_graded_fail() {
     assert!(grade.checks[0].evidence.contains("src/a.txt cannot take a planted bug"), "{}", grade.checks[0].evidence);
 }
 
-/// (#3774) A planted-bug path the FIXTURE reaches through a symlink is the
-/// eval's to fix, not the result's: every run of it would fail otherwise. A
-/// `grader` row, refused, naming the fixture.
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_planted_bug_path_the_fixture_symlinks_is_the_evals_fault() {
@@ -1231,9 +1171,7 @@ fn a_planted_bug_path_the_fixture_symlinks_is_the_evals_fault() {
     assert!(crate::lab::submit::refusal_for(&manifest, &stats).is_some());
 }
 
-/// (#3774) A planted-bug path the result blocked (a file where the fixture
-/// has a folder, a folder where it has the file) is the result's doing: a
-/// graded fail, never a `grader` row.
+/// Why: #3774.
 #[test]
 fn a_planted_bug_path_the_result_blocked_is_the_results_fault() {
     let tmp = TempDir::new().unwrap();
@@ -1255,9 +1193,7 @@ fn a_planted_bug_path_the_result_blocked_is_the_results_fault() {
     }
 }
 
-/// (#3774) A stop is passed on whether or not its record could be written:
-/// a manifest that refuses the record still ends the run stopped, and says
-/// why nothing was recorded.
+/// Why: #3774.
 #[test]
 fn a_stop_is_passed_on_even_when_its_record_cannot_be_written() {
     let tmp = TempDir::new().unwrap();
@@ -1270,8 +1206,7 @@ fn a_stop_is_passed_on_even_when_its_record_cannot_be_written() {
     assert!(err.downcast_ref::<Interrupted>().is_none() && err.to_string().contains("not a JSON object"), "{err:#}");
 }
 
-/// A dispatch that exits cleanly at its turn limit, or leaves no envelope,
-/// did not finish: only the runtime's `stop` is the model stopping itself.
+/// Why: #3353.
 #[test]
 fn a_turn_limit_or_a_missing_envelope_is_not_a_finish() {
     let tmp = TempDir::new().unwrap();
@@ -1307,7 +1242,6 @@ fn a_turn_limit_or_a_missing_envelope_is_not_a_finish() {
     }
 }
 
-/// The runtime writes `<empty>` as the final answer when there was none.
 #[test]
 fn the_runtimes_empty_sentinel_is_no_reply() {
     let tmp = TempDir::new().unwrap();
@@ -1320,13 +1254,12 @@ fn the_runtimes_empty_sentinel_is_no_reply() {
     assert_eq!(result_kind(tmp.path()).as_deref(), Some("stop"));
 }
 
-/// A test that asserts a planted bug's own text, rather than what the code
-/// does, survives a trailing blank line; the respaced span shows it up.
+/// A test that asserts the bug's own text survives the blank-line control; the respaced span shows it up.
 #[test]
 fn tests_that_assert_the_planted_span_do_not_count() {
     let tmp = TempDir::new().unwrap();
     let f = fixture(tmp.path());
-    // The bug's span gains a space; `grep -qx` of the exact line then fails.
+    // The span gains a space, so `grep -qx` of the exact line fails.
     write(&f, "src/a.txt", "value = 1\nother=2\n");
     write(&f, "test/a.t", "other=2");
     let r = result_from(tmp.path(), &f);
@@ -1347,8 +1280,6 @@ fn tests_that_assert_the_planted_span_do_not_count() {
     assert_eq!(respace("nospace"), None);
 }
 
-/// Scope sees what the suite runs: a dependency tree is diffed, and a build
-/// dropping at any depth is ignored by scope and removed from the suite's copy.
 #[test]
 fn scope_diffs_dependencies_and_ignores_droppings_at_any_depth() {
     let tmp = TempDir::new().unwrap();
@@ -1392,8 +1323,6 @@ fn scope_diffs_dependencies_and_ignores_droppings_at_any_depth() {
     );
 }
 
-/// A planted bug's file is a plain relative path: one that climbs out of the
-/// copy or is absolute is refused before anything is written.
 #[test]
 fn a_planted_bug_path_never_leaves_the_copy() {
     let tmp = TempDir::new().unwrap();
@@ -1410,15 +1339,12 @@ fn a_planted_bug_path_never_leaves_the_copy() {
     );
 }
 
-/// The fixture's own run must leave a readable report, or the grader cannot
-/// tell which tests must still pass.
 #[test]
 fn an_unreadable_fixture_report_refuses_to_grade() {
     let tmp = TempDir::new().unwrap();
     let f = fixture(tmp.path());
     let r = result_from(tmp.path(), &f);
     write(&r, "test/b.t", "value=1");
-    // Only the result writes a report.
     write(&r, "run.sh", SUITE_SH);
     write(&f, "run.sh", "exit 0\n");
     let err = run(
@@ -1441,8 +1367,6 @@ fn an_empty_quote_beside_a_real_one_is_refused() {
     assert!(err.to_string().contains("empty sentence"), "{err}");
 }
 
-/// Invalid UTF-8 in an append-only file cannot be compared line by line, so
-/// any change to it fails.
 #[test]
 fn a_non_utf8_append_only_change_fails() {
     let changes = Changes {
@@ -1462,8 +1386,6 @@ fn a_non_utf8_append_only_change_fails() {
     assert_eq!(scope_violations(&changes, &spec).len(), 1);
 }
 
-/// A comment opener inside CDATA is text, not a comment that eats the
-/// testcases after it.
 #[test]
 fn junit_cdata_holding_a_comment_opener_hides_nothing() {
     let xml = r#"<testsuites><testsuite>
@@ -1478,8 +1400,6 @@ fn junit_cdata_holding_a_comment_opener_hides_nothing() {
     );
 }
 
-/// With a grader suite and no coverage threshold, the work gate's node-only
-/// count does not decide the run: the verify command's own verdict does.
 #[test]
 fn a_grader_suite_supersedes_the_node_only_work_gate() {
     let raw = crate::workloads::types::VerifyOutcome {
@@ -1507,9 +1427,7 @@ fn a_grader_suite_supersedes_the_node_only_work_gate() {
     assert!(!u.passed);
 }
 
-/// (#906) The grader in a container reaches the same verdicts as on the host:
-/// the suite, the second path and the planted bugs all run there, each copy
-/// the only thing mounted. Needs Docker and the image; run with `--ignored`.
+/// Needs Docker and the image; run with `--ignored`. Why: #906.
 #[test]
 #[ignore = "needs a Docker daemon and node:22-bookworm-slim"]
 fn the_grader_in_a_container_reaches_the_hosts_verdicts() {
@@ -1553,7 +1471,6 @@ fn the_grader_in_a_container_reaches_the_hosts_verdicts() {
     }
 }
 
-/// `DARKMUX_HOME` pointed at a scratch root for one test, put back after.
 struct Home(Option<std::ffi::OsString>);
 
 impl Home {
@@ -1575,9 +1492,6 @@ impl Drop for Home {
     }
 }
 
-/// A kept run of workload `w` (declared under `DARKMUX_HOME` with `spec`):
-/// the result in the run's own `sandbox`, the fixture where the manifest
-/// says, both hashes recorded, and a finished dispatch with a reply.
 /// `edit` changes the manifest before it is written.
 fn kept_run(
     root: &Path,
@@ -1605,8 +1519,7 @@ fn kept_run(
         "final_hash": hash(&r),
         "fixture": {"source_path": f.to_string_lossy(), "baseline_hash": hash(&f)},
         "verify": {"passed": true, "details": "gate ok"},
-        // (#3832) Where the run's tests ran: on the host, where these tests
-        // grade (`TestsOnHost`), so `--record` has a placement to match.
+        // Where these tests grade (`TestsOnHost`), so `--record` has a placement to match.
         "isolation": {"sandbox": "docker", "tests": "host"},
     });
     edit(&mut manifest);
@@ -1619,8 +1532,7 @@ fn kept_run(
     (run_dir, f)
 }
 
-/// The grader a kept run declares: [`spec`], with no baseline to beat (the
-/// test fixture declares none).
+/// No baseline to beat: the test fixture declares none.
 fn kept_spec() -> GradeSpec {
     let mut s = spec();
     s.suite.as_mut().unwrap().more_than_baseline = false;
@@ -1631,8 +1543,6 @@ fn regrade_at(run_dir: &Path, fixture: Option<&Path>, write: bool) -> Result<Reg
     regrade(run_dir.to_str().unwrap(), fixture, write)
 }
 
-/// `lab grade` grades a kept run against the fixture it started from, prints
-/// every check, and writes the manifest only when asked.
 #[test]
 #[serial_test::serial]
 fn a_kept_run_is_graded_again_and_recorded_only_when_asked() {
@@ -1650,7 +1560,6 @@ fn a_kept_run_is_graded_again_and_recorded_only_when_asked() {
     assert!(text.contains("  PASS  behaviors"), "{text}");
     assert!(text.ends_with("  verdict: pass\n"), "{text}");
 
-    // Another checkout of the same content is as good as the run's own.
     let copy = tmp.path().join("checkout");
     crate::lab::cow_clone::cow_clone_dir(&f, &copy).unwrap();
     let graded = regrade_at(&run_dir, Some(&copy), true).unwrap();
@@ -1660,16 +1569,12 @@ fn a_kept_run_is_graded_again_and_recorded_only_when_asked() {
     assert_eq!(m.verify_report().unwrap().grade.as_ref().unwrap().checks.len(), 6);
     assert!(!run_dir.join(WORK_DIR).exists());
 
-    // The CLI's exit code: 0 only when every run is graded and passes.
     let run = run_dir.to_string_lossy().into_owned();
     assert_eq!(grade_runs(std::slice::from_ref(&run), None, false), 0);
     let missing = tmp.path().join("no/such/run").to_string_lossy().into_owned();
     assert_eq!(grade_runs(&[run, missing], None, false), 1);
 }
 
-/// A run kept outside the lab (no `sandbox` beside its manifest) is graded
-/// from the manifest's sandbox path; a dispatch that escalated or failed
-/// fails `run_finished`, and a failed ungraded verdict shows as its own row.
 #[test]
 #[serial_test::serial]
 fn a_kept_runs_dispatch_and_ungraded_verdict_come_from_its_manifest() {
@@ -1704,9 +1609,6 @@ fn a_kept_runs_dispatch_and_ungraded_verdict_come_from_its_manifest() {
     );
 }
 
-/// `lab grade` refuses, and writes nothing, when it cannot tell what the run
-/// was: no workload, no grader, no fixture, no baseline, or a fixture or
-/// sandbox whose content is no longer what the run had.
 #[test]
 #[serial_test::serial]
 fn a_kept_run_that_cannot_be_graded_is_refused() {
@@ -1741,8 +1643,7 @@ fn a_kept_run_that_cannot_be_graded_is_refused() {
     assert!(format!("{err:#}").contains("declares no verify.grade"), "{err:#}");
 }
 
-/// (#3774) A regrade records a grading the result made impossible as the
-/// graded fail the lab run records, never as "cannot grade".
+/// Why: #3774.
 #[test]
 #[serial_test::serial]
 fn a_kept_run_the_result_broke_regrades_as_a_graded_fail() {
@@ -1760,8 +1661,6 @@ fn a_kept_run_the_result_broke_regrades_as_a_graded_fail() {
     assert_eq!(RunManifest::read(&run_dir).unwrap().verify_passed(), Some(false));
 }
 
-/// A manifest with no verify report gets one to hold the grade; one whose
-/// `verify` is not an object is refused rather than overwritten.
 #[test]
 fn recording_a_grade_makes_a_report_or_refuses_a_foreign_one() {
     let tmp = TempDir::new().unwrap();
@@ -1792,7 +1691,6 @@ fn recording_a_grade_makes_a_report_or_refuses_a_foreign_one() {
     assert!(err.to_string().contains("not a JSON object"), "{err}");
 }
 
-/// A grader without a suite grades what it declares and reports no test count.
 #[test]
 fn a_grader_without_a_suite_grades_scope_and_reply_only() {
     let tmp = TempDir::new().unwrap();
@@ -1812,7 +1710,6 @@ fn a_grader_without_a_suite_grades_scope_and_reply_only() {
     assert_eq!(ids, ["run_finished", "scope", "reply_required"]);
 }
 
-/// Bugs planted in one behavior that all survive are named once, by number.
 #[test]
 fn surviving_bugs_of_one_behavior_are_named_together() {
     let tmp = TempDir::new().unwrap();
@@ -1838,7 +1735,6 @@ fn surviving_bugs_of_one_behavior_are_named_together() {
     assert!(ev.contains("planted bug in value (bug #1, #2)"), "{ev}");
 }
 
-/// A tree the grader cannot read is an error, never an empty diff.
 #[test]
 fn an_unreadable_tree_is_an_error_not_an_empty_diff() {
     let tmp = TempDir::new().unwrap();
@@ -1847,15 +1743,13 @@ fn an_unreadable_tree_is_an_error_not_an_empty_diff() {
     for (a, b) in [(&missing, &f), (&f, &missing)] {
         let err = super::files::compare(a, b).unwrap_err();
         assert!(format!("{err:#}").contains("reading"), "{err:#}");
-        // (#3774) A tree that is gone is the machine's, never the result's.
+        // A tree that is gone is the machine's fault, never the result's. Why: #3774.
         assert!(err.downcast_ref::<ResultFault>().is_none(), "{err:#}");
     }
     assert!(super::files::prune_artifacts(&missing, "").is_err());
 }
 
-/// (#3361) The eval's own folder never reaches the sandbox, so the scope
-/// check does not read its absence as a deletion; a file the model adds
-/// under that name is still a change.
+/// Why: #3361.
 #[test]
 fn the_eval_folder_is_not_a_deletion() {
     let tmp = TempDir::new().unwrap();
@@ -1877,7 +1771,6 @@ fn the_eval_folder_is_not_a_deletion() {
     assert_eq!(changes.added, vec!["eval/planted.txt".to_string()]);
 }
 
-// (#3386) Criteria: each met or missed, recorded with the run.
 
 fn criterion(id: &str, anchor: &str, tests: &[&str]) -> Criterion {
     Criterion {
@@ -1902,8 +1795,6 @@ fn bug(criterion: &str, find: &str, replace: &str) -> Mutant {
     }
 }
 
-/// A spec whose planted bugs and test names grade five criteria, on a
-/// fixture with a third line no test checks.
 fn criteria_spec() -> GradeSpec {
     let mut s = spec();
     s.behaviors.as_mut().unwrap().mutants = vec![
@@ -2014,10 +1905,7 @@ fn a_registry_that_cannot_be_graded_refuses_to_grade_naming_why() {
     assert!(outside.contains("../a.txt"), "{outside}");
 }
 
-/// (#3831) The hidden grader's suite, under Seatbelt, for a workload
-/// declaring `{"node": "24"}`, runs darkmux's Node 24 (the test build's
-/// fixture of it) though the result's `.nvmrc` names 22: the runner the
-/// run builds carries the declaration into the suite's contained command.
+/// Why: #3831.
 #[test]
 #[serial_test::serial]
 fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
@@ -2066,10 +1954,7 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
     assert_eq!(seen.lines().next(), Some("v24.22.3"), "{seen}");
 }
 
-/// (#3831 review) A regrade that would run the suite on another build of a
-/// runtime than the run did (its manifest's `isolation.runtimes`, against
-/// what darkmux would supply now: a re-pinned 24.x) is refused, naming both
-/// versions; the same build regrades as before.
+/// Why: #3831.
 #[test]
 #[serial_test::serial]
 fn a_regrade_on_another_build_of_a_declared_runtime_is_refused() {
@@ -2099,11 +1984,7 @@ fn a_regrade_on_another_build_of_a_declared_runtime_is_refused() {
     }
 }
 
-/// (#3832) A regrade records where its suite ran (`ran_in`), so `lab
-/// submit` can tell a verdict reached elsewhere from the run's. (#3832
-/// review) `--record` refuses a regrade whose placement moved, naming both
-/// (it would replace the run's shareable verdict with one reached
-/// elsewhere); without `--record` the regrade runs and says the move.
+/// Why: #3832.
 #[test]
 #[serial_test::serial]
 fn a_regrade_records_where_its_suite_ran_and_refuses_to_record_a_moved_one() {
@@ -2133,10 +2014,7 @@ fn a_regrade_records_where_its_suite_ran_and_refuses_to_record_a_moved_one() {
     assert_eq!(crate::lab::submit::isolation::regrade_moved(&raw), None, "graded where its tests ran");
 }
 
-/// (#3832 re-review F1) `--record` on a run that recorded no placement for
-/// its tests (a run before run manifest 1.4) is refused before it grades:
-/// no grade could be shown to be where the run's tests ran, so `lab submit`
-/// would refuse the run for good. A plain regrade still runs.
+/// Why: #3832.
 #[test]
 #[serial_test::serial]
 fn record_is_refused_for_a_run_that_recorded_no_placement() {
@@ -2155,8 +2033,6 @@ fn record_is_refused_for_a_run_that_recorded_no_placement() {
     assert!(regrade_at(&run_dir, None, false).unwrap().passed(), "a plain regrade still runs");
 }
 
-/// Sets `DARKMUX_SANDBOX=docker` and `DARKMUX_TESTS_ON_HOST=false` for one
-/// test: a regrade whose suite runs in the image.
 struct SuiteInImage(Vec<(&'static str, Option<String>)>);
 
 impl SuiteInImage {
@@ -2184,11 +2060,7 @@ impl Drop for SuiteInImage {
     }
 }
 
-/// (#3832 re-review F2) `--record` under Docker re-measures the image the
-/// regrade's suite runs in, and refuses when it no longer has what the run
-/// measured (`isolation.image_runtimes`: a re-pulled tag, a newer runtime
-/// image), naming both versions and the image, before anything is graded;
-/// as `refuse_runtime_drift` does for darkmux's own builds.
+/// Why: #3832.
 #[test]
 #[serial_test::serial]
 fn record_under_docker_refuses_an_image_that_no_longer_has_the_runs_runtime() {
@@ -2216,9 +2088,7 @@ fn record_under_docker_refuses_an_image_that_no_longer_has_the_runs_runtime() {
     assert!(why.contains("docker: not running"), "{why}");
 }
 
-/// The comparison itself: a recorded runtime the image now has at another
-/// version, or no longer has, is drift; one the run did not measure (a run
-/// from before darkmux measured images) is not.
+/// Why: #3832.
 #[test]
 fn image_drift_is_a_recorded_runtime_at_another_version_or_gone() {
     let ran = |pairs: &[(&str, &str)]| crate::lab::manifest::RunIsolation {
@@ -2233,9 +2103,7 @@ fn image_drift_is_a_recorded_runtime_at_another_version_or_gone() {
     assert!(why.contains("node 24.11.0") && why.contains("none"), "{why}");
 }
 
-/// (#3832 re-review) A Docker run whose tests ran on the host
-/// (`runtime.tests_on_host`) regrades its suite on the host, on darkmux's
-/// builds: `--record` has no image to re-measure, and probes none.
+/// Why: #3832.
 #[test]
 #[serial_test::serial]
 fn record_with_tests_on_the_host_probes_no_image() {

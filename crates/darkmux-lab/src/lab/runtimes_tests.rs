@@ -1,4 +1,3 @@
-//! (#3831) A lab run's preflight over a workload's declared runtimes.
 
 use super::*;
 use crate::workloads::types::{WorkloadManifest, WorkloadSource};
@@ -20,12 +19,10 @@ fn loaded(runtimes: serde_json::Value) -> LoadedWorkload {
     }
 }
 
-/// A fake image resolution: the pinned image, else darkmux's runtime image by name.
 fn pinned_or_runtime(pinned: Option<&str>, _: &RunPlacement) -> anyhow::Result<String> {
     Ok(pinned.unwrap_or("darkmux-runtime").to_string())
 }
 
-/// A fake image that has Node 24.22.3 and Python 3.13.1.
 fn image_with_24_and_313(_image: &str, command: &str) -> std::result::Result<String, String> {
     match command {
         "node --version" => Ok("v24.22.3\n".into()),
@@ -42,8 +39,6 @@ fn placed(kind: BackendKind, tests_on_host: bool) -> RunPlacement {
     }
 }
 
-/// The install folder of `runtime` at `version` on this host, in the test
-/// build's isolated toolchains folder.
 fn install_of(runtime: &str, version: &str) -> Option<std::path::PathBuf> {
     let platform = darkmux_platform::current().node_release_platform()?;
     Some(
@@ -52,9 +47,7 @@ fn install_of(runtime: &str, version: &str) -> Option<std::path::PathBuf> {
     )
 }
 
-/// (#3831) A declaration no machine could supply refuses the run under any
-/// sandbox, Docker included, naming the workload, the runtime, the version
-/// and the way out; nothing is fetched for it.
+/// Why: #3831.
 #[test]
 fn the_preflight_refuses_a_declaration_no_machine_could_supply() {
     darkmux_types::run_in_own_process!();
@@ -99,10 +92,7 @@ fn the_preflight_refuses_a_declaration_no_machine_could_supply() {
     assert_eq!(installs, 0, "nothing was fetched");
 }
 
-/// (#3831) Where the run gets darkmux's runtimes (a sandbox on the host, or
-/// tests on the host) the preflight installs each declared build, verified,
-/// before any model loads; under Docker it installs nothing (the image
-/// supplies the runtimes). A workload that declares nothing is untouched.
+/// Why: #3831.
 #[test]
 fn the_preflight_installs_the_declared_builds_only_where_darkmux_supplies_them() {
     darkmux_types::run_in_own_process!();
@@ -149,8 +139,7 @@ fn the_preflight_installs_the_declared_builds_only_where_darkmux_supplies_them()
     );
 }
 
-/// (#3831) The manifest's `isolation.runtimes`: each declared runtime's
-/// exact version where darkmux supplied it, nothing elsewhere.
+/// Why: #3831.
 #[test]
 fn the_record_is_the_exact_version_where_darkmux_supplies_it() {
     let Some(platform) = darkmux_platform::current().node_release_platform() else {
@@ -179,10 +168,7 @@ fn the_record_is_the_exact_version_where_darkmux_supplies_it() {
     }));
 }
 
-/// (#3831, contract 7) `runtimes` is a known workload key: the unknown-key
-/// gate passes a document that declares it, refuses a version that is not a
-/// string (naming the path and the type) and a misspelled key (naming
-/// `runtimes`), and a 1.3 workload is not newer than this darkmux.
+/// Why: #3831.
 #[test]
 fn the_gate_knows_the_runtimes_key() {
     use darkmux_types::user_files::{check_text_and, no_retired, UserFileKind};
@@ -213,19 +199,13 @@ fn the_gate_knows_the_runtimes_key() {
     );
 }
 
-/// A workload pinning `image` and declaring `runtimes`.
 fn pinned(image: Option<&str>, runtimes: serde_json::Value) -> LoadedWorkload {
     let mut l = loaded(runtimes);
     l.manifest.workload.image = image.map(str::to_string);
     l
 }
 
-/// (#3832) Under Docker each declared runtime is measured in the image the
-/// run's work runs in, and a declaration that does not name what the image
-/// has refuses the run before it starts, naming the workload, the declared
-/// and found versions, the image and the command. The review's two cases:
-/// no pinned image (darkmux's runtime image has Node 22) and a pinned
-/// `node:22-bookworm`, each declaring Node 24.
+/// Covers no pinned image (darkmux's own has Node 22) and a pinned Node 22 one. Why: #3832.
 #[test]
 fn a_docker_runs_declared_runtime_is_measured_in_its_image_and_a_mismatch_is_refused() {
     let node22 = |_: &str, command: &str| match command {
@@ -254,9 +234,7 @@ fn a_docker_runs_declared_runtime_is_measured_in_its_image_and_a_mismatch_is_ref
     assert!(why.contains("python3 --version") && why.contains("not found") && why.contains("node:22-bookworm"), "{why}");
 }
 
-/// (#3832) Nothing is probed outside Docker, nor for a workload that
-/// declares nothing; an image's output darkmux does not read as a version is
-/// a refusal, never a guess.
+/// Why: #3832.
 #[test]
 fn nothing_is_probed_outside_docker_and_unreadable_output_is_refused() {
     let probed = std::cell::Cell::new(0);
@@ -273,15 +251,8 @@ fn nothing_is_probed_outside_docker_and_unreadable_output_is_refused() {
     assert!(why.contains("node:24") && why.contains("node --version") && why.contains("twenty-four"), "{why}");
 }
 
-/// (#3832 re-review F3) The prompt provider places its dispatch by the
-/// preflight's read. `lab_run` hands every run that read
-/// (`every_run_of_a_batch_gets_the_placement_the_preflight_read`), and the
-/// coding-task and tool-bench providers are held to it by running them
-/// (`a_coding_task_run_places_its_work_by_the_preflights_read`,
-/// `a_tool_bench_run_takes_the_preflights_placement`). A prompt run
-/// dispatches for real right after its read, with no seam to stop it before,
-/// so only its call site is held, by its source. That is weaker: a shadowing
-/// read after it would pass.
+/// Held by source text only, which is weak: a prompt run has no seam to stop it before it dispatches, and a
+/// shadowing read after this one would pass. Why: #3953.
 #[test]
 fn the_prompt_provider_reads_the_preflights_placement() {
     let prompt = include_str!("../providers/prompt.rs");
@@ -291,9 +262,7 @@ fn the_prompt_provider_reads_the_preflights_placement() {
     );
 }
 
-/// (#3832) What a probe of an image reads from each way its one contained
-/// run can end: the stdout of a run that succeeded, else why not, in the
-/// words a refusal carries.
+/// Why: #3832.
 #[test]
 fn a_probes_outcome_is_its_stdout_or_why_not() {
     use darkmux_crew::bounded_command::Bounded;
@@ -320,9 +289,7 @@ fn a_probes_outcome_is_its_stdout_or_why_not() {
     );
 }
 
-/// (#3832) A probe's scratch dir is a fresh one per probe, under `base`,
-/// holding the empty tree the command runs in; one that cannot be made is
-/// refused naming the tree.
+/// Why: #3832.
 #[test]
 fn a_probes_scratch_holds_an_empty_tree_and_a_failure_names_it() {
     let base = tempfile::TempDir::new().unwrap();
@@ -340,7 +307,7 @@ fn a_probes_scratch_holds_an_empty_tree_and_a_failure_names_it() {
     assert!(err.contains("/tree: "), "{err}");
 }
 
-/// (#3834) Landlock refuses a declared PostgreSQL at the preflight; Seatbelt installs it.
+/// Why: #3834.
 #[test]
 fn the_preflight_refuses_a_local_server_where_its_sandbox_cannot_hold_one() {
     darkmux_types::run_in_own_process!();
@@ -356,7 +323,7 @@ fn the_preflight_refuses_a_local_server_where_its_sandbox_cannot_hold_one() {
     }
 }
 
-/// (#3834) Under Docker a declared PostgreSQL is read as its server prints it (`17.7`).
+/// Why: #3834.
 #[test]
 fn a_docker_runs_postgres_is_measured_as_its_server_prints_it() {
     let image = |pg: &'static str| move |_: &str, command: &str| match command {

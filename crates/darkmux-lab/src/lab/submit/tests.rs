@@ -1,9 +1,5 @@
-//! `lab submit` against the site's own reading. `golden/site_bundle_v4.json`
-//! is what darklyenergized's `lab_run.ts` (`bundleRun`, `assembleBundle`,
-//! `weightsHashOf`, `looksLikePath`) produced for the inputs below, and what
-//! its `parseBundle` accepted (`ok`). A change on either side that drifts
-//! from the other fails here. A bundle with nothing format 4 added is still
-//! format 3, so this golden holds for it unchanged.
+//! `golden/site_bundle_v4.json` is what darklyenergized's `lab_run.ts` wrote for these inputs and its
+//! `parseBundle` accepted: a change on either side that drifts from the other fails here. Why: #3350.
 
 use super::*;
 use serde_json::json;
@@ -61,8 +57,7 @@ fn stack() -> Stack {
     }
 }
 
-/// JSON equality with numbers compared as numbers: JavaScript writes `150`
-/// where serde writes `150.0`, and the site reads them the same.
+/// JavaScript writes `150` where serde writes `150.0`.
 fn same(a: &Value, b: &Value, at: &str) {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => assert_eq!(x.as_f64(), y.as_f64(), "{at}"),
@@ -96,10 +91,7 @@ fn the_bundle_is_the_one_the_site_writes_and_accepts() {
     same(&bundle, &g["bundle"], "bundle");
 }
 
-/// (format 4) The site's own bundle for a structured-output run
-/// (`golden/site_bundle_v4.json`, written by its `lab_run.ts` for these
-/// inputs and accepted by its `parseBundle`): the fields count in the verify
-/// detail, the reply cap in the stack.
+/// Why: #3350.
 #[test]
 fn a_structured_output_bundle_is_the_one_the_site_writes_and_accepts() {
     let g: Value = serde_json::from_str(include_str!("golden/site_bundle_v4.json")).unwrap();
@@ -118,8 +110,7 @@ fn a_structured_output_bundle_is_the_one_the_site_writes_and_accepts() {
     same(&bundle, &g["bundle"], "bundle");
 }
 
-/// A bundle mixing a structured run with another is format 4 (the other run
-/// says null); a bundle with neither a count nor a cap stays format 3.
+/// Why: #3350.
 #[test]
 fn format_4_only_when_a_run_carries_what_it_added() {
     let mut m = manifest();
@@ -136,10 +127,7 @@ fn format_4_only_when_a_run_carries_what_it_added() {
     assert!(three["runs"][0]["detail"]["verify"].get("fieldsExpected").is_none());
 }
 
-/// (#3386) A run whose grader recorded criteria shares them, each id with
-/// met or missed, as format 6 (the site's `tests/fixtures/darkmux_evals/criteria`
-/// sample). A bundle with none stays format 5 or older, without the key, so a
-/// site that reads only 5 keeps taking it.
+/// Why: #3386.
 #[test]
 fn format_6_only_when_a_run_carries_criteria() {
     let mut m = manifest();
@@ -164,7 +152,7 @@ fn format_6_only_when_a_run_carries_criteria() {
     assert!(five["runs"][0].get("criteria").is_none());
 }
 
-/// Counts that do not add up are sent as nothing, the site's own rule.
+/// Why: #3350.
 #[test]
 fn a_fields_count_that_does_not_add_up_is_left_out() {
     let detail = |c: Value, e: Value, m: Value| {
@@ -215,7 +203,6 @@ fn a_rate_over_part_of_the_generation_is_not_quoted() {
     let run = bundle_run("r", &manifest(), &s, &RanBy::default(), &stack(), &[]);
     assert_eq!(run["tokensPerSecond"], Value::Null);
     assert_eq!(run["darkmuxVersion"], Value::Null);
-    // (Argon review) Decode speed is a rate over the generation too.
     s["decode_tok_per_s"] = json!(80.0);
     assert_eq!(detail_from(&manifest(), &s, &[], darkmux_types::Hardware::SubmittingMachine)["decodeTokensPerSecond"], Value::Null);
     s["checks"]["all_streams_billed"] = json!(true);
@@ -258,20 +245,18 @@ fn refusals_name_why() {
 fn the_commit_is_the_one_checked_out_through_the_runs() {
     let a = "a".repeat(40);
     let b = "b".repeat(40);
-    // Newest first: b checked out at 2000s, a at 1000s.
+    // Newest first, as the reflog prints.
     let reflog = format!("{b} HEAD@{{2000}}\n{a} HEAD@{{1000}}\n");
     assert_eq!(commit_at_time(&reflog, 1_500_000, 1_900_000), Ok(a.clone()));
     assert_eq!(commit_at_time(&reflog, 2_100_000, 2_100_000), Ok(b.clone()));
     assert!(commit_at_time(&reflog, 1_500_000, 2_100_000).unwrap_err().contains("moved between"));
     assert!(commit_at_time(&reflog, 500_000, 600_000).unwrap_err().contains("--commit"));
-    // Checked out b and back to a between the runs: the ends agree, the
-    // middle run did not run on a.
+    // The ends agree; the middle run did not run on a. Why: #3356.
     let away_and_back = format!("{a} HEAD@{{3000}}\n{b} HEAD@{{2000}}\n{a} HEAD@{{1000}}\n");
     assert!(commit_at_time(&away_and_back, 1_500_000, 3_500_000).unwrap_err().contains("moved between"));
-    // Checking out the same commit again moves nothing.
     let again = format!("{a} HEAD@{{2000}}\n{a} HEAD@{{1000}}\n");
     assert_eq!(commit_at_time(&again, 1_500_000, 2_500_000), Ok(a.clone()));
-    // Every run needs a start time to be placed, not just some of them.
+    // Why: #3356.
     let reflog_a = format!("{a} HEAD@{{1000}}\n");
     assert_eq!(commit_through(&reflog_a, &[Some(1_500_000), Some(1_600_000)]).unwrap(), a);
     let err = commit_through(&reflog_a, &[Some(1_500_000), None]).unwrap_err().to_string();
@@ -381,8 +366,7 @@ fn what_the_site_would_refuse_is_refused_here() {
     }
 }
 
-/// (#3832) A registry-qualified official image is not a path; a macOS
-/// `/Library` folder still is.
+/// Why: #3860.
 #[test]
 fn an_official_images_library_namespace_is_not_a_path() {
     for image in ["docker.io/library/node:24-bookworm", "registry-1.docker.io/library/python:3.13-slim"] {
@@ -398,19 +382,15 @@ fn a_word_boundary_is_ascii_as_in_javascript() {
     assert!(looks_like_path("see /var\u{e9}"), "the site reads é as a boundary");
 }
 
-// ---------------------------------------------------------------------------
-// gather_on: runs, a fixture checkout and a machine, read end to end
-// ---------------------------------------------------------------------------
 
 use darkmux_profiles::engine::ModelProvenance;
 
-/// A fixture checkout, a flows dir, a weights folder and runs, all on disk.
 struct Bench {
     root: tempfile::TempDir,
     fixture: PathBuf,
     flows: PathBuf,
     weights: PathBuf,
-    /// Run starts: a minute from now, so the fixture commit and the weights are older.
+    /// A minute from now, so the fixture commit and the weights are older.
     start: u64,
 }
 
@@ -426,14 +406,12 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// The eval's own workload document in the bench fixture.
 const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
 
 fn bench() -> Bench {
     bench_with(&[])
 }
 
-/// [`bench`], its first commit also holding `docs` (path, text).
 fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("fixture");
@@ -465,7 +443,6 @@ fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
 }
 
 impl Bench {
-    /// A run of `model`, its manifest given `extra` fields; returns its path.
     fn run(&self, name: &str, model: &str, extra: Value) -> String {
         let dir = self.root.path().join("runs").join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -562,9 +539,7 @@ fn gather_reads_the_runs_the_fixture_and_the_machine() {
     assert!(built.notes[1].starts_with("r2: failed, m1"), "{}", built.notes[1]);
 }
 
-/// (#3367) A rolling release records no install time, so the as-of check
-/// drops the OS on every Linux run. The name the run recorded holds anyway,
-/// and the window the run recorded beats the registry loaded at submit.
+/// Why: #3367.
 #[test]
 fn a_run_that_recorded_its_os_and_window_keeps_them_when_the_machine_cannot_say() {
     let b = bench();
@@ -578,8 +553,7 @@ fn a_run_that_recorded_its_os_and_window_keeps_them_when_the_machine_cannot_say(
     assert!(!built.notes[0].contains("the OS may have been updated"), "{}", built.notes[0]);
 }
 
-/// A name the site's form refuses stays null. Putting it on the bundle would
-/// fail the upload, and null is a value the site allows.
+/// Why: #3372.
 #[test]
 fn a_recorded_os_the_site_does_not_take_stays_null() {
     let b = bench();
@@ -592,8 +566,7 @@ fn a_recorded_os_the_site_does_not_take_stays_null() {
     assert!(!built.notes[0].contains("the OS may have been updated"), "{}", built.notes[0]);
 }
 
-/// The same machine, with nothing recorded on the run, still reports no OS:
-/// an unknown install time is not a license to claim the name read now.
+/// Why: #3372.
 #[test]
 fn an_unrecorded_os_with_no_install_time_stays_unreported() {
     let b = bench();
@@ -622,7 +595,6 @@ fn what_changed_after_the_run_is_left_out_and_said() {
         assert!(note.contains(why), "{note}");
     }
 
-    // Weights written after the run: neither their hash nor their quant holds.
     let later = b.root.path().join("later.gguf");
     std::fs::write(&later, b"newer").unwrap();
     let mut machine = b.machine(Some(ModelProvenance { weights_path: Some(later), ..b.provenance() }));
@@ -798,9 +770,7 @@ fn gather_here_refuses_before_it_reads_anything() {
     assert!(err.contains("name at least one lab run") || err.contains("Apple Silicon results only"), "{err}");
 }
 
-/// What identifies the machine and its user never leaves it (Kain, 2026-10-23):
-/// free text that names them is left out, and anything else that does refuses
-/// the bundle, saying where but never what. The fixture is a public repo's.
+/// Why: #3346.
 #[test]
 fn nothing_that_identifies_the_machine_or_its_user_is_shared() {
     let b = bench();
@@ -825,7 +795,6 @@ fn nothing_that_identifies_the_machine_or_its_user_is_shared() {
     assert_eq!(verify(2)["summary"], "lab ab 3 of 5", "a two-letter name is too common to judge by");
     assert_eq!(built.bundle["fixture"]["repo"], "kstrat2001/pepper-grinder", "the fixture's public repo is shared as it is");
 
-    // A name anywhere else is not edited out: the bundle is refused, naming where.
     let named = vec![b.run("r4", "darkmux:Kains-MacBook-Pro-model", json!({}))];
     let err = b.gather(&machine, &named, &Stated { engine: Some("LM Studio".into()), ..Default::default() }).unwrap_err().to_string();
     assert!(err.contains("identifies this machine or you") && err.contains("bundle.runs[0].stack.model"), "{err}");
@@ -870,12 +839,11 @@ fn the_user_is_named_by_login_home_folder_and_real_name_and_by_their_words() {
     );
     assert!(identifying_here(Vec::new(), Some(" ".into()), None, None, None).is_empty());
     assert_eq!(name_words("lab-server_01.local"), vec!["lab".to_string(), "server".to_string()], "digits-only and product words are not names");
-    // Free text names the computer with a plain apostrophe, macOS with a curly one.
+    // Free text has a plain apostrophe, macOS a curly one.
     assert!(names_any("built on Kain's MacBook Pro", &got));
 }
 
-/// A name is judged on the whole text, before it is cut to the site's limit:
-/// a name cut in half no longer reads as one, and must not ship as half.
+/// Why: #3346.
 #[test]
 fn a_long_text_naming_the_machine_is_left_out_not_cut() {
     let names = vec!["Kains-MacBook-Pro".to_string()];
@@ -892,8 +860,7 @@ fn the_git_user_name_is_what_git_printed_trimmed_or_nothing() {
     assert_eq!(user_name_from(false, b"Kain\n"), None, "git failed");
 }
 
-/// (#3361) A bundle names the eval's own workload document each run used,
-/// as format 5.
+/// Why: #3361.
 #[test]
 fn a_bundle_names_the_eval_workload_each_run_used() {
     let b = bench();
@@ -905,8 +872,7 @@ fn a_bundle_names_the_eval_workload_each_run_used() {
     assert_eq!(r1["workloadSha256"], sha256::hex(WORKLOAD_DOC));
 }
 
-/// (#3361) Only an eval that owns its workload is shared, and only runs of
-/// the workload document at the fixture commit.
+/// Why: #3361.
 #[test]
 fn a_run_not_of_the_eval_own_workload_is_refused() {
     let b = bench();
@@ -924,7 +890,6 @@ fn a_run_not_of_the_eval_own_workload_is_refused() {
     assert!(err.contains("changed: its workload eval/workloads/pg.json is not the one at"), "{err}");
     assert!(err.contains("elsewhere: its workload did not come from the eval's eval/"), "{err}");
 
-    // A fixture that defines no eval_dir does not own its workload.
     std::fs::write(b.fixture.join(".fixture.json"), r#"{"name":"pepper-grinder","version":2.0}"#).unwrap();
     git(&b.fixture, &["commit", "-qam", "no eval"]);
     wrong = b.run("old-fixture", "darkmux:m1", json!({}));
@@ -932,10 +897,7 @@ fn a_run_not_of_the_eval_own_workload_is_refused() {
     assert!(err.contains("defines no eval_dir"), "{err}");
 }
 
-/// (#3774) A run whose eval workload declares a grader is shared only with
-/// the grade it reached: a run carrying none was not graded (a grader stopped
-/// before it recorded, or a darkmux that never graded), even when its raw
-/// verify passed. A graded run of that workload, failed or passed, is shared.
+/// Why: #3774.
 #[test]
 fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
     let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"reply":{"asks":["Say what you did."]}}}}}"#;
@@ -960,9 +922,7 @@ fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
     assert_eq!(built.bundle["runs"][0]["passed"], false, "a graded fail is a result about the model");
 }
 
-/// (#3774) The rule `a_run_of_a_graded_workload_without_a_grade_is_refused`
-/// reads end to end, on its own: only a document that declares a grader asks
-/// for a grade, and only a recorded grade answers it.
+/// Why: #3774.
 #[test]
 fn a_graded_workloads_run_needs_its_grade() {
     let graded_doc = br#"{"workload":{"id":"pg","verify":{"command":"true","grade":{"reply":{}}}}}"#;
@@ -977,9 +937,7 @@ fn a_graded_workloads_run_needs_its_grade() {
     assert!(ungraded_refusal(graded_doc, &null_grade).is_some(), "a null grade is no grade");
 }
 
-/// (#3774) A run whose grader did not finish (a signal stopped it, or it
-/// could not run) carries a failed `grader` row: it was not graded, so it is
-/// no result about the model, and it is refused whatever its verdict says.
+/// Why: #3774.
 #[test]
 fn a_run_its_grader_did_not_finish_is_refused() {
     let s = stats();
@@ -1002,9 +960,6 @@ fn an_eval_document_path_is_plain_names_inside_the_eval_dir() {
     }
 }
 
-/// (#3397) The bundles `lab submit` writes for runs served on the submitting
-/// machine (LM Studio), one without criteria (format 5) and one with (format
-/// 6), as the text `deliver` writes and uploads.
 fn submitting_machine_bundles() -> [(String, &'static str); 2] {
     let ran_by = RanBy { version: Some("5.8.0".into()), commit: Some("abc1234".into()), build: Some("release".into()) };
     let with_workload = |mut run: Value| {
@@ -1026,9 +981,7 @@ fn submitting_machine_bundles() -> [(String, &'static str); 2] {
     ]
 }
 
-/// (#3397) A bundle whose runs were all served on the submitting machine is
-/// byte for byte what main wrote before `hardware` existed (the goldens were
-/// written by 666395b39), so a site that reads formats up to 6 keeps taking it.
+/// The goldens were written by 666395b39, before `hardware` existed. Why: #3397.
 #[test]
 fn a_submitting_machine_bundle_is_byte_for_byte_what_main_wrote() {
     for (i, (now, then)) in submitting_machine_bundles().iter().enumerate() {
@@ -1036,9 +989,6 @@ fn a_submitting_machine_bundle_is_byte_for_byte_what_main_wrote() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (#3397) Which machine served a run
-// ---------------------------------------------------------------------------
 
 use crate::lab::manifest::{HardwareFrom, ModelHardware};
 use darkmux_types::Hardware::{SubmittingMachine, Unknown};
@@ -1065,13 +1015,7 @@ fn profile_model(json: Value) -> darkmux_types::ProfileModel {
     reg.profiles["p"].models[0].clone()
 }
 
-/// The precedence, decided once: what darkmux knows on its own (a managed
-/// model, a host on the provider registry) is fixed and a flag that
-/// contradicts it is refused; for any other endpoint `--hardware` wins over
-/// the run's snapshot (it corrects a wrong one), the snapshot stands in for
-/// no flag, and with neither the run is refused. A run recorded before the
-/// snapshot falls back to the registry for a managed model or a listed host
-/// only, never to an endpoint's declaration as it is now.
+/// Why: #3397.
 #[test]
 fn hardware_precedence_is_registry_then_flag_then_snapshot() {
     let flint = [snap("flint", HardwareFrom::Endpoint, Some(SubmittingMachine))];
@@ -1086,18 +1030,17 @@ fn hardware_precedence_is_registry_then_flag_then_snapshot() {
     for says in ["--hardware submitting-machine", "--hardware unknown", r#""hardware""#, "endpoints.studio"] {
         assert!(refused.contains(says), "names what to set ({says}): {refused}");
     }
-    // (#3399 review) Never downgrade: a run recorded `unknown` is not made the submitting machine's.
+    // Why: #3399.
     let recorded_elsewhere = [snap("flint", HardwareFrom::Endpoint, Some(Unknown))];
     let down = at(Some(&recorded_elsewhere), None, Some(SubmittingMachine)).unwrap_err();
     assert!(down.starts_with("r1: ") && down.contains("never the reverse"), "{down}");
     assert!(down.contains("`studio`"), "names the endpoint: {down}");
     assert_eq!(at(Some(&recorded_elsewhere), None, Some(Unknown)).unwrap().hardware, Unknown);
-    // (#3399 review) A host darkmux cannot read takes no answer, not even a flag.
+    // Why: #3399.
     let spoof = profile_model(json!({"id": "flint", "endpoint": "spoof"}));
     let e = at(None, Some(&spoof), Some(SubmittingMachine)).unwrap_err();
     assert!(e.starts_with("r1: ") && e.contains("cannot read the host") && e.contains("percent-encoded"), "{e}");
 
-    // Fixed: a provider host and a managed model, from the snapshot.
     let claude = [snap("flint", HardwareFrom::Provider, Some(Unknown))];
     let by = at(Some(&claude), None, None).unwrap();
     assert_eq!((by.hardware, by.provider.as_deref()), (Unknown, Some("Anthropic API")));
@@ -1109,7 +1052,6 @@ fn hardware_precedence_is_registry_then_flag_then_snapshot() {
     assert!(at(Some(&managed), None, None).unwrap().lmstudio);
     assert!(at(Some(&managed), None, Some(Unknown)).unwrap_err().contains("LM Studio"));
 
-    // Before the snapshot: the registry's provider row or a managed model, never a declaration read now.
     let old_claude = profile_model(json!({"id": "flint", "endpoint": "claude"}));
     assert_eq!(at(None, Some(&old_claude), None).unwrap().provider.as_deref(), Some("Anthropic API"));
     let old_studio = profile_model(json!({"id": "flint", "endpoint": "studio"}));
@@ -1118,15 +1060,12 @@ fn hardware_precedence_is_registry_then_flag_then_snapshot() {
     let old_local = profile_model(json!({"id": "flint", "n_ctx": 1}));
     assert!(at(None, Some(&old_local), None).unwrap().lmstudio);
     assert!(at(None, None, None).unwrap().lmstudio, "a model no registry lists reads as LM Studio's, as before");
-    // A model matched by its identifier.
     let mut by_identifier = snap("flint-id", HardwareFrom::Endpoint, Some(Unknown));
     by_identifier.identifier = Some("flint".into());
     assert_eq!(at(Some(&[by_identifier]), None, None).unwrap().hardware, Unknown);
 }
 
-/// (macOS) The GPU cross-check flags a claim the run's own GPU reading
-/// disagrees with, both ways, and says nothing when the reading agrees or
-/// when there is none.
+/// Why: #3397.
 #[test]
 fn the_gpu_cross_check_flags_a_disagreeing_claim_and_is_silent_without_a_reading() {
     let busy = json!({"samples_busy": 40, "gpu_duty_pct": 87.5, "gpu_w_busy": 24.95, "gpu_w_max": 41.0});
@@ -1142,10 +1081,7 @@ fn the_gpu_cross_check_flags_a_disagreeing_claim_and_is_silent_without_a_reading
     assert_eq!(hardware_check(SubmittingMachine, &json!({})), None, "no telemetry, no note");
 }
 
-/// (#3402) The cross-check says a GPU was busy or idle only when its power
-/// agrees with its utilization. A hosted run in the #3399 test read 60.5%
-/// GPU duty at 0.6 W: background use, not a model, so no note. A GPU that
-/// drew power under the utilization line did work, so it is not called idle.
+/// 60.5% GPU duty at 0.6 W is background use, not a model. Why: #3402.
 #[test]
 fn the_gpu_cross_check_needs_the_gpu_power_to_agree() {
     let background = json!({"samples_busy": 30, "gpu_duty_pct": 60.5, "gpu_w_busy": 0.6, "gpu_w_max": 1.4});
@@ -1163,9 +1099,7 @@ fn the_gpu_cross_check_needs_the_gpu_power_to_agree() {
     assert_eq!(hardware_check(SubmittingMachine, &json!({"samples_busy": 0, "gpu_duty_pct": 0.0})), None, "no power reading, no claim");
 }
 
-/// (#3402) The flags that describe a model apply to the one model this side
-/// served: a provider's run beside it takes none of them and is not refused.
-/// Two such models are still refused, naming only them.
+/// Why: #3402.
 #[test]
 fn stated_model_flags_describe_the_one_model_beside_a_provider_run() {
     let b = bench();
@@ -1184,9 +1118,7 @@ fn stated_model_flags_describe_the_one_model_beside_a_provider_run() {
     assert!(e.contains("describe one model; these runs used m1, m2") && !e.contains("claude-haiku"), "{e}");
 }
 
-/// Format 7 only when a run's hardware is unknown, and then every run says
-/// which; otherwise the key is left out and the version is what it was.
-/// The URL and host are never in the bundle.
+/// Why: #3397.
 #[test]
 fn format_7_only_when_a_runs_hardware_is_unknown() {
     let mut elsewhere = stack();
@@ -1210,8 +1142,7 @@ fn format_7_only_when_a_runs_hardware_is_unknown() {
     assert!(five["runs"][0]["stack"].get("hardware").is_none());
 }
 
-/// `site_refusals` holds `stack.hardware` to the site's reading: one of the
-/// two values in format 7, and no key at all below it.
+/// Why: #3397.
 #[test]
 fn the_site_takes_hardware_only_in_format_7_and_only_its_two_values() {
     let mut elsewhere = stack();
@@ -1231,11 +1162,7 @@ fn the_site_takes_hardware_only_in_format_7_and_only_its_two_values() {
     assert!(site_refusals(&seven).iter().any(|r| r.starts_with("formatVersion")), "{:?}", site_refusals(&seven));
 }
 
-/// End to end: a run on a provider host is sent as format 7 with the
-/// provider as its engine and no LM Studio or weights reading; a run on an
-/// unlisted endpoint that recorded its hardware keeps it; one that recorded
-/// none is refused naming what to set, and submits with --hardware. The
-/// host never reaches the bundle.
+/// Why: #3397.
 #[test]
 fn a_run_on_an_endpoint_submits_where_it_was_served_and_never_its_host() {
     let b = bench();
@@ -1276,14 +1203,12 @@ fn a_run_on_an_endpoint_submits_where_it_was_served_and_never_its_host() {
 
     let e = b.gather(&b.machine(None), std::slice::from_ref(&haiku), &Stated { engine: Some("rec".into()), ..Default::default() }).unwrap_err().to_string();
     assert!(e.contains("Anthropic API") && e.contains("--engine"), "{e}");
-    // (#3399 review) --engine-backend is refused the same way, never dropped.
+    // Why: #3399.
     let backend = Stated { engine_backend: Some("metal".into()), ..Default::default() };
     let e = b.gather(&b.machine(None), &[haiku], &backend).unwrap_err().to_string();
     assert!(e.contains("Anthropic API") && e.contains("--engine-backend"), "{e}");
 
-    // (#3399 review) Non-vacuous: a run recorded before the snapshot reads its
-    // endpoint from the registry, whose URL holds the provider's host and a
-    // credential; neither reaches the bundle.
+    // Non-vacuous: the registry's URL holds the provider's host and a credential. Why: #3399.
     let mut by_url = b.machine(None);
     by_url.registry = serde_json::from_value(json!({"profiles": {"p": {"models": [{"id": "claude-haiku-4-5", "endpoint": "claude"}]}},
         "endpoints": {"claude": {"url": "https://tok@api.anthropic.com/v1"}}})).ok();
@@ -1298,10 +1223,7 @@ fn a_run_on_an_endpoint_submits_where_it_was_served_and_never_its_host() {
     assert!(!text.contains("anthropic.com") && !text.contains("tok@") && !text.contains("\"claude\""), "{text}");
 }
 
-/// (#3397) Format 7's three stack keys ride on EVERY run, the submitting
-/// machine's too; `site_refusals` holds them to the site's `hardwareFields`:
-/// present in 7 (null allowed), `servedModel` a stack string of at most 200,
-/// `effort` of at most 20, and none of them below 7.
+/// Why: #3397.
 #[test]
 fn every_run_of_a_format_7_carries_all_three_keys_and_the_site_holds_them() {
     let mut elsewhere = stack();
@@ -1332,7 +1254,7 @@ fn every_run_of_a_format_7_carries_all_three_keys_and_the_site_holds_them() {
     assert!(r.iter().any(|e| e.starts_with("runs[0].stack.effort: longer than 20")), "{r:?}");
     let r = refused(&|v| v["runs"][0]["stack"]["servedModel"] = json!("two  spaces"));
     assert!(r.iter().any(|e| e.starts_with("runs[0].stack.servedModel")), "{r:?}");
-    // (#3399 review) The site's `noLinks`, on every stack string darkmux mirrors.
+    // The site's `noLinks`. Why: #3399.
     for (k, v) in [("servedModel", "qwen3-30b@q4_k_m.gguf"), ("model", "www.example-model"), ("engine", "org@model.ai")] {
         let r = refused(&|b| b["runs"][0]["stack"][k] = json!(v));
         assert!(r.iter().any(|e| e.starts_with(&format!("runs[0].stack.{k}: looks like a link"))), "{k}: {r:?}");
@@ -1346,9 +1268,7 @@ fn every_run_of_a_format_7_carries_all_three_keys_and_the_site_holds_them() {
     assert!(r.iter().any(|e| e.starts_with("runs[0].stack.servedModel: unknown key")), "{r:?}");
 }
 
-/// (#3397) A served model or effort the site would refuse is sent as null,
-/// with the reason, never failing the bundle; the `darkmux:` namespace is
-/// darkmux's own and never part of the served model.
+/// Why: #3397.
 #[test]
 fn a_served_model_or_effort_the_site_refuses_is_null_with_the_reason() {
     let mut why = Vec::new();
@@ -1359,7 +1279,7 @@ fn a_served_model_or_effort_the_site_refuses_is_null_with_the_reason() {
     assert_eq!(stack_string("servedModel", Some("/Users/kain/model".into()), 200, &mut why), None);
     assert_eq!(stack_string("servedModel", None, 200, &mut why), None);
     assert_eq!(why.len(), 3, "{why:?}");
-    // (#3399 review) The site's `noLinks`: an email-shaped or `www.` name is refused there, so null here.
+    // The site's `noLinks`. Why: #3399.
     for link in ["qwen3-30b@q4_k_m.gguf", "org@model.ai", "www.example-model", "WWW.example"] {
         assert_eq!(stack_string("servedModel", Some(link.into()), 200, &mut why), None, "{link}");
     }
@@ -1367,8 +1287,7 @@ fn a_served_model_or_effort_the_site_refuses_is_null_with_the_reason() {
     assert!(why[0].starts_with("effort is not in the form the site takes"), "{why:?}");
 }
 
-/// End to end: a provider run records its served model and effort, and a
-/// mixed bundle sends all three keys on the local run too.
+/// Why: #3397.
 #[test]
 fn a_provider_run_sends_its_served_model_and_effort_beside_a_local_run() {
     let b = bench();
@@ -1383,8 +1302,6 @@ fn a_provider_run_sends_its_served_model_and_effort_beside_a_local_run() {
     assert!(here.get("effort").is_some_and(Value::is_null), "{here}");
 }
 
-/// The name git reads for a directory: the repository's own `user.name`
-/// when it sets one (beside whatever the machine's global config says).
 #[test]
 fn the_git_user_name_is_the_one_git_reads_there() {
     let dir = tempfile::tempdir().unwrap();
@@ -1394,7 +1311,6 @@ fn the_git_user_name_is_the_one_git_reads_there() {
     assert_eq!(git_user_name_in(&dir.path().join("missing")), None, "git cannot run there");
 }
 
-/// The detail fields that describe the machine a run was served on.
 const HOST_DETAIL: [&str; 9] = [
     "packageWatts",
     "cpuWatts",
@@ -1407,10 +1323,7 @@ const HOST_DETAIL: [&str; 9] = [
     "throttledSamples",
 ];
 
-/// A run another machine served publishes none of this machine's host
-/// figures, whatever its telemetry read while it ran (a parallel local run
-/// keeps the GPU busy): the bundle says `unknown`, so its watts, energy per
-/// token and thermal states are null. The run's own work figures stay.
+/// Why: #3644.
 #[test]
 fn a_run_served_elsewhere_publishes_no_host_figures() {
     let mut elsewhere = stack();
@@ -1427,8 +1340,7 @@ fn a_run_served_elsewhere_publishes_no_host_figures() {
     assert_eq!(site_refusals(&bundle), Vec::<String>::new());
 }
 
-/// `run stats` keeps this machine's readings apart for a run another machine
-/// served (`this_machine`), and the cross-check still reads them there.
+/// Why: #3644.
 #[test]
 fn the_gpu_cross_check_reads_this_machines_readings_when_the_run_withheld_them() {
     let withheld = json!({
@@ -1439,9 +1351,7 @@ fn the_gpu_cross_check_reads_this_machines_readings_when_the_run_withheld_them()
     assert!(e.contains("60.5%") && e.contains("31.2 W"), "{e}");
 }
 
-/// (#3644 review) The same model managed here and on a peer's endpoint:
-/// the dispatched wire name picks the entry (`darkmux:` is the managed one),
-/// and a name that several entries match is not decided by order.
+/// Why: #3644.
 #[test]
 fn the_wire_name_picks_the_snapshot_entry_and_an_ambiguous_one_needs_a_flag() {
     let both = [snap("qwen3", HardwareFrom::Managed, Some(SubmittingMachine)), snap("qwen3", HardwareFrom::Endpoint, Some(Unknown))];
@@ -1455,10 +1365,7 @@ fn the_wire_name_picks_the_snapshot_entry_and_an_ambiguous_one_needs_a_flag() {
     assert_eq!(at("qwen3", &two, Some(Unknown)).unwrap().hardware, Unknown, "the flag decides what the record cannot");
 }
 
-/// (#3644 re-review) Several snapshot entries that agree decide, with the
-/// same `--hardware` guards as one entry; entries that disagree take the
-/// flag, still refusing one that contradicts every entry, and the refusal
-/// says the flag applies to every run of a submit.
+/// Why: #3644.
 #[test]
 fn several_entries_agree_or_take_a_flag_under_the_same_guards() {
     let prov = |m: &str| snap(m, HardwareFrom::Provider, Some(Unknown));
@@ -1487,10 +1394,7 @@ fn several_entries_agree_or_take_a_flag_under_the_same_guards() {
     assert!(at("q", &both_refuse, Some(SubmittingMachine)).is_err());
 }
 
-/// (#3644 re-review) A run from before the snapshot reads the registry by
-/// the same rule: the wire name's kind first, so a peer's run of a model
-/// also listed as managed is not read as this machine's, and the flag can
-/// say which machine served it.
+/// Why: #3644.
 #[test]
 fn a_run_before_the_snapshot_reads_the_registry_by_the_wire_name() {
     let reg: darkmux_types::ProfileRegistry = {
@@ -1510,15 +1414,13 @@ fn a_run_before_the_snapshot_reads_the_registry_by_the_wire_name() {
     assert!(served_by("r1", "qwen3", None, &peer, None).unwrap_err().contains("--hardware"), "the record cannot say; the flag can");
     assert_eq!(served_by("r1", "qwen3", None, &peer, Some(Unknown)).unwrap().hardware, Unknown);
     assert_eq!(served_by("r1", "darkmux:qwen3", None, &managed, None).unwrap().hardware, SubmittingMachine);
-    // Several registry models the name could be answer together, never the first alone.
     let hosted_then_peer = [profile_model(json!({"id": "q", "endpoint": "claude"})), profile_model(json!({"id": "q", "endpoint": "studio"}))];
     let r = served_by("r1", "q", None, &hosted_then_peer, None);
     assert!(r.is_err(), "{r:?}");
     assert_eq!(served_by("r1", "q", None, &hosted_then_peer, Some(SubmittingMachine)).unwrap().hardware, SubmittingMachine);
 }
 
-/// (#3644 third review) Before the snapshot, a Flint run's `flint` names
-/// the profile's managed Flint model, not a hosted seat beside it.
+/// Why: #3644.
 #[test]
 fn a_flint_run_before_the_snapshot_names_its_managed_flint_model() {
     let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(json!({
@@ -1531,9 +1433,7 @@ fn a_flint_run_before_the_snapshot_names_its_managed_flint_model() {
     assert_eq!(served_by("r1", "flint", None, &named, None).unwrap().hardware, SubmittingMachine);
 }
 
-/// (Operator, 2026-11-17) A run that recorded no hardware has its host
-/// figures withheld by `run stats`, so even a `--hardware
-/// submitting-machine` submit publishes them as null.
+/// Why: #3644.
 #[test]
 fn a_run_stats_withheld_publishes_null_even_as_this_machines() {
     let mut s = stats();
@@ -1549,10 +1449,6 @@ fn a_run_stats_withheld_publishes_null_even_as_this_machines() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (#3832) Where each run's work ran: the sandbox, the tests, the image and
-// the runtimes (bundle format 8)
-// ---------------------------------------------------------------------------
 
 fn with_workload(mut run: Value) -> Value {
     run["workloadPath"] = json!("eval/workloads/w.json");
@@ -1569,10 +1465,7 @@ fn seatbelt_isolation() -> Value {
         "runtimes": [node("24.22.3", "24", "darkmux", &["model", "tests"])]})
 }
 
-/// Format 8 when any run recorded its isolation: every run then carries the
-/// key (null for a run that recorded none) and everything 7 carries. A bundle
-/// none of whose runs recorded it is the older format, without the key, byte
-/// for byte as before.
+/// Why: #3832.
 #[test]
 fn format_8_only_when_a_run_recorded_its_isolation() {
     let mut placed = with_workload(bundle_run("placed", &manifest(), &stats(), &RanBy::default(), &stack(), &[]));
@@ -1598,11 +1491,7 @@ fn format_8_only_when_a_run_recorded_its_isolation() {
     assert!(note.contains("format 8") && note.contains("up to 7"), "{note}");
 }
 
-/// `site_refusals` holds `isolation` to the documented shape: in 8 every run
-/// carries it (null allowed), each of its four keys present, the sandbox and
-/// tests one of their values, the image a stack string, each runtime entry a
-/// lowercase name with an exact version, a series, where it came from and
-/// which part of the run used it; below 8 it is an unknown key.
+/// Why: #3860.
 #[test]
 fn the_site_takes_isolation_only_in_format_8_and_only_its_values() {
     let mut run = with_workload(bundle_run("placed", &manifest(), &stats(), &RanBy::default(), &stack(), &[]));
@@ -1657,11 +1546,9 @@ fn the_site_takes_isolation_only_in_format_8_and_only_its_values() {
     assert_eq!(null, Vec::<String>::new(), "a run that recorded none");
 }
 
-/// The bench's eval with a Docker workload document beside the plain one.
 const DOCKER_DOC: &[u8] = br#"{"workload":{"id":"pg-docker","image":"node:24@sha256:aa","runtimes":{"node":"24"}}}"#;
 
 impl Bench {
-    /// A run of the eval's Docker workload document, its manifest given `extra`.
     fn docker_run(&self, name: &str, extra: Value) -> String {
         let fixture = json!({"source_path": self.fixture.display().to_string(), "baseline_hash": "b", "eval_dir": "eval",
             "workload_path": "eval/workloads/pg-docker.json", "workload_sha256": sha256::hex(DOCKER_DOC)});
@@ -1671,11 +1558,7 @@ impl Bench {
     }
 }
 
-/// End to end, the central claim: one eval run under Seatbelt on darkmux's
-/// Node 24, under Docker on its pinned image (measured there), and on Node
-/// 22, submits as runs whose `isolation` differs exactly where they did; a
-/// Docker run that recorded no measurement names no runtime, whatever its
-/// workload declares; a run from before run manifest 1.4 rides along as null.
+/// Why: #3832.
 #[test]
 fn runs_differing_only_in_sandbox_or_runtime_submit_apart() {
     let b = bench_with(&[("eval/workloads/pg-docker.json", DOCKER_DOC)]);
@@ -1704,10 +1587,7 @@ fn runs_differing_only_in_sandbox_or_runtime_submit_apart() {
     assert!(built.bundle["runs"][0].get("isolation").is_none());
 }
 
-/// End to end: a run whose recorded grade ran its suite elsewhere than its
-/// tests (regraded under other settings) is refused, naming the run and
-/// both placements, and so is one regraded where no placement was recorded;
-/// graded where its tests ran, it submits.
+/// Why: #3832.
 #[test]
 fn a_run_regraded_in_another_placement_is_refused() {
     let b = bench();
