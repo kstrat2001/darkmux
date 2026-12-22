@@ -96,6 +96,8 @@ pub fn grow_task(
                 spec.id
             );
         }
+        // Why: #3741.
+        super::validate_id(&format!("grow: task `{}` item {index} id suffix", template.id), &suffix)?;
         let from = GrownFrom {
             task: spec.from.clone(),
             item: item
@@ -109,8 +111,10 @@ pub fn grow_task(
         let mut copy = template.clone();
         copy.grow = None;
         copy.id = format!("{}-{suffix}", template.id);
+        super::validate_id(&format!("grow: task `{}` grown task id", template.id), &copy.id)?;
         for step in &mut copy.steps {
             step.id = format!("{}-{suffix}", step.id);
+            super::validate_id(&format!("grow: task `{}` grown step id", template.id), &step.id)?;
             merge_grown_config(&mut step.config, &spec.config, item, from_output, template, &from)?;
         }
         tasks.push(copy);
@@ -425,5 +429,17 @@ mod tests {
         let cfg = &grown.tasks[0].steps[0].config;
         assert_eq!(cfg["plan"], json!("{{from.path}}"), "left verbatim, not resolved or refused");
         assert_eq!(cfg["note"], json!("x={{from.path}} y"));
+    }
+
+    /// Why: #3741.
+    #[test]
+    fn grow_refuses_path_traversal_and_invalid_identifier_suffixes() {
+        for bad in ["../escape", "a/b", "..", "a\\b", "has space", "Upper", "a.b"] {
+            let items = vec![json!({"id": bad, "rule": "r-a"})];
+            let err = grow_task(&template(), &spec(), &items, PLAN_PATH)
+                .expect_err(&format!("suffix {bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("invalid") || err.contains("identifier"), "bad={bad:?}: {err}");
+        }
     }
 }

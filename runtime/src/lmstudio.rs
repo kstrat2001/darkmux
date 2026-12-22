@@ -273,7 +273,9 @@ impl LmStudioClient {
         read_timeout: Duration,
     ) -> Self {
         // Not `.timeout()`, the overall bound that would override this one: #2836.
+        // Why `.redirects(0)`: #3790.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_read(read_timeout)
             .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .build();
@@ -428,12 +430,18 @@ impl Default for LmStudioClient {
     }
 }
 
-/// Keeps the error-response body that ureq's `Display` drops: #1214.
+/// Keeps the error-response body that ureq's `Display` drops: #1214. Refuses 3xx: #3790.
 fn send_capturing_error(
     result: std::result::Result<ureq::Response, ureq::Error>,
     phase: &str,
 ) -> Result<ureq::Response> {
     match result {
+        Ok(resp) if (300..400).contains(&resp.status()) => {
+            let code = resp.status();
+            Err(anyhow!(
+                "endpoint returned HTTP {code} redirect on {phase} request; darkmux does not follow redirects — check the base URL"
+            ))
+        }
         Ok(resp) => Ok(resp),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
@@ -2594,5 +2602,73 @@ mod tests {
                 .unwrap_or_else(|e| panic!("model={model}: chunk must still parse: {e}"));
             assert_eq!(c.model, None, "model={model}");
         }
+    }
+
+    /// Why: #3790.
+    #[test]
+    fn runtime_client_refuses_redirects_and_never_forwards_api_key() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_bg = Arc::clone(&target_hit);
+        let target_stop = Arc::new(AtomicBool::new(false));
+        let target_stop_bg = Arc::clone(&target_stop);
+        let target_thread = std::thread::spawn(move || {
+            while !target_stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = target_listener.accept() {
+                    target_hit_bg.store(true, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = redir_listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = LmStudioClient::with_base_url(format!("http://{redir_addr}/v1"))
+            .with_auth_header("api-key", "secret-azure-key");
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            tool_choice: None,
+            temperature: 0.0,
+            max_tokens: None,
+            response_format: None,
+        };
+
+        let err_chat = client.chat(&req).unwrap_err().to_string();
+        assert!(err_chat.contains("302") && err_chat.to_lowercase().contains("redirect"), "{err_chat}");
+
+        let err_stream = client.chat_streaming(&req).err().expect("streaming must fail on 302").to_string();
+        assert!(err_stream.contains("302") && err_stream.to_lowercase().contains("redirect"), "{err_stream}");
+
+        let _ = redir_thread.join();
+        target_stop.store(true, Ordering::Relaxed);
+        let _ = target_thread.join();
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target must never be contacted or receive api-key"
+        );
     }
 }

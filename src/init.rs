@@ -136,12 +136,22 @@ fn preflight_engine_flags(opts: &InitOptions) -> Result<()> {
 
 /// Never overwrites, even with `--force`: the user's profile edits outrank a re-run.
 fn bootstrap_registry(dry_run: bool, report: &mut InitReport) -> Result<PathBuf> {
-    let registry_path = user_profile_registry_path()?;
+    // Why: #3725.
+    let explicit_home = std::env::var("DARKMUX_HOME").is_ok_and(|v| !v.trim().is_empty());
+    let registry_path = if explicit_home {
+        user_profile_registry_path()?
+    } else {
+        darkmux_profiles::profiles::default_locations()
+            .into_iter()
+            .find(|p| p.exists())
+            .map(Ok)
+            .unwrap_or_else(user_profile_registry_path)?
+    };
     report.profile_registry_path = Some(registry_path.clone());
     if registry_path.exists() {
         report.profile_registry_already_present = true;
     } else if !dry_run {
-        if let Some(parent) = registry_path.parent() {
+        if let Some(parent) = registry_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
@@ -1781,6 +1791,50 @@ mod tests {
             assert_eq!(v["internal"], serde_json::json!({"x": 1}), "{reg}");
         }
         assert_eq!(remove_utility_binding(r#"{"profiles":{}}"#), None);
+    }
+
+    /// Why: #3725.
+    #[test]
+    #[serial_test::serial]
+    fn bootstrap_registry_uses_existing_xdg_config_registry_instead_of_shadowing_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let xdg_dir = tmp.path().join(".config").join("darkmux");
+        fs::create_dir_all(&xdg_dir).unwrap();
+        let xdg_profiles = xdg_dir.join("profiles.json");
+        fs::write(&xdg_profiles, r#"{"profiles":{"custom":{"models":[{"id":"m","n_ctx":8192}]}}}"#).unwrap();
+
+        let prev_home = std::env::var_os("HOME");
+        let prev_dm = std::env::var_os("DARKMUX_HOME");
+        let prev_prof = std::env::var_os("DARKMUX_PROFILES");
+        unsafe {
+            std::env::set_var("HOME", tmp.path());
+            std::env::remove_var("DARKMUX_HOME");
+            std::env::remove_var("DARKMUX_PROFILES");
+        }
+        let mut report = InitReport::default();
+        let res = bootstrap_registry(false, &mut report);
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match prev_dm {
+                Some(v) => std::env::set_var("DARKMUX_HOME", v),
+                None => std::env::remove_var("DARKMUX_HOME"),
+            }
+            match prev_prof {
+                Some(v) => std::env::set_var("DARKMUX_PROFILES", v),
+                None => std::env::remove_var("DARKMUX_PROFILES"),
+            }
+        }
+        let chosen = res.unwrap();
+        assert_eq!(chosen, xdg_profiles);
+        assert!(report.profile_registry_already_present);
+        assert!(!report.profile_registry_created);
+        assert!(
+            !tmp.path().join(".darkmux").join("profiles.json").exists(),
+            "init must not create a shadowing ~/.darkmux/profiles.json"
+        );
     }
 }
 

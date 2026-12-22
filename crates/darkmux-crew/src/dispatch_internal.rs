@@ -2812,7 +2812,13 @@ fn silent_stream_error(url: &str, limit: Duration) -> HostedCallError {
 }
 
 fn curl_args(timeout_seconds: u32, cfg_path: &std::path::Path, streams: bool) -> Vec<String> {
-    let mut args = vec!["-sS".to_string(), "-m".to_string(), timeout_seconds.to_string()];
+    // Why: #3791 (`-q` must be first so curl ignores `~/.curlrc`).
+    let mut args = vec![
+        "-q".to_string(),
+        "-sS".to_string(),
+        "-m".to_string(),
+        timeout_seconds.to_string(),
+    ];
     if streams {
         args.push("-N".to_string());
     }
@@ -2873,7 +2879,7 @@ fn remote_chat_attempt(
     mut progress: Option<&mut (dyn FnMut(&crate::direct_stream::SseProgress) + '_)>,
 ) -> std::result::Result<serde_json::Value, HostedCallError> {
     use std::io::Write;
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace(['\r', '\n'], "");
     // (#1177) Unique per call, so parallel same-process dispatches cannot race the same secret-bearing file.
     let n = REMOTE_CFG_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let cfg_path =
@@ -10714,8 +10720,9 @@ pub(crate) fn placeholder_model_error(profile: &str, id: &str, registry: &std::p
 
 const CURL_COULDNT_CONNECT: i32 = 7;
 
-/// Serves LM Studio and hosted endpoints alike, so it never calls the target "hosted". Why: #3914.
+/// Serves LM Studio and hosted endpoints alike, so it never calls the target "hosted". Why: #3914, #3791.
 pub(crate) fn describe_curl_failure(url: &str, exit: i32, stderr: &str) -> String {
+    let stderr = scrub_curl_stderr(stderr);
     let stderr = stderr.trim();
     if exit == CURL_COULDNT_CONNECT {
         format!(
@@ -10725,6 +10732,22 @@ pub(crate) fn describe_curl_failure(url: &str, exit: i32, stderr: &str) -> Strin
     } else {
         format!("chat request to {url} failed (curl exit {exit}): {stderr}")
     }
+}
+
+/// Why: #3791.
+fn scrub_curl_stderr(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("authorization:") || lower.contains("api-key:") {
+                "[redacted auth header]"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn map_load_result(

@@ -387,6 +387,25 @@ impl KindCatalog {
     }
 }
 
+/// Allowlist `[a-z0-9_-]` matching `fleet::validate_identifier`, keeping ids safe as path segments: #3741.
+pub fn validate_id(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{label} must be non-empty");
+    }
+    if value.len() > 128 {
+        anyhow::bail!("{label} exceeds 128-char limit (was {} chars): {value:?}", value.len());
+    }
+    if let Some(c) = value
+        .chars()
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_'))
+    {
+        anyhow::bail!(
+            "{label} contains invalid char {c:?} (identifier allowlist [a-z0-9_-]): {value:?}"
+        );
+    }
+    Ok(())
+}
+
 impl MissionConfig {
     /// (#2430, #2312) A retired kind id is an Error naming its replacement. Each task's first step's `requires` must
     /// be `provides`d by the last step of a `depends_on`/`reads`/`grow.from` producer.
@@ -509,6 +528,13 @@ impl MissionConfig {
                 path: "id".to_string(),
                 message: "mission config id is empty".to_string(),
             });
+        } else if let Err(e) = validate_id("mission config id", &self.id) {
+            // Why: #3741.
+            findings.push(ValidationFinding {
+                severity: FindingSeverity::Error,
+                path: "id".to_string(),
+                message: e.to_string(),
+            });
         }
 
         // (#2004) The `gh_verb` gate fails open, so a config left on the old name would run ungated.
@@ -589,12 +615,21 @@ impl MissionConfig {
                     path: format!("{phase_path}.id"),
                     message: "phase id is empty".to_string(),
                 });
-            } else if !seen_phase_ids.insert(phase.id.as_str()) {
-                findings.push(ValidationFinding {
-                    severity: FindingSeverity::Error,
-                    path: format!("{phase_path}.id"),
-                    message: format!("duplicate phase id \"{}\"", phase.id),
-                });
+            } else {
+                if let Err(e) = validate_id("phase id", &phase.id) {
+                    findings.push(ValidationFinding {
+                        severity: FindingSeverity::Error,
+                        path: format!("{phase_path}.id"),
+                        message: e.to_string(),
+                    });
+                }
+                if !seen_phase_ids.insert(phase.id.as_str()) {
+                    findings.push(ValidationFinding {
+                        severity: FindingSeverity::Error,
+                        path: format!("{phase_path}.id"),
+                        message: format!("duplicate phase id \"{}\"", phase.id),
+                    });
+                }
             }
 
             for (ti, task) in phase.tasks.iter().enumerate() {
@@ -605,12 +640,21 @@ impl MissionConfig {
                         path: format!("{task_path}.id"),
                         message: "task id is empty".to_string(),
                     });
-                } else if !seen_task_ids.insert(task.id.as_str()) {
-                    findings.push(ValidationFinding {
-                        severity: FindingSeverity::Error,
-                        path: format!("{task_path}.id"),
-                        message: format!("duplicate task id \"{}\"", task.id),
-                    });
+                } else {
+                    if let Err(e) = validate_id("task id", &task.id) {
+                        findings.push(ValidationFinding {
+                            severity: FindingSeverity::Error,
+                            path: format!("{task_path}.id"),
+                            message: e.to_string(),
+                        });
+                    }
+                    if !seen_task_ids.insert(task.id.as_str()) {
+                        findings.push(ValidationFinding {
+                            severity: FindingSeverity::Error,
+                            path: format!("{task_path}.id"),
+                            message: format!("duplicate task id \"{}\"", task.id),
+                        });
+                    }
                 }
 
                 // (#2310) Only `complete` and `error` are recognized; an unknown value or `[]` would wedge the task Planned, so
@@ -817,12 +861,21 @@ impl MissionConfig {
                             path: format!("{step_path}.id"),
                             message: "step id is empty".to_string(),
                         });
-                    } else if !seen_step_ids.insert(step.id.as_str()) {
-                        findings.push(ValidationFinding {
-                            severity: FindingSeverity::Error,
-                            path: format!("{step_path}.id"),
-                            message: format!("duplicate step id \"{}\"", step.id),
-                        });
+                    } else {
+                        if let Err(e) = validate_id("step id", &step.id) {
+                            findings.push(ValidationFinding {
+                                severity: FindingSeverity::Error,
+                                path: format!("{step_path}.id"),
+                                message: e.to_string(),
+                            });
+                        }
+                        if !seen_step_ids.insert(step.id.as_str()) {
+                            findings.push(ValidationFinding {
+                                severity: FindingSeverity::Error,
+                                path: format!("{step_path}.id"),
+                                message: format!("duplicate step id \"{}\"", step.id),
+                            });
+                        }
                     }
                     if step.kind.trim().is_empty() {
                         findings.push(ValidationFinding {
@@ -2821,5 +2874,25 @@ mod tests {
             findings.iter().all(|f| f.severity != FindingSeverity::Error),
             "a depends_on entry naming the reserved panel-args id must never be treated as dangling: {findings:?}"
         );
+    }
+
+    /// Why: #3741.
+    #[test]
+    fn validate_refuses_path_traversal_and_invalid_phase_task_and_step_ids() {
+        let mut cfg = doc(vec![phase(
+            "../bad-phase",
+            vec![task("bad/task", &[], vec![step("../bad-step", "procedural.shell")])],
+        )]);
+        cfg.id = "../bad-config".to_string();
+        let findings = cfg.validate(&["procedural.shell"]);
+        let errors: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Error)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(errors.contains(&"id"), "{findings:?}");
+        assert!(errors.contains(&"phases[0].id"), "{findings:?}");
+        assert!(errors.contains(&"phases[0].tasks[0].id"), "{findings:?}");
+        assert!(errors.contains(&"phases[0].tasks[0].steps[0].id"), "{findings:?}");
     }
 }
