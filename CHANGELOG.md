@@ -14,6 +14,21 @@ darkmux release.
 
 ## [Unreleased]
 
+## [5.14.0] - 2026-12-22
+
+Evals run without Docker on a Mac, and local servers other than LM Studio can finish long runs. A
+workload declares the Node, Python or PostgreSQL it needs and darkmux supplies its own pinned build.
+A reply cut off at its output limit, or a tool call the server refuses, no longer ends a run on a
+server such as Genie. The Seatbelt sandbox reaches much less of your Mac.
+
+Behavior change: a mission config whose task ids hold characters outside `[a-z0-9_-]` is now refused
+(#3741).
+
+Known limit: on a server that restarts a cut-off turn (Genie, `mlx_lm.server`, vLLM), a reply cap far
+below what the answer needs still gives poor results. With Qwen3.8-27B on Genie, a cap of 4,000
+tokens answered cleanly in 3 of 3 runs, 700 gave missing or repeated text in 3 of 3, and 300 never
+finished. The default cap, 32,000, is not affected in the runs made so far (#3975).
+
 ### Added
 
 - **A workload declares its runtimes, and darkmux supplies them (#3831).** A workload document
@@ -154,8 +169,9 @@ darkmux release.
   the stall budget as an empty one does, so a model re-emitting its last output escalates
   (`escalation_intra_turn_stall_exhausted`) instead of spinning. The
   request LM Studio is sent for a cut-off turn is unchanged (pinned by a golden taken before this
-  change). What is proven: every request and stitch above against scripted endpoints in the test
-  suite; no run against a server that restarts has been made yet. An unregistered value is
+  change). It is proven against scripted endpoints in the test suite and by a full
+  pepper-grinder run on Genie with Qwen3.8-27B, which recovered from a call cut at 32,000 tokens.
+  An unregistered value is
   refused at preflight and failed in `darkmux doctor`, and so is one on an endpoint written inline
   in a mission step's `config.endpoint` (with an unregistered `hardware` there, which nothing
   checked before). `profile list --json`'s `ModelEndpoint` gains an optional `assistant_prefill`
@@ -275,10 +291,14 @@ darkmux release.
   (installed JDKs), kept as runtime code with none installed to measure; a JDK elsewhere under
   `/Library/Java` is no longer readable. A side effect: the `xcrun` shims (`/usr/bin/git`,
   `python3`) keep their cache in the sandbox's own `TMPDIR`, so five `git` calls in a new sandbox
-  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: `launchctl kickstart`
-  starts any loaded agent of the user's that is not running, outside the sandbox (running what
-  its plist says; `kickstart -k`, a restart, is refused), and
-  the Python IPC names are the user's (a `/psm_` name's random part is 8 hex digits).
+  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: the
+  Python IPC names are the user's (a `/psm_` name's random part is 8 hex digits).
+- **A Seatbelt sandbox cannot run `launchctl` (#3870).** `launchctl kickstart` could start a loaded
+  agent of the user's outside the sandbox. The sandbox may neither run `/bin/launchctl` nor read it
+  to make a copy.
+- **A Seatbelt sandbox without a local server cannot create System V objects (#3867).** Message
+  queues are refused in every Seatbelt sandbox; shared memory and semaphores are refused unless the
+  workload declares PostgreSQL. Objects left behind stayed in the kernel until a restart.
 
 ## [5.13.2] - 2026-12-20
 
@@ -5940,6 +5960,7 @@ hand are in the one-time upgrade skill (`docs/upgrade/darkmux-upgrade/SKILL.md`)
   does. `FLOW_SCHEMA_VERSION` unchanged at 1.52.0; `RULES_SCHEMA_VERSION`
   unchanged at 3.0.0.
 
+[5.14.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.14.0
 [5.13.2]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.2
 [5.13.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.1
 [5.13.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.0
