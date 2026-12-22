@@ -144,6 +144,15 @@ darkmux release.
 - **A quoted `</think>` in a cut-off reply is text, not markup (#3965).** An answer or a thought that
   quotes the tag is no longer split there, and a think block opened after the thought closed stays
   out of the answer on an endpoint that continues the turn.
+- **A literal `</think>` in a code block or a code span no longer splits a cut-off turn (#3965).** The
+  part of the answer in front of the tag was dropped as reasoning.
+- **A limit that stops a turn mid-answer hands over the answer without the reasoning (#3966).** On an
+  endpoint that continues a cut-off turn, the cumulative token cap and the context-window limit
+  delivered the reasoning in front of the answer text.
+- **A cut-off turn on an endpoint that reports no `usage` now reaches its limits (#3074).** Its calls
+  counted as zero tokens, so reasoning that kept being cut off could go on without end. Such a call
+  now counts at the runtime's estimate, four bytes of returned text to a token, toward the
+  context-window limit and the cumulative token cap.
 - **An LM Studio reached by `url` now gets the note, not the prefill (#3833).** Only a managed LM
   Studio defaults to `continues`; an endpoint darkmux reaches by `url` defaults to `restarts`,
   whatever serves it, so an LM Studio on another machine declared that way gets the note. That
@@ -152,7 +161,7 @@ darkmux release.
 - **A restarted reply that re-quotes the answer no longer duplicates it (#3857).** Where the endpoint
   restarts a cut-off turn, a reply cut off again before its re-quote reached the end of the banked
   answer was kept as new text. It now adds nothing and spends the stall budget, and a reply that
-  restates the whole banked answer is trimmed at any length.
+  restates the whole banked answer is trimmed at any length, even when the cut fell inside a word.
 - **A line of code repeated across a cut is kept (#3859).** One or two whole lines of code that repeat
   where a turn was cut were dropped as a re-quote. A repeated clause of prose still is.
 - **An empty call no longer adds a second instruction to the cut-off-turn note (#3858).** The stall

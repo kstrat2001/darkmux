@@ -712,9 +712,11 @@ impl<'a> AgentLoop<'a> {
 
     fn read_response(&mut self, bound: CallBound, sent: Sent) -> Result<Call> {
         let Sent { mut response, runtime_cut, cut_estimate, request_message_chars, opened_a_new_turn } = sent;
+        // Read before the promotions below move the text: #3074.
+        let spent_estimate = cut_estimate.or_else(|| uncounted_cut_estimate(&response));
         self.promote_plain_text_calls(&mut response);
         let separate_field_reasoning_before_strip = self.take_reasoning(&mut response);
-        let completion_tokens = self.fold_usage(&response, cut_estimate, request_message_chars);
+        let completion_tokens = self.fold_usage(&response, spent_estimate, request_message_chars);
         let plan = self.plan_calls(&response, runtime_cut, completion_tokens, &bound, cut_estimate);
         let choice = response
             .choices
@@ -790,15 +792,15 @@ impl<'a> AgentLoop<'a> {
     fn fold_usage(
         &mut self,
         response: &crate::lmstudio::ChatResponse,
-        cut_estimate: Option<u32>,
+        spent_estimate: Option<u32>,
         request_message_chars: usize,
     ) -> Option<u32> {
         // An `Option`, so an absent count differs from zero: #414.
         let usage = response.usage.as_ref();
         let this_turn_completion_tokens: Option<u32> = usage.and_then(|u| u.completion).map(saturating_u32);
-        // A runtime-cut turn's tokens count at the runtime's estimate; the trajectory keeps
+        // An uncounted cut call's tokens count at the runtime's estimate; the trajectory keeps
         // the two apart: #3018.
-        self.state.fold_completion(this_turn_completion_tokens, cut_estimate);
+        self.state.fold_completion(this_turn_completion_tokens, spent_estimate);
         if let Some(prompt_tokens) = usage.and_then(|u| u.prompt).map(saturating_u32) {
             // Why a usage-less turn neither counts nor resets the staleness run: #854. Why
             // the reported count anchors the next estimate: #2792.

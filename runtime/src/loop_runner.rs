@@ -473,7 +473,7 @@ impl TurnAccum {
     /// Why an inline thought can go on with no new opener: #3833.
     fn goes_on_inline(&self, rest: &str) -> bool {
         self.requotes_inline_thought(rest)
-            || (self.carries_own_opener && crate::cut_turn::closing_mark(rest).is_some())
+            || (self.carries_own_opener && self.closing_mark(rest).is_some())
     }
 
     fn requotes_inline_thought(&self, rest: &str) -> bool {
@@ -590,7 +590,11 @@ impl TurnAccum {
     /// Why a close ends only a thought that something opened: #3965.
     fn end_of_thought(&self, content: &str) -> Option<usize> {
         let opened = self.is_reasoning || self.marks == Some(crate::cut_turn::ThinkMarks::Template);
-        crate::cut_turn::closing_mark(content).filter(|_| opened)
+        self.closing_mark(content).filter(|_| opened)
+    }
+
+    fn closing_mark(&self, content: &str) -> Option<usize> {
+        crate::cut_turn::closing_mark_outside_code(&format!("{}{}", self.thought, self.answer), content)
     }
 
     /// Why a superseded turn reads as a new one: #3614. Whether the dispatch
@@ -745,7 +749,7 @@ impl TurnAccum {
         if tail.trim().is_empty() || crate::cut_turn::leading_think(tail).is_some() {
             return false;
         }
-        let closes = crate::cut_turn::closing_mark(tail).is_some();
+        let closes = self.closing_mark(tail).is_some();
         if self.continues_by_note {
             return !(self.carries_own_opener && closes);
         }
@@ -792,15 +796,20 @@ impl TurnAccum {
         self.clear();
     }
 
+    /// Why it closes on unmarked text as `fold` does: #3966.
     fn pending_answer(&self) -> Option<String> {
         if self.prefill_at.is_none() && !self.superseded {
             return None;
         }
-        let d = self.deliverable("");
+        let mut ended = self.clone();
+        if ended.ends_on_unmarked_text("") {
+            ended.close_as_answered();
+        }
+        let d = ended.deliverable("");
         if d.trim().is_empty() {
             None
         } else {
-            self.say_if_unanswered();
+            ended.say_if_unanswered();
             Some(d)
         }
     }
@@ -1393,7 +1402,7 @@ fn run_streaming_turn(
         response.usage = None;
     }
     let estimated_completion_tokens = matches!(cut, CutSource::RuntimeAbort(_))
-        .then(|| saturating_u32(generated_bytes.div_ceil(crate::stream_gate::CHARS_PER_TOKEN) as u64));
+        .then(|| estimated_tokens(generated_bytes));
     // Why only on a call with no tool calls: #2836.
     let chars_per_token = response
         .usage
@@ -1431,6 +1440,24 @@ fn resolve_finish_reason(
     } else {
         finish_reason
     }
+}
+
+fn estimated_tokens(generated_bytes: usize) -> u32 {
+    saturating_u32(generated_bytes.div_ceil(crate::stream_gate::CHARS_PER_TOKEN) as u64)
+}
+
+/// Why a cut call with no reported count is counted from its text: #3018, #3074.
+fn uncounted_cut_estimate(response: &crate::lmstudio::ChatResponse) -> Option<u32> {
+    let cut = response.choices.first().filter(|c| c.finish_reason == "length")?;
+    let counted = response.usage.as_ref().is_some_and(|u| u.completion.is_some());
+    Some(estimated_tokens(generated_bytes(&cut.message))).filter(|&n| n > 0 && !counted)
+}
+
+/// Counts what `ChunkAccumulator::generated_bytes` does: #2877.
+fn generated_bytes(m: &Message) -> usize {
+    let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+    let calls = m.tool_calls.iter().flatten().map(|c| c.function.name.len() + c.function.arguments.len());
+    text(&m.content) + text(&m.reasoning_content) + calls.sum::<usize>()
 }
 
 /// Returns the reasoning captured before stripping; read this, not the

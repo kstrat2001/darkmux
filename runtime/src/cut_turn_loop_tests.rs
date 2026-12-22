@@ -775,3 +775,154 @@ fn text_past_a_repeat_at_the_seam_is_kept_though_it_was_said_before() {
     let turn = turn_after(true, &[("", banked), ("", "Alpha beta gamma. Delta eta")]);
     assert_eq!(turn.answer, format!("{banked}Delta eta"));
 }
+
+/// No `usage`, as a whole reply or as a stream. Why: #3074.
+fn uncounted_thought(call: usize, streaming: bool) -> Reply {
+    let thought = fresh_reasoning(call);
+    if streaming {
+        let choice = serde_json::json!({"index": 0, "delta": {"reasoning_content": thought}, "finish_reason": "length"});
+        let chunk = serde_json::json!({"id": "c", "choices": [choice]});
+        return (NOW, SSE, format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+    }
+    let mut v = chat_response_json(None, None, "length", 100, 500);
+    v["choices"][0]["message"]["reasoning_content"] = thought.into();
+    v.as_object_mut().unwrap().remove("usage");
+    (NOW, JSON, v.to_string())
+}
+
+/// Why: #3074.
+#[test]
+#[serial_test::serial]
+fn a_thought_an_endpoint_never_counts_still_ends_at_the_window_and_at_the_cap() {
+    assert_eq!(fresh_reasoning(1).len(), 2_550, "638 tokens a call at four bytes each");
+    for streaming in [false, true] {
+        let scenario = || {
+            let mut s = thinking_with(500, "uncounted", (1..=30).map(|k| uncounted_thought(k, streaming)).collect());
+            s.streaming = streaming;
+            s
+        };
+        let mut windowed = scenario();
+        windowed.cfg.context_window = Some(4_000);
+        let ran = run_scenario(windowed);
+        assert_eq!(ran.requests.len(), 7, "streaming={streaming}");
+        let ended = TerminalReason::EscalationTriggered(EscalationReason::TurnContinuationsExhausted);
+        assert_eq!(ran.result.unwrap().terminal_reason, ended);
+        let mut capped = scenario();
+        capped.max_cumulative_tokens = Some(2_000);
+        let ran = run_scenario(capped);
+        assert_eq!(ran.requests.len(), 4, "streaming={streaming}");
+        let ended = TerminalReason::EscalationTriggered(EscalationReason::CumulativeTokensExceeded);
+        assert_eq!(ran.result.unwrap().terminal_reason, ended);
+    }
+}
+
+/// Why: #3074.
+#[test]
+#[serial_test::serial]
+fn a_reported_count_is_never_replaced_by_the_length_of_the_text() {
+    let mut replies: Vec<Reply> = (1..=8).map(|k| reasoning_reply(&fresh_reasoning(k), None, "length", 10)).collect();
+    replies.push(reasoning_reply("ready", Some("Done."), "stop", 5));
+    let mut s = thinking_with(500, "counted", replies);
+    s.cfg.context_window = Some(4_000);
+    s.max_cumulative_tokens = Some(2_000);
+    assert_eq!(delivered(run_scenario(s)), "Done.");
+}
+
+/// Why: #3074.
+#[test]
+fn only_a_cut_call_with_text_and_no_count_is_estimated() {
+    let estimate = |finish: &str, message: serde_json::Value, usage: serde_json::Value| {
+        let response = serde_json::json!({
+            "id": "c",
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+            "usage": usage,
+        });
+        uncounted_cut_estimate(&serde_json::from_value(response).unwrap())
+    };
+    let none = serde_json::Value::Null;
+    let text = serde_json::json!({"role": "assistant", "content": "12345678"});
+    let all = serde_json::json!({
+        "role": "assistant", "content": "1234", "reasoning_content": "12345678",
+        "tool_calls": calls(&[("read", "{\"a\":1")]),
+    });
+    assert_eq!(estimate("length", text.clone(), none.clone()), Some(2));
+    assert_eq!(estimate("length", all, none.clone()), Some(6), "4 + 8 + 4 + 6 bytes, rounded up");
+    assert_eq!(estimate("length", text.clone(), serde_json::json!({"prompt_tokens": 9})), Some(2));
+    assert_eq!(estimate("length", text.clone(), serde_json::json!({"completion_tokens": 9})), None);
+    assert_eq!(estimate("stop", text, none.clone()), None);
+    assert_eq!(estimate("length", serde_json::json!({"role": "assistant", "content": ""}), none), None);
+}
+
+const FENCED_THINK: &str = "Example:\n```\n<think>\nplan\n</think>\n```\nDone.";
+
+/// Why: #3965.
+#[test]
+#[serial_test::serial]
+fn a_literal_think_block_in_a_code_block_does_not_end_the_thought() {
+    assert_eq!(finish_turn(false, &[("T1", "")], ("", FENCED_THINK)), FENCED_THINK);
+    assert_eq!(finish_turn(true, &[("", "<think>\nR ")], ("", FENCED_THINK)), FENCED_THINK);
+    let (cut, last) = FENCED_THINK.split_at(FENCED_THINK.rfind("plan\n").unwrap());
+    assert_eq!(finish_turn(false, &[("T1", ""), ("", cut)], ("", last)), FENCED_THINK, "cut inside the block");
+    let (cut, last) = FENCED_THINK.split_at(FENCED_THINK.rfind("Done").unwrap());
+    assert_eq!(finish_turn(true, &[("", "<think>\nR "), ("", cut)], ("", last)), FENCED_THINK);
+}
+
+/// Why: #3965.
+#[test]
+#[serial_test::serial]
+fn a_real_close_after_a_code_block_ends_the_thought_though_the_block_was_left_open() {
+    let slices = [
+        ("R\n```\nx\n```\n", "so\n</think>\n\nAns"),
+        ("R\n```\nx", "\n```\nso\n</think>\n\nAns"),
+        ("R ", "\n```\n</think>\n```\nso\n</think>\n\nAns"),
+        ("R\n```\nx", "so\n</think>\n\nAns"),
+    ];
+    for (thought, last) in slices {
+        let inline = format!("<think>\n{thought}");
+        assert_eq!(finish_turn(false, &[(thought, "")], ("", last)).trim(), "Ans", "{last:?}");
+        assert_eq!(finish_turn(false, &[("", &inline)], ("", last)).trim(), "Ans", "{last:?}");
+        assert_eq!(finish_turn(true, &[("", &inline)], ("", last)).trim(), "Ans", "{last:?}");
+    }
+}
+
+/// Why: #3965.
+#[test]
+fn a_template_thought_cut_inside_a_code_block_still_ends_at_its_close() {
+    let mut turn = turn_after(false, &[("", "R\n</think>\nAns")]);
+    turn.abandon(&mut vec![]);
+    turn.absorb_reply("", "S\n```\nx");
+    turn.absorb_reply("", "\n```\nso\n</think>\nAns");
+    assert!(turn.think_closed);
+}
+
+fn stopped_at_a_limit(slices: &[(&str, &str)], limit: fn(&mut Scenario)) -> Option<String> {
+    let replies = slices.iter().map(|(r, c)| reasoning_reply(r, Some(c), "length", 500)).collect();
+    let mut s = thinking_with(500, "limit_mid_answer", replies);
+    s.assistant_prefill = crate::cut_turn::AssistantPrefill::Continues;
+    limit(&mut s);
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), slices.len());
+    ran.result.unwrap().final_answer
+}
+
+/// Why: #3966.
+#[test]
+#[serial_test::serial]
+fn a_turn_a_limit_stops_mid_answer_hands_over_the_answer_without_the_thought() {
+    let limits: [fn(&mut Scenario); 2] =
+        [|s| s.max_cumulative_tokens = Some(1_000), |s| s.cfg.context_window = Some(1_000)];
+    for limit in limits {
+        assert_eq!(stopped_at_a_limit(&[("T1 ", ""), ("", "Ans one ")], limit).as_deref(), Some("Ans one "));
+        assert_eq!(stopped_at_a_limit(&[("T1 ", ""), ("T2 ", "")], limit).as_deref(), Some("T1 T2 "));
+    }
+}
+
+/// Why: #3857.
+#[test]
+#[serial_test::serial]
+fn a_whole_restatement_is_delivered_once_though_the_cut_fell_inside_a_word() {
+    let full = "Alpha beta gamma delta. Epsilon zeta eta.";
+    assert_eq!(restarted(&["Alpha beta gamma delta. Epsilon ze"], full), full);
+    let banked = "Intro. Alpha beta gamma delta. Epsilon ze";
+    assert_eq!(restarted(&[banked], full), format!("{banked}{full}"), "a partial overlap keeps the word rule");
+}

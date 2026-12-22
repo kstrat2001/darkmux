@@ -107,18 +107,32 @@ pub enum ThinkMarks {
 
 /// Where the first close that is not a quotation starts: #3965.
 pub fn closing_mark(text: &str) -> Option<usize> {
+    closing_marks(text).next()
+}
+
+/// `closing_mark` for a reply that goes on from `written`, passing over a code block's: #3965.
+pub fn closing_mark_outside_code(written: &str, text: &str) -> Option<usize> {
+    closing_marks(text).find(|&at| {
+        // Why the block must also end after it: a thought can leave one open, #3965.
+        !(in_code_block(&format!("{written}{}", &text[..at])) && in_code_block(&text[at..]))
+    })
+}
+
+fn closing_marks(text: &str) -> impl Iterator<Item = usize> + '_ {
     let close = crate::budget_request::THINK_CLOSE.trim();
-    text.match_indices(close).map(|(at, _)| at).find(|&at| !is_quoted(&text[..at], &text[at + close.len()..]))
+    text.match_indices(close).map(|(at, _)| at).filter(move |&at| !is_quoted(&text[..at], &text[at + close.len()..]))
 }
 
 fn is_quoted(before: &str, after: &str) -> bool {
     let line = before.rsplit('\n').next().unwrap_or_default();
     let in_code = line.matches('`').count() % 2 == 1;
+    let rest_of_line = after.split('\n').next().unwrap_or_default();
+    let in_span = in_code && rest_of_line.matches('`').count() % 2 == 1;
     match after.chars().next() {
         Some('`') => in_code,
-        Some(quote @ ('"' | '\'')) => line.ends_with(quote),
+        Some(quote @ ('"' | '\'')) => line.ends_with(quote) || in_span,
         None => in_code && line.ends_with('`'),
-        Some(_) => false,
+        Some(_) => in_span,
     }
 }
 
@@ -291,7 +305,7 @@ fn calls_something(text: &str) -> bool {
 }
 
 /// Where the longest suffix of `banked` that opens `reply` starts, at word
-/// boundaries and meeting both minimums.
+/// boundaries and meeting both minimums; only the whole of it may end inside a word: #3857.
 fn seam_overlap(banked: &str, reply: &str) -> Option<usize> {
     if opens_with(reply, banked, 0) && banked.chars().count() >= MIN_OVERLAP_CHARS {
         return Some(0);
@@ -315,7 +329,7 @@ fn opens_with(reply: &str, banked: &str, at: usize) -> bool {
     let overlap = &banked[at..];
     reply.starts_with(overlap)
         && overlap.chars().next().is_some_and(|c| starts_a_word(banked[..at].chars().next_back(), c))
-        && ends_a_word(reply, overlap)
+        && (at == 0 || ends_a_word(reply, overlap))
         && holds_a_clause(overlap)
 }
 
@@ -401,12 +415,25 @@ mod tests {
     /// Why: #3965.
     #[test]
     fn a_quoted_close_is_not_a_mark() {
-        for quoted in ["the `</think>` tag", "say \"</think>\" here", "a '</think>' b", "`<think>x</think>` pair", "cut at `</think>"] {
+        for quoted in ["the `</think>` tag", "say \"</think>\" here", "a '</think>' b", "`<think>x</think>` pair", "cut at `</think>", "`the </think> tag` ends", "`a </think>\" b`"] {
             assert_eq!(closing_mark(quoted), None, "{quoted}");
         }
-        for (text, at) in [("done</think>The `x`", 4), ("`x`</think>`y`", 3), ("a `b` c\n</think>\n", 8), ("`</think>` ends\n</think>\n", 16)] {
+        for (text, at) in [("done</think>The `x`", 4), ("`x`</think>`y`", 3), ("a `b` c\n</think>\n", 8), ("`</think>` ends\n</think>\n", 16), ("a `b </think>Use `x` now", 5), ("a `b </think> c\nthen `d", 5), ("b </think>Use `x now", 2)] {
             assert_eq!(closing_mark(text), Some(at), "{text}");
         }
+    }
+
+    /// Why: #3965.
+    #[test]
+    fn a_close_in_a_code_block_is_passed_over_for_the_first_one_outside() {
+        let fenced = "```\n</think>\n```\n";
+        assert_eq!(closing_mark_outside_code("", fenced), None);
+        assert_eq!(closing_mark_outside_code("", &format!("{fenced}</think>")), Some(fenced.len()));
+        assert_eq!(closing_mark_outside_code("```\nx", "\n```\n</think>"), Some(5));
+        assert_eq!(closing_mark_outside_code("```\nx", "\n</think>\n```\n"), None);
+        assert_eq!(closing_mark_outside_code("```\nx", "\n</think>"), Some(1), "a block the thought left open");
+        assert_eq!(closing_mark_outside_code("```\nx", "\n</think>\n```\ny\n```\n"), Some(1), "then an answer with its own");
+        assert_eq!(closing_mark_outside_code("", "x\n</think>"), Some(2));
     }
 
     /// Why: #3965.
@@ -471,6 +498,16 @@ mod tests {
             trim_overlap("", "anything at all here today"),
             "anything at all here today"
         );
+    }
+
+    /// Why: #3857.
+    #[test]
+    fn only_a_restatement_of_the_whole_banked_text_may_be_cut_inside_a_word() {
+        let banked = "Alpha beta gamma delta. Epsilon ze";
+        assert_eq!(trim_overlap(banked, "Alpha beta gamma delta. Epsilon zeta eta."), "ta eta.");
+        let partial = "beta gamma delta. Epsilon zeta eta.";
+        assert_eq!(trim_overlap(banked, partial), partial);
+        assert_eq!(trim_overlap("Alpha beta ze", "Alpha beta zeta"), "Alpha beta zeta", "under the minimum");
     }
 
     /// Why a repeat must be of words: #3894.
