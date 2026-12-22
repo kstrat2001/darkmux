@@ -255,13 +255,23 @@ fn settle_engine(
     let mut terminal = init_engine::TerminalAsk { writes: &|found| writes_if_picked(found, &files) };
     let ask: Option<&mut dyn init_engine::Ask> = if opts.dry_run { None } else { Some(&mut terminal) };
     let mut outcome = init_engine::decide(answering, probed, explicit.as_deref(), error, ask);
-    let given = !report.config_already_present || explicit.is_some() || outcome.was_picked();
-    let mut consent = |outcome: &Outcome, planned: &str| {
-        if given { Ok(()) } else { ask_to_record(outcome, planned, &files, opts.dry_run, confirm) }
+    let given = explicit.is_some() || outcome.was_picked();
+    let mut consent = |outcome: &Outcome, planned: &str| match existing_file_changed(outcome, planned, &files, report) {
+        Some(existing) if !given => ask_to_record(outcome, planned, &files, existing, opts.dry_run, confirm),
+        _ => Ok(()),
     };
     let recorded = record_engine(&mut outcome, &files, opts.dry_run, &mut consent);
     report_engine(report, outcome, recorded);
     Ok(())
+}
+
+/// Each file has its own consent: one `init` creates in this run needs none. Why: #3962.
+fn existing_file_changed(outcome: &Outcome, planned: &str, files: &EngineFiles, report: &InitReport) -> Option<&'static str> {
+    if report.config_already_present {
+        return Some("config.json");
+    }
+    let changed = report.profile_registry_already_present && !registry_writes(outcome, planned, files).is_empty();
+    changed.then_some("profiles.json")
 }
 
 fn report_engine(report: &mut InitReport, outcome: Outcome, recorded: std::result::Result<Option<String>, NotRecorded>) {
@@ -337,16 +347,26 @@ fn writes_if_picked(found: &init_engine::Found, files: &EngineFiles) -> Option<S
     engine_writes(&picked, planned.as_deref().unwrap_or(files.registry_text()), files)
 }
 
-/// Planned by the same fills that then run, so the question cannot name less. Why: #3962.
 fn engine_writes(outcome: &Outcome, planned: &str, files: &EngineFiles) -> Option<String> {
-    let Outcome::Chosen { endpoint: Some(id), added, .. } = outcome else { return None };
-    let (_, models) = outcome.server()?;
+    let Outcome::Chosen { endpoint: Some(id), .. } = outcome else { return None };
+    let in_registry = registry_writes(outcome, planned, files);
+    let config = format!("set `default_engine` to `{id}` in {}", files.config.display());
+    Some(match in_registry.is_empty() {
+        true => config,
+        false => format!("{config}, and in profiles.json {}", listed(&in_registry)),
+    })
+}
+
+/// Planned by the same fills that then run, so the question cannot name less. Why: #3962.
+fn registry_writes(outcome: &Outcome, planned: &str, files: &EngineFiles) -> Vec<String> {
+    let Outcome::Chosen { endpoint: Some(id), added, .. } = outcome else { return Vec::new() };
+    let Some((_, models)) = outcome.server() else { return Vec::new() };
     let mut plan = InitReport::default();
     if files.owned {
         let filled = fill_server_worker(planned.to_string(), id, models, &mut plan);
         fill_server_utility(filled, id, models, &mut plan);
     }
-    let in_registry: Vec<String> = [
+    [
         added.then(|| "add that endpoint".to_string()),
         plan.worker_model_filled.map(|m| format!("set every worker profile's model to `{m}`")),
         plan.utility_model_filled.map(|m| format!("set the utility model to `{m}`")),
@@ -355,12 +375,7 @@ fn engine_writes(outcome: &Outcome, planned: &str, files: &EngineFiles) -> Optio
     ]
     .into_iter()
     .flatten()
-    .collect();
-    let config = format!("set `default_engine` to `{id}` in {}", files.config.display());
-    Some(match in_registry.is_empty() {
-        true => config,
-        false => format!("{config}, and in profiles.json {}", listed(&in_registry)),
-    })
+    .collect()
 }
 
 fn listed(items: &[String]) -> String {
@@ -379,6 +394,7 @@ fn ask_to_record(
     outcome: &Outcome,
     planned: &str,
     files: &EngineFiles,
+    existing: &str,
     dry_run: bool,
     confirm: &mut dyn Confirm,
 ) -> std::result::Result<(), NotRecorded> {
@@ -392,8 +408,8 @@ fn ask_to_record(
     }
     let why = match confirm.confirm(&format!("darkmux init: {question}")) {
         Some(true) => return Ok(()),
-        Some(false) => "not confirmed",
-        None => "it changes an existing config.json, and there is no terminal to ask on",
+        Some(false) => "not confirmed".to_string(),
+        None => format!("it changes an existing {existing}, and there is no terminal to ask on"),
     };
     refused(format!("{why}. `darkmux init --engine-url {url}` records it without asking."))
 }
@@ -647,7 +663,7 @@ fn left_by_a_dry_run(owned: bool, registry_path: &Path) -> Option<RegistryLeft> 
     let text = fs::read_to_string(registry_path).ok()?;
     let why = match owned {
         false => LeftWhy::NotCreatedByInit,
-        true if has_placeholder_slot(&text) => LeftWhy::WouldAsk,
+        true if has_placeholder_slot(&text) || has_utility_slot(&text) => LeftWhy::WouldAsk,
         true => return None,
     };
     Some(RegistryLeft { why, changes: Vec::new() })
@@ -685,7 +701,7 @@ fn left_line(path: std::path::Display, why: LeftWhy, endpoint_added: bool) -> St
             format!("profile registry: left as it is at {path}: it already existed, and there is no terminal to ask on")
         }
         LeftWhy::WouldAsk => {
-            format!("profile registry: already present at {path}; a run on a terminal would ask before filling in its models")
+            format!("profile registry: already present at {path}; a run on a terminal would ask before any change to its models")
         }
     }
 }
@@ -1219,6 +1235,11 @@ fn shipped_utility_binding(text: &str) -> Option<(String, Option<u32>)> {
     let window_of = |t: &str| utility_n_ctx_span(t).and_then(|(a, b)| t[a..b].parse::<u32>().ok());
     let shipped_window = window_of(EXAMPLE_PROFILES_JSON);
     Some((current.to_string(), window_of(text).filter(|w| Some(*w) == shipped_window)))
+}
+
+/// A utility binding the fills may change. Why: #3207, #3962.
+fn has_utility_slot(text: &str) -> bool {
+    shipped_utility_binding(text).is_some() && !utility_on_unmanaged_endpoint(text)
 }
 
 fn apply_utility_plan(text: &str, current: &str, plan: &UtilityPlan) -> Option<String> {

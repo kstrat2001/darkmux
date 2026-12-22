@@ -96,6 +96,10 @@ darkmux release.
   An existing `profiles.json` is asked about too: on a re-run, `init` names the worker and utility
   model changes it would make and writes them only after a yes. With no terminal it leaves the file
   and lists them. A registry `init` creates in the same run is still filled without a question.
+  Each file has its own consent: when `config.json` is missing but `profiles.json` exists, `init`
+  creates the config and still asks before it adds an engine or models to `profiles.json`.
+  `--dry-run` also says a real run would ask before any change to the models when only the shipped
+  utility model binding is left for `init` to change.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
   event and ends the stream ("The model called 'read_file' which is not among the offered

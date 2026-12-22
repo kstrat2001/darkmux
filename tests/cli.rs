@@ -12709,6 +12709,20 @@ fn init_takes_a_pick_from_the_engine_menu_as_the_yes_and_enter_as_no_engine() {
 /// Why: #3962.
 #[cfg(unix)]
 #[test]
+fn init_takes_a_menu_pick_as_the_yes_for_an_existing_registry_beside_a_new_config() {
+    let url = serve_one_model();
+    let at = PartialInstall::new();
+    fs::remove_file(at.dm.join("config.json")).unwrap();
+    fs::write(at.dm.join("profiles.json"), include_str!("../profiles.example.json")).unwrap();
+    let out = at.typing(&[], &url, b"2\n");
+    assert!(out.contains("more than one engine answers") && !out.contains("[y/N]"), "{out}");
+    assert!(at.engine().as_str().is_some_and(|e| e.starts_with("local-")), "{out}");
+    assert!(fs::read_to_string(at.dm.join("profiles.json")).unwrap().contains(&url), "{out}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
 fn init_dry_run_with_two_engines_answering_says_a_real_run_asks_which() {
     let url = serve_one_model();
     let at = PartialInstall::new();

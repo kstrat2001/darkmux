@@ -1501,6 +1501,65 @@ fn an_answering_server_is_recorded_in_an_existing_config_only_after_a_yes() {
     assert_eq!((r.engine_unrecorded, config_engine(&env)), (None, Some(id)));
 }
 
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_existing_registry_beside_a_new_config_takes_the_engine_only_after_a_yes() {
+    darkmux_types::run_in_own_process!();
+    for (answer, dry_run, why) in [
+        (Some(true), true, "would ask first: an engine answers at "),
+        (None, false, "it changes an existing profiles.json, and there is no terminal to ask on. `darkmux init --engine-url "),
+        (Some(false), false, "not confirmed. `darkmux init --engine-url "),
+        (Some(true), false, ""),
+    ] {
+        let mut env = InitEnv::new();
+        env.lms_missing();
+        env.write_registry(EXAMPLE_PROFILES_JSON);
+        let (base, server) = serve_models(&["m/one"], 1);
+        let mut says = Says::new(answer);
+
+        let r = init_asking(&InitOptions { dry_run, ..opts() }, &mut says).unwrap();
+        server.join().unwrap();
+
+        let unrecorded = r.engine_unrecorded.unwrap_or_default();
+        assert!(unrecorded.contains(why), "{why}: {unrecorded}");
+        assert!(r.config_created, "{why}: a missing config needs no question");
+        assert_eq!(says.asked.len(), usize::from(!dry_run), "{why}: {:?}", says.asked);
+        assert_eq!(env.config().exists(), !dry_run, "{why}");
+        if why.is_empty() {
+            for named in ["add that endpoint", "`m/one`", "remove the utility model binding"] {
+                assert!(says.asked[0].contains(named), "{named} not in {:?}", says.asked);
+            }
+            assert_eq!(config_engine(&env), Some(format!("local-{}", port_of(&base))));
+            assert_eq!(r.worker_model_filled.as_deref(), Some("m/one"));
+            continue;
+        }
+        assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "{why}: byte-identical");
+        assert!(dry_run || config_engine(&env).as_deref() == Some("lmstudio"), "{why}: no half record");
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_engine_that_changes_only_a_new_config_is_recorded_without_a_question() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let (base, server) = serve_models(&["a/one", shipped_utility()], 1);
+    let known = format!("\"endpoints\": {{ \"mine\": {{ \"url\": \"{base}\" }},");
+    let registry = EXAMPLE_PROFILES_JSON.replacen("\"endpoints\": {", &known, 1);
+    env.write_registry(&registry);
+    let mut says = Says::new(Some(false));
+
+    let r = init_asking(&opts(), &mut says).unwrap();
+    server.join().unwrap();
+
+    assert!(says.asked.is_empty(), "{:?}", says.asked);
+    assert_eq!((r.engine_unrecorded, config_engine(&env).as_deref()), (None, Some("mine")));
+    assert_eq!(env.read_registry(), registry);
+}
+
 /// A yes to the engine question, with `edit` made while it is open.
 fn yes_to_the_engine_with(edit: impl Fn(&InitEnv, &str)) -> (InitEnv, InitReport, String) {
     let mut env = InitEnv::new();
@@ -1877,7 +1936,7 @@ fn the_registry_lines_say_which_file_is_in_use_and_what_was_left_out() {
         ),
         (
             LeftWhy::WouldAsk,
-            "profile registry: already present at /h/.config/darkmux/profiles.json; a run on a terminal would ask before filling in its models".to_string(),
+            "profile registry: already present at /h/.config/darkmux/profiles.json; a run on a terminal would ask before any change to its models".to_string(),
         ),
     ];
     for (why, head) in heads {
@@ -1971,8 +2030,16 @@ fn a_dry_run_says_which_registry_it_would_leave_or_ask_about() {
     };
     let env = InitEnv::new();
     assert_eq!(left_by(&env), None, "no registry yet");
-    env.write_registry(&example_without_placeholder());
-    assert_eq!(left_by(&env), None, "nothing to fill");
+    let filled = example_without_placeholder();
+    env.write_registry(&filled);
+    assert_eq!(left_by(&env), Some(left(LeftWhy::WouldAsk, &[])), "the shipped utility binding is init's to change");
+    env.write_registry(&filled.replace(shipped_utility(), "operator/utility"));
+    assert_eq!(left_by(&env), None, "a hand-set utility");
+    let binding = format!("\"id\": \"{}\"", shipped_utility());
+    let served_elsewhere = filled.replace(&binding, &format!("{binding}, \"endpoint\": \"azure-openai\""));
+    assert_ne!(served_elsewhere, filled);
+    env.write_registry(&served_elsewhere);
+    assert_eq!(left_by(&env), None, "a utility on an endpoint darkmux does not manage");
     env.write_registry(EXAMPLE_PROFILES_JSON);
     assert_eq!(left_by(&env), Some(left(LeftWhy::WouldAsk, &[])));
     let env = InitEnv::new();
