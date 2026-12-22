@@ -666,7 +666,7 @@ fn settle_models(
 }
 
 fn report_unread(reason: String, engine: &ModelsEngine, report: &mut InitReport) {
-    if matches!(engine, ModelsEngine::Lmstudio) {
+    if !matches!(engine, ModelsEngine::Server { .. }) {
         report.utility_model_unfilled_reason = Some(reason.clone());
     }
     report.worker_model_unfilled_reason = Some(reason);

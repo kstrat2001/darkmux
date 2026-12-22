@@ -27,8 +27,8 @@ pub enum Found {
 impl Found {
     fn url(&self) -> Option<&str> {
         match self {
-            Found::Lmstudio => None,
             Found::Server { url, .. } => Some(url),
+            _ => None,
         }
     }
 
