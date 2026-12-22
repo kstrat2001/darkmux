@@ -125,7 +125,14 @@ pub fn mostly_repeats(handed: &str, reply: &str) -> bool {
     let reply = words(reply);
     let runs = reply.windows(MIN_OVERLAP_WORDS);
     let total = runs.len();
-    2 * runs.filter(|run| known.contains(run)).count() > total
+    2 * runs.filter(|run| known.contains(run)).count() > total && !mostly_new_words(&handed, &reply)
+}
+
+/// Why a patterned line about a new item is not a repeat: #3866.
+fn mostly_new_words(handed: &[String], reply: &[String]) -> bool {
+    let held: std::collections::HashSet<&String> = handed.iter().collect();
+    let distinct: std::collections::HashSet<&String> = reply.iter().collect();
+    2 * distinct.difference(&held).count() >= distinct.len()
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -341,6 +348,13 @@ mod tests {
         assert!(!mostly_repeats(handed, "six five four three two one"), "the same words in a new order are new");
         assert!(!mostly_repeats(handed, "one two"), "too short to hold a run");
         assert!(!mostly_repeats("", "one two three"));
+    }
+
+    #[test]
+    fn a_reply_with_half_its_distinct_words_new_does_not_mostly_repeat() {
+        let handed = "one two three four one two three four";
+        assert!(mostly_repeats(handed, "one two three four one two three four x y z"));
+        assert!(!mostly_repeats(handed, "one two three four one two three four w x y z"));
     }
 
     #[test]

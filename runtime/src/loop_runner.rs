@@ -328,6 +328,8 @@ struct TurnAccum {
     continues_by_note: bool,
     /// Why one call's worth: #3866.
     note_tail_bytes: Option<usize>,
+    /// Unmarked text banked as thought because it requoted the thought: #3866.
+    unmarked: String,
     rereads_in_a_row: u32,
 }
 
@@ -341,10 +343,24 @@ impl TurnAccum {
     fn absorb_reply(&mut self, reasoning: &str, content: &str) {
         let stitched = self.stitch(reasoning, content);
         if stitched.closes_thought {
+            self.close_thought();
             self.bank_closing(&stitched.reasoning, &stitched.content);
-        } else {
-            self.absorb(&stitched.reasoning, &stitched.content);
+            return;
         }
+        if self.requotes_unmarked(content) {
+            let new = crate::cut_turn::trim_overlap(&self.unmarked, content).to_string();
+            self.unmarked.push_str(&new);
+        }
+        self.absorb(&stitched.reasoning, &stitched.content);
+        if self.think_closed {
+            self.unmarked.clear();
+        }
+    }
+
+    fn requotes_unmarked(&self, content: &str) -> bool {
+        self.replies_to_a_note()
+            && crate::cut_turn::leading_think(content).is_none()
+            && self.requotes_inline_thought(content)
     }
 
     fn bank_closing(&mut self, reasoning: &str, answer: &str) {
@@ -402,10 +418,10 @@ impl TurnAccum {
             && crate::cut_turn::trim_overlap(&self.thought, rest).len() < rest.len()
     }
 
-    fn slice_kind(&self, reasoning: &str, content: &str) -> SliceKind {
+    fn slice_kind(&self, reasoning: &str, content: &str, has_calls: bool) -> SliceKind {
         if self.adds_nothing(reasoning, content) {
             SliceKind::Nothing
-        } else if self.only_rereads_the_note(reasoning, content) {
+        } else if !has_calls && self.only_rereads_the_note(reasoning, content) {
             SliceKind::Reread
         } else {
             SliceKind::Progress
@@ -522,8 +538,10 @@ impl TurnAccum {
         }
     }
 
+    /// Why unmarked text is the answer when no close ever marked it as thought: #3866.
     fn close_thought(&mut self) {
         self.think_closed = true;
+        self.answer.push_str(&std::mem::take(&mut self.unmarked));
     }
 
     fn prefill_body(&self) -> String {
@@ -696,6 +714,7 @@ impl TurnAccum {
         self.carries_own_opener = false;
         self.prefill_at = None;
         self.superseded = false;
+        self.unmarked.clear();
         self.rereads_in_a_row = 0;
     }
 }
@@ -771,16 +790,15 @@ fn recover_intra_turn_stall(
     trajectory: &mut Trajectory,
     turns: u32,
     completion_tokens: Option<u32>,
-    stall_recoveries_used: &mut u32,
+    stall_recoveries_used: u32,
     stall_recovery_budget: u32,
     bound: BoundRef,
 ) {
     messages.pop();
-    *stall_recoveries_used = stall_recoveries_used.saturating_add(1);
     trajectory.append_intra_turn_stall_recovered(
         turns,
         completion_tokens,
-        *stall_recoveries_used,
+        stall_recoveries_used,
         stall_recovery_budget,
         bound,
     );

@@ -124,8 +124,10 @@ darkmux release.
   rereading it. The note now carries at most one call's worth of reasoning
   (`runtime.max_tokens_per_call`) and says when the beginning was left out; the answer so far is
   always whole. Replies that mostly repeat the reasoning they were handed, as many in a row as
-  `runtime.max_stall_recoveries`, close the thought and ask for the final answer. The recorded run,
-  replayed, stops at its tenth call. A thought that keeps adding something new is not closed. The
+  `runtime.max_stall_recoveries`, close the thought and ask for the final answer; as many again end
+  the dispatch. The recorded run, replayed, stops at its tenth call. A healthy thought that repeats
+  itself, such as one rewriting similar code, can be closed too: 1 of 168 local thoughts cut every
+  16,000 characters, more at smaller caps (#3866 has the figures). The
   context-window check now counts what is sent, so a long banked thought no longer trims tool
   results that fit, and a stall that ends a dispatch hands over the answer text of its last call.
 - **A cut-off reply's reasoning is kept once, and its answer whole (#3856).** Reasoning that arrived

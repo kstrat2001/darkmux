@@ -294,7 +294,7 @@ fn rereads_are_counted_in_a_row_and_start_over_with_progress_or_a_new_turn() {
     let reread = "once more: we should inspect the config file before we answer the question at hand";
     let mut turn = turn_after(true, &[(thought, "")]);
     let step = |turn: &mut TurnAccum, reasoning: &str, content: &str| {
-        let slice = turn.slice_kind(reasoning, content);
+        let slice = turn.slice_kind(reasoning, content, false);
         turn.count(slice);
         (slice, turn.rereads_in_a_row, turn.stalls(slice, 2))
     };
@@ -346,4 +346,209 @@ fn a_finished_reply_is_read_by_how_its_thought_was_marked() {
     assert_eq!(finish(inline(), "then reply</think>The answer."), "The answer.");
     assert_eq!(finish(separate(), "Write `</think>` last."), "Write `</think>` last.");
     assert_eq!(finish(inline(), "<think>\nstill going"), "we should read the config file first still going");
+}
+
+const CUT_DRAFT: &str =
+    "Let me draft it. \"A pepper mill cracks whole peppercorns. Freshly ground pepper is more fragrant than pre";
+const REQUOTED: &str = "Freshly ground pepper is more fragrant than pre-ground pepper. The grinder has ";
+
+#[test]
+#[serial_test::serial]
+fn an_answer_that_opens_by_requoting_the_cut_thought_is_all_delivered() {
+    let inline = format!("<think>\n{CUT_DRAFT}");
+    let run = |first: Reply, rest: &[&str]| {
+        let mut replies = vec![first, reply(Some(REQUOTED), None, "length", 100, 500)];
+        replies.extend(rest[1..].iter().map(|c| reply(Some(c), None, "length", 100, 500)));
+        replies.push(reply(Some(rest[0]), None, "stop", 100, 5));
+        delivered(run_scenario(thinking_with(500, "requoted_answer", replies)))
+    };
+    let first = || reply(Some(&inline), None, "length", 100, 500);
+    assert_eq!(run(first(), &["two burrs."]), format!("{REQUOTED}two burrs."));
+    assert_eq!(run(first(), &["burrs.", "two "]), format!("{REQUOTED}two burrs."));
+    assert_eq!(run(first(), &["burrs.", "The grinder has two "]), format!("{REQUOTED}two burrs."));
+    assert_eq!(run(first(), &["\n</think>\n\nTwo burrs."]).trim(), "Two burrs.", "a real close makes it thought");
+    assert_eq!(run(first(), &["burrs.", "\n</think>\n\nTwo "]).trim(), "Two burrs.", "and so does one in a cut reply");
+    let separate = reasoning_reply(CUT_DRAFT, None, "length", 500);
+    assert_eq!(run(separate, &["two burrs."]), format!("{REQUOTED}two burrs."));
+}
+
+#[test]
+fn a_continuing_endpoints_requote_stays_in_the_thought_when_it_closes() {
+    let mut turn = turn_after(false, &[("", "<think>\nwe read the config file "), ("", "read the config file and")]);
+    turn.close_thought();
+    assert_eq!(turn.answer, "");
+}
+
+#[test]
+fn a_new_turn_forgets_the_requote_of_the_one_before() {
+    let mut turn = turn_after(true, &[("", "<think>\nwe read the config file "), ("", "read the config file and")]);
+    turn.abandon(&mut vec![]);
+    turn.close_thought();
+    assert_eq!(turn.answer, "");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_requote_that_reopens_the_think_block_stays_thought() {
+    let first = "<think>\nwe should read the config file first ";
+    let ran = run_scenario(thinking_with(500, "requote_reopened", vec![
+        reply(Some(first), None, "length", 100, 500),
+        reply(Some(&format!("{first}and then the tests ")), None, "length", 100, 500),
+        reply(Some("The answer."), None, "stop", 100, 5),
+    ]));
+    assert_eq!(delivered(ran), "The answer.");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_patterned_thought_about_new_items_is_not_closed() {
+    type Line = fn(usize) -> String;
+    let shapes: [Line; 3] = [
+        |n| format!("- [x] src/file{n}.rs: read it, no unwrap on user input, no change needed here\n"),
+        |n| format!("{{\"id\": {n}, \"kind\": \"invoice\", \"currency\": \"USD\", \"paid\": true, \"cents\": {}}},\n", n * 37),
+        |n| format!("    if let Some(v) = args.get(\"key{n}\") {{ cfg.key{n} = v.parse().map_err(|e| bad(e))?; }}\n"),
+    ];
+    for line in shapes {
+        let part = |c: usize| (c * 24..c * 24 + 24).map(line).collect::<String>();
+        let mut replies: Vec<Reply> = (0..5).map(|c| reasoning_reply(&part(c), None, "length", 500)).collect();
+        replies.push(reasoning_reply("that is all", Some("All checked."), "stop", 5));
+        let ran = run_scenario(thinking_with(500, "patterned", replies));
+        assert!(ran.requests.iter().all(|b| !b.contains("Do not reason further")), "{}", line(1));
+        assert_eq!(delivered(ran), "All checked.");
+    }
+}
+
+fn reread_again(times: usize) -> Reply {
+    reasoning_reply(&format!("look {times} more: {}", fresh_reasoning(1)), None, "length", 500)
+}
+
+#[test]
+#[serial_test::serial]
+fn rereads_spend_none_of_the_budget_a_later_answer_needs() {
+    for (budget, rereads) in [(1, 1), (2, 3)] {
+        let mut replies = vec![reasoning_reply(&fresh_reasoning(1), None, "length", 500)];
+        replies.extend((0..rereads).map(reread_again));
+        replies.extend(["The answer starts ", "and goes on "].map(|c| reply(Some(c), None, "length", 100, 500)));
+        replies.push(reply(Some("and ends."), None, "stop", 100, 5));
+        let mut s = thinking_with(500, "rereads_then_answer", replies);
+        s.max_stall_recoveries = Some(budget);
+        assert_eq!(delivered(run_scenario(s)), "The answer starts and goes on and ends.", "budget {budget}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn an_empty_reply_after_a_closed_thought_spends_the_budget_and_the_answer_finishes() {
+    let ran = run_scenario(thinking_with(500, "empty_after_close", vec![
+        reasoning_reply("a plan", Some("The answer starts "), "length", 500),
+        reply(None, None, "length", 100, 500),
+        reply(Some("and ends."), None, "stop", 100, 5),
+    ]));
+    assert_eq!(delivered(ran), "The answer starts and ends.");
+}
+
+#[test]
+#[serial_test::serial]
+fn a_closed_thought_reread_as_often_as_the_stall_budget_escalates() {
+    let mut replies = vec![reasoning_reply(&fresh_reasoning(1), None, "length", 500)];
+    replies.extend((0..9).map(reread_again));
+    let ran = run_scenario(thinking_with(500, "rereads_after_close", replies));
+    assert_eq!(ran.requests.len(), 5, "two close the thought, two more end the dispatch");
+    assert!(stalled(&ran.result.unwrap()));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_per_call_cap_of_zero_hands_back_the_whole_thought() {
+    let ran = run_scenario(thinking_with(0, "cap_zero", vec![
+        reasoning_reply("a plan in full", None, "length", 500),
+        reply(Some("Done."), None, "stop", 100, 5),
+    ]));
+    let note = crate::cut_turn::note("<think>\na plan in full", false);
+    assert_eq!(last_text(&ran.requests[1]), format!("do the task\n\n{note}"));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_reply_cut_inside_a_tool_call_is_not_a_reread() {
+    let cut_call = |lead: &str| {
+        let half = calls(&[("edit", r#"{"path": "/w/a", "new_string": "fn a"#)]);
+        let mut v = chat_response_json(None, Some(half), "length", 100, 500);
+        v["choices"][0]["message"]["reasoning_content"] =
+            format!("{lead}The parser drops the last row, so I will rewrite the file and then run the tests. ").into();
+        (NOW, JSON, v.to_string())
+    };
+    let ran = run_scenario(thinking_with(500, "cut_call", vec![
+        cut_call("I have what I need. "),
+        cut_call("OK. "),
+        cut_call("Right, again. "),
+        reply(Some("Done."), None, "stop", 100, 5),
+    ]));
+    let note = last_text(&ran.requests[3]);
+    assert!(note.contains(crate::cut_turn::CUT_TURN_NOTE_CONTINUE), "{note}");
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+
+    fn words(&mut self, tag: &str) -> String {
+        let letters = |n: u64| (0..6).map(|i| char::from(b'a' + (n >> (4 * i) & 15) as u8)).collect::<String>();
+        (0..3 + self.roll(5)).map(|_| format!("{tag}{} ", letters(self.roll(u64::MAX)))).collect()
+    }
+}
+
+/// One generated restarting turn: its `(reasoning, content)` replies and the answer they hold.
+fn generated_turn(dice: &mut Dice) -> (Vec<(String, String)>, String) {
+    let (calls, marks) = (2 + dice.roll(4), dice.roll(3));
+    let first_answer = dice.roll(calls);
+    let (mut slices, mut answer, mut last_thought) = (Vec::new(), String::new(), String::new());
+    for call in 0..calls {
+        let inline = marks == 1 || (marks == 2 && dice.roll(2) == 1);
+        let answers = call >= first_answer;
+        let thinks = call == 0 || !answers || dice.roll(2) == 0;
+        let thought = if thinks { dice.words("t") } else { String::new() };
+        let requoted = if dice.roll(3) == 0 { last_thought.clone() } else { String::new() };
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        match (thinks, inline) {
+            (true, true) => content = format!("<think>\n{requoted}{thought}{}", if answers { "\n</think>\n\n" } else { "" }),
+            (true, false) => reasoning = format!("{requoted}{thought}"),
+            (false, _) => {}
+        }
+        if answers {
+            let lead = if thinks || call != first_answer { String::new() } else { requoted };
+            let part = lead + &dice.words("a");
+            content += &part;
+            answer += &part;
+        }
+        if thinks {
+            last_thought = thought;
+        }
+        slices.push((reasoning, content));
+    }
+    (slices, answer)
+}
+
+#[test]
+fn generated_restarting_turns_deliver_their_answer_and_nothing_else() {
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+    for _ in 0..2_000 {
+        let (slices, answer) = generated_turn(&mut dice);
+        let mut turn = TurnAccum { continues_by_note: true, ..TurnAccum::default() };
+        let mut messages = vec![Message::user("u")];
+        let (last, cut) = slices.split_last().unwrap();
+        for (reasoning, content) in cut {
+            turn.absorb_reply(reasoning, content);
+            turn.hand_back(&mut messages);
+        }
+        let mut done = Message::assistant_prefill(last.1.clone());
+        turn.fold(&mut messages, &mut done);
+        assert_eq!(done.content.unwrap(), answer, "{slices:?}");
+    }
 }

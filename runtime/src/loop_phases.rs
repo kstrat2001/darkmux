@@ -121,6 +121,7 @@ impl<'a> AgentLoop<'a> {
                 superseded: false,
                 continues_by_note: false,
                 note_tail_bytes: None,
+                unmarked: String::new(),
                 rereads_in_a_row: 0,
             },
             None => TurnAccum::default(),
@@ -155,7 +156,7 @@ impl<'a> AgentLoop<'a> {
             eprintln!("{w}");
         }
         let limits = Limits::resolve(knobs, inactivity_budget_secs, turn_delay_ms, streaming);
-        turn.note_tail_bytes = Some(limits.one_call_bytes());
+        turn.note_tail_bytes = limits.one_call_bytes();
         Self {
             client: w.client,
             compactor_client: w.compactor_client,
@@ -1477,9 +1478,8 @@ impl<'a> AgentLoop<'a> {
         // Why: #3856.
         let separate_reasoning = message.reasoning_content.as_deref().unwrap_or("");
         // Emptiness is judged on this call, not the turn: #1221, #3833.
-        let slice = self.turn.slice_kind(separate_reasoning, content_slice);
-        let stalled = self.turn.stalls(slice, self.limits.stall_recovery_budget);
-        let effect = length_effect(&self.state, &self.limits, is_useless_stall, cap_cliff, stalled);
+        let slice = self.turn.slice_kind(separate_reasoning, content_slice, has_tool_calls(message));
+        let effect = self.cut_effect(slice, is_useless_stall, cap_cliff);
         // Why this call is banked before any exit: #3866.
         self.turn.count(slice);
         self.turn.absorb_reply(separate_reasoning, content_slice);
@@ -1488,7 +1488,7 @@ impl<'a> AgentLoop<'a> {
             LengthEffect::Escalate => Some(self.escalate_stall()),
             LengthEffect::Checkpoint => self.checkpoint(call),
             LengthEffect::RecoverStall => {
-                self.recover_cut_stall(call);
+                self.recover_cut_stall(call, slice);
                 None
             }
         };
@@ -1512,13 +1512,23 @@ impl<'a> AgentLoop<'a> {
         Ok(None)
     }
 
-    /// Why: #3866.
-    fn recover_cut_stall(&mut self, call: &Call) {
+    /// Why rereads close an open thought and end a closed one: #3866.
+    fn cut_effect(&self, slice: SliceKind, is_useless_stall: bool, cap_cliff: bool) -> LengthEffect {
+        let stalled = self.turn.stalls(slice, self.limits.stall_recovery_budget);
+        match length_effect(&self.state, &self.limits, is_useless_stall, cap_cliff, stalled) {
+            LengthEffect::RecoverStall if slice == SliceKind::Reread && self.turn.think_closed => LengthEffect::Escalate,
+            effect => effect,
+        }
+    }
+
+    /// Why a reread spends none of the stall budget: #3866.
+    fn recover_cut_stall(&mut self, call: &Call, slice: SliceKind) {
         if self.turn.replies_to_a_note() && self.turn.writing_thought() {
             self.turn.close_thought();
+            self.turn.rereads_in_a_row = 0;
         }
         self.record_discarded_calls(call.cut);
-        self.recover_stall(call);
+        self.recover_stall(call, u32::from(slice != SliceKind::Reread));
         if self.turn.replies_to_a_note() {
             self.turn.hand_back(&mut self.messages);
         }
@@ -1528,18 +1538,13 @@ impl<'a> AgentLoop<'a> {
         let (stall_recoveries_used, stall_recovery_budget) =
             (self.state.stall_recoveries_used, self.limits.stall_recovery_budget);
         // Why the line says the budget decays: #2229.
-        eprintln!(
-            "darkmux-runtime: escalation_triggered — intra-turn \
-             stall recovery budget ({stall_recoveries_used}/\
-             {stall_recovery_budget}, decays by one per productive turn) \
-             is exhausted; the nudge isn't breaking the pattern. \
-             Emitting EscalationTriggered for frontier handoff. (#2229)"
-        );
+        eprintln!("{}", stall_escalation_line(stall_recoveries_used, stall_recovery_budget));
         let final_answer = self.turn.answer_at_escalation();
         self.escalate(EscalationReason::IntraTurnStallExhausted, final_answer)
     }
 
-    fn recover_stall(&mut self, call: &Call) {
+    fn recover_stall(&mut self, call: &Call, spent: u32) {
+        self.state.stall_recoveries_used = self.state.stall_recoveries_used.saturating_add(spent);
         // Why an empty completion keeps the stall recovery and the accumulation: #1221.
         // Why the nudge goes ahead of the prefill: #3824, #3833.
         let bound = call.bound.cut_bound(call.cut);
@@ -1548,7 +1553,7 @@ impl<'a> AgentLoop<'a> {
             self.trajectory,
             self.state.turns,
             call.completion_tokens,
-            &mut self.state.stall_recoveries_used,
+            self.state.stall_recoveries_used,
             self.limits.stall_recovery_budget,
             bound,
         );
@@ -1755,6 +1760,18 @@ fn context_overflow(call: &Call) -> anyhow::Error {
     )
 }
 
+fn stall_escalation_line(used: u32, budget: u32) -> String {
+    let why = if used < budget {
+        format!("{budget} calls in a row only reread the closed reasoning they were handed")
+    } else {
+        format!(
+            "intra-turn stall recovery budget ({used}/{budget}, decays by one per productive turn) \
+             is exhausted; the nudge isn't breaking the pattern"
+        )
+    };
+    format!("darkmux-runtime: escalation_triggered — {why}. Emitting EscalationTriggered for frontier handoff. (#2229)")
+}
+
 fn stall_recovered_line(empty: bool, turns: u32, budget: &str, hit: &str) -> String {
     let what = if empty {
         "with an EMPTY completion, so there is nothing to resume. Dropped the useless turn"
@@ -1779,6 +1796,13 @@ mod line_tests {
         assert!(!line.contains("  "), "{line}");
         assert!(line.contains("turn 7 hit the boundary with an EMPTY completion, so there is nothing to resume."), "{line}");
         assert!(line.contains("budget 1/3 used, hit the generation check-in."), "{line}");
+    }
+
+    #[test]
+    fn an_escalation_says_whether_the_budget_or_the_rereads_ended_it() {
+        assert!(stall_escalation_line(2, 2).contains("budget (2/2, decays by one per productive turn) is exhausted; the nudge"));
+        let rereads = stall_escalation_line(0, 2);
+        assert!(rereads.contains("2 calls in a row only reread") && !rereads.contains("exhausted"), "{rereads}");
     }
 
     /// Why: #3866.
