@@ -31,12 +31,18 @@ pub fn isolation_from(manifest: &Value, workload: Option<&Value>, why: &mut Vec<
     let sandbox = sandbox_of(iso.get("sandbox").and_then(Value::as_str));
     let tests = tests_of(iso.get("tests").and_then(Value::as_str));
     let docker = sandbox == Some(docker());
+    let tested = tests.filter(|_| !tests_never_started(iso));
     json!({
         "sandbox": sandbox,
         "tests": tests,
         "image": if docker { image_of(iso, workload, why) } else { None },
-        "runtimes": runtimes_of(iso, sandbox, tests, why),
+        "runtimes": runtimes_of(iso, sandbox, tested, why),
     })
+}
+
+/// Absent on an older run, whose tests are taken to have run where it placed them. Why: #3861.
+fn tests_never_started(iso: &Value) -> bool {
+    iso.get("tests_never_started").and_then(Value::as_bool) == Some(true)
 }
 
 fn sandbox_of(value: Option<&str>) -> Option<&'static str> {

@@ -1414,6 +1414,7 @@ mod tests {
             runtimes: Default::default(),
             image_runtimes: Default::default(),
             default_runtimes: Default::default(),
+            tests_never_started: false,
             sandbox: sandbox.map(str::to_string),
             tests: None,
             image_not_used: image_not_used.map(str::to_string),

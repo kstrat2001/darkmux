@@ -176,20 +176,35 @@ pub fn run_bounded_capped(cmd: Command, timeout: Duration, cap: usize) -> (Bound
     spawn_and_poll(cmd, timeout, cap)
 }
 
-fn spawn_and_poll(mut cmd: Command, timeout: Duration, cap: usize) -> (Bounded, OutputCut) {
+/// Also whether the command began: it was spawned and its stdout opens with `opening`. Why: #3861.
+pub fn run_bounded_opening(cmd: Command, timeout: Duration, opening: &str) -> (Bounded, bool) {
+    if darkmux_types::interrupt::is_set() {
+        return (Bounded::Interrupted, false);
+    }
+    let ((ran, _), drains) = spawn_and_watch(cmd, timeout, OUTPUT_CAP_BYTES);
+    (ran, drains.is_some_and(|d| d.opened_with(opening.as_bytes())))
+}
+
+fn spawn_and_poll(cmd: Command, timeout: Duration, cap: usize) -> (Bounded, OutputCut) {
+    spawn_and_watch(cmd, timeout, cap).0
+}
+
+/// No drains when nothing was spawned.
+fn spawn_and_watch(mut cmd: Command, timeout: Duration, cap: usize) -> ((Bounded, OutputCut), Option<Drains>) {
     pipe_into_own_group(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (Bounded::SpawnFailed(e), OutputCut::default()),
+        Err(e) => return ((Bounded::SpawnFailed(e), OutputCut::default()), None),
     };
     let pid = child.id();
     darkmux_types::child_registry::register(pid);
     // Signaled, never joined: a process the command forks inherits the pipe's write end, so a join can wait forever.
     // Why: #3914.
     let (out, err, eof) = spawn_drains(&mut child, cap);
-    let outcome = poll_child(&mut child, pid, timeout, &Drains { out, err, eof });
+    let drains = Drains { out, err, eof };
+    let outcome = poll_child(&mut child, pid, timeout, &drains);
     darkmux_types::child_registry::deregister(pid);
-    outcome
+    (outcome, Some(drains))
 }
 
 fn pipe_into_own_group(cmd: &mut Command) {
@@ -216,6 +231,17 @@ struct Drains {
     out: DrainBuf,
     err: DrainBuf,
     eof: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drains {
+    /// A stopped command's last output may still be in the pipe, so a miss is read again at EOF.
+    fn opened_with(&self, opening: &[u8]) -> bool {
+        let opens = || self.out.lock().is_ok_and(|b| b.head.starts_with(opening));
+        opens() || {
+            drains_reached_eof(&self.eof, DRAIN_GRACE);
+            opens()
+        }
+    }
 }
 
 fn poll_child(child: &mut std::process::Child, pid: u32, timeout: Duration, drains: &Drains) -> (Bounded, OutputCut) {
@@ -769,6 +795,26 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(matches!(out, Bounded::SpawnFailed(_)), "got {out:?}");
+    }
+
+    /// Why: #3861.
+    #[test]
+    #[serial_test::serial]
+    fn a_command_began_only_when_it_was_spawned_and_printed_its_opening() {
+        darkmux_types::run_in_own_process!();
+        let began = |command: &str, opening: &str| run_bounded_opening(sh(command), Duration::from_secs(1), opening);
+        assert!(matches!(began("echo up; sleep 30", "up\n"), (Bounded::TimedOut { .. }, true)));
+        assert!(matches!(began("sleep 30", "up\n"), (Bounded::TimedOut { .. }, false)), "stopped before its opening");
+        assert!(matches!(began("echo up; exit 3", "up\n"), (Bounded::Finished { code: Some(3), .. }, true)));
+        assert!(matches!(began("exit 125", "up\n"), (Bounded::Finished { code: Some(125), .. }, false)));
+        assert!(matches!(began("true", ""), (Bounded::Finished { success: true, .. }, true)), "no opening to wait for");
+        let gone = run_bounded_opening(Command::new("darkmux-no-such-binary-3861"), Duration::from_secs(5), "");
+        assert!(matches!(gone, (Bounded::SpawnFailed(_), false)), "{gone:?}");
+        darkmux_types::interrupt::reset_for_test();
+        darkmux_types::interrupt::raise_for_test();
+        let stopped = began("true", "");
+        darkmux_types::interrupt::reset_for_test();
+        assert!(matches!(stopped, (Bounded::Interrupted, false)), "{stopped:?}");
     }
 
     #[test]

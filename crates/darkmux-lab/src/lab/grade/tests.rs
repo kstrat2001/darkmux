@@ -1960,39 +1960,87 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
 #[test]
 fn the_suites_undeclared_builds_join_what_the_run_recorded() {
     let tmp = TempDir::new().unwrap();
-    let loaded = |runtimes: serde_json::Value| crate::workloads::types::LoadedWorkload {
-        manifest: serde_json::from_value(serde_json::json!({
-            "workload": {"id": "w", "provider": "coding-task", "runtimes": runtimes}
-        }))
-        .unwrap(),
-        base_dir: tmp.path().to_path_buf(),
-        source: crate::workloads::types::WorkloadSource::User,
-        lab_inputs: None,
-        image_runtimes: Default::default(),
-        placement: None,
-    };
     let write_run = |isolation: serde_json::Value| {
         fs::write(tmp.path().join("manifest.json"), serde_json::json!({"isolation": isolation}).to_string()).unwrap();
     };
     let recorded = || serde_json::json!(RunManifest::read(tmp.path()).unwrap().isolation.unwrap().default_runtimes);
     let runner = Runner::host();
-    let got = |version: &str| {
-        crate::lab::runtimes::keep(&mut runner.builds.borrow_mut(), &[("node".to_string(), version.to_string())].into());
-    };
+    let got = |version: &str| runner.note_start(&[("node".to_string(), version.to_string())].into());
     let before = serde_json::json!({"model": {"node": ["24.22.3"]}});
-    let run = serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "default_runtimes": before.clone()});
 
-    write_run(run.clone());
-    record_suite_builds(tmp.path(), &loaded(serde_json::json!({})), &runner).unwrap();
+    write_run(serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "default_runtimes": before.clone()}));
+    record_suite_builds(tmp.path(), &runner).unwrap();
     assert_eq!(recorded(), before, "a suite that got none adds none");
     got("24.22.3");
-    record_suite_builds(tmp.path(), &loaded(serde_json::json!({"node": "24"})), &runner).unwrap();
-    assert_eq!(recorded(), before, "a declared runtime is in `runtimes`");
-    note_suite_builds(tmp.path(), &loaded(serde_json::json!({})), Some(&runner));
+    note_suite_builds(tmp.path(), Some(&runner));
     assert_eq!(recorded(), serde_json::json!({"model": {"node": ["24.22.3"]}, "tests": {"node": ["24.22.3"]}}));
     got("22.23.5");
-    record_suite_builds(tmp.path(), &loaded(serde_json::json!({})), &runner).unwrap();
+    record_suite_builds(tmp.path(), &runner).unwrap();
     assert_eq!(recorded()["tests"], serde_json::json!({"node": ["22.23.5", "24.22.3"]}), "both, never the last alone");
+}
+
+/// Why: #3861.
+#[test]
+fn a_runtime_the_run_recorded_as_declared_is_never_recorded_twice() {
+    let tmp = TempDir::new().unwrap();
+    let doc = serde_json::json!({"isolation": {"sandbox": "seatbelt", "tests": "seatbelt", "runtimes": {"node": "24.22.3"}}});
+    fs::write(tmp.path().join("manifest.json"), doc.to_string()).unwrap();
+    let runner = Runner::host();
+    runner.note_start(&[("node".to_string(), "24.22.3".to_string())].into());
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(tmp.path().join("manifest.json")).unwrap()).unwrap();
+    let shared = crate::lab::submit::isolation::isolation_from(&after, None, &mut Vec::new());
+    assert_eq!(shared["runtimes"].as_array().map(Vec::len), Some(1), "{shared}");
+}
+
+/// Why: #3861.
+#[test]
+fn only_a_suite_that_started_clears_the_mark_that_no_test_did() {
+    let tmp = TempDir::new().unwrap();
+    let doc = serde_json::json!({"isolation": {"sandbox": "docker", "tests": "docker:x", "tests_never_started": true}});
+    fs::write(tmp.path().join("manifest.json"), doc.to_string()).unwrap();
+    let marked = || RunManifest::read(tmp.path()).unwrap().isolation.unwrap().tests_never_started;
+    let runner = Runner::host();
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    assert!(marked(), "no suite started");
+    runner.note_start(&Default::default());
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    assert!(!marked(), "a suite that got no build still started");
+}
+
+/// Why: #3861.
+#[test]
+#[serial_test::serial]
+fn record_is_refused_when_the_declared_runtimes_are_not_the_runs() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let _home = Home::set(&home);
+    if darkmux_platform::current().node_release_platform().is_none() {
+        return;
+    }
+    let (declared, none) = (serde_json::json!({"node": "24"}), serde_json::json!({}));
+    let supplied = serde_json::json!({"node": "24.22.3"});
+    for (ran, now, says) in [
+        (&supplied, &none, "node 24.22.3 (the run's) and none (this regrade's)"),
+        (&none, &declared, "node, none (the run's) and 24.22.3 (this regrade's)"),
+    ] {
+        let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+            m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": "host", "runtimes": ran});
+        });
+        let doc = home.join("workloads/w.json");
+        let mut w: serde_json::Value = serde_json::from_str(&fs::read_to_string(&doc).unwrap()).unwrap();
+        w["workload"]["runtimes"] = now.clone();
+        fs::write(&doc, w.to_string()).unwrap();
+        let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+        let why = format!("{:#}", regrade_at(&run_dir, None, true).err().expect("refused"));
+        assert!(why.contains("not recorded") && why.contains(says) && why.contains("without --record"), "{why}");
+        assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before, "nothing recorded");
+        if now == &none {
+            assert!(regrade_at(&run_dir, None, false).unwrap().passed(), "a plain regrade still runs");
+        }
+        fs::remove_dir_all(tmp.path().join("runs")).unwrap();
+    }
 }
 
 /// Why: #3861.

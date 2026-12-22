@@ -1,7 +1,7 @@
 //! (#2973, #906) Running model-written code (a mod's test, a lab verify, a grader suite): by default in a locked-down
 //! sandbox. [`Placement::Host`] runs it as the darkmux user, only by the operator's explicit choice.
 
-use crate::bounded_command::{run_bounded, Bounded};
+use crate::bounded_command::{run_bounded, run_bounded_opening, Bounded};
 use crate::managed_toolchain::Supplied;
 use darkmux_sandbox::{Access, DockerBackend, Limits, Mount, Network, Query, SandboxBackend, SandboxHandle, SandboxPolicy};
 use std::path::{Path, PathBuf};
@@ -231,11 +231,12 @@ pub fn run(placement: &Placement, run: &Run, timeout: Duration) -> Result<Bounde
     run_supplied(placement, run, timeout).map(|(ran, _)| ran)
 }
 
-/// (#3861) [`run`], with the builds darkmux supplied to the command.
-pub fn run_supplied(placement: &Placement, run: &Run, timeout: Duration) -> Result<(Bounded, Supplied), NotRun> {
+/// (#3861) [`run`], with the builds darkmux supplied to the command; `None` when the command never started.
+pub fn run_supplied(placement: &Placement, run: &Run, timeout: Duration) -> Result<(Bounded, Option<Supplied>), NotRun> {
     let (cmd, container, supplied) = command(placement, run)?;
     let Some(handle) = container else {
-        return Ok(with_supplied(run_bounded(cmd, timeout), supplied));
+        let (ran, began) = run_bounded_opening(cmd, timeout, "");
+        return Ok((ran, began.then_some(supplied)));
     };
     reap_orphaned_containers_in(darkmux_sandbox::for_handle(&handle));
     let sentinel_dir = sentinel_dir_for(&handle.id, run.tree)
@@ -243,21 +244,13 @@ pub fn run_supplied(placement: &Placement, run: &Run, timeout: Duration) -> Resu
     if let Err(e) = write_sentinel(&sentinel_dir) {
         return Err(NotRun(format!("could not write the mount check in {}: {e}", sentinel_dir.display())));
     }
-    let ran = run_bounded(cmd, timeout);
+    let (ran, began) = run_bounded_opening(cmd, timeout, &format!("{STARTED_LINE}\n"));
     if matches!(ran, Bounded::TimedOut { .. } | Bounded::Interrupted) {
         // Killing the `docker run` client does not stop its container.
         remove_container(&handle);
     }
     let _ = std::fs::remove_dir_all(&sentinel_dir);
-    started(ran, handle.backend).map(|ran| with_supplied(ran, supplied))
-}
-
-/// A command that never started used no build. Why: #3861.
-fn with_supplied(ran: Bounded, supplied: Supplied) -> (Bounded, Supplied) {
-    match ran {
-        Bounded::SpawnFailed(_) => (ran, Supplied::new()),
-        _ => (ran, supplied),
-    }
+    started(ran, handle.backend).map(|ran| (ran, began.then_some(supplied)))
 }
 
 /// `create_dir` and `create_new` refuse anything already there, a link included, so nothing is followed.
@@ -635,12 +628,39 @@ mod tests {
         assert_eq!(supplied(&Placement::Host, ""), Supplied::new(), "the host's own");
     }
 
+    /// Why: #3861.
     #[test]
+    #[serial_test::serial]
     fn a_command_that_never_started_used_no_build() {
-        let supplied = Supplied::from([("node".to_string(), "24.22.3".to_string())]);
-        let failed = Bounded::SpawnFailed(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
-        assert!(with_supplied(failed, supplied.clone()).1.is_empty());
-        assert_eq!(with_supplied(Bounded::TimedOut { seconds: 1 }, supplied.clone()).1, supplied);
+        darkmux_types::run_in_own_process!();
+        let tree = tempfile::TempDir::new().unwrap();
+        let gone = tree.path().join("gone");
+        let r = Run { command: "true", tree: tree.path(), workdir: "", ..a_run(&[], None) };
+        let got = |r: &Run| run_supplied(&Placement::Host, r, Duration::from_secs(20)).unwrap();
+        assert!(matches!(got(&r), (Bounded::Finished { .. }, Some(_))));
+        let unspawned = got(&Run { tree: &gone, ..r.clone() });
+        assert!(matches!(unspawned, (Bounded::SpawnFailed(_), None)), "{unspawned:?}");
+        darkmux_types::interrupt::reset_for_test();
+        darkmux_types::interrupt::raise_for_test();
+        let interrupted = got(&r);
+        darkmux_types::interrupt::reset_for_test();
+        assert!(matches!(interrupted, (Bounded::Interrupted, None)), "{interrupted:?}");
+    }
+
+    /// Why: #3861.
+    #[test]
+    #[serial_test::serial] // puts a fake docker first on PATH
+    fn a_sandbox_stopped_before_its_command_started_used_no_build() {
+        for (hang, began) in [(false, true), (true, false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (_, prev) = fake_docker(dir.path(), "", hang);
+            let tree = dir.path().join("tree");
+            std::fs::create_dir(&tree).unwrap();
+            let r = Run { command: "true", tree: &tree, workdir: "", ..a_run(&[], None) };
+            let ran = run_supplied(&Placement::Container("img:1".into(), darkmux_sandbox::BackendKind::Docker), &r, Duration::from_secs(2));
+            restore_path(prev);
+            assert_eq!(ran.unwrap().1.is_some(), began, "hang {hang}");
+        }
     }
 
     #[test]

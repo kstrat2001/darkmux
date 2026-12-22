@@ -5761,6 +5761,23 @@ S(("127.0.0.1", port), H).serve_forever()
         assert_eq!(got.path.as_deref(), Some(want.as_str()));
     }
 
+    /// Why: #3861.
+    #[test]
+    fn a_dispatch_whose_sandbox_never_started_used_no_build() {
+        let node: crate::managed_toolchain::Supplied = [("node".to_string(), "24.22.3".to_string())].into();
+        let silent = darkmux_trajectory::TrajectoryFold::default();
+        let mut began = darkmux_trajectory::TrajectoryFold::default();
+        began.events = 1;
+        for never in [125, 71, -1] {
+            assert!(used_builds(&node, never, &silent).is_empty(), "exit {never} with nothing from the runtime");
+        }
+        for (exit_code, trajectory) in [(0, &silent), (0, &began), (1, &began), (137, &began), (-1, &began)] {
+            assert_eq!(used_builds(&node, exit_code, trajectory), node, "exit {exit_code}: the runtime ran");
+        }
+        let src = include_str!("dispatch_internal.rs");
+        assert!(src.contains("runtimes: used_builds(&run.runtimes, exit_code, &trajectory_summary.fold),"));
+    }
+
     #[test]
     #[serial_test::serial]
     fn a_dispatch_toolchain_is_the_lab_workloads_declared_runtimes() {

@@ -122,6 +122,9 @@ pub struct RunIsolation {
     /// (#3861) Builds a host sandbox got that the workload does not declare, under the part that ran them: `model`, `tests`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub default_runtimes: std::collections::BTreeMap<String, Builds>,
+    /// (#3861) Written only when true: no test command and no suite of this run started, so its tests used no build.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tests_never_started: bool,
     /// (#3831) Kept, so an older darkmux rewriting the manifest never drops a newer field.
     #[serde(flatten)]
     pub extras: Map<String, Value>,
@@ -541,13 +544,22 @@ mod tests {
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), tests_never_started: false, sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["isolation"], json!({"sandbox": "seatbelt", "tests": "seatbelt", "image_not_used": "node:22"}));
         assert_eq!(serde_json::from_value::<RunManifest>(v).unwrap(), m);
         assert_eq!(serde_json::from_value::<RunManifest>(json!({"run_id": "r"})).unwrap().isolation, None);
+    }
+
+    /// Why: #3861.
+    #[test]
+    fn tests_that_never_started_are_written_only_when_so() {
+        let wrote = |tests_never_started| serde_json::to_value(RunIsolation { tests_never_started, ..Default::default() }).unwrap();
+        assert_eq!(wrote(false), json!({}));
+        assert_eq!(wrote(true), json!({"tests_never_started": true}));
+        assert!(serde_json::from_value::<RunIsolation>(wrote(true)).unwrap().tests_never_started);
     }
 
     #[test]

@@ -6533,11 +6533,24 @@ fn close_container_run(
         stdout,
         stderr,
         session_id: session.clone(),
-        runtimes: run.runtimes.clone(),
+        runtimes: used_builds(&run.runtimes, exit_code, &trajectory_summary.fold),
         execution: Some(execution.clone()),
         out_dir: Some(host_out.clone()),
         trajectory: Some(trajectory_summary.fold),
     })
+}
+
+/// Only the runtime writes a trajectory or exits 0, so neither means its sandbox never started it. Why: #3861.
+fn used_builds(
+    supplied: &crate::managed_toolchain::Supplied,
+    exit_code: i32,
+    trajectory: &darkmux_trajectory::TrajectoryFold,
+) -> crate::managed_toolchain::Supplied {
+    if exit_code == 0 || trajectory.events > 0 {
+        supplied.clone()
+    } else {
+        Default::default()
+    }
 }
 
 /// (#1955) Only a `trajectory_path` under the container mount, in a JSON object; anything else is returned as is.

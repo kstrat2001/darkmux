@@ -1102,7 +1102,7 @@ pub(crate) fn apply(
         let baseline = baseline_test_count(fixture)?;
         Some(graded.tests_passed? as i64 - baseline as i64)
     });
-    note_suite_builds(run_dir, loaded, runner.as_ref().ok());
+    note_suite_builds(run_dir, runner.as_ref().ok());
     let record = record_or_stop(run_dir, graded, &ungraded, stopped)?;
     let passed = ungraded.passed && record.passed;
     let details = RunManifest::read(run_dir)
@@ -1117,23 +1117,26 @@ pub(crate) fn apply(
 }
 
 /// Best effort: provenance never fails a run. Why: #489, #3861.
-fn note_suite_builds(run_dir: &Path, loaded: &crate::workloads::types::LoadedWorkload, runner: Option<&Runner>) {
-    if let Some(Err(e)) = runner.map(|r| record_suite_builds(run_dir, loaded, r)) {
+fn note_suite_builds(run_dir: &Path, runner: Option<&Runner>) {
+    if let Some(Err(e)) = runner.map(|r| record_suite_builds(run_dir, r)) {
         eprintln!("darkmux: warn: could not record the runtimes the grader's suite got: {e:#}");
     }
 }
 
-fn record_suite_builds(run_dir: &Path, loaded: &crate::workloads::types::LoadedWorkload, runner: &Runner) -> Result<()> {
+/// Set against what the run recorded, never the workload as it is now. Why: #3861.
+fn record_suite_builds(run_dir: &Path, runner: &Runner) -> Result<()> {
     use crate::lab::runtimes::{add_builds, undeclared};
-    let got = undeclared(&loaded.manifest.workload.runtimes, &Default::default(), &runner.builds.borrow());
-    if got.is_empty() {
+    let builds = runner.builds.borrow();
+    let Some(got) = builds.as_ref() else {
         return Ok(());
-    }
+    };
     let mut manifest = RunManifest::read(run_dir)?;
     let Some(isolation) = manifest.isolation.as_mut() else {
         return Ok(());
     };
+    let got = undeclared(&isolation.runtimes, &Default::default(), got);
     add_builds(&mut isolation.default_runtimes, got);
+    isolation.tests_never_started = false;
     manifest.write(run_dir)
 }
 
@@ -1241,7 +1244,7 @@ fn grade_kept(
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
     let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
-    record.then(|| record_suite_builds(run_dir, &loaded, &runner)).transpose()?;
+    record.then(|| record_suite_builds(run_dir, &runner)).transpose()?;
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     Ok(graded)
 }
@@ -1332,13 +1335,28 @@ fn placed_for_regrade(
         (false, Some(note)) => eprintln!("{note}"),
         (false, None) => {}
     }
-    let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(&placement));
-    refuse_runtime_drift(manifest.isolation.as_ref(), &now)?;
+    refuse_moved_runtimes(manifest, loaded, &placement, record)?;
     if record && suite_in_image(&placement) {
         let measured = crate::lab::runtimes::measure_in_image_of(loaded, &placement, probe)?;
         refuse_image_drift(manifest.isolation.as_ref(), &measured, crate::lab::runtimes::image_label(loaded))?;
     }
     Ok(placement)
+}
+
+/// Another declaration is refused only under `--record`; another build always is. Why: #3831, #3861.
+fn refuse_moved_runtimes(
+    manifest: &RunManifest,
+    loaded: &crate::workloads::types::LoadedWorkload,
+    placement: &crate::providers::coding_task::RunPlacement,
+    record: bool,
+) -> Result<()> {
+    let ran = manifest.isolation.as_ref();
+    let now = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, crate::lab::runtimes::supplied_here(placement));
+    refuse_runtime_drift(ran, &now)?;
+    if record {
+        refuse_declaration_drift(ran, &now)?;
+    }
+    Ok(())
 }
 
 /// No grade of a run that recorded no placement could be shown to be where its tests ran. Why: #3832.
@@ -1378,6 +1396,26 @@ fn refuse_runtime_drift(ran: Option<&crate::lab::manifest::RunIsolation>, now: &
     bail!(
         "this regrade would run the suite on another build than the run did: {}. A grade on another build is not \
          this run's grade; regrade with the darkmux that pins the run's build",
+        moved.join("; ")
+    )
+}
+
+/// Another build of a runtime both have is [`refuse_runtime_drift`]'s to name. Why: #3861.
+fn refuse_declaration_drift(ran: Option<&crate::lab::manifest::RunIsolation>, now: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    let ran = ran.map(|i| i.runtimes.clone()).unwrap_or_default();
+    let dropped = ran.iter().filter(|(name, _)| !now.contains_key(*name));
+    let added = now.iter().filter(|(name, _)| !ran.contains_key(*name));
+    let moved: Vec<String> = dropped
+        .map(|(name, version)| format!("{name} {version} (the run's) and none (this regrade's)"))
+        .chain(added.map(|(name, version)| format!("{name}, none (the run's) and {version} (this regrade's)")))
+        .collect();
+    if moved.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "not recorded: the runtimes darkmux supplies for this workload's `runtimes` are not the ones the run recorded: \
+         {}. Declare them as they were for the run and grade it with --record again, or grade it without --record to \
+         see the result here",
         moved.join("; ")
     )
 }

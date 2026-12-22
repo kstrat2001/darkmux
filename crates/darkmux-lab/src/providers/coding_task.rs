@@ -264,7 +264,7 @@ impl WorkloadProvider for CodingTaskProvider {
                 final_hash,
                 refused_artifacts: &refused_artifacts,
                 verify: verify_outcome,
-                test_builds: verify.as_ref().map(VerifyPlan::builds).unwrap_or_default(),
+                test_builds: verify.as_ref().and_then(VerifyPlan::builds),
                 placement,
             },
             &dispatched,
@@ -767,8 +767,8 @@ pub(crate) struct TestRunner {
     /// Says why Docker was needed when a contained run could not start; `None` on the host. Why: #3112.
     pub read: Option<darkmux_sandbox::Selection>,
     pub runtimes: darkmux_crew::managed_toolchain::Declarations,
-    /// What its commands got, over every start. Why: #3861.
-    pub builds: std::cell::RefCell<crate::lab::manifest::Builds>,
+    /// What its commands got, over every start; `None` until one started. Why: #3861.
+    pub builds: std::cell::RefCell<Option<crate::lab::manifest::Builds>>,
 }
 
 /// Read once per run, so the prompt, verify, dispatch, manifest and grader agree by construction.
@@ -831,8 +831,14 @@ impl TestRunner {
         timeout: std::time::Duration,
     ) -> std::result::Result<Bounded, contained_command::NotRun> {
         let (ran, got) = contained_command::run_supplied(&self.placement, run, timeout)?;
-        crate::lab::runtimes::keep(&mut self.builds.borrow_mut(), &got);
+        if let Some(got) = got {
+            self.note_start(&got);
+        }
         Ok(ran)
+    }
+
+    pub(crate) fn note_start(&self, got: &darkmux_crew::managed_toolchain::Supplied) {
+        crate::lab::runtimes::keep(self.builds.borrow_mut().get_or_insert_default(), got);
     }
 
     /// Where the run's sandbox places `tree`, which is `/workspace` only under Docker. Why: #3112.
@@ -858,7 +864,7 @@ pub(crate) struct VerifyPlan {
 }
 
 impl VerifyPlan {
-    fn builds(&self) -> crate::lab::manifest::Builds {
+    fn builds(&self) -> Option<crate::lab::manifest::Builds> {
         self.runner.builds.borrow().clone()
     }
 }
@@ -1043,6 +1049,7 @@ pub(crate) fn run_isolation(
         runtimes: Default::default(),
         image_runtimes: Default::default(),
         default_runtimes: Default::default(),
+        tests_never_started: false,
     }
 }
 
@@ -1060,6 +1067,7 @@ pub(crate) fn dispatch_isolation(
         runtimes: Default::default(),
         image_runtimes: Default::default(),
         default_runtimes: Default::default(),
+        tests_never_started: false,
     }
 }
 
@@ -1080,8 +1088,8 @@ pub(crate) struct FinishInputs<'a> {
     pub final_hash: Option<String>,
     pub refused_artifacts: &'a [RefusedArtifact],
     pub verify: Option<crate::workloads::types::VerifyOutcome>,
-    /// What the verify command got; the grader adds its suite's. Why: #3861.
-    pub test_builds: crate::lab::manifest::Builds,
+    /// What the verify command got, `None` when none started; the grader adds its suite's. Why: #3861.
+    pub test_builds: Option<crate::lab::manifest::Builds>,
     pub placement: RunPlacement,
 }
 
@@ -1115,8 +1123,9 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
                 default_runtimes: crate::lab::runtimes::undeclared(
                     &f.loaded.manifest.workload.runtimes,
                     &model_builds,
-                    &f.test_builds,
+                    f.test_builds.as_ref().unwrap_or(&crate::lab::manifest::Builds::new()),
                 ),
+                tests_never_started: f.test_builds.is_none(),
                 ..run_isolation(
                     f.loaded.manifest.workload.image.as_deref(),
                     f.placement.tests_on_host,
@@ -1438,9 +1447,40 @@ mod tests {
             fs::create_dir_all(&run_dir).unwrap();
             let node = [("node".to_string(), "24.22.3".to_string())].into();
             let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: node };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: builds("node", &["22.23.5"]), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Some(builds("node", &["22.23.5"])), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["isolation"].get("default_runtimes").cloned(), want, "declared {declared:?}: {manifest}");
+        }
+    }
+
+    /// Why: #3861.
+    #[test]
+    fn the_manifest_says_when_no_test_command_started() {
+        let tmp = TempDir::new().unwrap();
+        let loaded = make_loaded(basic_spec(), tmp.path().to_path_buf());
+        let profile = darkmux_types::Profile::default();
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        for (i, (test_builds, want)) in [(None, Some(true)), (Some(Default::default()), None)].into_iter().enumerate() {
+            let run_dir = tmp.path().join(format!("started{i}"));
+            fs::create_dir_all(&run_dir).unwrap();
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds, placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
+            assert_eq!(manifest["isolation"].get("tests_never_started").and_then(|v| v.as_bool()), want, "case {i}: {manifest}");
+        }
+    }
+
+    /// Why: #3861.
+    #[test]
+    #[serial_test::serial]
+    fn a_verify_command_counts_as_started_only_when_it_was() {
+        let tmp = TempDir::new().unwrap();
+        let loaded = make_loaded(verify_spec("true"), tmp.path().to_path_buf());
+        for (sandbox, started) in [(tmp.path().join("gone"), false), (tmp.path().to_path_buf(), true)] {
+            let plan = verify_plan(&loaded, &sandbox, |_| Ok(TestRunner::host())).unwrap().unwrap();
+            let outcome = run_verify_command(Some(&plan), tmp.path(), &sandbox).unwrap().unwrap();
+            assert_eq!(outcome.passed, started, "{}", outcome.details);
+            assert_eq!(plan.builds().is_some(), started, "{}", outcome.details);
         }
     }
 
@@ -1464,7 +1504,7 @@ mod tests {
         run_verify_command(Some(&plan), tmp.path(), &sandbox).unwrap();
         let out = fs::read_to_string(tmp.path().join("verify-output.txt")).unwrap();
         assert!(out.contains("v22.23.5"), "{out}");
-        assert_eq!(plan.builds(), builds("node", &["22.23.5"]));
+        assert_eq!(plan.builds(), Some(builds("node", &["22.23.5"])));
     }
 
     /// Why: #3832.
@@ -1546,7 +1586,7 @@ mod tests {
         let node = darkmux_types::config_access::toolchains_dir().join(format!("node-24.22.3-{platform}/bin/node"));
         assert!(outcome.passed, "{out}");
         assert!(out.contains("v24.22.3") && out.contains(node.to_str().unwrap()), "{out}");
-        assert_eq!(plan.unwrap().builds(), builds("node", &["24.22.3"]), "a start's build is kept (#3861)");
+        assert_eq!(plan.unwrap().builds(), Some(builds("node", &["24.22.3"])), "a start's build is kept (#3861)");
     }
 
     /// Why: #3831.
@@ -2889,6 +2929,7 @@ mod tests {
                 runtimes: Default::default(),
                 image_runtimes: Default::default(),
                 default_runtimes: Default::default(),
+                tests_never_started: false,
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),
                 image_not_used: None,

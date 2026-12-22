@@ -204,6 +204,26 @@ fn a_default_runtime_is_shared_for_the_parts_that_got_it() {
     );
 }
 
+/// Why: #3861.
+#[test]
+fn a_run_whose_tests_never_started_shares_no_tests_use() {
+    let (ours, image) = (json!({"node": "24.22.3"}), json!({"node": "24.11.0"}));
+    let by_model = |version: &str, from: &str| json!([entry("node", version, "24", from, &["model"])]);
+    for (iso, want) in [
+        (json!({"sandbox": "seatbelt", "tests": "seatbelt", "runtimes": ours}), by_model("24.22.3", "darkmux")),
+        (json!({"sandbox": "docker", "tests": "docker:x", "image_runtimes": image}), by_model("24.11.0", "image")),
+        (json!({"sandbox": "docker", "tests": "host", "runtimes": ours, "image_runtimes": image}), by_model("24.11.0", "image")),
+    ] {
+        let mut marked = iso.clone();
+        marked["tests_never_started"] = json!(true);
+        let v = shared(&manifest(marked), &workload(None, json!({})));
+        assert_eq!(v["runtimes"], want, "{iso}");
+        let started = shared(&manifest(iso.clone()), &workload(None, json!({})));
+        assert_eq!(v["tests"], started["tests"], "the placement is shared as before");
+        assert!(started["runtimes"].to_string().contains("tests"), "{started}");
+    }
+}
+
 /// The site refuses a bundle that names one runtime from one source twice. Why: #3861.
 #[test]
 fn a_run_that_got_two_builds_of_a_runtime_names_neither_and_says_why() {
