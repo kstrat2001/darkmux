@@ -326,6 +326,8 @@ struct TurnAccum {
     superseded: bool,
     /// Why: #3833.
     continues_by_note: bool,
+    /// Why: #3866.
+    restart_reasoning_continuations: u32,
 }
 
 impl TurnAccum {
@@ -334,24 +336,49 @@ impl TurnAccum {
         self.abandon(messages);
     }
 
-    /// Why: #3833.
+    /// Why: #3833, #3866.
     fn absorb_reply(&mut self, reasoning: &str, content: &str) {
         let stitched = self.stitch(reasoning, content);
-        self.absorb(&stitched.reasoning, &stitched.content);
+        if stitched.closed_think {
+            self.is_reasoning = true;
+            self.thought.push_str(&stitched.reasoning);
+            self.think_closed = true;
+            self.answer.push_str(&stitched.content);
+        } else {
+            self.absorb(&stitched.reasoning, &stitched.content);
+        }
     }
 
     fn stitch(&self, reasoning: &str, content: &str) -> Stitched {
         if !(self.continues_by_note && self.prefill_at.is_some()) {
-            return Stitched { reasoning: reasoning.to_string(), content: content.to_string(), repeated: false };
+            return Stitched {
+                reasoning: reasoning.to_string(),
+                content: content.to_string(),
+                repeated: false,
+                closed_think: false,
+            };
         }
-        let (opened, rest) = crate::cut_turn::split_leading_think(content);
-        let joined = format!("{reasoning}{opened}");
+        let parts = crate::cut_turn::split_leading_think_parts(content);
+        // Why: #3856.
+        let joined = if !reasoning.is_empty() && reasoning.trim() == parts.reasoning.trim() {
+            parts.reasoning.to_string()
+        } else {
+            format!("{reasoning}{}", parts.reasoning)
+        };
         let new_reasoning = crate::cut_turn::trim_overlap(&self.thought, &joined);
-        let into_thought = !self.think_closed && self.is_reasoning && new_reasoning.trim().is_empty();
+        // Why: #3866.
+        let closed_think = parts.closed || (!reasoning.trim().is_empty() && !parts.rest.trim().is_empty());
+        let into_thought =
+            !self.think_closed && !closed_think && self.is_reasoning && new_reasoning.trim().is_empty();
         let banked = if into_thought { &self.thought } else { &self.answer };
-        let new_content = crate::cut_turn::trim_overlap(banked, rest);
-        let repeated = new_reasoning.len() < joined.len() || new_content.len() < rest.len();
-        Stitched { reasoning: new_reasoning.to_string(), content: new_content.to_string(), repeated }
+        let new_content = crate::cut_turn::trim_overlap(banked, parts.rest);
+        let repeated = new_reasoning.len() < joined.len() || new_content.len() < parts.rest.len();
+        Stitched {
+            reasoning: new_reasoning.to_string(),
+            content: new_content.to_string(),
+            repeated,
+            closed_think,
+        }
     }
 
     /// Why a repeat of the banked tail also adds nothing: #3833.
@@ -361,6 +388,27 @@ impl TurnAccum {
         left == 0 || (s.repeated && left < crate::cut_turn::MIN_OVERLAP_CHARS)
     }
 
+    /// Why: #3866.
+    fn adds_only_reasoning_on_restart(&self, reasoning: &str, content: &str) -> bool {
+        if !(self.continues_by_note && self.prefill_at.is_some()) {
+            return false;
+        }
+        let s = self.stitch(reasoning, content);
+        if self.think_closed || s.closed_think {
+            return s.content.trim().is_empty() && !s.reasoning.trim().is_empty();
+        }
+        if let Some(at) = s.content.find(crate::budget_request::THINK_CLOSE.trim()) {
+            let after = &s.content[at + crate::budget_request::THINK_CLOSE.trim().len()..];
+            return after.trim().is_empty();
+        }
+        let trimmed = s.content.trim_start();
+        let opener = crate::budget_request::THINK_OPEN.trim();
+        let closer = crate::budget_request::THINK_CLOSE.trim();
+        let opens_inline =
+            trimmed.starts_with(opener) && trimmed.matches(opener).count() > trimmed.matches(closer).count();
+        self.is_reasoning || !s.reasoning.trim().is_empty() || opens_inline
+    }
+
     /// The only place the regions grow: #3894.
     fn absorb(&mut self, reasoning: &str, content: &str) {
         // After the close everything is answer, and the model may close the block
@@ -368,11 +416,19 @@ impl TurnAccum {
         if !self.think_closed {
             if let Some(at) = content.find(crate::budget_request::THINK_CLOSE.trim()) {
                 let (before, after) = content.split_at(at);
-                let after = &after[crate::budget_request::THINK_CLOSE.trim().len()..];
                 self.is_reasoning = true;
-                if self.thought.is_empty() && before.trim_start().starts_with(crate::budget_request::THINK_OPEN.trim()) {
-                    self.carries_own_opener = true;
+                if before.trim_start().starts_with(crate::budget_request::THINK_OPEN.trim()) {
+                    // Why: #3856.
+                    let parts = crate::cut_turn::split_leading_think_parts(content);
+                    if !reasoning.is_empty() && reasoning.trim() != parts.reasoning.trim() {
+                        self.thought.push_str(reasoning);
+                    }
+                    self.thought.push_str(parts.reasoning);
+                    self.think_closed = true;
+                    self.answer.push_str(parts.rest);
+                    return;
                 }
+                let after = &after[crate::budget_request::THINK_CLOSE.trim().len()..];
                 self.thought.push_str(reasoning);
                 self.thought.push_str(before);
                 self.think_closed = true;
@@ -475,7 +531,7 @@ impl TurnAccum {
         self.prefill_at = Some(messages.len() - 1);
     }
 
-    /// Why: #3833.
+    /// Why: #3833, #3866.
     fn as_sent(&self, messages: &[Message]) -> Vec<Message> {
         let mut sent = messages.to_vec();
         let is_prefill = |i: usize| sent.get(i).is_some_and(|m| m.role == "assistant");
@@ -484,9 +540,40 @@ impl TurnAccum {
         if written.trim().is_empty() {
             sent.remove(i);
         } else {
-            sent[i] = Message::system(crate::cut_turn::note(&written, self.think_closed));
+            let bounded = self.bounded_note_written(&written);
+            sent[i] = Message::system(crate::cut_turn::note(&bounded, self.think_closed));
         }
         sent
+    }
+
+    /// Bounds `self.thought` directly from structured regions when live (immune to
+    /// literal `</think>` in thought and preserving `self.answer` verbatim): #3866.
+    fn bounded_note_written(&self, written: &str) -> String {
+        let max_bytes = crate::cut_turn::RESTART_THOUGHT_TAIL_BYTES;
+        if self.thought.is_empty() {
+            return crate::cut_turn::bound_thought_in_note(written, max_bytes);
+        }
+        let raw_thought = if self.carries_own_opener {
+            let open = crate::budget_request::THINK_OPEN.trim();
+            self.thought
+                .trim_start()
+                .strip_prefix(open)
+                .map(|s| s.strip_prefix('\n').unwrap_or(s))
+                .unwrap_or(&self.thought)
+        } else {
+            &self.thought
+        };
+        if raw_thought.len() <= max_bytes {
+            return written.to_string();
+        }
+        let tail = crate::cut_turn::bound_tail(raw_thought, max_bytes);
+        let mut body = if self.think_closed {
+            crate::budget_request::conclude_now_prefill(tail)
+        } else {
+            crate::budget_request::continue_thinking_prefill(tail)
+        };
+        body.push_str(&self.answer);
+        body
     }
 
     /// Why ahead of the prefill: #3833.
@@ -568,6 +655,7 @@ impl TurnAccum {
         self.carries_own_opener = false;
         self.prefill_at = None;
         self.superseded = false;
+        self.restart_reasoning_continuations = 0;
     }
 }
 
@@ -586,6 +674,7 @@ struct Stitched {
     reasoning: String,
     content: String,
     repeated: bool,
+    closed_think: bool,
 }
 
 /// Why three bounds, checked in this order: #2171. Why it can differ from

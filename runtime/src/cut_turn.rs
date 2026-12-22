@@ -63,24 +63,79 @@ pub fn note(written: &str, concluded: bool) -> String {
     format!("{CUT_TURN_NOTE_OPEN}{written}{close}")
 }
 
-/// Splits a leading think block off as `(reasoning, rest)`; an unclosed one is all
-/// reasoning: #3833.
-pub fn split_leading_think(content: &str) -> (&str, &str) {
+/// Parts of a leading `<think>` block, keeping whether it closed: #3833, #3856, #3866.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeadingThink<'a> {
+    pub reasoning: &'a str,
+    pub closed: bool,
+    pub rest: &'a str,
+}
+
+pub fn split_leading_think_parts(content: &str) -> LeadingThink<'_> {
     let open = crate::budget_request::THINK_OPEN.trim();
     let close = crate::budget_request::THINK_CLOSE.trim();
     let Some(after) = content.trim_start().strip_prefix(open) else {
-        return ("", content);
+        return LeadingThink { reasoning: "", closed: false, rest: content };
     };
     let after = after.strip_prefix('\n').unwrap_or(after);
     match after.find(close) {
         Some(at) => {
             let inner = &after[..at];
-            (
-                inner.strip_suffix('\n').unwrap_or(inner),
-                after[at + close.len()..].trim_start(),
-            )
+            LeadingThink {
+                reasoning: inner.strip_suffix('\n').unwrap_or(inner),
+                closed: true,
+                rest: after[at + close.len()..].trim_start(),
+            }
         }
-        None => (after, ""),
+        None => LeadingThink { reasoning: after, closed: false, rest: "" },
+    }
+}
+
+/// Keeps the thought carried in a restart note constant-size: #3866.
+pub const RESTART_THOUGHT_TAIL_BYTES: usize = 2048;
+
+/// Reasoning-only restart continuations allowed before closing the thought and
+/// spending the stall budget: #3866.
+pub const RESTART_REASONING_GRACE_CALLS: u32 = 2;
+
+/// UTF-8-safe tail of `text` of at most `max_bytes`, snapped after leading
+/// whitespace within 64 bytes so a word is not split in half: #3866.
+pub fn bound_tail(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut from = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    let tail = &text[from..];
+    tail.find(char::is_whitespace)
+        .filter(|&ws| ws <= 64)
+        .map(|ws| tail[ws..].trim_start())
+        .filter(|t| !t.is_empty())
+        .unwrap_or(tail)
+}
+
+/// Bounds the leading thought region of `written` to a UTF-8-safe tail of at most
+/// `max_thought_bytes`, preserving short thoughts and any answer verbatim: #3866.
+pub fn bound_thought_in_note(written: &str, max_thought_bytes: usize) -> String {
+    if !written.trim_start().starts_with(crate::budget_request::THINK_OPEN.trim()) {
+        return written.to_string();
+    }
+    let parts = split_leading_think_parts(written);
+    if parts.reasoning.len() <= max_thought_bytes {
+        return written.to_string();
+    }
+    let tail = bound_tail(parts.reasoning, max_thought_bytes);
+    if parts.closed {
+        format!(
+            "{}{tail}{}{}",
+            crate::budget_request::THINK_OPEN,
+            crate::budget_request::THINK_CLOSE,
+            parts.rest
+        )
+    } else {
+        format!("{}{tail}", crate::budget_request::THINK_OPEN)
     }
 }
 
@@ -179,19 +234,25 @@ mod tests {
     #[test]
     fn a_leading_think_block_splits_off_as_reasoning() {
         assert_eq!(
-            split_leading_think("<think>\nmore\n</think>\n\nends here."),
-            ("more", "ends here.")
+            split_leading_think_parts("<think>\nmore\n</think>\n\nends here."),
+            LeadingThink { reasoning: "more", closed: true, rest: "ends here." }
         );
         assert_eq!(
-            split_leading_think("  <think>still going"),
-            ("still going", "")
+            split_leading_think_parts("  <think>still going"),
+            LeadingThink { reasoning: "still going", closed: false, rest: "" }
         );
-        assert_eq!(split_leading_think("ends here."), ("", "ends here."));
         assert_eq!(
-            split_leading_think("quote <think> later"),
-            ("", "quote <think> later")
+            split_leading_think_parts("ends here."),
+            LeadingThink { reasoning: "", closed: false, rest: "ends here." }
         );
-        assert_eq!(split_leading_think(""), ("", ""));
+        assert_eq!(
+            split_leading_think_parts("quote <think> later"),
+            LeadingThink { reasoning: "", closed: false, rest: "quote <think> later" }
+        );
+        assert_eq!(
+            split_leading_think_parts(""),
+            LeadingThink { reasoning: "", closed: false, rest: "" }
+        );
     }
 
     #[test]
@@ -269,5 +330,30 @@ mod tests {
             "y ".repeat(OVERLAP_WINDOW_BYTES)
         );
         assert!(trim_overlap(&far, "words that repeat far back z").starts_with("words"));
+    }
+
+    /// Why: #3866.
+    #[test]
+    fn bound_thought_in_note_caps_long_thoughts_and_keeps_short_and_answer_verbatim() {
+        let short = "<think>\nThe file holds a greeting, so I";
+        assert_eq!(bound_thought_in_note(short, RESTART_THOUGHT_TAIL_BYTES), short);
+        let plain = "plain answer text ".repeat(300);
+        assert_eq!(bound_thought_in_note(&plain, RESTART_THOUGHT_TAIL_BYTES), plain);
+
+        let long_body = format!("{}é final words", "alpha beta ".repeat(400));
+        let open = format!("<think>\n{long_body}");
+        let bounded_open = bound_thought_in_note(&open, 256);
+        assert!(bounded_open.starts_with("<think>\n"), "{bounded_open}");
+        assert!(bounded_open.ends_with("final words"), "{bounded_open}");
+        assert!(bounded_open.len() <= 256 + crate::budget_request::THINK_OPEN.len());
+
+        let closed = format!("<think>\n{long_body}\n</think>\nThe real answer so far.");
+        let bounded_closed = bound_thought_in_note(&closed, 256);
+        assert!(bounded_closed.starts_with("<think>\n"), "{bounded_closed}");
+        assert!(
+            bounded_closed.ends_with("\n</think>\nThe real answer so far."),
+            "{bounded_closed}"
+        );
+        assert!(bounded_closed.len() < 350);
     }
 }

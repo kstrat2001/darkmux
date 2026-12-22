@@ -84,7 +84,6 @@ struct Call {
     call_plan: Vec<CallFate>,
     planned_tool_calls: Option<Vec<ToolCall>>,
     assistant_message: Message,
-    per_turn_reasoning: String,
     effective_finish_reason: String,
 }
 
@@ -121,6 +120,7 @@ impl<'a> AgentLoop<'a> {
                 prefill_at: seat_resumed_prefill(&mut messages),
                 superseded: false,
                 continues_by_note: false,
+                restart_reasoning_continuations: 0,
             },
             None => TurnAccum::default(),
         };
@@ -740,7 +740,6 @@ impl<'a> AgentLoop<'a> {
             call_plan: plan.call_plan,
             planned_tool_calls: plan.tool_calls,
             assistant_message,
-            per_turn_reasoning,
             effective_finish_reason,
         })
     }
@@ -1473,19 +1472,46 @@ impl<'a> AgentLoop<'a> {
         // an unknown cut reads as ours: #1221, #2836.
         let cap_cliff = call.cut.is_ours_or_unknown();
         let content_slice = message.content.as_deref().unwrap_or("");
+        // Why: #3856.
+        let separate_reasoning = message.reasoning_content.as_deref().unwrap_or("");
         // Emptiness is judged on this call, not the turn: #1221. A reply that only repeats
         // the banked tail adds nothing too: #3833.
-        let this_call_produced_nothing = self.turn.adds_nothing(&call.per_turn_reasoning, content_slice);
-        match length_effect(&self.state, &self.limits, is_useless_stall, cap_cliff, this_call_produced_nothing) {
+        let this_call_produced_nothing = self.turn.adds_nothing(separate_reasoning, content_slice);
+        // Why: #3866.
+        let reasoning_only_restart =
+            !this_call_produced_nothing && self.turn.adds_only_reasoning_on_restart(separate_reasoning, content_slice);
+        let restart_reasoning_stalled = reasoning_only_restart
+            && self.turn.restart_reasoning_continuations.saturating_add(1)
+                > crate::cut_turn::RESTART_REASONING_GRACE_CALLS;
+        match length_effect(
+            &self.state,
+            &self.limits,
+            is_useless_stall,
+            cap_cliff,
+            this_call_produced_nothing || restart_reasoning_stalled,
+        ) {
             LengthEffect::Overflow => return Err(context_overflow(call)),
             LengthEffect::Escalate => return Ok(Some(self.escalate_stall())),
             LengthEffect::RecoverStall | LengthEffect::Checkpoint => {}
         }
+        if reasoning_only_restart {
+            self.turn.restart_reasoning_continuations =
+                self.turn.restart_reasoning_continuations.saturating_add(1);
+        } else if !this_call_produced_nothing {
+            self.turn.restart_reasoning_continuations = 0;
+        }
         // Why a silent checkpoint, handed back as a prefill, with the closing delimiter as
         // the switch and the slice routed by region: #1221.
-        self.turn.absorb_reply(&call.per_turn_reasoning, content_slice);
-        if this_call_produced_nothing {
+        self.turn.absorb_reply(separate_reasoning, content_slice);
+        if this_call_produced_nothing || restart_reasoning_stalled {
+            if restart_reasoning_stalled && !self.turn.think_closed {
+                self.turn.close_thought();
+            }
+            self.record_discarded_calls(call.cut);
             self.recover_stall(call);
+            if self.turn.has_prefill() {
+                self.turn.hand_back(&mut self.messages);
+            }
         } else if let Some(outcome) = self.checkpoint(call) {
             return Ok(Some(outcome));
         }

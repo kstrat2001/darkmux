@@ -734,6 +734,144 @@ fn a_restarted_reply_that_opens_a_new_think_block_keeps_it_out_of_the_answer() {
     assert_eq!(delivered(ran), "The answer begins and then it ends.");
 }
 
+/// Why: #3856.
+#[test]
+#[serial_test::serial]
+fn an_inline_think_reply_banks_its_reasoning_once_at_a_checkpoint() {
+    let replies = || {
+        vec![
+            reply(Some("<think>\nfirst reasoning\n</think>\n\nThe answer begins "), None, "length", 100, 500),
+            reply(Some("and finishes here."), None, "stop", 120, 5),
+        ]
+    };
+    let mut s = Scenario::new("inline_think_continues", replies());
+    s.max_tokens_per_call = Some(500);
+    let ran = run_scenario(s);
+    let prefill = &last_texts(&ran.requests[1], 1)[0];
+    assert_eq!(prefill, "<think>\nfirst reasoning\n</think>\nThe answer begins ", "{prefill}");
+    assert_eq!(prefill.matches("first reasoning").count(), 1, "{prefill}");
+    assert_eq!(delivered(ran), "The answer begins and finishes here.");
+
+    let ran = run_scenario(restarting("inline_think_restarts", replies()));
+    let expected = "<think>\nfirst reasoning\n</think>\nThe answer begins ";
+    assert_eq!(
+        last_texts(&ran.requests[1], 1)[0],
+        format!("do the task\n\n{}", crate::cut_turn::note(expected, true))
+    );
+    assert_eq!(delivered(ran), "The answer begins and finishes here.");
+}
+
+/// Why: #3866.
+#[test]
+#[serial_test::serial]
+fn a_restarting_cut_off_thought_stays_bounded_and_escalates_quickly() {
+    let replies: Vec<_> = (0..15)
+        .map(|k| {
+            let body: String = (0..180)
+                .map(|j| format!("thought_{k}_{j} "))
+                .collect();
+            let chunk = format!("<think>\nRe-reading turn {k}: {body}");
+            reply(Some(&chunk), None, "length", 100 + k * 20, 300)
+        })
+        .collect();
+    let mut s = restarting("restart_thought_spin", replies);
+    s.max_tokens_per_call = Some(300);
+    s.reasoning_interval = Some(300);
+    let ran = run_scenario(s);
+    assert!(
+        ran.requests.len() <= 8,
+        "expected spin to stop in a few calls, took {}",
+        ran.requests.len()
+    );
+    let max_sent = ran
+        .requests
+        .iter()
+        .skip(1)
+        .map(|body| last_texts(body, 1)[0].len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_sent < 3500,
+        "restart note grew unboundedly to {max_sent} bytes"
+    );
+    assert!(
+        ran.requests
+            .iter()
+            .any(|body| last_texts(body, 1)[0].contains(crate::cut_turn::CUT_TURN_NOTE_CONCLUDE)),
+        "expected conclude note before escalating"
+    );
+    let o = ran.result.expect("escalates rather than exhausting the script");
+    assert!(
+        matches!(
+            o.terminal_reason,
+            TerminalReason::EscalationTriggered(EscalationReason::IntraTurnStallExhausted)
+        ),
+        "got {:?}",
+        o.terminal_reason
+    );
+}
+
+/// Why: #3866.
+#[test]
+#[serial_test::serial]
+fn a_restarted_inline_think_that_repeats_then_closes_routes_the_answer_out_of_thought() {
+    let thought = "we should inspect the config file carefully before answering ";
+    let mut s = restarting(
+        "restart_inline_repeat_close",
+        vec![
+            reply(Some(&format!("<think>\n{thought}")), None, "length", 100, 500),
+            reply(
+                Some(&format!("<think>\n{thought}\n</think>\nThe answer starts ")),
+                None,
+                "length",
+                120,
+                500,
+            ),
+            reply(Some("and ends here."), None, "stop", 140, 5),
+        ],
+    );
+    s.reasoning_interval = Some(500);
+    let ran = run_scenario(s);
+    let sent = &last_texts(&ran.requests[2], 1)[0];
+    assert!(sent.contains(crate::cut_turn::CUT_TURN_NOTE_CONCLUDE), "{sent}");
+    assert_eq!(delivered(ran), "The answer starts and ends here.");
+}
+
+/// Why: #3856, #3866 (separate reasoning_content parity, duplicate-channel dedup, and literal `</think>` in thought).
+#[test]
+fn restarted_turn_handles_separate_channel_transition_dedup_and_literal_close_tag() {
+    let thought = "we should inspect the config file carefully before answering ";
+    let mut turn = TurnAccum { continues_by_note: true, ..TurnAccum::default() };
+    let mut messages = vec![Message::user("u")];
+    turn.absorb(thought, "");
+    turn.hand_back(&mut messages);
+    assert!(!turn.adds_only_reasoning_on_restart(thought, "The answer starts "));
+    turn.absorb_reply(thought, "The answer starts ");
+    assert!(turn.think_closed, "separate reasoning + answer closes thought");
+    assert_eq!(turn.answer, "The answer starts ");
+
+    let mut dup = TurnAccum { continues_by_note: true, ..TurnAccum::default() };
+    let mut dup_msgs = vec![Message::user("u")];
+    dup.absorb("step 1 ", "");
+    dup.hand_back(&mut dup_msgs);
+    dup.absorb_reply("step 2", "<think>\nstep 2\n</think>\nanswer");
+    assert_eq!(dup.thought.matches("step 2").count(), 1, "{}", dup.thought);
+    assert_eq!(dup.answer, "answer");
+
+    let mut lit = TurnAccum { continues_by_note: true, ..TurnAccum::default() };
+    let mut lit_msgs = vec![Message::user("u")];
+    let huge_with_tag = format!("mentioning </think> early then {}", "alpha beta ".repeat(400));
+    lit.absorb(&huge_with_tag, "");
+    lit.hand_back(&mut lit_msgs);
+    let sent = lit.as_sent(&lit_msgs);
+    let note_body = sent.last().unwrap().content.as_deref().unwrap();
+    assert!(
+        note_body.len() < 3000,
+        "literal </think> inside thought bypassed bounding: {} bytes",
+        note_body.len()
+    );
+}
+
 /// Why: #3833, #3824.
 #[test]
 #[serial_test::serial]
