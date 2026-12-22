@@ -922,6 +922,122 @@ fn bench_role(loaded: &LoadedWorkload) -> String {
     loaded.manifest.workload.role.clone().unwrap_or_else(|| "tool-bench".to_string())
 }
 
+fn trials_per_task(value: Option<&serde_json::Value>) -> Result<u32> {
+    // Clamped, not refused: it never outranks a setting the operator made elsewhere. Why: #3953.
+    Ok(knob_u64_strict(value, "trials", "a positive integer")?.unwrap_or(1).clamp(1, 20) as u32)
+}
+
+/// The only field that bounds the container path. It outranks the operator's env and config, so the shipped
+/// manifest leaves the key out. Why: #2587, #2610.
+fn task_timeout_override(value: Option<&serde_json::Value>) -> Result<Option<u32>> {
+    // Narrower than `dispatch --timeout` on purpose: it bounds one quick probe out of many in a sweep (#3953).
+    // Refused out of range, never clamped: it outranks the operator's own setting (#2610).
+    const MIN_TASK_TIMEOUT_SECONDS: u64 = 30;
+    const MAX_TASK_TIMEOUT_SECONDS: u64 = 3600;
+    let Some(n) = knob_u64_strict(value, "taskTimeoutSeconds", "a positive integer")? else {
+        return Ok(None);
+    };
+    // Zero is an already-expired deadline: an instant kill. Why: #2610.
+    ensure!(
+        n >= 1,
+        "workload `taskTimeoutSeconds` must be >= 1: `0` resolves to an \
+         already-expired inactivity deadline (an instant kill) on the container path, \
+         not 'unbounded' or 'shortest allowed'. Omit taskTimeoutSeconds for the standing \
+         env/config/600 default, or set a real positive bound."
+    );
+    ensure!(
+        (MIN_TASK_TIMEOUT_SECONDS..=MAX_TASK_TIMEOUT_SECONDS).contains(&n),
+        "workload `taskTimeoutSeconds` is {n}, outside the allowed range \
+         {MIN_TASK_TIMEOUT_SECONDS}-{MAX_TASK_TIMEOUT_SECONDS} seconds. This value \
+         outranks your own env/config inactivity setting when present, so it is refused \
+         rather than silently clamped to a bound you didn't type: pick a value inside \
+         the range, or omit the key for the standing env/config/600 default. This range \
+         is narrower than `darkmux dispatch --timeout`'s on purpose: it bounds one quick \
+         tool-bench axis probe, not an open-ended dispatch."
+    );
+    Ok(Some(n as u32))
+}
+
+/// Fresh nonces per run, so a fixture cannot be memorized; `seed` reproduces one. Why: #1196.
+fn seed_or_fresh(value: Option<&serde_json::Value>) -> Result<u64> {
+    let given = knob_u64_strict(value, "seed", "a non-negative integer")?;
+    Ok(given.unwrap_or_else(|| {
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        (now_ms as u64) ^ ((std::process::id() as u64) << 32)
+    }))
+}
+
+fn plant_task(task_dir: &Path, task: &TaskSpec) -> Result<()> {
+    // Only a retried run id gets here; stale nonces would corrupt provenance. Why: #488.
+    if task_dir.exists() {
+        fs::remove_dir_all(task_dir).with_context(|| format!("clearing {}", task_dir.display()))?;
+    }
+    for (rel, content) in &task.files {
+        let dst = task_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dst, content)?;
+    }
+    Ok(())
+}
+
+fn keep_trial_reply(trial_dir: &Path, stdout: &str, stderr: &str) -> Result<()> {
+    fs::create_dir_all(trial_dir)?;
+    fs::write(trial_dir.join("qa-reply.json"), stdout)?;
+    if !stderr.is_empty() {
+        fs::write(trial_dir.join("qa-reply.err"), stderr)?;
+    }
+    Ok(())
+}
+
+/// Copied now, into the run dir: the out dir is a temp dir. Returns the trajectory's text, empty when there is
+/// none. Why: #364.
+fn keep_trial_trajectory(
+    out_dir: &Path,
+    trial_dir: &Path,
+    trial_rel: &str,
+    refused: &mut Vec<crate::providers::coding_task::RefusedArtifact>,
+) -> String {
+    // A no-follow copy: the model can write to the out dir. Why: #2869.
+    let preserved = crate::providers::coding_task::preserve_runtime_artifacts(
+        out_dir,
+        trial_dir,
+        &[darkmux_trajectory::TRAJECTORY_FILE],
+    );
+    refused.extend(preserved.refused.into_iter().map(|mut r| {
+        r.file = format!("{trial_rel}/{}", r.file);
+        r
+    }));
+    // `trial_dir` is host-owned and the copy wrote only a regular file. Why: #2869.
+    fs::read_to_string(trial_dir.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap_or_default()
+}
+
+/// How a trial ended, as the console says it.
+fn score_words(score: &TaskScore) -> String {
+    let verdict = match (score.infra_fail, score.passed) {
+        (true, _) => "infra-fail",
+        (false, true) => "pass",
+        (false, false) => "fail",
+    };
+    format!("{verdict}{}", if score.fabricated { " (FABRICATED)" } else { "" })
+}
+
+/// A pass means the measurement is valid; model quality is in the rows. One dead trial fails it, and `lab run`
+/// then exits non-zero. Why: #2685.
+fn trials_verdict(trials: &[Trial<'_>], scores_path: &Path) -> VerifyOutcome {
+    let infra = trials.iter().filter(|t| t.score.infra_fail).count();
+    let passes = trials.iter().filter(|t| t.score.passed).count();
+    VerifyOutcome {
+        passed: infra == 0,
+        details: format!(
+            "{passes}/{} trials passed · {infra} infra-fail · scores → {}",
+            trials.len(),
+            scores_path.display()
+        ),
+    }
+}
+
 impl WorkloadProvider for ToolBenchProvider {
     fn id(&self) -> &'static str {
         "tool-bench"
@@ -946,162 +1062,24 @@ impl WorkloadProvider for ToolBenchProvider {
         profile_name: &str,
         config_path: Option<&str>,
         _loop_override: Option<&crate::lab::loop_report::LoopCompactionOverride>,
-        // (#2511) Deliberately never called. Tool-bench fans out into MANY
-        // dispatch sessions (one per task × trial, each with its own
-        // session id below) — there is no single one that governs "this
-        // run's own dispatch", so reporting any one of them here would be a
-        // fabricated representative id, not the honest answer. See
-        // `RunLifecycle::session_id`'s doc for the contract this upholds.
+        // Never called: every task and trial has its own dispatch session, so no one id is the run's. Why: #2511.
         run: &RunId,
         _on_session_id: &mut dyn FnMut(&SessionId),
     ) -> Result<RunResult> {
         let wl = &loaded.manifest.workload;
-        // The run's one read of `runtime.sandbox`: every trial's dispatch
-        // runs in it, and the manifest records it. (#3832 re-review F3) The
-        // preflight's read, when there was one: one batch, one placement.
+        // The run's one read of `runtime.sandbox`; a batch has one placement. Why: #3832.
         let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);
-        // (Also consider, second-round frontier review) `trials` still
-        // silently clamps to `[1, 20]` rather than refusing loudly like
-        // `taskTimeoutSeconds` below — a real inconsistency between two
-        // keys parsed three lines apart, called out here rather than left
-        // to look like an oversight. It's a deliberate, narrower one:
-        // `trials` never outranks the operator's own env/config (it only
-        // ever multiplies how many times THIS run repeats each task), so
-        // a clamp here can't silently override a bound the operator typed
-        // elsewhere the way an un-ranged `taskTimeoutSeconds` would.
-        let trials_per_task =
-            knob_u64_strict(wl.trials.as_ref(), "trials", "a positive integer")?.unwrap_or(1).clamp(1, 20) as u32;
-        // (#2587) `taskTimeoutSeconds` must reach the ONE
-        // `DispatchOpts` field the container-agentic path actually reads.
-        // Every tool-bench task dispatches a tool-granting role
-        // (`darkmux_crew::dispatch::dispatch`'s default container path),
-        // which never reads `DispatchOpts::timeout_seconds` — that field
-        // bounds only the tool-less single-call paths (see its own doc).
-        // `timeout_override_seconds` is what feeds the container path's
-        // inactivity budget. `timeout` below is still passed as the dead
-        // `timeout_seconds` field for parity with `dispatch_task`'s other
-        // required-`u32` convention, not because it does anything here.
-        //
-        // (MUST FIX, frontier review) This value, when present, is direct
-        // operator input at the point of dispatch and unconditionally
-        // outranks `env(DARKMUX_INACTIVITY_TIMEOUT_SECONDS)` and
-        // `config.runtime.inactivity_timeout_seconds` for this dispatch —
-        // see `DispatchOpts::timeout_override_seconds`'s own doc. The
-        // shipped `templates/builtin/workloads/tool-bench.json` used to set
-        // this key to 600, which meant every `darkmux lab run tool-bench`
-        // silently overrode an operator's own longer configured bound with
-        // darkmux's own built-in default — a false provenance claim (the
-        // container is told this came from the operator; it came from
-        // darkmux's template). Fixed by deleting the key from the shipped
-        // manifest rather than special-casing "600 means built-in
-        // default": a genuinely operator-set 600 and a should-have-been-
-        // absent 600 are indistinguishable once parsed, so the manifest
-        // itself has to stop asserting a value it doesn't own. The omitted
-        // key now takes the same standing env/config/600 path every other
-        // workload takes.
-        let task_timeout_extra = knob_u64_strict(wl.task_timeout_seconds.as_ref(), "taskTimeoutSeconds", "a positive integer")?;
-        // The valid range is refused loudly rather than silently clamped:
-        // now that this value is live and genuinely outranks the
-        // operator's own configuration, silently substituting a floor or
-        // ceiling the operator didn't type would be the same class of
-        // surprise as the false-provenance problem above — the operator
-        // reads back a bound they didn't choose, attributed to input they
-        // did type. A named refusal keeps "what's in the manifest is what
-        // takes effect" true in both directions.
-        //
-        // (Also fix, second-round frontier review) THREE routes now set
-        // this same `timeout_override_seconds` field with THREE different
-        // validity windows: `darkmux dispatch --timeout` accepts `1..`
-        // with no ceiling (src/cli.rs, #2480 review blocker 6); crawl's
-        // `config.timeout_seconds` step-config key mirrors that, also
-        // `1..` (`crawl::unit_step`, #2542 follow-up review); this key
-        // alone narrows to 30-3600. That is a DELIBERATE, not accidental,
-        // divergence — the other two bound a whole dispatch/session an
-        // operator explicitly asked to run (a coder task, an arbitrary
-        // crawl unit), where "how long is reasonable" is genuinely
-        // open-ended and the operator's call alone. This key bounds ONE
-        // axis probe inside a fixed, quick tool-call benchmark — by
-        // design a read, a search, or a short hop-chain, never a task
-        // this harness expects to run for hours — and a run dispatches
-        // several of these per invocation (one per axis × trial), so a
-        // single mis-set multi-hour value here would make the whole bench
-        // sweep impractical to run in CI or a local loop, not just one
-        // dispatch. The floor (30s) and ceiling (3600s) both predate this
-        // review pass (previously a silent `clamp(30, 3600)`); this pass
-        // only made the same bounds loud. Widen this if a real workload
-        // shape needs a benchmark task longer than an hour — until then,
-        // the narrower window is this key's own considered choice, named
-        // here so a reader hitting all three sites doesn't read the
-        // difference as drift.
-        const MIN_TASK_TIMEOUT_SECONDS: u64 = 30;
-        const MAX_TASK_TIMEOUT_SECONDS: u64 = 3600;
-        if let Some(n) = task_timeout_extra {
-            // (#2586 review pattern) `0` is refused outright: `Some(0)`
-            // resolves straight through `effective_inactivity_timeout_seconds`
-            // to an already-expired inactivity deadline — the host
-            // watchdog kills the dispatch at its first poll, an instant
-            // kill, not "shortest allowed timeout". Mirrors `darkmux
-            // dispatch --timeout`'s own `range(1..)` clap validator's
-            // OWN zero-refusal (src/cli.rs, #2480 review blocker 6) and
-            // the crawl unit step's identical `ensure!(n >= 1, ...)`
-            // (#2542 follow-up review) — that mirroring covers only the
-            // `>= 1` floor those two sites share with this one, not the
-            // `<= 3600` ceiling that is unique to this key (see above).
-            ensure!(
-                n >= 1,
-                "workload `taskTimeoutSeconds` must be >= 1: `0` resolves to an \
-                 already-expired inactivity deadline (an instant kill) on the container path, \
-                 not 'unbounded' or 'shortest allowed'. Omit taskTimeoutSeconds for the standing \
-                 env/config/600 default, or set a real positive bound."
-            );
-            ensure!(
-                (MIN_TASK_TIMEOUT_SECONDS..=MAX_TASK_TIMEOUT_SECONDS).contains(&n),
-                "workload `taskTimeoutSeconds` is {n}, outside the allowed range \
-                 {MIN_TASK_TIMEOUT_SECONDS}-{MAX_TASK_TIMEOUT_SECONDS} seconds. This value \
-                 outranks your own env/config inactivity setting when present, so it is refused \
-                 rather than silently clamped to a bound you didn't type: pick a value inside \
-                 the range, or omit the key for the standing env/config/600 default. This range \
-                 is narrower than `darkmux dispatch --timeout`'s on purpose: it bounds one quick \
-                 tool-bench axis probe, not an open-ended dispatch."
-            );
-        }
-        let timeout_override_seconds: Option<u32> = task_timeout_extra.map(|n| n as u32);
+        let trials_per_task = trials_per_task(wl.trials.as_ref())?;
+        let timeout_override_seconds = task_timeout_override(wl.task_timeout_seconds.as_ref())?;
         let timeout = timeout_override_seconds.unwrap_or(600);
         let chain_depths: Vec<u32> = chain_depths_strict(wl.chain_depths.as_ref())?;
-        // Fresh nonces per run unless the operator pins `seed` to reproduce a
-        // fixture. Regenerability is the anti-memorization property.
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        // (Also fix, second-round frontier review) "a non-negative integer",
-        // not "an integer" — the shared message names what the CALLER
-        // accepts, and this field is still parsed as `u64`: a negative
-        // seed (`-5`) IS an integer, and the old "must be an integer, got
-        // -5" wording flatly contradicted the value it was pointing at.
-        // "positive integer" is still wrong for seed (0 is legitimate);
-        // "non-negative integer" is the one phrase that is never untrue for
-        // this key's actual domain.
-        let seed = knob_u64_strict(wl.seed.as_ref(), "seed", "a non-negative integer")?
-            .unwrap_or_else(|| (now_ms as u64) ^ ((std::process::id() as u64) << 32));
+        let seed = seed_or_fresh(wl.seed.as_ref())?;
 
         let tasks = generate_tasks(seed, &chain_depths);
         let role = bench_role(loaded);
 
-        // Forensics: the full fixture (prompts, files, expected answers) so a
-        // surprising score is auditable straight from the run dir.
-        // `task_timeout_override_seconds` is recorded here too, but it is
-        // ONLY the manifest's own override — the value `taskTimeoutSeconds`
-        // resolved to, or `null` when the key was omitted. It is NOT the
-        // dispatch's effective inactivity bound: on the omitted-key path
-        // (the shipped manifest's own path) this is always `null`, even
-        // though a real bound (env/config/600) still governed every
-        // dispatch. This field answers "did the manifest ask for a
-        // specific bound", not "what bound applied" — for the latter, each
-        // task's own `tasks/<id>-t<trial>/qa-reply.json` carries the
-        // dispatch's real envelope, whose `bounds.inactivity_timeout_seconds`
-        // block names both the resolved value and its source (env, config,
-        // built-in, or this override) for that one dispatch.
+        // Only the manifest's own override, `null` when omitted. The bound that applied is in each trial's
+        // `qa-reply.json`, under `bounds`. Why: #3953.
         fs::write(
             run_dir.join("bench-fixture.json"),
             serde_json::to_string_pretty(&serde_json::json!({
@@ -1115,28 +1093,13 @@ impl WorkloadProvider for ToolBenchProvider {
 
         let started = std::time::Instant::now();
         let mut owned_trials: Vec<(usize, u32, TaskScore, TrajStats, Option<u64>)> = Vec::new();
-        // (#2869) Runtime files the copy-out refused, across every trial;
-        // recorded in the run manifest.
         let mut refused_artifacts: Vec<crate::providers::coding_task::RefusedArtifact> = Vec::new();
         let mut envelope_model: Option<String> = None;
 
         for (ti, task) in tasks.iter().enumerate() {
             for trial in 0..trials_per_task {
                 let task_dir = sandbox_dir.join(format!("{}-t{trial}", task.id));
-                // The per-run sandbox is fresh (#488), so this only fires on
-                // a retried run id — but stale nonces would silently corrupt
-                // provenance, so clear defensively rather than overlay.
-                if task_dir.exists() {
-                    fs::remove_dir_all(&task_dir)
-                        .with_context(|| format!("clearing {}", task_dir.display()))?;
-                }
-                for (rel, content) in &task.files {
-                    let dst = task_dir.join(rel);
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&dst, content)?;
-                }
+                plant_task(&task_dir, task)?;
 
                 let session_id = SessionId::adhoc(run.clone(), &role, format!("{}-t{trial}", task.id));
                 eprintln!("darkmux: tool-bench dispatch {} (trial {trial})", task.id);
@@ -1156,35 +1119,14 @@ impl WorkloadProvider for ToolBenchProvider {
                     &sandbox,
                 )?;
 
-                let trial_dir = run_dir.join("tasks").join(format!("{}-t{trial}", task.id));
-                fs::create_dir_all(&trial_dir)?;
-                fs::write(trial_dir.join("qa-reply.json"), &stdout)?;
-                if !stderr.is_empty() {
-                    fs::write(trial_dir.join("qa-reply.err"), &stderr)?;
-                }
-                // Copy the runtime bookkeeping NOW — the out-dir is reused by
-                // the next dispatch of this workload (#364 lesson).
-                let mut traj_text = String::new();
-                if let Some(out) = out_dir.as_deref() {
-                    // (#2869) No-follow, regular-file-only copy: the out-dir
-                    // is model-writable, and `fs::copy` follows symlinks.
-                    let preserved = crate::providers::coding_task::preserve_runtime_artifacts(
-                        out,
-                        &trial_dir,
-                        &[darkmux_trajectory::TRAJECTORY_FILE],
-                    );
-                    let trial_rel = format!("tasks/{}-t{trial}", task.id);
-                    refused_artifacts.extend(preserved.refused.into_iter().map(|mut r| {
-                        r.file = format!("{trial_rel}/{}", r.file);
-                        r
-                    }));
-                    // `trial_dir` is host-owned and the copy above wrote only
-                    // a regular file, so this read follows nothing.
-                    traj_text = fs::read_to_string(trial_dir.join(darkmux_trajectory::TRAJECTORY_FILE))
-                        .unwrap_or_default();
-                }
+                let trial_rel = format!("tasks/{}-t{trial}", task.id);
+                let trial_dir = run_dir.join(&trial_rel);
+                keep_trial_reply(&trial_dir, &stdout, &stderr)?;
+                let traj_text = out_dir
+                    .as_deref()
+                    .map(|out| keep_trial_trajectory(out, &trial_dir, &trial_rel, &mut refused_artifacts))
+                    .unwrap_or_default();
 
-                // (#2685) The envelope AND the exit code together.
                 let meta = envelope_meta_with_exit(&stdout, exit_code);
                 if envelope_model.is_none() {
                     envelope_model.clone_from(&meta.model);
@@ -1192,18 +1134,7 @@ impl WorkloadProvider for ToolBenchProvider {
                 let reply = extract_reply(&stdout);
                 let stats = analyze_trajectory(&traj_text);
                 let score = score_task(task, &meta, &reply, &stats);
-                eprintln!(
-                    "darkmux:   {} → {}{}",
-                    task.axis,
-                    if score.infra_fail {
-                        "infra-fail"
-                    } else if score.passed {
-                        "pass"
-                    } else {
-                        "fail"
-                    },
-                    if score.fabricated { " (FABRICATED)" } else { "" }
-                );
+                eprintln!("darkmux:   {} → {}", task.axis, score_words(&score));
                 owned_trials.push((ti, trial, score, stats, meta.total_tokens));
             }
         }
@@ -1223,10 +1154,7 @@ impl WorkloadProvider for ToolBenchProvider {
             model: envelope_model.unwrap_or_else(|| "(unknown)".to_string()),
             quant: None,
             backend: None,
-            // (#2902 review M2) The window of the model the dispatches RAN on
-            // (the one resolver's selection, with the lab's utility opt-in),
-            // not the profile's default model's. (#3363) Selected from the
-            // role the dispatches ran, the lab's pinned one.
+            // The window of the model the dispatches ran on, not the profile's default. Why: #2902, #3363.
             n_ctx: bench_window(loaded, &role, profile_name, config_path),
         };
         let rows = build_rows(&trial_refs, trials_per_task, &artifact);
@@ -1253,13 +1181,10 @@ impl WorkloadProvider for ToolBenchProvider {
         let summary = render_summary(&trial_refs, trials_per_task, &scores_path);
         println!("{summary}");
 
-        // (#3112 review) The sandbox the trials ran in: a measured variable,
-        // with a pinned image they did not run in named (and said on stderr).
         let isolation = trials_isolation(loaded, sandbox.clone().map(|s| s.kind));
         crate::providers::coding_task::announce_image_not_used(&isolation);
         RunManifest {
-            // v3 (4.0): a trial directory carries no `metrics.json`;
-            // its counts are in its `trajectory.jsonl`.
+            // v3: a trial keeps no `metrics.json`; its counts are in its `trajectory.jsonl`.
             schema_version: Some(3),
             manifest_schema_version: Some(darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION.to_string()),
             run_id: Some(run_id.clone()),
@@ -1276,44 +1201,11 @@ impl WorkloadProvider for ToolBenchProvider {
         .write(run_dir)?;
         crate::providers::coding_task::announce_recorded(&refused_artifacts);
 
-        let infra = trial_refs.iter().filter(|t| t.score.infra_fail).count();
-        let passes = trial_refs.iter().filter(|t| t.score.passed).count();
         Ok(RunResult {
             escalation: None,
             ok: true,
             duration_ms,
-            verify: Some(VerifyOutcome {
-                // The bench "passes" when the MEASUREMENT is valid (no infra
-                // failures) — model quality lives in the rows, not here.
-                //
-                // (#2685) This gate now moves in BOTH directions, and the
-                // unfavorable one is operator-visible: a zero-token dispatch
-                // at a clean exit used to score as a capability zero, which
-                // left `infra` at 0 and reported a clean measurement; it is
-                // now an infra row, so `passed` goes FALSE on a bench run
-                // that previously reported success. The honest reading — one
-                // dead seat really does invalidate the measurement — but it
-                // is a change in the unfavorable direction, so name where it
-                // actually lands.
-                //
-                // It reaches `RunOutcome::verify_passed` (`lab/run.rs`),
-                // NOT `RunOutcome::ok` — this provider sets `RunResult.ok`
-                // unconditionally true. `lab run`'s exit status reads
-                // `RunOutcome::passed` (`ok` and no failed verify), so a
-                // failed verify here DOES exit non-zero. The consumers that
-                // also change:
-                // `lab characterize` prints its "verify check failed"
-                // verdict instead of the clean one, `lab tune` counts the
-                // run among its verify failures, and `lab loop` folds
-                // `verify_passed` into `analyze_run`'s verdict (and that
-                // verdict does gate an exit code).
-                passed: infra == 0,
-                details: format!(
-                    "{passes}/{} trials passed · {infra} infra-fail · scores → {}",
-                    trial_refs.len(),
-                    scores_path.display()
-                ),
-            }),
+            verify: Some(trials_verdict(&trial_refs, &scores_path)),
             error: None,
             placement: None,
         })
@@ -3289,5 +3181,92 @@ not json — tolerated
             run_and_capture_timeout_overrides(serde_json::json!({ "taskTimeoutSeconds": 45.0 }))
                 .expect("run succeeds against a mocked dispatch");
         assert!(seen.iter().all(|v| *v == Some(45)), "the float form must route identically: {seen:?}");
+    }
+
+    #[test]
+    fn trials_default_to_one_and_clamp_to_twenty() {
+        for (value, want) in [(None, 1), (Some(0), 1), (Some(3), 3), (Some(20), 20), (Some(999), 20)] {
+            let value = value.map(|n: u64| serde_json::json!(n));
+            assert_eq!(trials_per_task(value.as_ref()).unwrap(), want, "{value:?}");
+        }
+        assert!(trials_per_task(Some(&serde_json::json!("many"))).is_err());
+    }
+
+    #[test]
+    fn a_given_seed_is_used_as_written() {
+        assert_eq!(seed_or_fresh(Some(&serde_json::json!(7))).unwrap(), 7);
+        assert!(seed_or_fresh(None).is_ok());
+    }
+
+    #[test]
+    fn planting_a_task_clears_what_an_earlier_trial_left() {
+        let dir = TempDir::new().unwrap();
+        let task_dir = dir.path().join("t");
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("stale.txt"), "old nonce").unwrap();
+        let task = nonce_task();
+        plant_task(&task_dir, &task).unwrap();
+        assert!(!task_dir.join("stale.txt").exists());
+        for (rel, content) in &task.files {
+            assert_eq!(&fs::read_to_string(task_dir.join(rel)).unwrap(), content, "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_trials_stderr_is_kept_only_when_there_is_some() {
+        let dir = TempDir::new().unwrap();
+        let (quiet, loud) = (dir.path().join("quiet"), dir.path().join("loud"));
+        keep_trial_reply(&quiet, "{}", "").unwrap();
+        keep_trial_reply(&loud, "{}", "boom").unwrap();
+        assert_eq!(fs::read_to_string(quiet.join("qa-reply.json")).unwrap(), "{}");
+        assert!(!quiet.join("qa-reply.err").exists());
+        assert_eq!(fs::read_to_string(loud.join("qa-reply.err")).unwrap(), "boom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trials_trajectory_is_kept_and_a_linked_one_is_refused_by_trial() {
+        let dir = TempDir::new().unwrap();
+        let (out, trial) = (dir.path().join("out"), dir.path().join("trial"));
+        let runtime = out.join(".darkmux-runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&trial).unwrap();
+        let mut refused = Vec::new();
+        assert_eq!(keep_trial_trajectory(&out, &trial, "tasks/x-t0", &mut refused), "", "no trajectory at all");
+
+        let file = runtime.join(darkmux_trajectory::TRAJECTORY_FILE);
+        fs::write(&file, "one\n").unwrap();
+        assert_eq!(keep_trial_trajectory(&out, &trial, "tasks/x-t0", &mut refused), "one\n");
+        assert!(refused.is_empty());
+
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(trial.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap();
+        let secret = dir.path().join("secret");
+        fs::write(&secret, "host secret").unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        assert_eq!(keep_trial_trajectory(&out, &trial, "tasks/x-t0", &mut refused), "");
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].file, format!("tasks/x-t0/{}", darkmux_trajectory::TRAJECTORY_FILE));
+    }
+
+    #[test]
+    fn a_trials_words_and_the_runs_verdict_follow_its_score() {
+        let task = nonce_task();
+        let base = score_task(&task, &ran(), &format!("ANSWER: {}", expected_nonce(&task)), &stats_with(&[]));
+        assert!(base.passed);
+        let score = |infra_fail, passed, fabricated| TaskScore { infra_fail, passed, fabricated, ..base.clone() };
+        assert_eq!(score_words(&score(false, true, false)), "pass");
+        assert_eq!(score_words(&score(false, false, false)), "fail");
+        assert_eq!(score_words(&score(false, false, true)), "fail (FABRICATED)");
+        assert_eq!(score_words(&score(true, true, false)), "infra-fail");
+
+        let failed = [trial(&task, 0, score(false, true, false)), trial(&task, 1, score(false, false, false))];
+        let verdict = trials_verdict(&failed, Path::new("s.json"));
+        assert!(verdict.passed, "a failed trial is a measurement");
+        assert_eq!(verdict.details, "1/2 trials passed · 0 infra-fail · scores → s.json");
+        let dead = [trial(&task, 0, score(false, true, false)), trial(&task, 1, score(true, false, false))];
+        let verdict = trials_verdict(&dead, Path::new("s.json"));
+        assert!(!verdict.passed, "a dead trial measured nothing");
+        assert_eq!(verdict.details, "1/2 trials passed · 1 infra-fail · scores → s.json");
     }
 }
