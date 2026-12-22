@@ -1,9 +1,5 @@
-//! Crawl planning (#1959) — turns a MATERIALIZED workspace (a resolved
-//! `darkmux_crew::workspace_spec::Materialized`, checked out sources +
-//! rules) into a deterministic `Plan` of work units with token estimates.
-//! NO model dispatch happens here; this is the mechanical, free-to-compute
-//! half of the crawler (prefilters, globs, the npm range check) that the
-//! `dispatch.unit` step kind (`unit_step.rs`) consumes, one unit per step.
+//! Crawl planning: a materialized workspace becomes a deterministic plan of work units with token
+//! estimates. No model dispatch happens here. Why: #1959.
 
 use darkmux_crew::workspace_spec::{glob, Materialized, MaterializedSource};
 use darkmux_crew::rules::{Rule, RuleKind};
@@ -18,52 +14,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// (#2310 P4c) Deliberately UNCHANGED at "1.1", not bumped, even though
-/// `Plan` gains an additive field this packet (`source_kind` — see its own
-/// doc): the crawl-plan golden (`tests/golden/crawl-plan-golden/`) pins
-/// the literal `schema_version` string this constant writes into every
-/// tree-source plan, and this packet's own constraint is that the golden
-/// stays byte-identical. `source_kind` is `None`/omitted
-/// (`skip_serializing_if`) on every plan `plan()`/`plan_with_params`
-/// produce — the only two producers a tree-source golden could ever come
-/// from — so the JSON those two emit is unaffected regardless. A real
-/// version bump (were one to change tree-source output too) belongs to
-/// whichever future packet touches `plan()`/`plan_with_params` itself,
-/// together with a deliberate golden update reviewed alongside it — not
-/// bundled into a step kind this one didn't touch.
+/// Stays 1.1 although `source_kind` was added: tree plans omit that field, and the crawl-plan golden
+/// pins this string. Why: #2310.
 pub const PLAN_SCHEMA_VERSION: &str = "1.1";
 
-/// The project-wide token estimate (`ceil(chars / 4)`), owned by
-/// `darkmux-trajectory` so the hosted budget's charge for an unreported
-/// prompt estimates the same way a crawl unit is sized.
+/// Owned by `darkmux-trajectory` so the hosted budget and a crawl unit estimate tokens the same way. Why: #3953.
 pub use darkmux_trajectory::{estimate_tokens, CHARS_PER_TOKEN};
 
-/// Files at or under this size are read; larger files are skipped (recorded
-/// in `totals.skipped`) rather than silently truncated.
+/// Larger files are skipped and recorded, never truncated. Why: #1959.
 pub const MAX_FILE_BYTES: u64 = 512 * 1024;
 
-/// `site`/`edge` grouping caps — see `crate::crawl::plan`'s module docs and
-/// the packet-1 spec: "at most 40 sites or ~16,000 estimated tokens,
-/// whichever first". These are the DEFAULTS `PlanParams::default()`
-/// resolves to; an operator overrides either via `--param
-/// max_sites_per_unit=`/`--param max_est_tokens_per_unit=` on `mission
-/// launch crawl` (#2190) — see `crawl.json`'s own `inputs`.
+/// Defaults for `PlanParams`; `mission launch crawl` can override them with `--param`. Why: #2190.
 pub const MAX_SITES_PER_UNIT: usize = 40;
 pub const MAX_SITE_TOKENS_PER_UNIT: usize = 16_000;
-/// Edge units cap at 80 sites (spilling into more units beyond that).
-/// Not yet operator-settable (#2190 scoped to `site`-kind units only —
-/// the mechanism observed live was a `site` unit's read batch; edge units
-/// stalling the same way is untested).
+/// Not operator-settable: only `site` units were seen to stall on a large read (#2190). Why: #3953.
 pub const MAX_EDGE_SITES_PER_UNIT: usize = 80;
 
-/// (#2190) Operator-controllable unit-sizing knobs for `site`-kind units —
-/// how many sites (count and/or estimated tokens) `collect_site_units`
-/// packs into one unit before starting a new one, "whichever binds
-/// first" (unchanged semantics from the hard-coded constants this
-/// replaces). `PlanParams::default()` resolves to exactly
-/// `MAX_SITES_PER_UNIT`/`MAX_SITE_TOKENS_PER_UNIT`, so `plan()` (which
-/// always uses the default) produces byte-identical plans to before this
-/// existed — `plan_with_params` is the only way to override either.
+/// Sizing for `site` units: whichever limit is reached first starts a new unit. Why: #2190.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanParams {
     pub max_sites_per_unit: usize,
@@ -76,17 +43,7 @@ impl Default for PlanParams {
     }
 }
 
-/// (#2310 P4c-2 review MUST-do 1) The `sizing.*`/`no_fetch` of a planning
-/// step's config, shared by BOTH `crawl.plan` (`plan_step.rs`) and
-/// `plan.sites` (`plan_sites_step.rs`) through their common
-/// [`PlanCommon`]. A `--param` value always arrives as text, which
-/// `Count`/`Flag` read (`darkmux_types::param_scalar`); one helper, called
-/// by both kinds, so a THIRD `plan.*` kind inherits the same reading.
-///
-/// Returns `(params, fetch)` — `params` defaults to `PlanParams::default()`
-/// when `sizing` is absent or partial (an omitted key keeps that one
-/// default); `fetch` is `true` (the historical default) unless `no_fetch`
-/// is set.
+/// Shared by `crawl.plan` and `plan.sites` so both read `--param` text values the same way. Why: #2310.
 pub fn plan_params(common: &PlanCommon, step_id: &str, kind: &str) -> Result<(PlanParams, bool)> {
     let mut params = PlanParams::default();
     if let Some(sizing) = &common.sizing {
@@ -338,11 +295,7 @@ impl From<PlanParams> for PlanParamsRecord {
     }
 }
 
-/// (#3180) The paths in `all` that `.gitattributes` marks
-/// `linguist-generated` (set, or `true`), asked of git itself so every
-/// pattern rule and every nested `.gitattributes` reads the way GitHub reads
-/// it. A tree that is not a git checkout has no attributes to read, so
-/// nothing in it is generated.
+/// Asks git itself, so nested `.gitattributes` and pattern rules resolve as they do on GitHub. Why: #3180.
 fn linguist_generated(tree: &Path, all: &[String]) -> HashSet<String> {
     use std::io::Write;
     use std::process::Stdio;
@@ -356,8 +309,7 @@ fn linguist_generated(tree: &Path, all: &[String]) -> HashSet<String> {
         .stderr(Stdio::null())
         .spawn();
     let Ok(mut child) = child else { return HashSet::new() };
-    // Written from a thread: git answers as it reads, so a tree's worth of
-    // paths would fill the output pipe while this side is still writing.
+    // Written from a thread: a large tree would otherwise deadlock on git's output pipe. Why: #3180.
     let input = all.join("\0") + "\0";
     let writer = child.stdin.take().map(|mut stdin| std::thread::spawn(move || stdin.write_all(input.as_bytes())));
     let Ok(out) = child.wait_with_output() else { return HashSet::new() };
@@ -376,33 +328,19 @@ fn linguist_generated(tree: &Path, all: &[String]) -> HashSet<String> {
         .collect()
 }
 
-/// Per-source file cache: the sorted relative-path listing (computed once)
-/// plus a lazily-populated, read-once content cache shared across every
-/// rule pass over this source, so a file matched by two rules (e.g.
-/// `swallowed-error` + `doc-contradicts-code`, both `**/*.ts`) is only ever
-/// read from disk once (cost-check requirement at ~200K-line scale).
+/// Each file is read from disk once, however many rules match it. Why: #1959.
 struct SourceFiles {
     tree: PathBuf,
     all: Vec<String>,
     content: HashMap<String, Option<Rc<String>>>,
-    /// The largest file read whole; `None` reads any size. A tree walk keeps
-    /// [`MAX_FILE_BYTES`]; a diff plan reads only the files the diff
-    /// changed and keeps windows around their hunks, so it takes `None`
-    /// (#3171).
+    /// `None` reads any size: a diff plan keeps only windows around the hunks. Why: #3171.
     max_bytes: Option<u64>,
-    /// (#3180) Files `.gitattributes` marks `linguist-generated`, never
-    /// read: a diff plan lists them as skipped instead of reviewing them.
-    /// Empty for a tree walk.
+    /// Marked `linguist-generated`, so a diff plan skips them. Empty for a tree walk. Why: #3180.
     generated: HashSet<String>,
 }
 
 impl SourceFiles {
-    /// (#1959) `all` is the ALREADY spec-filtered, already-sorted file
-    /// list `workspace_spec::materialize` computed for this source
-    /// (`Materialized.files[source_id]`) — this no longer walks the tree
-    /// itself. A rule's own `applies_to`/`exclude` (`matching`, below)
-    /// filters ON TOP of that: a file must pass both the spec's
-    /// include/exclude AND the rule's own to be read.
+    /// `all` is already filtered by the workspace spec; a rule's own globs filter on top of it. Why: #1959.
     fn new(tree: &Path, all: Vec<String>) -> Self {
         Self {
             tree: tree.to_path_buf(),
@@ -413,17 +351,8 @@ impl SourceFiles {
         }
     }
 
-    /// (#3171) The cache a diff plan reads through: no size cap. The cap
-    /// guards a tree walk, which reads whole files by the thousand; a diff
-    /// names a handful of changed files and a unit carries only the windows
-    /// around their hunks. Capping here dropped the change itself from the
-    /// review (PR #3170: a 684 KB file, skipped by every rule).
-    ///
-    /// (#3180) It does skip what `.gitattributes` marks `linguist-generated`
-    /// (GitHub's own convention, which it collapses in a PR's diff): a
-    /// minified bundle is a few hundred lines of up to megabytes each, so a
-    /// window around one hunk reads hundreds of thousands of tokens of
-    /// output nobody wrote. PR #3178's review spent 80% of its cost there.
+    /// No size cap, because it dropped changed files from reviews (#3171). Generated files are skipped:
+    /// reading bundles dominated the cost of a review (#3180).
     fn for_diff(tree: &Path, all: Vec<String>) -> Self {
         let generated = linguist_generated(tree, &all);
         Self { max_bytes: None, generated, ..Self::new(tree, all) }
@@ -437,8 +366,6 @@ impl SourceFiles {
             .collect()
     }
 
-    /// (#3180) True, after listing `rel` as skipped, when it is a generated
-    /// file: no unit reads it.
     fn skip_generated(&mut self, rel: &str, skipped: &mut Vec<SkippedEntry>, source_id: &str) -> bool {
         if !self.generated.contains(rel) {
             return false;
@@ -452,8 +379,6 @@ impl SourceFiles {
         true
     }
 
-    /// `rel`'s whole text, or the reason it can't be read: over the size cap,
-    /// not UTF-8, or an I/O error.
     fn read_whole(&self, rel: &str) -> Result<String, String> {
         let full = self.tree.join(rel);
         let meta = fs::metadata(&full).map_err(|e| format!("stat error: {e}"))?;
@@ -483,13 +408,7 @@ impl SourceFiles {
     }
 }
 
-/// Merge 1-indexed hit line numbers into `(start, end, first_hit_line,
-/// every_hit_line)` spans using `window` lines of context on each side,
-/// clamped to `[1, total_lines]`. `hits` must be sorted ascending (callers
-/// build it that way via a single forward line scan). Overlapping/adjacent
-/// spans merge into one — "overlapping windows in the same file count
-/// once" — and every hit line that merged into a span is carried forward
-/// (`Site::hits`, #1959 finding 9) rather than only the first.
+/// `hits` must be sorted ascending; a merged span keeps every hit line, not only the first. Why: #1959.
 fn merge_windows(hits: &[usize], window: usize, total_lines: usize) -> Vec<(usize, usize, usize, Vec<usize>)> {
     let clamp_end = total_lines.max(1);
     let mut spans: Vec<(usize, usize, usize, Vec<usize>)> = Vec::new();
@@ -517,32 +436,14 @@ fn next_unit_id(seq: &mut usize) -> String {
     id
 }
 
-/// Plan a materialized workspace. Deterministic for a fixed set of trees:
-/// files are pre-walked once (by `workspace_spec::materialize`) and
-/// sorted; unit ids are assigned sequentially in a fixed pass order
-/// (every `site` rule, then the combined `read` pass per source, then
-/// every `edge` rule).
-///
-/// (#1959) Takes a `Materialized` (spec + git resolution + the spec's own
-/// include/exclude already applied) instead of a `CorpusManifest` +
-/// separately-resolved sources — the crawl module's `manifest.rs`/
-/// `sources.rs` retired in favor of the generic `workspace_spec` module.
-/// A rule's own `applies_to`/`exclude` filters ON TOP of the spec's
-/// include/exclude (`SourceFiles::matching`, unchanged) — a file must
-/// pass both.
+/// Deterministic for a fixed set of trees: files come sorted and unit ids follow a fixed pass order.
+/// Why: #1959.
 pub fn plan(materialized: &Materialized, rules: &[Rule]) -> Result<Plan> {
     plan_with_params(materialized, rules, PlanParams::default())
 }
 
-/// (#2190) Same as `plan`, with operator-overridable `site`-unit sizing.
-/// `plan(m, r)` is exactly `plan_with_params(m, r, PlanParams::default())`
-/// — the two are byte-identical for a fixed input, which is the
-/// regression this split exists to make checkable.
 pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: PlanParams) -> Result<Plan> {
-    // (#1959) Seed `skipped` from what `workspace_spec::materialize`
-    // already found (symlinks, files excluded by the spec's own
-    // include/exclude) — the file-size/read-error skips below are still
-    // this module's own concern (materialize never reads file CONTENTS).
+    // Size and read-error skips are added below: `materialize` never reads file contents. Why: #1959.
     let mut skipped: Vec<SkippedEntry> = materialized
         .skipped
         .iter()
@@ -561,7 +462,6 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
     let mut units: Vec<Unit> = Vec::new();
     let mut unit_seq: usize = 1;
 
-    // --- site rules ---
     for rule in rules.iter().filter(|r| r.kind == RuleKind::Site) {
         for source in &materialized.sources {
             let files = files_by_id.get_mut(&source.id).expect("source resolved");
@@ -569,7 +469,6 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
         }
     }
 
-    // --- read pass (all read rules share one pass per source) ---
     let read_rules: Vec<&Rule> = rules.iter().filter(|r| r.kind == RuleKind::Read).collect();
     if !read_rules.is_empty() {
         for source in &materialized.sources {
@@ -578,7 +477,6 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
         }
     }
 
-    // --- edge rules ---
     let mut edge_ledger: Vec<EdgeLedgerEntry> = Vec::new();
     let sources_by_id: BTreeMap<String, &MaterializedSource> =
         materialized.sources.iter().map(|s| (s.id.clone(), s)).collect();
@@ -587,10 +485,7 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
             let (Some(_consumer), Some(_library)) =
                 (sources_by_id.get(&edge.consumer), sources_by_id.get(&edge.library))
             else {
-                // Manifest validation already guarantees both ids are
-                // DECLARED sources; this guards the (should-be-impossible)
-                // case a caller passed a `sources` slice narrower than the
-                // manifest's own source list.
+                // Reached only when a caller passes fewer sources than the edges name.
                 continue;
             };
             let library = sources_by_id[&edge.library];
@@ -634,12 +529,7 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
                     Some(format!("no `version` found in {}'s package.json", edge.library)),
                 ),
             };
-            // #1959 finding 11: a prerelease library version is treated as
-            // its release-line core version for the range check (the same
-            // normalization `semver::parse_semver` already applies) — note
-            // it explicitly rather than letting that normalization happen
-            // silently. Only overrides a still-empty note (an
-            // unsupported-range/not-found note already explains itself).
+            // The range check reads a prerelease as its release-line core version; the note says so. Why: #1959.
             if note.is_none() {
                 if let Some(v) = &lib_version {
                     if let Some(tag) = prerelease_tag(v) {
@@ -662,25 +552,13 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
                 continue;
             }
 
-            // #1959 finding 4: the model reads the library's entry surface
-            // (package.json's main/module/types/typings/exports + any
-            // top-level CHANGELOG*), not its whole tree — resolved once per
-            // edge and reused across every batch of this edge's units.
-            // Reuses the library source's own file cache (`SourceFiles::get`)
-            // so a surface file already read by another rule pass isn't
-            // read from disk twice, same reasoning as every other read
-            // path in this module.
+            // The model reads the library's entry surface, not its whole tree. Resolved once and reused by every
+            // batch of this edge. Why: #1959.
             let (surface_rels, surface_note) = resolve_library_surface(&library.tree, &mut skipped, &edge.library);
 
             if surface_rels.is_empty() {
-                // #1959 second-round CONSIDER 5: nothing resolved for the
-                // model to compare the consumer's usage against — emitting
-                // a unit here would just burn a dispatch confirming
-                // "nothing to compare". The edge still reads as CHECKED
-                // (the ledger entry pushed above), just with the note
-                // extended to name why no unit followed. Appends onto
-                // whatever note the entry already carries (e.g. the
-                // prerelease-tag note above) rather than overwriting it.
+                // Nothing to compare, so no unit: the edge still counts as checked, with the reason in its note.
+                // Why: #1959.
                 if let Some(entry) = edge_ledger.last_mut() {
                     const NO_UNIT: &str = "no unit emitted: nothing to compare against";
                     let mut parts: Vec<String> = Vec::new();
@@ -753,8 +631,6 @@ pub fn plan_with_params(materialized: &Materialized, rules: &[Rule], params: Pla
         totals,
         rules: rules.iter().map(|r| r.id.clone()).collect(),
         params: Some(params.into()),
-        // Tree-walk path — see `Plan::source_kind`'s own doc for why this
-        // stays `None` (omitted) rather than `Some("tree")`.
         source_kind: None,
     })
 }
@@ -766,9 +642,7 @@ fn compute_totals(
     edges: Vec<EdgeLedgerEntry>,
 ) -> Totals {
     let mut by_rule: BTreeMap<String, RuleTotal> = BTreeMap::new();
-    // #1959 finding 8: seed every resolved rule id at zero FIRST, so "this
-    // rule ran and matched nothing" is a visible `units: 0` row rather than
-    // an absent one indistinguishable from "this rule never ran".
+    // Seeded at zero, so a rule that matched nothing is told apart from one that never ran. Why: #1959.
     for rule in rules {
         by_rule.entry(rule.id.clone()).or_default();
     }
@@ -781,12 +655,8 @@ fn compute_totals(
                 t.est_tokens += est_tokens;
             }
             Unit::Read { rules, files, est_tokens, .. } => {
-                // #1959 finding 17: a read unit shared by more than one
-                // active read rule (the combined read pass groups files by
-                // their exact ruleset) contributes its `est_tokens` to
-                // EVERY rule sharing it — flag those rules so the CLI table
-                // can say so, rather than let the per-rule sums silently
-                // outrun `totals.est_tokens`.
+                // A unit shared by several read rules adds its tokens to each, so the per-rule sums can exceed the
+                // total. Why: #1959.
                 let shared = rules.len() > 1;
                 for rid in rules {
                     let t = by_rule.entry(rid.clone()).or_default();
@@ -813,12 +683,7 @@ fn compute_totals(
     }
 }
 
-/// A [`plan_sites::SiteSource`] over a workspace tree walk: every line of
-/// every file the rule's `applies_to`/`exclude` admits is a candidate
-/// (#2310 P4b) — exactly what `collect_site_units` tested inline before
-/// this existed. Borrows the SAME `SourceFiles` cache + `skipped` ledger
-/// every other rule pass over this source shares, so a file two rules both
-/// match is still read from disk only once.
+/// Every line of every file the rule admits is a candidate. Why: #2310.
 struct TreeSource<'a> {
     rule: &'a Rule,
     files: &'a mut SourceFiles,
@@ -839,15 +704,8 @@ impl plan_sites::SiteSource for TreeSource<'_> {
     }
 }
 
-/// `site`-kind rules: rules × source → windows → units, delegated to the
-/// Tier 2 pattern (#2310 P4b, `crates/darkmux-crew/src/step_kinds/
-/// patterns/plan_sites.rs`) via [`TreeSource`] — every candidate line is
-/// the whole file, so this is exactly `collect_site_units`'s pre-#2310-P4b
-/// behavior, byte-identical (see `crawl_plan_golden.rs`): `max_span_lines:
-/// None` means a merged span is never split, and the early return on an
-/// empty prefilter (never even reads a file) is preserved here rather than
-/// pushed into the pattern, which has no opinion on what "empty" means for
-/// a caller it doesn't know.
+/// An empty prefilter plans nothing here and reads no file; for a diff it admits every hunk line.
+/// Why: #2310.
 fn collect_site_units(
     rule: &Rule,
     source: &MaterializedSource,
@@ -892,100 +750,35 @@ fn collect_site_units(
         .collect())
 }
 
-/// The default cap on one diff-derived merged span's width, in lines
-/// (#2310 P4b) — see `plan_sites`'s `SiteUnitParams::max_span_lines` doc
-/// for why a diff needs a cap a tree walk never did: a rule declaring
-/// `prefilter: none` (DESIGN.md "A rule is a procedure") makes every line
-/// of a hunk a hit, so without a cap the whole hunk always merges into one
-/// unbounded site. `2 * DEFAULT_WINDOW + 1` (61 lines) mirrors the width a
-/// single prefilter hit would get from `Rule::window_or_default()` at its
-/// own default — the same "how much should one site show" intuition,
-/// applied to a hunk instead of a hit. A rule's own `window` scaling this
-/// cap per-rule (the way it scales everything else about a site's width)
-/// is a review plan step's job — #2310 P4c, not built here; this constant
-/// is what that step's `plan_sites::SiteUnitParams::max_span_lines` reads
-/// until it does.
-///
-/// (#2310 P4c) Wired: [`plan_diff_rule`] is now the non-test caller this
-/// doc used to say didn't exist yet.
+/// A rule with no prefilter makes every hunk line a hit, so an uncapped hunk would be one unbounded
+/// site. The cap is the width a single hit gets at the default window. Why: #2310.
 const DEFAULT_DIFF_SPAN_CAP: usize = 2 * darkmux_crew::rules::DEFAULT_WINDOW + 1;
 
-/// A [`plan_sites::SiteSource`] over a unified diff's hunks (#2310 P4b) —
-/// every line a hunk touches (added AND context, matching
-/// `bundle::diff::Hunk::new_lines`) is a candidate, mirroring
-/// `TreeSource`'s "every line of the file" for a tree walk. See DESIGN.md
-/// "Code review as a second config on the crawl's building blocks":
-/// "Hunks are natural windows. No prefilter is needed to find sites; every
-/// hunk is a bounded site of the right size for a small seat."
-///
-/// Reads file CONTENT through the same `SourceFiles` cache `TreeSource`
-/// does — DESIGN.md: "The tree is the confirmation surface" — the diff
-/// says WHERE to look; the checked-out tree (at the diff's own head) says
-/// what a window actually contains, including context beyond the hunk. A
-/// caller therefore still needs a materialized workspace at the diff's
-/// `head_sha`, not just the diff text.
-///
-/// `sha`/`ref` are deliberately NOT this struct's concern: those come from the
-/// launch inputs `head_sha`/`github` or the diff file's own header, that resolution belongs to whatever builds the
-/// `MaterializedSource`/`PlanSource` a review plan step passes in, same as
-/// `TreeSource` never resolves its own `sha` either (`resolved()` in this
-/// module's own tests, or `workspace_spec::materialize` for a real run).
-///
-/// (#2310 P4c) Wired via [`plan_diff_rule`] — NOT through `plan()`/
-/// `plan_with_params` (those stay tree-only, unchanged): the diff plan
-/// step (`plan_sites_step.rs`) calls `plan_diff_rule` directly for its
-/// `"source": "diff"` config.
+/// The diff says where to look and the tree says what is there, so the tree must be checked out at the
+/// diff's head. Why: #2310.
 struct DiffSource<'a> {
     files: &'a mut SourceFiles,
     skipped: &'a mut Vec<SkippedEntry>,
     source_id: &'a str,
-    /// path -> {new-side line number -> the diff's OWN expected text at
-    /// that line} — the union of every hunk's `new_lines`/`new_block` for
-    /// that path, zipped by position (`new_block[i]` is the content of
-    /// line `new_start + i`; both are built from the SAME sequential walk
-    /// over context+added lines in `parse_diff`, so the correlation holds
-    /// without `Hunk` needing to store it explicitly). The expected TEXT
-    /// is what makes the M-C consistency check below possible — not just
-    /// candidate line numbers, but what the diff itself says those lines
-    /// should read.
+    /// Path to new-side line number to the text the diff expects there, which `files` checks. Why: #3953.
     by_file: BTreeMap<String, BTreeMap<u32, String>>,
-    /// Files this source's tree has that the diff never mentions AT ALL —
-    /// counted like `Materialized.out_of_scope` (#1959): a number, never
-    /// a list.
+    /// Files in the tree that the diff never mentions: a count, never a list. Why: #1959.
     out_of_scope: usize,
-    /// (#2310 P4b review, CONSIDER) Files the diff mentions (its own
-    /// `diff --git a/<old> b/<new>` header) but produced NO hunks for — a
-    /// pure rename or a binary file, neither of which `bundle::diff::
-    /// parse_diff` sees (it reacts only to `+++`/`@@` lines, and neither
-    /// shape has either). Counted separately from `out_of_scope`: the diff
-    /// DID touch these, there is simply nothing to plan a site from.
+    /// Files the diff names without hunks: a pure rename or a binary file. Why: #2310.
     diff_entries_without_hunks: usize,
-    /// (#2310 fix-loop round 2, item 1 — PROVEN) Paths the diff names
-    /// that are NOT in this source's tree at all. `out_of_scope` and
-    /// `diff_entries_without_hunks` are both computed over `files.all`,
-    /// so neither can ever see a DELETED file — a delete-only diff
-    /// produced zero units and an entirely empty ledger, which reads in
-    /// the envelope exactly like a clean review. Counted here so the
-    /// artifact says a deletion is what happened.
+    /// Paths the diff names that the tree lacks. Uncounted, a delete-only diff would read as a clean review.
+    /// Why: #3953.
     diff_entries_absent_from_tree: usize,
 }
 
 impl<'a> DiffSource<'a> {
-    /// Parses `diff_text` once at construction (`bundle::diff::parse_diff`
-    /// — the SAME unified-diff parser the review bundler already uses, not
-    /// a second one) and computes `out_of_scope` against `files.all` (the
-    /// tree's own already-spec-filtered file list) up front, so both are
-    /// cheap reads afterward rather than re-derived per call.
     fn new(files: &'a mut SourceFiles, skipped: &'a mut Vec<SkippedEntry>, source_id: &'a str, diff_text: &str) -> Self {
         let parsed = crate::lab::bundle::diff::parse_diff(diff_text);
         let mut by_file: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
         for (path, hunks) in &parsed {
             let entry = by_file.entry(path.clone()).or_default();
             for h in hunks {
-                // `new_block[i]` is line `new_start + i` — both are built
-                // from the same sequential context/added walk in
-                // `parse_diff`, so this zip is exact, not an assumption
-                // about hunk shape.
+                // Exact: `parse_diff` builds `new_start` and `new_block` in the same walk.
                 for (offset, text) in h.new_block.iter().enumerate() {
                     entry.insert(h.new_start + offset as u32, text.clone());
                 }
@@ -996,73 +789,34 @@ impl<'a> DiffSource<'a> {
             files.all.iter().filter(|f| !by_file.contains_key(f.as_str()) && !mentioned.contains(f.as_str())).count();
         let diff_entries_without_hunks =
             files.all.iter().filter(|f| !by_file.contains_key(f.as_str()) && mentioned.contains(f.as_str())).count();
-        // Counted from the DIFF's side, not the tree's — that is the
-        // whole point: these paths are absent from `files.all`.
         let in_tree: std::collections::BTreeSet<&str> = files.all.iter().map(String::as_str).collect();
         let diff_entries_absent_from_tree =
             mentioned.iter().filter(|m| !in_tree.contains(m.as_str()) && !by_file.contains_key(m.as_str())).count();
         Self { files, skipped, source_id, by_file, out_of_scope, diff_entries_without_hunks, diff_entries_absent_from_tree }
     }
 
-    /// Files this source's tree has that the diff never MENTIONS at all —
-    /// counted, never enumerated (#1959's own `Materialized.out_of_scope`
-    /// rule, applied here to "not in the diff" instead of "spec-excluded").
-    /// A future review plan step reads this to populate `PlanSource.
-    /// out_of_scope` the same way `plan()` already does for
-    /// `materialized.out_of_scope`.
     fn out_of_scope(&self) -> usize {
         self.out_of_scope
     }
 
-    /// (#2310 P4b review, CONSIDER) Files the diff mentions with no hunks
-    /// (a pure rename, a binary file) — see the field's own doc for why
-    /// these are not `out_of_scope`.
     fn diff_entries_without_hunks(&self) -> usize {
         self.diff_entries_without_hunks
     }
 
-    /// (#2310 fix-loop round 2, item 1) See the field's own doc — the
-    /// deleted-file case neither counter above can represent. It IS the
-    /// deleted case and nothing else: `plan_diff_rule` admits exactly one
-    /// workspace source, so "belongs to a different source" is not a
-    /// reachable explanation here (#2310 fix-loop round 3, R3).
     fn diff_entries_absent_from_tree(&self) -> usize {
         self.diff_entries_absent_from_tree
     }
 }
 
-/// Every path a unified diff mentions via its own `diff --git a/<old>
-/// b/<new>` header, whether or not it produced any hunks (#2310 P4b
-/// review, CONSIDER) — see [`DiffSource`]'s `diff_entries_without_hunks`
-/// field doc. Kept local to this module rather than folded into the
-/// shared `crate::diff` parser: no existing `bundle::diff` consumer needs
-/// "which paths a diff mentions with no hunks", only this accounting does.
+/// Includes the paths with no hunks (renames, binary files), which `parse_diff` drops. Why: #2310.
 fn diff_git_header_paths(diff_text: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     for ln in diff_text.lines() {
         let Some(rest) = ln.strip_prefix("diff --git ") else { continue };
-        // (#2310 fix-loop B1) The `a/`/`b/` prefixes are a DIALECT, not
-        // part of the path — `git diff --no-prefix` emits `diff --git
-        // <old> <new>`, and reading only the prefixed form dropped every
-        // rename/binary entry in such a diff out of
-        // `diff_entries_without_hunks` and into `out_of_scope`, which
-        // says the opposite thing (the diff never mentioned it).
-        // (#2310 fix-loop round 3, R1) The value is then normalized by
-        // the SHARED `header_path` — the same function `parse_diff` binds
-        // its own paths with — so a git-quoted path (`"b/caf\303\251.ts"`,
-        // which `core.quotepath` emits by default for anything non-ASCII)
-        // decodes to the identical string on both sides. Hand-rolling the
-        // strip here meant the raw quoted form landed in `mentioned`
-        // while `by_file` held the decoded one; they never matched, so a
-        // file that planned perfectly was ALSO reported as deleted. Note
-        // the new side is handed over WITH its `b/` still attached:
-        // stripping the dialect prefix is `header_path`'s job, and doing
-        // it here would eat a real top-level directory named `b`.
+        // `a/` and `b/` are a dialect, not part of the path. The new side keeps its `b/` so `header_path` strips
+        // and unquotes it exactly as it does for `parse_diff`. Why: #3953.
         let new_side = match rest.strip_prefix("a/").and_then(|r| r.find(" b/").map(|i| &r[i + 1..])) {
             Some(p) => p,
-            // Prefixless: `<old> <new>`. Paths with spaces are ambiguous
-            // in this dialect unless the two halves are equal — see
-            // `no_prefix_new_side`.
             None => match no_prefix_new_side(rest) {
                 Some(new_side) => new_side,
                 None => continue,
@@ -1075,23 +829,8 @@ fn diff_git_header_paths(diff_text: &str) -> std::collections::BTreeSet<String> 
     out
 }
 
-/// (#2310 fix-loop E2, B-R2) How many DISTINCT paths this diff names that
-/// [`crate::lab::bundle::diff::header_path`] refuses to decode.
-///
-/// Counted from the raw header text because that is the only place the
-/// refusal is still visible: `header_path` returns `None`, both
-/// `parse_diff` and [`diff_git_header_paths`] drop the entry, and every
-/// counter downstream is then computed over a set the file never entered.
-///
-/// Both header dialects are scanned — a `diff --git` line and a `+++` line
-/// — because a header-less diff has only the latter, which is exactly the
-/// shape that produced an empty ledger. DISTINCT by the raw new-side token,
-/// so an ordinary `git diff` naming one file on both of its headers counts
-/// that file once, not twice.
-///
-/// Only a value that LOOKS quoted is examined: an unquoted path that
-/// `header_path` declines (`/dev/null`, or an empty one) is a deletion, and
-/// that case has its own counter and its own ledger line already.
+/// Distinct paths that look quoted but that `header_path` refuses to decode. No other counter sees them.
+/// Why: #2310.
 fn undecodable_header_paths(diff_text: &str) -> usize {
     let mut bad: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for ln in diff_text.lines() {
@@ -1117,14 +856,8 @@ fn undecodable_header_paths(diff_text: &str) -> usize {
     bad.len()
 }
 
-/// The NEW side of a prefixless `diff --git <old> <new>` header.
-///
-/// (#2310 fix-loop, review) `<old> <new>` is genuinely ambiguous when a
-/// path contains a space — but the dominant case, a non-rename entry
-/// where old and new are the SAME path, is not: the header is then two
-/// equal halves around one space, whatever those halves contain. Try that
-/// first and fall back to the last space (correct for every unquoted path
-/// without spaces, which is what git emits unquoted).
+/// Ambiguous when a path holds a space, so two equal halves (no rename) are tried before the last space.
+/// Why: #3953.
 fn no_prefix_new_side(rest: &str) -> Option<&str> {
     let mid = rest.len() / 2;
     if rest.len() % 2 == 1 && rest.is_char_boundary(mid) && rest.as_bytes()[mid] == b' ' && rest[..mid] == rest[mid + 1..] {
@@ -1134,18 +867,8 @@ fn no_prefix_new_side(rest: &str) -> Option<&str> {
 }
 
 impl plan_sites::SiteSource for DiffSource<'_> {
-    /// (#2310 P4b review, M-C) `DiffSource` reads WHERE from the diff and
-    /// WHAT from the tree — two independent sources that can disagree
-    /// (the wrong sha checked out, a stale mirror, the diff cut against a
-    /// branch the tree isn't on). Silently trusting the diff's line
-    /// numbers against whatever the tree happens to hold would plan sites
-    /// with a window that doesn't match the code it claims to show. Every
-    /// file gets its tree content checked against the diff's OWN recorded
-    /// text at each of that hunk's new-side lines before it's ever
-    /// windowed; the first disagreement (or a diff path the tree doesn't
-    /// have at all) becomes a `SkippedEntry` naming the file and the line,
-    /// and that file contributes NO candidates — loud, not silently
-    /// dropped.
+    /// Each hunk line is checked against the tree. A file that disagrees (wrong sha, stale mirror) is skipped
+    /// by name, never planned. Why: #3953.
     fn files(&mut self) -> Result<Vec<plan_sites::SiteSourceFile>> {
         let mut out = Vec::with_capacity(self.by_file.len());
         for (rel, expected) in &self.by_file {
@@ -1159,11 +882,7 @@ impl plan_sites::SiteSource for DiffSource<'_> {
                 continue;
             }
             let Some(content) = self.files.get(rel, self.skipped, self.source_id) else { continue };
-            // A hunk numbered `+0` is not a file line (unified diffs are
-            // 1-based; 0 means that side does not exist). Indexing it
-            // underflows in debug and aborts the whole plan, so every
-            // later file in this source is lost with it. Skip the file
-            // and keep going.
+            // Line 0 is not a file line: indexing it panics in debug and loses every later file. Why: #3074.
             if expected.keys().any(|&line_no| line_no == 0) {
                 self.skipped.push(SkippedEntry {
                     reason: "the diff numbers a hunk line at 0, which is not a file line — that hunk is malformed, so this file contributes no sites".to_string(),
@@ -1194,29 +913,8 @@ impl plan_sites::SiteSource for DiffSource<'_> {
     }
 }
 
-/// (#2310 P4c) A thin [`plan_sites::SiteSource`] adapter that filters
-/// [`DiffSource`]'s output through a rule's OWN `applies_to`/`exclude`
-/// globs, the same filter `TreeSource`/`SourceFiles::matching` already
-/// apply for a tree walk. Without this, a rule reused across
-/// `scope: ["tree","diff"]` would fire on every file a diff touches
-/// regardless of its declared file types.
-///
-/// (#2310 P4c review round 2, MUST FIX 1) Deliberately NOT
-/// `glob::applies` when `applies_to` is empty: `applies()` is `any-of
-/// applies_to AND none-of exclude`, so an EMPTY `applies_to` makes the
-/// `any()` vacuously `false` and `applies()` reject every file outright —
-/// exactly backwards from what an empty `applies_to` means here ("every
-/// file the diff touches", the same convention `plan_diff_rule`'s empty-
-/// prefilter handling already documents). The bug this replaces called
-/// `glob::applies` unconditionally when `applies_to` was non-empty but
-/// short-circuited to `Ok(all)` — UNFILTERED, `exclude` included — the
-/// moment `applies_to` was empty. Every rule in the P4c catalog with no
-/// file-type opinion (`intent-vs-diff`, `existing-solution`,
-/// `shared-symbol-callers`, `union-vs-enum`, `test-gap`) declares empty
-/// `applies_to` alongside a real `exclude` (test paths), so that bug
-/// meant every one of them planned sites inside its own excluded test
-/// files. `exclude` is therefore checked with `glob::matches` directly,
-/// independent of whether `applies_to` is empty.
+/// Checks `exclude` on its own: `glob::applies` rejects every file when `applies_to` is empty, which here
+/// means every file the diff touches. Why: #3953.
 struct FilteredDiffSource<'a, 'b> {
     inner: &'a mut DiffSource<'b>,
     applies_to: &'a [String],
@@ -1234,22 +932,8 @@ impl plan_sites::SiteSource for FilteredDiffSource<'_, '_> {
     }
 }
 
-/// (#2310 P4c) The first real caller of [`DiffSource`]/[`DEFAULT_DIFF_SPAN_CAP`]
-/// — the `plan.sites` step kind (`plan_sites_step.rs`) when its config
-/// declares `"source": "diff"`. Plans ONE `site`-kind rule against a diff,
-/// over a tree already checked out at the diff's own head, mirroring
-/// `plan_step::plan_one_rule`'s "resolve -> materialize -> plan" shape but
-/// swapping `TreeSource` for `DiffSource` (DESIGN.md "The tree is the
-/// confirmation surface: the diff is where triggers are detected; the
-/// whole worktree ... is where they are confirmed").
-///
-/// `materialized` must hold EXACTLY one source — a diff correlates to one
-/// tree at one sha, unlike a crawl's workspace spec, which can name
-/// several. `rule` must be `site`-kind: DESIGN.md "Hunks are natural
-/// windows" has no analog for a whole-file `read` pass or an `edge`
-/// dependency check, which is also why `doc-contradicts-code`/
-/// `stale-consumer` declare `scope: ["tree"]` only (see those rule files'
-/// #2310 P4c comments).
+/// `materialized` must hold exactly one source (a diff matches one tree at one sha), and only a `site`
+/// rule has a meaning for hunks. Why: #2310.
 pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str, params: PlanParams) -> Result<Plan> {
     anyhow::ensure!(
         materialized.sources.len() == 1,
@@ -1265,9 +949,6 @@ pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str,
         rule.id,
         rule.kind
     );
-    // (#2310 P4c review round 2, MUST FIX 2) The tree-side twin of this
-    // check is `plan_step::plan_one_rule`'s own — see its doc for why
-    // `Rule::scope` needs enforcement on BOTH sides, not just documented.
     if !rule.applies_to_scope(darkmux_crew::rules::RuleScope::Diff) {
         let scope = serde_json::to_string(rule.scope_or_default()).unwrap_or_default();
         anyhow::bail!(
@@ -1291,33 +972,11 @@ pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str,
         .iter()
         .map(|p| Regex::new(p).with_context(|| format!("compiling prefilter for rule '{}': {p}", rule.id)))
         .collect::<Result<_>>()?;
-    // (#2310 P4b module doc, plan_sites.rs) An empty prefilter means
-    // opposite things for a tree walk and a diff: `collect_site_units`
-    // early-returns zero units for a tree (see its own doc), but here it
-    // means "every hunk line is a candidate" — DESIGN.md "no prefilter is
-    // needed to find sites; every hunk is a bounded site of the right size
-    // for a small seat." A non-empty prefilter still narrows within those
-    // candidates, same as a tree walk.
+    // An empty prefilter makes every hunk line a candidate, the opposite of a tree walk. Why: #2310.
     let is_hit = |line: &str| regexes.is_empty() || regexes.iter().any(|re| re.is_match(line));
 
-    // (#2310 fix-loop B1, S3-1 — PROVEN live) A diff with content that
-    // this parser cannot read at all planned zero units and exited green,
-    // which the operator reads as "the PR is clean" — indistinguishable
-    // from the rule genuinely finding nothing, the same failure the
-    // rule-kind and rule-scope guards above already refuse.
-    //
-    // (#2310 fix-loop R1 — review regression) The test is HEADER
-    // PRESENCE, not the parse OUTCOME. Keying on "zero files parsed"
-    // hard-failed three diffs that are perfectly readable and honestly
-    // have nothing to plan — delete-only (every NEW side is `/dev/null`),
-    // rename-only and binary-only (no `+++` line at all) — and blamed the
-    // operator's diff dialect for it. Those plan zero units honestly and
-    // each lands a ledger entry below — a rename or a binary file as an
-    // entry WITHOUT HUNKS, a deletion as an entry ABSENT FROM THE TREE
-    // (`files.all` cannot contain a deleted path, so the without-hunks
-    // counter structurally never sees one — #2310 fix-loop round 2, item
-    // 1). Only text that names no file in ANY shape darkmux reads is
-    // refused.
+    // Refused on header presence, not on zero parsed files: delete-only, rename-only and binary-only diffs
+    // are readable and honestly plan zero units. Why: #3953.
     let names_a_file = diff_text.lines().any(|l| l.starts_with("+++ ") || l.starts_with("diff --git "));
     if !diff_text.trim().is_empty() && !names_a_file {
         anyhow::bail!(
@@ -1330,10 +989,7 @@ pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str,
             rule.id
         );
     }
-    // (#2310 fix-loop, review) An EMPTY diff is a legitimate input, but a
-    // plan with zero units and an empty ledger reads in the envelope
-    // exactly like a clean review of a real diff. Record which one it
-    // was, as a stated fact with its byte count.
+    // Recorded so an empty diff never reads as a clean review of a real one. Why: #3953.
     if diff_text.trim().is_empty() {
         skipped.push(SkippedEntry {
             reason: format!("the diff was empty (diff_bytes: {}) — no file was reviewed", diff_text.len()),
@@ -1342,24 +998,8 @@ pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str,
         });
     }
     let mut diff_source = DiffSource::new(&mut files, &mut skipped, &source.id, diff_text);
-    // Read both counters BEFORE `plan_site_units` runs its own mutable
-    // borrow through `&mut diff_source` for the rest of this function —
-    // `DiffSource` holds `&mut skipped` as a field for its whole
-    // lifetime, so a direct `skipped.push` while `diff_source` is still in
-    // scope would be a second, conflicting mutable borrow (E0499); the
-    // informational push below runs only after `diff_source`'s last use.
     let entries_without_hunks = diff_source.diff_entries_without_hunks();
     let entries_absent_from_tree = diff_source.diff_entries_absent_from_tree();
-    // (#2310 P4c) `DiffSource::files()` itself has no opinion on a rule's
-    // OWN `applies_to`/`exclude` — it returns every path the diff touches,
-    // the same way `TreeSource` would if `SourceFiles::matching` weren't
-    // filtering its own output first. A rule reused from the crawl across
-    // `scope: ["tree","diff"]` (`swallowed-error`/`unnamed-predicate`, both
-    // TypeScript-only) still needs that filter under a diff, or it fires on
-    // every changed file in a mixed-language diff, not just the ones its
-    // globs admit. Empty `applies_to` (a rule with no file-type opinion at
-    // all, e.g. `intent-vs-diff`) means "every file", mirroring the
-    // empty-prefilter convention above.
     let mut filtered = FilteredDiffSource { inner: &mut diff_source, applies_to: &rule.applies_to, exclude: &rule.exclude };
     let planned = plan_sites::plan_site_units(
         &mut filtered,
@@ -1368,10 +1008,6 @@ pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str,
             window: rule.window_or_default(),
             max_sites_per_unit: params.max_sites_per_unit,
             max_est_tokens_per_unit: params.max_est_tokens_per_unit,
-            // (#2310 P4b) A diff rule declaring no prefilter makes every
-            // hunk line a hit, so without a cap the whole hunk always
-            // merges into one unbounded site — see `DEFAULT_DIFF_SPAN_CAP`'s
-            // own doc.
             max_span_lines: Some(DEFAULT_DIFF_SPAN_CAP),
         },
         &estimate_tokens,
@@ -1397,16 +1033,7 @@ pub fn plan_diff_rule(materialized: &Materialized, rule: &Rule, diff_text: &str,
             source: Some(source.id.clone()),
         });
     }
-    // (#2310 fix-loop E2, B-R2) The failure NO other counter can see.
-    // `header_path` refuses a C-quoted path whose escapes do not assemble
-    // into valid UTF-8 and binds no file — its own doc names this ledger as
-    // where that absence is recorded, and until now it was not. For a
-    // header-LESS diff (a bare `--- `/`+++ ` unified diff, which `diff -u`
-    // and plenty of CI diff artifacts emit) there is no `diff --git` line to
-    // put the path into `mentioned` either, so every counter above is
-    // computed over empty sets and the plan came back `units: 0,
-    // skipped: []` — indistinguishable from a clean review of a diff that
-    // genuinely had nothing for this rule.
+    // A path that does not decode is otherwise invisible, and the plan reads as a clean review. Why: #2310.
     let undecodable = undecodable_header_paths(diff_text);
     if undecodable > 0 {
         skipped.push(SkippedEntry {
@@ -1469,11 +1096,7 @@ fn collect_read_units(
     skipped: &mut Vec<SkippedEntry>,
     unit_seq: &mut usize,
 ) -> Result<Vec<Unit>> {
-    // file -> sorted rule ids that apply. Partitioning by the EXACT ruleset
-    // (rather than any-match) keeps a read unit's `rules` field accurate
-    // for every file it contains: two files matched by different subsets
-    // of the active read rules never end up sharing one unit's `rules`
-    // array, which would misattribute a rule to a file it doesn't apply to.
+    // Grouped by exact ruleset, so a unit's `rules` holds for every file in it. Why: #3953.
     let mut file_ruleset: HashMap<String, Vec<String>> = HashMap::new();
     for rel in &files.all {
         let mut rs: Vec<String> = read_rules
@@ -1558,10 +1181,7 @@ fn flush_read_unit(
     *cur_tokens = 0;
 }
 
-/// Split an oversized file's text into 1-indexed inclusive `(start, end,
-/// text)` line ranges, each bounded by `chunk_tokens` (never slicing a
-/// line in half). Always makes forward progress even when a single line
-/// alone exceeds the budget (that line becomes its own range).
+/// Never splits a line: one line over the budget becomes its own range. Why: #1959.
 fn split_into_ranges(text: &str, chunk_tokens: usize) -> Vec<(usize, usize, String)> {
     let budget_chars = chunk_tokens.saturating_mul(CHARS_PER_TOKEN).max(1);
     let lines: Vec<&str> = text.lines().collect();
@@ -1593,18 +1213,8 @@ fn collect_edge_import_sites(
     source_id: &str,
 ) -> Result<Vec<(Site, usize)>> {
     let esc = regex::escape(package);
-    // Every import shape that names a bare package specifier, each
-    // requiring the same terminator (`/` for a subpath, or the closing
-    // quote) right after the package name so `@org/lib-extra` never
-    // matches a site rule scoped to `@org/lib` (#1959 finding 3 — the
-    // `require` branch used to lack this terminator entirely, so
-    // `require('@org/lib-extra')` matched `@org/lib` as a bare prefix):
-    //   - `from "<pkg>"` / `from "<pkg>/subpath"` (static ESM, covers
-    //     `import type { X } from "<pkg>"` too — `from` appears regardless
-    //     of what precedes it on the line)
-    //   - `import("<pkg>")` (dynamic import)
-    //   - `import "<pkg>"` (side-effect import, no braces/`from`)
-    //   - `require("<pkg>")` / `require("<pkg>/subpath")`
+    // Every form must end in `/` or the closing quote, so `@org/lib-extra` never matches `@org/lib`.
+    // Why: #3953.
     let pattern = format!(
         r#"from\s*['"]{esc}(?:/|['"])|import\(\s*['"]{esc}(?:/|['"])|import\s*['"]{esc}(?:/|['"])|require\(\s*['"]{esc}(?:/|['"])"#
     );
@@ -1641,12 +1251,8 @@ fn read_package_json(tree: &Path) -> Result<serde_json::Value> {
     serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// The four dependency-map fields npm resolves a specifier's pinned range
-/// from, checked in this order (#1959 finding 10 — `peerDependencies` and
-/// `optionalDependencies` used to be silently unchecked, so a peer-only
-/// pin looked identical to "not pinned at all"). The edge ledger's
-/// not-found note names all four so an operator reading it knows exactly
-/// where the planner looked, not just where it happened to look first.
+/// All four are checked, and the not-found note names them, so a peer-only pin is not read as unpinned.
+/// Why: #1959.
 const DEPENDENCY_FIELDS: &[&str] =
     &["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 
@@ -1663,19 +1269,10 @@ fn package_version(pkg: &serde_json::Value) -> Option<String> {
     pkg.get("version").and_then(|v| v.as_str()).map(|s| s.to_string())
 }
 
-/// The package.json fields naming a whole-file entry point — checked for
-/// `main`, `module`, `types`, `typings` (#1959 finding 4). `exports` is
-/// handled separately below since it can nest arbitrarily deep.
 const ENTRY_POINT_FIELDS: &[&str] = &["main", "module", "types", "typings"];
 
-/// Resolve a library's package.json-declared entry points (`main`,
-/// `module`, `types`/`typings`, and every string value reachable under
-/// `exports`) plus any top-level `CHANGELOG*` file, to paths RELATIVE to
-/// `tree` that actually exist there — the "library surface" a
-/// `stale-consumer` edge unit hands the model instead of the library's
-/// entire tree (#1959 finding 4). Deduplicated, in the order resolved.
-/// Returns a `note` explaining why when nothing resolved, so an empty
-/// surface reads as "looked, found nothing" rather than "didn't look".
+/// What an edge unit reads instead of the library's whole tree: declared entry points and changelogs.
+/// The note says why the result is empty. Why: #1959.
 fn resolve_library_surface(
     tree: &Path,
     skipped: &mut Vec<SkippedEntry>,
@@ -1727,26 +1324,8 @@ fn resolve_library_surface(
     }
 }
 
-/// Push `rel` (a package.json-declared path, possibly `./`-prefixed) onto
-/// `out` — deduplicated — if it resolves to an existing FILE under `tree`.
-/// A declared entry point that doesn't exist (a stale field, a build
-/// output that hasn't run) is silently skipped, same leniency as every
-/// other "does this resolve" check in this module.
-///
-/// `rel` is THIRD-PARTY data — a library's own `package.json` — so it gets
-/// the same treatment as any other untrusted path input: absolute paths
-/// and `..` components are rejected outright (string-level, before ever
-/// touching the filesystem), the resolved candidate's canonical form must
-/// be a DESCENDANT of `tree`'s canonical form (subpaths are fine; this
-/// guards an intermediate directory component that's itself a symlink
-/// escaping the tree), and the final component is never followed if it's
-/// a symlink (`symlink_metadata`, not `metadata`/`is_file` — a symlink
-/// whose target happens to sit inside the tree is still rejected, same
-/// "never follow a symlink" posture as the main file walk). A rejected
-/// candidate is recorded in `skipped` with the raw candidate (not the
-/// resolved path) so the refusal is visible rather than a silent
-/// omission indistinguishable from "field absent" (#1959 second-round
-/// finding: path traversal via `library_surface`).
+/// `rel` is third-party data: an absolute path, a `..`, a symlink or a target outside `tree` is refused
+/// and recorded in `skipped`. Why: #1959.
 fn push_surface_path_if_exists(
     tree: &Path,
     rel: &str,
@@ -1774,10 +1353,7 @@ fn push_surface_path_if_exists(
     }
 
     let candidate = tree.join(rel);
-    // Never follow a symlink for the final component, inside the tree or
-    // not — `symlink_metadata` reports the link's own type without
-    // resolving it, so a symlinked entry point is caught here regardless
-    // of where it points.
+    // `symlink_metadata`: a symlinked entry point is refused wherever it points. Why: #1959.
     let meta = match fs::symlink_metadata(&candidate) {
         Ok(m) => m,
         Err(_) => return, // doesn't exist — same leniency as before, no skip entry
@@ -1787,11 +1363,7 @@ fn push_surface_path_if_exists(
         return;
     }
 
-    // Defense in depth: an intermediate directory component could itself
-    // be a symlink escaping `tree` even though the final component is a
-    // regular file. Canonicalize both sides and require descendant
-    // containment (a subpath is fine; this is not the direct-child check
-    // `sources::assert_direct_child` uses).
+    // A directory in the middle of the path can still be a symlink out of `tree`. Why: #1959.
     let (Ok(canon_tree), Ok(canon_candidate)) = (tree.canonicalize(), candidate.canonicalize()) else {
         reject(skipped);
         return;
@@ -1804,10 +1376,6 @@ fn push_surface_path_if_exists(
     out.push(rel.to_string());
 }
 
-/// Recursively collect every string value reachable under a package.json
-/// `exports` field — which can be a bare string, or arbitrarily nested
-/// objects/arrays keyed by condition (`"import"`/`"require"`/`"types"`/a
-/// subpath) or target platform (#1959 finding 4).
 fn collect_export_strings(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
         serde_json::Value::String(s) => out.push(s.clone()),
@@ -1827,13 +1395,8 @@ fn collect_export_strings(v: &serde_json::Value, out: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    // (#2206) Every embedded rule's prefilter must compile as a `regex`
-    // pattern — `plan_site_units` compiles them lazily per crawl, so a bad
-    // pattern in a builtin rule would otherwise surface only at launch. And
-    // the unnamed-predicate prefilter must actually HIT the shapes #2206
-    // names, and be honest about the shapes it lets through: null guards and
-    // default chains pass the prefilter by design — the rule's `no_match`
-    // prose excludes them at judgment, where the model can read intent.
+    // Null guards and default chains pass the prefilter by design; the rule's `no_match` excludes them later.
+    // Why: #2206.
     #[test]
     fn every_embedded_prefilter_compiles_and_unnamed_predicate_hits_its_shapes() {
         let (rules, warnings) = darkmux_crew::rules::load_all(None);
@@ -1851,25 +1414,16 @@ mod tests {
         let res: Vec<Regex> = up.prefilter.iter().map(|p| Regex::new(p).unwrap()).collect();
         assert_eq!(res.len(), 3);
         let hits = |line: &str| res.iter().any(|r| r.is_match(line));
-        // Each prefilter gets a positive the OTHER TWO cannot match, so
-        // replacing any one of them with a never-matching pattern fails here
-        // (review finding on #2266: the first version's positives all carried
-        // two operators and were satisfied by prefilter 0 alone).
-        // prefilter 0: two boolean operators on one line
+        // Each positive matches only its own prefilter, so breaking any one of them fails here.
         let two_ops = r#"if (status === "active" && daysOverdue < 30 && balance > 0) {"#;
         assert!(res[0].is_match(two_ops) && !res[1].is_match(two_ops) && !res[2].is_match(two_ops), "p0 only");
-        // prefilter 1: a long `if (` — 80+ chars before the closing paren, ONE operator
         let long_if = "if (subscription.billingModel.effectiveRate.amountInMinorUnits === expectedRate.amountInMinorUnits) {";
         assert!(res[1].is_match(long_if) && !res[0].is_match(long_if) && !res[2].is_match(long_if), "p1 only");
-        // prefilter 2: a long ternary test — 50+ chars between `?` and `:`, no `&&`/`||`
         let long_tern = "const label = isEligible ? formatEligibilityLabel(subscription, locale, options) : fallback;";
         assert!(res[2].is_match(long_tern) && !res[0].is_match(long_tern) && !res[1].is_match(long_tern), "p2 only");
-        // the rule's other positive shape
         assert!(hits("const cls = a && (b || c) ? x : y;"), "mixed && and ||");
-        // let through on purpose — excluded by `no_match` at judgment, not here
         assert!(hits("if (x && x.y && x.y.z) {"), "a null guard passes the prefilter");
         assert!(hits(r#"const d = a || b || "default";"#), "a default chain passes the prefilter");
-        // genuinely not a candidate
         assert!(!hits("if (a && b) return;"), "two operands, short: not a candidate");
         assert!(!hits("const n = items.length;"), "no operators at all");
         assert!(!hits("const t = ok ? a : b;"), "a short ternary is not a candidate");
@@ -1896,10 +1450,6 @@ mod tests {
             no_match: None,
             evidence: None,
             why_hint: None,
-            // (#2310 P4c) These test fixtures predate `scope`/`confirm`/
-            // `search`/`compare` — `Default::default()` for each keeps
-            // every existing assertion in this module byte-identical
-            // (empty `scope` reads as "both", `confirm` reads as `Mod`).
             scope: Default::default(),
             confirm: Default::default(),
             search: None,
@@ -1924,10 +1474,6 @@ mod tests {
             no_match: None,
             evidence: None,
             why_hint: None,
-            // (#2310 P4c) These test fixtures predate `scope`/`confirm`/
-            // `search`/`compare` — `Default::default()` for each keeps
-            // every existing assertion in this module byte-identical
-            // (empty `scope` reads as "both", `confirm` reads as `Mod`).
             scope: Default::default(),
             confirm: Default::default(),
             search: None,
@@ -1952,10 +1498,6 @@ mod tests {
             no_match: None,
             evidence: None,
             why_hint: None,
-            // (#2310 P4c) These test fixtures predate `scope`/`confirm`/
-            // `search`/`compare` — `Default::default()` for each keeps
-            // every existing assertion in this module byte-identical
-            // (empty `scope` reads as "both", `confirm` reads as `Mod`).
             scope: Default::default(),
             confirm: Default::default(),
             search: None,
@@ -1973,14 +1515,7 @@ mod tests {
         }
     }
 
-    /// (#1959) Test-only recursive walk mirroring
-    /// `workspace_spec::materialize`'s own symlink-skip behavior (same
-    /// reason string, `"symlink — never followed"`) so a test checking
-    /// `Plan.totals.skipped` sees the same shape production `materialize()`
-    /// produces. Spec-level include/exclude filtering is out of scope for
-    /// these rule-level tests — every file passes (matching the
-    /// pre-#1959 shape: `CorpusManifest` never had include/exclude
-    /// either).
+    /// Mirrors how `materialize` skips symlinks, reason string included.
     fn walk_all(tree: &Path, source_id: &str) -> (Vec<String>, Vec<darkmux_crew::workspace_spec::SkippedFile>) {
         fn go(
             root: &Path,
@@ -2024,11 +1559,6 @@ mod tests {
         (out, skipped)
     }
 
-    /// (#1959) Build a `Materialized` fixture directly from already
-    /// locally-written trees (bypassing real git resolution — the trees
-    /// are plain tempdirs in these tests) — the direct twin of
-    /// `crawl::sources`'s retired `manifest_with_edge` helper, now over
-    /// `workspace_spec` types.
     fn materialized_for(sources: Vec<MaterializedSource>, edges: Vec<EdgeSpec>) -> Materialized {
         let mut files = BTreeMap::new();
         let mut skipped = Vec::new();
@@ -2045,8 +1575,6 @@ mod tests {
             files,
             skipped,
             out_of_scope: Default::default(),
-            // No workspace to lock: this fixture is built from
-            // already-resolved sources, never by `materialize` (#2399).
             lock: None,
         }
     }
@@ -2063,8 +1591,7 @@ mod tests {
     #[test]
     fn site_rule_produces_one_site_per_non_overlapping_catch() {
         let dir = TempDir::new().unwrap();
-        // Two catch blocks far enough apart (window=5) that their windows
-        // don't overlap.
+        // Far enough apart that the two windows (5) do not overlap.
         let mut lines = vec!["function a() {".to_string(), "  try {}".to_string(), "  catch (e) {}".to_string(), "}".to_string()];
         for _ in 0..20 {
             lines.push(String::new());
@@ -2087,7 +1614,7 @@ mod tests {
     #[test]
     fn site_grouping_caps_at_40_sites_per_unit() {
         let dir = TempDir::new().unwrap();
-        // 41 catch blocks, spaced far enough apart (window=5) to avoid merging.
+        // Spaced so the windows (5) do not merge.
         let mut lines = Vec::new();
         for _ in 0..41 {
             lines.push("catch (e) {}".to_string());
@@ -2109,8 +1636,6 @@ mod tests {
         assert_eq!(s1.len(), 1);
     }
 
-    /// (#2190) Write `n` well-separated `catch` sites into one file — the
-    /// shared fixture for every `PlanParams`-sizing test below.
     fn write_n_catch_sites(dir: &Path, n: usize) {
         let mut lines = Vec::new();
         for _ in 0..n {
@@ -2124,9 +1649,6 @@ mod tests {
 
     #[test]
     fn site_grouping_respects_operator_max_sites_per_unit() {
-        // (#2190) 25 sites at a cap of 6 must split ceil(25/6) = 5 units:
-        // sizes 6,6,6,6,1 — proving the operator-supplied cap actually
-        // binds, not just the built-in 40.
         let dir = TempDir::new().unwrap();
         write_n_catch_sites(dir.path(), 25);
 
@@ -2149,8 +1671,6 @@ mod tests {
 
     #[test]
     fn site_grouping_cap_larger_than_site_count_yields_one_unit() {
-        // (#2190) A cap that exceeds the actual site count must not split
-        // at all — one unit holding everything.
         let dir = TempDir::new().unwrap();
         write_n_catch_sites(dir.path(), 5);
 
@@ -2165,14 +1685,7 @@ mod tests {
         assert_eq!(sites.len(), 5);
     }
 
-    /// (#2310 P4b) The diff-source fixture's post-image
-    /// content, reconstructed by hand from `tests/fixtures/
-    /// diff-source/diff.patch`'s own `+`/context lines — DiffSource
-    /// reads through the checked-out TREE (DESIGN.md: "the tree is the
-    /// confirmation surface"), so a test needs the tree at the diff's
-    /// head, not just the diff text. `docs/setup.md` and `src/config.ts`
-    /// are also touched by the fixture diff; `src/untouched.ts` is not —
-    /// the file `out_of_scope` must count.
+    /// The tree at the diff's head. `src/untouched.ts` is the one file the diff does not mention.
     fn diff_fixture_tree(dir: &Path) {
         fs::create_dir_all(dir.join("src")).unwrap();
         fs::create_dir_all(dir.join("docs")).unwrap();
@@ -2215,8 +1728,6 @@ mod tests {
         got.sort_by(|a, b| a.file.cmp(&b.file));
         let names: Vec<&str> = got.iter().map(|f| f.file.as_str()).collect();
         assert_eq!(names, vec!["docs/setup.md", "src/auth.ts", "src/billing.ts", "src/config.ts"], "{names:?}");
-        // 4 files, exactly what the diff touched — `src/untouched.ts` never
-        // appears, whether or not it exists in the tree.
         assert_eq!(got.len(), 4);
 
         let billing = got.iter().find(|f| f.file == "src/billing.ts").unwrap();
@@ -2233,22 +1744,14 @@ mod tests {
         let mut files = SourceFiles::new(dir.path(), walk_all(dir.path(), "app").0);
         let diff_text = diff_fixture_text();
         let source = DiffSource::new(&mut files, &mut skipped, "app", &diff_text);
-        // Exactly one file in the tree (`src/untouched.ts`) is absent from
-        // the diff's 4 touched paths — never enumerated, only counted.
         assert_eq!(source.out_of_scope(), 1);
     }
 
     #[test]
     fn diff_source_skips_a_file_whose_tree_content_disagrees_with_the_diff() {
-        // (#2310 P4b review, M-C MUST FIX) `DiffSource` reads WHERE from
-        // the diff and WHAT from the tree — a tree checked out at the
-        // WRONG sha (here: one line SHORTER than the hunk expects, so its
-        // line 3 doesn't exist at all) must be refused loudly, not
-        // silently planned against a window that doesn't match the code
-        // it claims to show.
+        // Why: #3953.
         let dir = TempDir::new().unwrap();
-        // The tree is missing "line three" — one line short of what the
-        // diff's hunk (new-side lines 1-3) expects.
+        // One line short of what the diff's hunk expects.
         std::fs::write(dir.path().join("x.ts"), "line one
 line two
 ").unwrap();
@@ -2275,9 +1778,7 @@ line two
         assert!(skipped[0].reason.contains('3'), "names the first mismatching line: {}", skipped[0].reason);
     }
 
-    /// A hunk numbered `+0` is not a file line. In debug the index underflows
-    /// and the planner panics, so every later file in that diff is lost. The
-    /// malformed file is skipped and the files after it still plan.
+    /// Why: #3074.
     #[test]
     fn a_hunk_numbered_at_line_zero_skips_that_file_and_keeps_the_rest() {
         let dir = TempDir::new().unwrap();
@@ -2309,11 +1810,7 @@ line two
 
     #[test]
     fn diff_source_counts_a_pure_rename_separately_from_out_of_scope() {
-        // (#2310 P4b review, CONSIDER) A pure rename (or a binary file)
-        // has a `diff --git` header and NO hunks at all — `parse_diff`
-        // never sees it (it reacts only to `+++`/`@@`). It must not be
-        // miscounted as `out_of_scope` (the diff DID mention it), but it
-        // also isn't a normal touched file (nothing to plan a site from).
+        // A pure rename has a `diff --git` header and no hunks.
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("new_name.ts"), "export const x = 1;
 ").unwrap();
@@ -2338,10 +1835,6 @@ line two
 
     #[test]
     fn diff_source_with_a_prefilter_windows_a_hit_inside_a_hunk_like_a_tree_walk_hit() {
-        // (#2310 P4b) A review rule that DOES declare a prefilter runs it
-        // over the hunk's candidate lines exactly like `TreeSource` runs
-        // one over a file's lines — same `plan_sites::plan_site_units`
-        // call, same window/merge behavior, only the candidate SET differs.
         let dir = TempDir::new().unwrap();
         diff_fixture_tree(dir.path());
         let mut skipped = Vec::new();
@@ -2370,10 +1863,6 @@ line two
 
     #[test]
     fn diff_source_with_no_prefilter_makes_every_hunk_a_site_and_a_hunk_longer_than_the_cap_splits() {
-        // (#2310 P4b: a `prefilter: none` diff rule makes every hunk a site,
-        // and a hunk with more lines than the window becomes several sites), a synthetic diff with one 12-line hunk in one
-        // file, capped at 4 lines, must split into 3 sites (4, 4, 4) and
-        // must NOT lose or duplicate a single line across the split.
         let dir = TempDir::new().unwrap();
         let mut post_image = Vec::new();
         for n in 1..=12 {
@@ -2412,15 +1901,7 @@ line two
         MaterializedSource { id: source_id.to_string(), sha: sha.to_string(), git_ref: "HEAD".to_string(), tree: dir.to_path_buf() }
     }
 
-    /// (#2310 P4c) `plan_diff_rule`'s happy path end to end: one file with
-    /// one hunk, `swallowed-error` (a real embedded rule with a real
-    /// prefilter), over a `Materialized` built the same way
-    /// `workspace_spec::materialize` would for a one-source spec.
-    /// (#3171) A diff plan reviews a changed hunk in a file over
-    /// `MAX_FILE_BYTES`. The cap guards tree walks (whole files, thousands of
-    /// them); a diff unit carries only windows around the hunks, so dropping
-    /// a changed file for its size meant the code change went unreviewed
-    /// (PR #3170: `dispatch_internal.rs`, 684 KB, skipped by every rule).
+    /// Why: #3171.
     #[test]
     fn plan_diff_rule_reviews_a_changed_hunk_in_a_file_over_the_size_cap() {
         let dir = TempDir::new().unwrap();
@@ -2447,10 +1928,7 @@ line two
         assert_eq!(sites[0].file, "big.rs");
     }
 
-    /// (#3180) A diff plan does not review a file `.gitattributes` marks
-    /// `linguist-generated`: it is listed as skipped, so the review's scope
-    /// line names it, and no unit reads it. PR #3178's review spent 80% of
-    /// its cost reading two 810 KB minified viewer bundles.
+    /// Why: #3180.
     #[test]
     fn plan_diff_rule_skips_a_linguist_generated_file() {
         let dir = TempDir::new().unwrap();
@@ -2493,9 +1971,7 @@ line two
         assert!(skip.reason.contains("generated"), "{}", skip.reason);
     }
 
-    /// (#3180 review) Only `set` and `true` mark a file generated; `false`,
-    /// `unset` and an unmarked file are reviewed, and a tree that is not a
-    /// git checkout has no attributes, so nothing in it is generated.
+    /// Why: #3180.
     #[test]
     fn linguist_generated_reads_only_set_and_true() {
         let dir = TempDir::new().unwrap();
@@ -2550,11 +2026,7 @@ line two
         assert_eq!(sites[0].file, "f.ts");
     }
 
-    /// (#2310 P4c mutation-kill for `FilteredDiffSource`) A TypeScript-only
-    /// rule reused across `scope: ["tree","diff"]` must NOT fire on a
-    /// non-TypeScript file the diff also touches — `swallowed-error`'s
-    /// `applies_to` (`**/*.ts` etc.) has to be honored under a diff the
-    /// same way `TreeSource` already honors it for a tree walk.
+    /// Why: #2310.
     #[test]
     fn plan_diff_rule_still_honors_the_rules_own_applies_to_glob() {
         let dir = TempDir::new().unwrap();
@@ -2587,20 +2059,7 @@ line two
         assert_eq!(files, vec!["f.ts"], "the .py file must be filtered out by the rule's own applies_to: {files:?}");
     }
 
-    /// (#2310 P4c-2b) `plan_diff_rule_still_honors_the_rules_own_applies_to_glob`
-    /// above proves the populated-`applies_to` branch of `FilteredDiffSource`
-    /// (line ~1090, `glob::applies(self.applies_to, self.exclude, ...)`)
-    /// honors `applies_to` — but every file it plants is either admitted by
-    /// BOTH `applies_to` and `exclude`, or excluded from `applies_to`
-    /// entirely (`f.py`), so `exclude` itself is unproven on THIS branch: a
-    /// mutation dropping `self.exclude` from that call (leaving only
-    /// `glob::applies(self.applies_to, &[], ...)`) would still pass every
-    /// existing test — `plan_diff_rule_honors_exclude_even_when_applies_to_is_empty`
-    /// only exercises the OTHER (empty-`applies_to`) branch. This plants a
-    /// file that matches `applies_to` (`**/*.ts`) AND `exclude`
-    /// (`**/tests/**`) at once, on a rule with a real, non-empty
-    /// `applies_to` — `swallowed-error`, same rule the sibling test above
-    /// uses.
+    /// The planted file matches `applies_to` and `exclude` at once, which the test above does not cover.
     #[test]
     fn plan_diff_rule_honors_exclude_on_the_populated_applies_to_branch_too() {
         let dir = TempDir::new().unwrap();
@@ -2644,15 +2103,7 @@ line two
         );
     }
 
-    /// (#2310 P4c review round 2, MUST FIX 1 — proven) `FilteredDiffSource`
-    /// used to short-circuit `if applies_to.is_empty() { return all }`,
-    /// dropping `exclude` entirely for any rule with no `applies_to` glob
-    /// — exactly the shape every new review-catalog rule ships (empty
-    /// `applies_to` + a real `exclude` naming test paths). `test-gap`
-    /// itself is the reproduction: a diff touching `src/a.ts` AND
-    /// `tests/a.test.ts` must plan a site ONLY in `src/a.ts` — the
-    /// excluded test file must never reach the planner, whether or not
-    /// `applies_to` is empty.
+    /// Why: #3953.
     #[test]
     fn plan_diff_rule_honors_exclude_even_when_applies_to_is_empty() {
         let dir = TempDir::new().unwrap();
@@ -2690,10 +2141,7 @@ line two
         assert_eq!(files, vec!["src/a.ts"], "the excluded test file must never reach the planner: {files:?}");
     }
 
-    /// A `read`/`edge`-kind rule has no diff-scoped meaning (DESIGN.md
-    /// "Hunks are natural windows") — `plan_diff_rule` refuses rather than
-    /// silently producing zero units, which would be indistinguishable
-    /// from "the rule ran and found nothing".
+    /// Why: #2310.
     #[test]
     fn plan_diff_rule_refuses_a_non_site_rule() {
         let dir = TempDir::new().unwrap();
@@ -2702,23 +2150,7 @@ line two
         assert!(err.to_string().contains("site"), "{err}");
     }
 
-    /// (#2310 fix-loop B1, S3-1 — PROVEN live) A non-empty diff that
-    /// parses to ZERO files is the loudest symptom of a dialect the
-    /// parser can't read (or of a diff whose paths simply don't match the
-    /// workspace). It used to plan zero units and exit green, which the
-    /// operator reads as "the PR is clean" — the exact indistinguishable-
-    /// from-nothing-found failure `plan_diff_rule_refuses_a_non_site_rule`
-    /// above already refuses on the rule side. Refused by name instead,
-    /// with the likely cause stated.
-    ///
-    /// (#2310 fix-loop R1 — review regression) The guard used to key on
-    /// the parse OUTCOME (`by_file.is_empty()`), which hard-failed the
-    /// plan step for three diffs that are perfectly readable and honestly
-    /// have nothing to plan: delete-only, rename-only, binary-only. It
-    /// keys on HEADER PRESENCE now — no `+++ ` and no `diff --git ` line
-    /// anywhere means the text is not a dialect this parser reads. The
-    /// fixture is a real `diff -c` context diff (`*** `/`--- `/`***...`),
-    /// which is exactly that.
+    /// The text is a `diff -c` context diff, which has no `+++ ` and no `diff --git` line. Why: #3953.
     #[test]
     fn plan_diff_rule_refuses_a_diff_whose_dialect_names_no_file_at_all() {
         let dir = TempDir::new().unwrap();
@@ -2731,11 +2163,7 @@ line two
         assert!(msg.contains("dialect"), "names the likely cause the operator can act on: {msg}");
     }
 
-    /// (#2310 fix-loop R1 — review regression, PROVEN) A delete-only PR
-    /// is a real, readable, correctly-parsed diff whose NEW sides are all
-    /// `/dev/null`. Refusing it hard-failed the plan step with a message
-    /// blaming the operator's diff dialect. It plans zero units instead;
-    /// the deletion is already counted as an entry without hunks.
+    /// Why: #3953.
     #[test]
     fn plan_diff_rule_plans_a_delete_only_diff_as_zero_units_not_an_error() {
         let dir = TempDir::new().unwrap();
@@ -2744,12 +2172,6 @@ line two
         let diff_text = ["diff --git a/gone.ts b/gone.ts", "deleted file mode 100644", "index 1234567..0000000", "--- a/gone.ts", "+++ /dev/null", "@@ -1,2 +0,0 @@", "-one", "-two", ""].join("\n");
         let plan = plan_diff_rule(&materialized, &site_rule(), &diff_text, PlanParams::default()).unwrap();
         assert!(plan.units.is_empty(), "nothing to review in a deletion: {:?}", plan.units);
-        // (#2310 fix-loop round 2, item 1 — PROVEN) The refusal's own
-        // comment claimed a deletion "is counted as an entry without
-        // hunks", but that counter is `files.all n mentioned` — TREE
-        // files — and a deleted file is by definition not in the tree.
-        // So a delete-only diff produced units=[] AND skipped=[], the
-        // empty-ledger shape the R1 refusal exists to avoid.
         let note = plan
             .totals
             .skipped
@@ -2759,8 +2181,7 @@ line two
         assert!(note.reason.contains('1'), "names how many: {}", note.reason);
     }
 
-    /// (#2310 fix-loop R1) The rename-only case this test used to assert
-    /// a REFUSAL for — same reasoning as the delete-only twin above.
+    /// Why: #3953.
     #[test]
     fn plan_diff_rule_plans_a_rename_only_diff_as_zero_units_not_an_error() {
         let dir = TempDir::new().unwrap();
@@ -2772,14 +2193,7 @@ line two
         assert!(plan.units.is_empty(), "{:?}", plan.units);
     }
 
-    /// (#2310 fix-loop B1) The guard must NOT fire on an empty diff file —
-    /// "nothing changed" is a legitimate, unambiguous input, and the
-    /// message about diff dialects would be actively misleading there.
-    /// The emptiness is RECORDED, not merely tolerated (#2310 fix-loop,
-    /// review): a plan with zero units and nothing in `skipped` reads in
-    /// the envelope exactly like a clean review of a real diff. The
-    /// skipped entry names the byte count so the artifact says which one
-    /// it was.
+    /// Why: #3953.
     #[test]
     fn plan_diff_rule_allows_a_genuinely_empty_diff_and_records_it_as_a_fact() {
         let dir = TempDir::new().unwrap();
@@ -2789,33 +2203,17 @@ line two
         assert!(plan.units.is_empty(), "{:?}", plan.units);
         let note = plan.totals.skipped.iter().find(|s| s.reason.contains("diff_bytes")).expect("the empty diff is recorded");
         assert!(note.reason.contains("diff_bytes: 0"), "the byte count is a stated fact: {}", note.reason);
-        // Whitespace-only is the same "nothing to review" case and
-        // records its REAL byte count, not a rounded-to-zero one.
         let ws = plan_diff_rule(&materialized, &site_rule(), "  \n\n", PlanParams::default()).unwrap();
         assert!(ws.totals.skipped.iter().any(|s| s.reason.contains("diff_bytes: 4")), "{:?}", ws.totals.skipped);
     }
 
-    /// (#2310 fix-loop E2, B-R2) A diff whose ONLY path cannot be decoded
-    /// plans zero units — and must SAY SO.
-    ///
-    /// `header_path` refuses a quoted path whose escapes do not assemble
-    /// into valid UTF-8 (`\303` alone is a truncated UTF-8 sequence), and
-    /// its own doc says "the caller's ledger (`plan.rs`) is where its
-    /// absence is recorded". It was not: for a header-LESS kit — a bare
-    /// `--- `/`+++ ` unified diff with no `diff --git` line, which is what
-    /// `diff -u` and many CI diff artifacts emit — `parse_diff` binds no
-    /// file and `diff_git_header_paths` has no header to read, so every
-    /// existing counter is computed over empty sets. The plan came back
-    /// `units: 0, skipped: []`, which is byte-identical to a clean review
-    /// of a diff that legitimately had nothing for this rule. The whole
-    /// point of this ledger is that those two must never look the same.
+    /// Why: #2310.
     #[test]
     fn plan_diff_rule_records_a_path_it_could_not_decode() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("f.ts"), "export const x = 1;\n").unwrap();
         let materialized = materialized_for(vec![diff_source_at(dir.path(), "app", &"a".repeat(40))], Vec::new());
-        // No `diff --git` header at all, and the one path it does name is
-        // C-quoted with a truncated UTF-8 escape.
+        // No `diff --git` header, and the only path ends in a truncated UTF-8 escape.
         let diff_text = ["--- \"a/caf\\303.ts\"", "+++ \"b/caf\\303.ts\"", "@@ -1,1 +1,2 @@", " one", "+two", ""].join("\n");
         let plan = plan_diff_rule(&materialized, &site_rule(), &diff_text, PlanParams::default()).unwrap();
         assert!(plan.units.is_empty(), "an undecodable path binds no file: {:?}", plan.units);
@@ -2828,9 +2226,6 @@ line two
         assert!(note.reason.contains('1'), "names how many: {}", note.reason);
     }
 
-    /// The counter is DISTINCT paths, not header lines: a normal `git diff`
-    /// names the same file on its `diff --git` line and its `+++` line, and
-    /// counting both would report two undecodable paths for one file.
     #[test]
     fn one_undecodable_file_named_by_two_headers_counts_once() {
         let dir = TempDir::new().unwrap();
@@ -2851,8 +2246,6 @@ line two
         assert!(note.reason.contains("1 diff path"), "one FILE, not one per header line: {}", note.reason);
     }
 
-    /// A diff whose paths all decode records nothing — the ledger entry is
-    /// a fact about a real failure, never a line every plan carries.
     #[test]
     fn a_decodable_diff_records_no_decode_failure() {
         let dir = TempDir::new().unwrap();
@@ -2867,13 +2260,7 @@ line two
         );
     }
 
-    /// (#2310 fix-loop round 3, R1 — PROVEN) `diff_git_header_paths` did
-    /// not unquote or prefix-strip the way `header_path` does, so a diff
-    /// touching a git-quoted path (non-ASCII, or a space) put the RAW
-    /// `"b/caf\303\251.ts"` into `mentioned` while `by_file` held the
-    /// decoded `café.ts`. The two never matched, so the file planned
-    /// fine AND the round-2 absent-from-tree ledger fired a false
-    /// "deleted by this diff" entry against it.
+    /// Why: #3953.
     #[test]
     fn a_git_quoted_path_plans_its_unit_and_is_never_reported_as_absent_from_the_tree() {
         let dir = TempDir::new().unwrap();
@@ -2902,32 +2289,20 @@ line two
         );
     }
 
-    /// (#2310 fix-loop round 3, R1) The same decode on the `diff --git`
-    /// sides directly — both dialects, and with the `b/` prefix intact on
-    /// the new side so the shared helper is what strips it.
     #[test]
     fn diff_git_header_paths_decodes_a_quoted_path_like_the_plus_header_does() {
         let quoted = diff_git_header_paths("diff --git \"a/caf\\303\\251.ts\" \"b/caf\\303\\251.ts\"\n");
         assert_eq!(quoted.iter().cloned().collect::<Vec<_>>(), vec!["café.ts".to_string()]);
-        // A real top-level directory named `b` under the prefixed dialect:
-        // `a/b/foo.ts b/b/foo.ts` must yield `b/foo.ts`, not `foo.ts`.
+        // A real top-level directory named `b` must survive the prefix strip.
         let b_dir = diff_git_header_paths("diff --git a/b/foo.ts b/b/foo.ts\n");
         assert_eq!(b_dir.iter().cloned().collect::<Vec<_>>(), vec!["b/foo.ts".to_string()], "only the DIALECT prefix comes off");
     }
 
-    /// (#2310 fix-loop B1) `diff_git_header_paths` read ONLY the
-    /// `diff --git a/<old> b/<new>` form, so under `git diff --no-prefix`
-    /// (`diff --git old new`) a rename/binary entry fell out of
-    /// `diff_entries_without_hunks` and was miscounted as `out_of_scope`
-    /// — the diff DID mention it. Verified shape: `git diff --cached -M
-    /// --no-prefix`, 2026-09-05.
+    /// `git diff --no-prefix` writes `diff --git old new`. Why: #2310.
     #[test]
     fn diff_git_header_paths_reads_the_no_prefix_form_too() {
         let prefixed = diff_git_header_paths("diff --git a/src/old.ts b/src/new.ts\n");
         let bare = diff_git_header_paths("diff --git src/old.ts src/new.ts\n");
-        // (#2310 fix-loop, review) `<old> <new>` is ambiguous for paths
-        // with spaces; the equal-halves case (no rename, the common one)
-        // is not, so it is split exactly rather than at the last space.
         let spaced = diff_git_header_paths("diff --git src/a b.ts src/a b.ts\n");
         assert_eq!(spaced.iter().cloned().collect::<Vec<_>>(), vec!["src/a b.ts".to_string()], "equal halves split exactly");
         assert_eq!(prefixed.iter().cloned().collect::<Vec<_>>(), vec!["src/new.ts".to_string()]);
@@ -2938,11 +2313,7 @@ line two
         );
     }
 
-    /// (#2310 P4c review round 2, MUST FIX 2 — proven) `Rule::scope` was
-    /// enforced by nothing on the diff side either: a `site`-kind rule
-    /// declaring `scope: ["tree"]` ONLY (no `"diff"`) could still be
-    /// planned by `plan_diff_rule` with no error, silently running a
-    /// tree-only rule's prose against hunks it was never written for.
+    /// Why: #2310.
     #[test]
     fn plan_diff_rule_refuses_a_rule_with_no_diff_scope() {
         let dir = TempDir::new().unwrap();
@@ -2955,9 +2326,6 @@ line two
         assert!(msg.contains("tree"), "the message must name the rule's actual declared scope: {msg}");
     }
 
-    /// A diff correlates to one tree at one sha — a `Materialized` with
-    /// zero or several sources has no single tree `plan_diff_rule` could
-    /// check the diff's line content against.
     #[test]
     fn plan_diff_rule_refuses_anything_but_exactly_one_source() {
         let dir = TempDir::new().unwrap();
@@ -2974,11 +2342,7 @@ line two
 
     #[test]
     fn plan_with_default_params_matches_plan_byte_identical() {
-        // (#2190) The key regression: `plan()` (no override) must produce
-        // EXACTLY what `plan_with_params(.., PlanParams::default())`
-        // produces — an operator who never passes `--param
-        // max_sites_per_unit=`/`--param max_est_tokens_per_unit=` sees no
-        // behavior change from before this knob existed.
+        // Why: #2190.
         let dir = TempDir::new().unwrap();
         write_n_catch_sites(dir.path(), 45); // > 40, so the default cap actually bites
         fs::write(dir.path().join("README.md"), "docs\n").unwrap();
@@ -2995,24 +2359,7 @@ line two
         assert_eq!(serde_json::to_value(&out1.totals).unwrap(), serde_json::to_value(&out2.totals).unwrap());
     }
 
-    /// (#2310 P4b review, CI MUST FIX) Rebuild a `serde_json::Value` with
-    /// every object's keys inserted in SORTED order, recursively. Two
-    /// reasons this exists rather than just comparing `Value == Value`
-    /// directly (which is ALREADY order-independent — `serde_json::Map`'s
-    /// `PartialEq`, whether it's a `BTreeMap` or an `IndexMap` under the
-    /// `preserve_order` feature, compares by content, not order):
-    ///
-    /// 1. This IS still used for the comparison below, defensively, so the
-    ///    assertion never depends on which map type is compiled in.
-    /// 2. It is what makes the WRITTEN golden file byte-stable regardless
-    ///    of which feature set generated it. `serde_json::to_string_pretty`
-    ///    on the raw `Plan` value emits keys in STRUCT-DECLARATION order
-    ///    under serde_json's `preserve_order` feature and ALPHABETICAL order
-    ///    without it. The workspace now declares that feature once for every
-    ///    member (the root `Cargo.toml`'s `[workspace.dependencies]`), but a
-    ///    golden that only reads the same under one feature set would break
-    ///    again the day that changes. Same reasoning as
-    ///    `step_output::body_hash`'s own canonicalizer.
+    /// Sorted keys keep the written golden byte-stable with or without `serde_json`'s `preserve_order`.
     fn canonicalize(v: &serde_json::Value) -> serde_json::Value {
         match v {
             serde_json::Value::Object(map) => {
@@ -3031,35 +2378,8 @@ line two
         }
     }
 
-    /// (#2310 P4b review) The golden the brief requires: `TreeSource`'s
-    /// plan output for a committed fixture tree must not drift when
-    /// `collect_site_units` starts delegating to the Tier 2
-    /// `plan_sites::plan_site_units` pattern. `sources[].tree` (an absolute
-    /// path — differs per checkout) and `planned_at` (a timestamp) are the
-    /// only two fields redacted before comparison; `sha` is already fixed
-    /// by the `resolved()` test helper, so nothing else about the plan's
-    /// content is test-environment-only.
-    ///
-    /// **Non-trivial by design** (review finding: the original fixture had
-    /// one unit, one site, two merged hits — not enough to pin either
-    /// sizing cap). Two files, four non-overlapping hits, `max_sites_per_
-    /// unit: 2` + `max_est_tokens_per_unit: 300`: `orders.ts`'s two SMALL
-    /// hits (28 tokens each) pack into one unit under both caps; `util.ts`'s
-    /// first BIG hit (160 tokens) starts a new unit because adding it to
-    /// the first would exceed the SITES cap (3 > 2) — pinning that cap
-    /// independently of tokens; its second BIG hit (161 tokens) starts a
-    /// THIRD unit because 160+161 exceeds the TOKENS cap (321 > 200) while
-    /// the sites count alone (2) would still be allowed — pinning the
-    /// tokens cap independently of site count. Three units from one rule
-    /// is the proof neither cap is a no-op.
-    ///
-    /// To regenerate after a deliberate behavior change:
-    /// `DARKMUX_CRAWL_PLAN_GOLDEN_UPDATE=1 cargo test -p darkmux-lab --lib
-    /// crawl::plan::tests::golden_tree_source_plan_matches_committed_fixture`
-    /// then review the diff before committing. Verified under BOTH
-    /// `cargo test -p darkmux-lab --lib` and `cargo test --workspace --lib`
-    /// (the latter is what CI's coverage job effectively exercises,
-    /// feature-unification-wise) — see this module's own review notes.
+    /// The fixture is sized so one rule splits once on the site cap and once on the token cap.
+    /// Why: #2310.
     #[test]
     fn golden_tree_source_plan_matches_committed_fixture() {
         let fixture_dir =
@@ -3089,13 +2409,7 @@ line two
                 golden_path.display()
             )
         });
-        // (#2310 P4b review, CI MUST FIX) Compare as `serde_json::Value`
-        // (semantic, order-independent equality), never as strings —
-        // `preserve_order` on vs off changes what `to_string_pretty` on a
-        // NON-canonicalized value would print, but never changes what this
-        // parses back into. Parsing `expected` fresh (rather than trusting
-        // its own on-disk key order) makes the assertion prove the CONTENT
-        // matches regardless of which feature set wrote either side.
+        // Compared as values: the text's key order depends on `serde_json`'s `preserve_order`.
         let expected_value: serde_json::Value = serde_json::from_str(&expected)
             .unwrap_or_else(|e| panic!("golden at {} is not valid JSON: {e}", golden_path.display()));
         assert_eq!(
@@ -3108,27 +2422,11 @@ line two
              then review the diff before committing.",
             golden_path.display()
         );
-        // Sanity: the fixture must actually exercise both sizing caps, or
-        // a broken fixture could pass this golden vacuously (review
-        // finding: the original fixture had exactly one unit).
         assert_eq!(plan.units.len(), 3, "expected the sites-cap split AND the tokens-cap split to both fire: {:?}", plan.units.iter().map(|u| u.id()).collect::<Vec<_>>());
     }
 
-    /// (#2540) The READ-side twin of `golden_tree_source_plan_matches_
-    /// committed_fixture` above. That test only pins what `plan()`/`plan_
-    /// with_params` WRITE; it says nothing about whether the exact same
-    /// committed golden still DESERIALIZES — which is the half that broke.
-    /// `crawl.plan` (`plan_step.rs`) writes `plan.json` to
-    /// `<darkmux root>/missions/<id>/plan/<rule>.json`; `dispatch.unit`
-    /// (`unit_step.rs`) reads it back. This is that reader, standing in
-    /// for the real one.
-    ///
-    /// Deliberately loads the committed golden rather than constructing a
-    /// `Plan` in memory: an in-memory round trip only proves the CURRENT
-    /// field values happen to satisfy the current derive, which is exactly
-    /// what stayed green for a `root_override`-shaped field while a real
-    /// on-disk plan started failing "missing field". The golden is the
-    /// exact shape production writes.
+    /// Reads the committed golden, not a `Plan` built in memory: only the on-disk shape shows a missing
+    /// default. Why: #2540.
     #[test]
     fn golden_plan_still_deserializes() {
         let golden_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3138,10 +2436,6 @@ line two
         let golden_value: serde_json::Value = serde_json::from_str(&raw)
             .unwrap_or_else(|e| panic!("golden at {} is not valid JSON: {e}", golden_path.display()));
 
-        // Not a vacuous test: confirm the golden actually OMITS the
-        // default+skip_serializing_if fields this test exists to guard, or
-        // a passing deserialize would prove nothing about the omission
-        // path.
         assert!(
             golden_value.get("source_kind").is_none(),
             "golden must omit Plan::source_kind (default None) or this test proves nothing about the omission path"
@@ -3160,30 +2454,8 @@ line two
         assert!(!plan.totals.by_rule["swallowed-error"].shared);
     }
 
-    /// (#2540) The class-conformance test the issue asks for, covering the
-    /// crawl schema's whole `Plan` tree in one shot: every field on `Plan`
-    /// and `RuleTotal` that pairs `#[serde(default)]` with
-    /// `skip_serializing_if` — `Plan::rules`, `Plan::params`,
-    /// `Plan::source_kind`, `RuleTotal::shared` — set to the value its own
-    /// `skip_serializing_if` predicate omits, round-tripped through the
-    /// exact on-disk JSON shape production writes.
-    ///
-    /// `golden_plan_still_deserializes` (above) pins the real committed
-    /// golden, but that golden happens to carry non-empty `rules`/`params`
-    /// (a plan minted with `--param rules=` set), so it never exercises
-    /// `Plan::rules`'s own omission path — a genuinely 1.0-era plan (before
-    /// `rules` existed, per that field's own "Lenient on read" doc) omits
-    /// it. This test constructs that minimal shape directly rather than
-    /// depending on a second committed fixture, so the whole class stays
-    /// covered by one assertion regardless of which fields any one real
-    /// fixture happens to omit.
-    ///
-    /// A future field added to `Plan` or `RuleTotal` with this same
-    /// pairing is NOT automatically covered — there's no generic
-    /// reflection over `#[serde(...)]` attributes in stable Rust, so a
-    /// fully-enumerable version isn't attempted here. A new field of this
-    /// shape should extend `minimal` below, the same way
-    /// `rules`/`params`/`source_kind` were added to it.
+    /// Add any new `Plan` or `RuleTotal` field the writer can omit to `minimal`: nothing enumerates them.
+    /// Why: #2540.
     #[test]
     fn minimal_plan_round_trips_through_every_omitted_default() {
         let minimal = Plan {
@@ -3209,9 +2481,6 @@ line two
         };
 
         let value = serde_json::to_value(&minimal).unwrap();
-        // Confirm every guarded field actually got skipped — a false pass
-        // here (the field present after all) would make the round trip
-        // below prove nothing about the omission path.
         assert!(value.get("rules").is_none(), "Vec::is_empty should have skipped Plan::rules");
         assert!(value.get("params").is_none(), "Option::is_none should have skipped Plan::params");
         assert!(value.get("source_kind").is_none(), "Option::is_none should have skipped Plan::source_kind");
@@ -3221,24 +2490,14 @@ line two
             "std::ops::Not::not should have skipped RuleTotal::shared"
         );
 
-        // The mutation-sensitive step: this is exactly what breaks with
-        // "missing field" if `#[serde(default)]` is dropped from any of
-        // the four fields above while `skip_serializing_if` stays.
         let round_tripped: Plan = serde_json::from_value(value.clone())
             .unwrap_or_else(|e| panic!("a Plan with every default omitted must still deserialize: {e}"));
 
-        // Round-trip fidelity, not just "it parsed": re-serializing the
-        // parsed value must reproduce the same JSON (`Plan` has no
-        // `PartialEq`, so this is the struct-equality stand-in).
         let round_tripped_value = serde_json::to_value(&round_tripped).unwrap();
         assert_eq!(value, round_tripped_value);
     }
 
-    /// (#2540) Serialize `value`, read the result back into its own type,
-    /// re-serialize. Anything the writer SKIPPED must survive the reader: a
-    /// field pairing `skip_serializing_if` with a missing `#[serde(default)]`
-    /// fails here with `missing field`. JSON equality is the struct-equality
-    /// stand-in — none of the crawl-plan types derive `PartialEq`.
+    /// JSON equality stands in for `PartialEq`, which these types do not derive. Why: #2540.
     fn assert_omitted_defaults_read_back<T>(label: &str, value: &T)
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
@@ -3251,28 +2510,8 @@ line two
         assert_eq!(written, rewritten, "{label} did not survive the round trip unchanged");
     }
 
-    /// (#2540) The TYPE-level twin of
-    /// `minimal_plan_round_trips_through_every_omitted_default` above — one
-    /// line per TYPE rather than one line per FIELD, so a new
-    /// `#[serde(default, skip_serializing_if = ...)]` field on any type
-    /// listed here is covered the moment it is added, with no test edit.
-    ///
-    /// This is the closest thing to the generic conformance test #2540 asks
-    /// for that stable Rust actually expresses: there is no reflection over
-    /// `#[serde(...)]` attributes, but a type list rots far slower than a
-    /// field list, and each entry auto-covers its own type's future fields.
-    ///
-    /// `Plan` derives no `Default`, so it stays hand-constructed in
-    /// `minimal_plan_round_trips_through_every_omitted_default` — where its
-    /// exhaustive struct literal makes a new field a COMPILE error rather
-    /// than a silent gap. `RuleTotal` is listed separately from `Totals`
-    /// because a default `Totals` has an EMPTY `by_rule`, so it never
-    /// reaches a `RuleTotal` at all.
-    ///
-    /// Its one blind spot, stated plainly: a new field whose `Default` value
-    /// does NOT satisfy its own `skip_serializing_if` predicate is written
-    /// out rather than skipped, so it round-trips vacuously here. Give such
-    /// a field a non-default instance in the field-level test above.
+    /// One line per type covers its future fields. Blind spot: a field whose default fails its own skip
+    /// predicate passes vacuously, so give it a value in the test above. Why: #2540.
     #[test]
     fn every_crawl_plan_type_reads_back_what_it_omits() {
         assert_omitted_defaults_read_back("RuleTotal", &RuleTotal::default());
@@ -3293,8 +2532,7 @@ line two
         let read_rules: Vec<&Rule> = vec![&rule];
         let units = collect_read_units(&read_rules, &source, &mut files, &mut skipped, &mut seq).unwrap();
 
-        // a.ts fits in one whole-file unit; README.md (100 tokens > 50 chunk_tokens)
-        // becomes its own split unit(s).
+        // a.ts fits in one unit; README.md is over the chunk size and is split.
         let whole: Vec<&Unit> = units
             .iter()
             .filter(|u| matches!(u, Unit::Read { files, .. } if files.iter().any(|f| matches!(f, ReadFileEntry::Whole(f) if f == "a.ts"))))
@@ -3395,7 +2633,6 @@ line two
         assert!(reasons.iter().any(|r| r.contains("UTF-8")), "{reasons:?}");
     }
 
-    // ── #1959 finding 9: merge_windows carries every hit line, not just the first ──
 
     #[test]
     fn merge_windows_carries_every_hit_line_in_a_merged_span() {
@@ -3408,13 +2645,10 @@ line two
         assert_eq!(*end, 92);
     }
 
-    // ── #1959 finding 8: by_rule seeds every resolved rule at zero ──
 
     #[test]
     fn by_rule_seeds_a_rule_that_matched_nothing_at_zero() {
         let dir = TempDir::new().unwrap();
-        // No catch/`.catch(`/`void fn(` anywhere — the site rule's
-        // prefilter matches nothing in this tree.
         fs::write(dir.path().join("x.ts"), "const x = 1;\n").unwrap();
 
         let sources = vec![resolved("app", dir.path())];
@@ -3428,7 +2662,6 @@ line two
         assert_eq!(t.est_tokens, 0);
     }
 
-    // ── #1959 finding 3: edge import regex covers require/dynamic import/side-effect import ──
 
     #[test]
     fn edge_import_regex_covers_every_import_shape_with_a_terminator() {
@@ -3450,9 +2683,7 @@ line two
         let hits = collect_edge_import_sites(&rule, "@org/lib", &mut files, &mut skipped, "app").unwrap();
         let all_hit_lines: Vec<usize> = hits.iter().flat_map(|(s, _)| s.hits.clone()).collect();
 
-        // 1-indexed line numbers: 2 (require), 3 (dynamic import), 4
-        // (side-effect import), 5 (import type ... from), 6 (from .../sub).
-        // Lines 1 and 7 (the `-extra` false positives) must be absent.
+        // Lines 1 and 7 are the `-extra` false positives.
         assert!(all_hit_lines.contains(&2), "{all_hit_lines:?}");
         assert!(all_hit_lines.contains(&3), "{all_hit_lines:?}");
         assert!(all_hit_lines.contains(&4), "{all_hit_lines:?}");
@@ -3462,7 +2693,6 @@ line two
         assert!(!all_hit_lines.contains(&7), "{all_hit_lines:?}");
     }
 
-    // ── #1959 finding 10: pinned_range checks all four dependency fields ──
 
     #[test]
     fn pinned_range_resolves_a_peer_only_pin() {
@@ -3501,7 +2731,6 @@ line two
         }
     }
 
-    // ── #1959 finding 11: prerelease library version is noted, not silent ──
 
     #[test]
     fn prerelease_library_version_notes_the_tag_in_the_ledger() {
@@ -3532,7 +2761,6 @@ line two
         assert!(note.contains("rc.1"), "{note}");
     }
 
-    // ── #1959 finding 4: edge units carry the library's entry surface ──
 
     #[test]
     fn edge_unit_carries_library_entry_points_and_changelog() {
@@ -3573,23 +2801,18 @@ line two
         assert!(note.is_none(), "{note:?}");
     }
 
-    // ── #1959 second-round finding: library_surface path traversal ──
 
     #[test]
     fn edge_unit_rejects_library_surface_path_traversal() {
         let workdir = TempDir::new().unwrap();
         let app_dir = workdir.path().join("app");
-        // Nested a few levels deep so "../../../secret.txt" resolves to a
-        // real file OUTSIDE the library's own tree, at the fixture's workdir
-        // root — proving the traversal would otherwise leak a file that
-        // was never part of the library.
+        // Nested so that `../../../secret.txt` resolves to a real file outside the library.
         let lib_dir = workdir.path().join("nested").join("deep").join("lib");
         fs::create_dir_all(&app_dir).unwrap();
         fs::create_dir_all(lib_dir.join("dist")).unwrap();
         fs::write(workdir.path().join("secret.txt"), "TOP SECRET, DO NOT LEAK\n").unwrap();
 
-        // A symlink entry point pointing outside the library tree too —
-        // must be rejected the same way, without ever being followed.
+        // An entry point that is a symlink out of the library.
         let outside_dir = TempDir::new().unwrap();
         fs::write(outside_dir.path().join("evil.js"), "leak_everything();\n").unwrap();
         #[cfg(unix)]
@@ -3650,9 +2873,7 @@ line two
             "{traversal_skips:?}"
         );
 
-        // Baseline: same setup but WITHOUT the malicious fields — est_tokens
-        // must be identical, proving the rejected candidates contributed
-        // nothing to the estimate (not even a partial/short read).
+        // The same library without the malicious fields: the estimate must not change.
         fs::write(
             lib_dir.join("package.json"),
             serde_json::json!({"version": "8.1.1", "module": "dist/index.js"}).to_string(),
@@ -3667,7 +2888,6 @@ line two
         assert_eq!(est_tokens, clean_tokens);
     }
 
-    // ── #1959 second-round CONSIDER 5: empty library surface emits no unit ──
 
     #[test]
     fn edge_with_no_library_surface_emits_no_unit_but_ledgers_the_reason() {
@@ -3681,8 +2901,6 @@ line two
             serde_json::json!({"dependencies": {"@org/lib": "^5.5.0"}}).to_string(),
         )
         .unwrap();
-        // No main/module/types/typings/exports, no CHANGELOG — nothing for
-        // the library surface to resolve.
         fs::write(
             lib_dir.join("package.json"),
             serde_json::json!({"version": "8.1.1"}).to_string(),
@@ -3699,20 +2917,15 @@ line two
         let rules = vec![edge_rule()];
         let out = plan(&materialized, &rules).unwrap();
 
-        // No unit emitted — nothing for the model to compare against.
         let edge_units: Vec<&Unit> = out.units.iter().filter(|u| matches!(u, Unit::Edge { .. })).collect();
         assert!(edge_units.is_empty(), "{:?}", out.units);
 
-        // But the edge still reads as "checked": the ledger entry carries
-        // both the original surface-resolution note AND the reason no
-        // unit followed.
         assert_eq!(out.totals.edges.len(), 1, "{:?}", out.totals.edges);
         let note = out.totals.edges[0].note.as_deref().unwrap_or("");
         assert!(note.contains("no package.json entry point"), "{note}");
         assert!(note.contains("no unit emitted: nothing to compare against"), "{note}");
     }
 
-    // ── #1959 finding 6: symlinks are recorded in totals.skipped, never followed ──
 
     #[test]
     fn symlinks_are_recorded_in_skipped_and_never_followed() {
@@ -3739,7 +2952,6 @@ line two
         let rules = vec![site_rule()];
         let out = plan(&materialized, &rules).unwrap();
 
-        // Never followed: nothing from outside the tree shows up as a hit.
         for unit in &out.units {
             if let Unit::Site { sites, .. } = unit {
                 for s in sites {
@@ -3747,10 +2959,6 @@ line two
                 }
             }
         }
-        // Recorded: both the dir symlink and the file symlink are in skipped.
-        // (#1959) The symlink walk moved into `workspace_spec::materialize`
-        // -- its own reason string ("symlink -- never followed") is what
-        // `plan()` now surfaces verbatim from `Materialized.skipped`.
         let symlink_skips: Vec<&SkippedEntry> =
             out.totals.skipped.iter().filter(|s| s.reason.contains("symlink")).collect();
         assert_eq!(symlink_skips.len(), 2, "{:?}", out.totals.skipped);
@@ -3758,7 +2966,6 @@ line two
         assert!(symlink_skips.iter().any(|s| s.file == "link-file.ts"), "{symlink_skips:?}");
     }
 
-    // ── #1959 finding 18: plan() is deterministic for a fixed set of trees ──
 
     #[test]
     fn plan_is_deterministic_across_repeated_runs() {
@@ -3785,8 +2992,6 @@ line two
 
     #[test]
     fn glob_matcher_mutation_excludes_pattern_must_actually_filter() {
-        // Mutation self-check target: if `applies` stopped honoring `exclude`,
-        // this must fail.
         let dir = TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("node_modules")).unwrap();
         fs::write(dir.path().join("node_modules/pkg.ts"), "catch (e) {}").unwrap();
@@ -3807,17 +3012,9 @@ line two
         assert_eq!(files_hit, vec!["real.ts"], "{files_hit:?}");
     }
 
-    // ─── #2310 P4c-2b item 5: review fixture + harness ──────────────
 
-    /// Scopes `DARKMUX_HOME` for one test and restores the prior value —
-    /// same pattern `crawl::unit_step_tests::HomeGuard` uses.
-    /// `IsolatedState`-backed, then re-pointed at `p`.
-    ///
-    /// With an ambient `DARKMUX_MODS_DIR` a `DARKMUX_HOME`-only guard was
-    /// worse than misplaced: the golden comparison read mods left behind
-    /// by an EARLIER run and reported "2 proposed changes not verified"
-    /// against a golden that says 1 — a red test whose cause is in a
-    /// previous run's leftovers.
+    /// Also pins the findings and mods directories: with an ambient one, an earlier run's mods reached the
+    /// golden comparison.
     struct ReviewV2HomeGuard {
         /// Held, never read: the guard IS its `Drop`, which restores every
         /// variable it displaced. `dead_code` reads that as a removable field.
@@ -3841,18 +3038,8 @@ line two
         fs::read_to_string(review_fixture_dir().join("diff.patch")).unwrap()
     }
 
-    /// (#2310 P4c-2b item 5) `review`'s own fixture + harness: five
-    /// rules PLAN for real over the checked-in fixture tree + diff (the
-    /// two rules review reuses from crawl, `swallowed-error`/
-    /// `unnamed-predicate` — DESIGN.md's confirm=`mod` pair — plus the
-    /// three P4c-2b names explicitly: `existing-solution` (confirm=
-    /// `question`), `union-vs-enum` and `shared-symbol-callers` (both
-    /// confirm=`search`)); then, with STUB finding/mod producers (no
-    /// model, no container — the same discipline `deliver_github_review`'s
-    /// own golden test uses), one finding per rule feeds `records.gather`
-    /// → `deliver.github_review` (the SAME same-task-predecessor `input`
-    /// wiring `review.json`'s `deliver` phase uses) and the rendered
-    /// payload is compared byte-for-byte against a committed golden.
+    /// Every rule plans for real; findings and mods are stubs (no model), then gathered and delivered.
+    /// Why: #2310.
     #[test]
     #[serial_test::serial] // scopes DARKMUX_HOME, a process-global
     fn review_fixture_plans_every_rule_and_delivers_one_comment_per_form() {
@@ -3875,7 +3062,6 @@ line two
         })
         .unwrap();
 
-        // ── plan every rule for real, over the fixture ─────────────────
         let tree = review_fixture_dir().join("tree");
         let diff_text = review_diff_text();
         let materialized = materialized_for(vec![diff_source_at(&tree, "app", &"f".repeat(40))], Vec::new());
@@ -3888,16 +3074,8 @@ line two
                 !plan.units.is_empty(),
                 "rule {rule_id} must plan at least one site over the fixture diff — the mechanical prefilter/window step found nothing"
             );
-            // Written to disk in the SAME envelope + path `plan.sites`
-            // writes for a real launch (`<missions_dir>/<mission>/plan/
-            // <rule>.json`) — `records.gather`'s own `plan_totals` reads
-            // this to compute `scope.rules_run`/`hunks_covered`.
-            // (#2361 item 2) One COMPLETED `dispatch.unit` step per planned
-            // unit, in the shape the grown task writes it (`rule` + `unit`
-            // in the step's own config) — `records.gather` counts coverage
-            // from these now, not from the plans alone, because a plan is
-            // an intention and a unit that errored reviewed nothing. A
-            // fixture that skipped them would claim coverage no unit did.
+            // One completed unit step per planned unit: `records.gather` counts coverage from steps, not from plans.
+            // Why: #2361.
             let unit_ids: Vec<String> = plan.units.iter().map(|u| u.id().to_string()).collect();
             let wrapped = darkmux_crew::step_output::Output::wrap(
                 darkmux_crew::step_output::labels::PLAN,
@@ -3928,13 +3106,10 @@ line two
             }
         }
 
-        // ── stub finding + mod producers — one finding per rule, one per delivery form ──
         let findings_root = darkmux_crew::findings::findings_dir();
         let mods_root = darkmux_crew::mods::mods_dir();
         let mk_finding = |dispatch: &str, seq: u64, rule: &str, confirm: Option<&str>, file: &str, line: u32, evidence: &str, why: &str| {
-            // (#2361 item 1) `source` is what the crawl launcher stamps on
-            // every unit dispatch's `record_context` — and what lets
-            // `build_record` map a container path back to the repo's.
+            // The launcher stamps `source`; without it a container path cannot be mapped to the repo's. Why: #2361.
             let mut context = serde_json::json!({ "rule": rule, "source": "app" });
             if let Some(c) = confirm {
                 context["confirm"] = serde_json::json!(c);
@@ -3953,8 +3128,7 @@ line two
             rec.key
         };
 
-        // swallowed-error (confirm=mod) — a GATE-PASSED, in-diff unified-diff
-        // mod, so it renders as an inline suggestion.
+        // Gate passed and inside the diff, so it renders as an inline suggestion.
         let se_key = mk_finding(
             "sess-fix",
             1,
@@ -3965,12 +3139,7 @@ line two
             "} catch (e) {",
             "the catch block swallows the error",
         );
-        // unnamed-predicate (confirm=mod), gate-FAILED — a double-check bullet.
-        // (#2361 item 1, the live string verbatim) The 2026-09-05 run's
-        // stored finding carried `/workspace/app/src/auth.ts` — the
-        // CONTAINER's view — while the diff and the deliverer speak
-        // `src/auth.ts`. The golden below renders this bullet's path, so
-        // an unmapped emission drifts it visibly.
+        // Gate failed. The file is the container's path, as the live run stored it. Why: #2361.
         let up_key = mk_finding(
             "sess-fix",
             2,
@@ -3981,7 +3150,6 @@ line two
             "if ((user.role === \"admin\" ...",
             "the condition is hard to read at a glance",
         );
-        // existing-solution (confirm=question) — a question bullet.
         let es_key = mk_finding(
             "sess-fix",
             3,
@@ -3992,11 +3160,6 @@ line two
             "export function retryWithBackoff",
             "did you check for an existing retry helper",
         );
-        // union-vs-enum (confirm=search), with nobody proposing a change —
-        // a lead under the tail section, headed by its own rule. Its
-        // rendered entry carries the claim (`why`) AND the instances
-        // (`evidence`); see `render_github_review`'s own doc for why a
-        // searched rule with no change is never a headline.
         let uve_key = mk_finding(
             "sess-fix",
             4,
@@ -4007,7 +3170,6 @@ line two
             "LogLevel in types.ts overlaps this new union",
             "a new string-literal union may duplicate an existing enum",
         );
-        // shared-symbol-callers (confirm=search) — a second search bullet.
         let ssc_key = mk_finding(
             "sess-fix",
             5,
@@ -4019,24 +3181,10 @@ line two
             "a shared function's signature changed",
         );
 
-        // (#2361 item 1, the live shape) The kit comes out of the
-        // container with `a/<source-id>/…` headers — `mods.gate` applies
-        // it inside a copy of the source checkout, where only
-        // `src/billing.ts` exists, and the deliverer anchors a suggestion
-        // by the diff's own path. Unmapped, `git apply` fails ("kit did
-        // not apply") and this suggestion never renders.
+        // The kit carries the container's `a/<source-id>/` headers: unmapped, it does not apply. Why: #2361.
         const CLAMP_KIT: &str = "diff --git a/app/src/billing.ts b/app/src/billing.ts\n--- a/app/src/billing.ts\n+++ b/app/src/billing.ts\n@@ -5,1 +5,1 @@\n-  } catch (e) {\n+  } catch (e) {\n+    console.error(e);\n";
-        // (#2361) Every mod here goes through the REAL emission producer,
-        // so the host boundary that maps a kit's container headers is on
-        // the path this fixture exercises — a hand-built `ModRecord` would
-        // skip exactly the code the live run broke on.
-        // (#2361) Each mod is written by the REAL emission producer —
-        // `create_from_emission`, the same function the dispatch tailer
-        // calls — with the workspace source id the launcher would have
-        // stamped. A hand-built `ModRecord` here would skip the exact host
-        // boundary the live run broke on, so the fixture would prove
-        // nothing about it. The key is minted (not named), which the
-        // golden never renders.
+        // Goes through the real emission producer, so the container-to-repo path mapping is exercised.
+        // Why: #2361.
         let mk_mod = |for_key: &str, kit: &str, gate: Option<bool>| -> String {
             let rec = darkmux_crew::mods::create_from_emission(
                 &mods_root,
@@ -4066,8 +3214,6 @@ line two
             }
             rec.key
         };
-        // The gate-PASSED mod, whose kit arrived in container coordinates:
-        // stored mapped, it anchors a one-click suggestion in the diff.
         let se_mod = mk_mod(&se_key, CLAMP_KIT, Some(true));
         assert_eq!(
             darkmux_crew::mods::load_at(&mods_root, &se_mod).unwrap().unwrap().kit.as_deref(),
@@ -4076,7 +3222,6 @@ line two
         );
         mk_mod(&up_key, "a proposed fix nobody sees", Some(false));
 
-        // ── records.gather then deliver.github_review, same two-step-task wiring `review.json` uses ──
         let gather_step = darkmux_crew::types::Step {
             id: "records-gather-step".into(),
             task_id: "deliver".into(),
@@ -4132,26 +3277,16 @@ line two
         assert_eq!(payload.mode, "review");
         let review = payload.review.clone().unwrap();
 
-        // (#2429) Every ANCHORED finding is an inline comment now: the
-        // gated mod still rides as a one-click suggestion, and the other
-        // four (a gate-failed mod, and three plain findings across
-        // question/search-confirmed rules) each become a plain comment —
-        // none of them reach the body any more. The body is a coverage/
-        // scope summary only.
+        // Every anchored finding is an inline comment; the body is only a summary. Why: #2429.
         assert_eq!(review.comments.len(), 5, "1 suggestion (swallowed-error's gated mod) + 4 plain comments: {review:?}");
-        // (#2310 fix-loop E2) "N of M rules reviewed". This fixture saves
-        // no config snapshot, so `rules_total` is 0 and the denominator
-        // falls back to what the lists prove: 5 run, none not-attempted.
+        // This fixture saves no config snapshot, so the denominator falls back to the rules that ran.
         assert!(review.body.contains("review ran: 5 of 5 rules reviewed"), "{}", review.body);
         assert!(
             review.body.contains("This review checks a fixed set of rules; it is not a full design review."),
             "the standing narrowness, in the author's frame: {}",
             review.body
         );
-        // (#2310 delivery rewrite) Every entry is tagged with its RULE —
-        // the id the author re-runs the check by (never its title, which
-        // only ever headed a BODY group — a plain comment has none to lean
-        // on). The finding KEY (darkmux's own record id) never renders.
+        // Each comment names its rule id, never darkmux's own finding key. Why: #2310.
         for key in [&se_key, &up_key, &es_key, &uve_key, &ssc_key] {
             assert!(!review.body.contains(key.as_str()), "the record key {key} must not render: {}", review.body);
             assert!(
@@ -4167,9 +3302,6 @@ line two
             review.comments.iter().any(|c| c.body.contains("did you check for an existing retry helper")),
             "{review:?}"
         );
-        // The two searched rules and the gate-failed mod are plain inline
-        // comments too now — the "Worth a double check" tail is gone
-        // entirely.
         assert!(!review.body.contains("Worth a double check"), "{}", review.body);
         for (claim, location, rule) in [
             ("the condition is hard to read at a glance", ("src/auth.ts", 3), "unnamed-predicate"),
@@ -4183,36 +3315,24 @@ line two
                 "{claim:?} at {location:?} tagged `{rule}` must be a plain comment: {review:?}"
             );
         }
-        // (#2429 part 3) `evidence` ("3 callers found: ...") is no longer
-        // read by any renderer — the "Candidates" suffix that used to
-        // interpolate it is gone, and nothing replaced it.
+        // No renderer reads `evidence`. Why: #2429.
         assert!(
             !review.body.contains("3 callers found") && review.comments.iter().all(|c| !c.body.contains("3 callers found")),
             "`evidence` must not render anywhere: {review:?}"
         );
-        // (#2310 delivery rewrite, rule 4) The delivered review speaks the
-        // AUTHOR's language: darkmux's own procedure words never appear in
-        // the body or the inline comments. Rule IDS do — a rule id names
-        // what was violated and is the handle for re-running the check.
+        // The author never sees darkmux's internal vocabulary; rule ids are the exception. Why: #2310.
         let mut spoken = review.body.clone();
         for c in &review.comments {
             spoken.push('\n');
             spoken.push_str(&c.body);
         }
         let spoken = spoken.to_lowercase();
-        // (PR #2398 review, item 4) The UNAMBIGUOUS compound forms — the
-        // bare substrings (`unit`, `kit`, `confirm`, `dispatch`) appear in
-        // honest author-facing English and would have made this check
-        // fail on good prose.
+        // Compound forms only: the bare words appear in ordinary review prose. Why: #2398.
         for word in ["search-confirmed", "mod-form", "question-form", "confirm form", "crawl unit", "the kit", "dispatch session"] {
             assert!(!spoken.contains(word), "the review speaks darkmux's own procedure word {word:?}: {spoken}");
         }
 
-        // (#2438) The delivered text now names an unverified mod's KEY
-        // (`darkmux mod show mod-<epoch>-<hex>`), and the fixture mints its
-        // mod through the real emission path, whose key is wall-clock by
-        // design. Normalize keys to a stable token before comparing so the
-        // golden pins the RENDERING, not the clock.
+        // A minted mod key holds the wall clock, so keys are normalized first. Why: #2438.
         let actual = normalize_mod_keys(&serde_json::to_string_pretty(&payload).unwrap());
         let golden_path = review_fixture_dir().join("golden-payload.json");
         if std::env::var("DARKMUX_REVIEW_V2_GOLDEN_UPDATE").is_ok() {
@@ -4232,8 +3352,6 @@ line two
         }
     }
 
-    /// Replace every `mod-<digits>-<6 hex>` key with `mod-<key>` so goldens
-    /// that embed a minted mod key stay byte-stable across runs.
     fn normalize_mod_keys(text: &str) -> String {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());

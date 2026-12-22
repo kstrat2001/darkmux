@@ -1,6 +1,4 @@
-//! darkmux-fleet — fleet topology (the roster), secure work submission
-//! between machines (#2916), running a received job, and dispatch routing.
-//! Split by concern into submodules (#508); this file is the crate facade.
+//! The fleet: roster, secure work submission between machines (#2916), received jobs, dispatch routing.
 
 mod identity;
 mod identity_knowledge;
@@ -25,7 +23,6 @@ pub use seats::*;
 pub use submission::*;
 pub use wait_budget::*;
 
-/// A test's session: an ad-hoc dispatch `nonce` of `coder` in mission `m-1`.
 #[cfg(test)]
 pub(crate) fn test_session(nonce: &str) -> darkmux_types::session_id::SessionId {
     darkmux_types::session_id::SessionId::adhoc(
@@ -66,8 +63,7 @@ mod tests {
         }
     }
 
-    /// (#2916 re-review C7) Case-insensitive lookup: exact wins, one
-    /// case-variant is found, two are an error, never a pick by map order.
+    /// Why: #2916.
     #[test]
     fn roster_lookup_is_case_insensitive_and_never_guesses() {
         let mut r = FleetRoster::default();
@@ -84,9 +80,7 @@ mod tests {
         r.machines.get_mut(id).unwrap().current_name = Some(name.to_string());
     }
 
-    /// (#3028) The machine renamed itself and this roster learned it from the
-    /// peer's card: the address works under the roster's key and under the
-    /// machine's own current name, case-insensitively, and finds one entry.
+    /// Why: #3028.
     #[test]
     fn a_name_resolves_by_the_entrys_id_or_its_learned_current_name() {
         let mut r = FleetRoster::default();
@@ -100,8 +94,7 @@ mod tests {
         assert!(find_machine(&r, "mini").unwrap().is_none());
     }
 
-    /// (#3028) A roster written before the name was learned behaves exactly as
-    /// it did: an id resolves, a name nobody learned does not.
+    /// Why: #3028.
     #[test]
     fn an_entry_that_has_learned_no_name_resolves_by_id_alone() {
         let mut r = FleetRoster::default();
@@ -110,10 +103,7 @@ mod tests {
         assert!(find_machine(&r, "studio").unwrap().is_none());
     }
 
-    /// (#3028) Two entries answering to one name are an error naming both,
-    /// never a pick; and `machine add`'s own key lookup ignores learned
-    /// names (adding `studio` must not overwrite the entry that merely goes
-    /// by it now).
+    /// Why: #3028.
     #[test]
     fn two_entries_answering_to_one_name_are_ambiguous_and_add_keys_ignore_learned_names() {
         let mut r = FleetRoster::default();
@@ -126,8 +116,7 @@ mod tests {
         assert_eq!(find_machine_key(&r, "other").unwrap(), None);
     }
 
-    /// (#3028) The learned uid and name belong to the address they were read
-    /// at: repointing the entry forgets them, like the node pin.
+    /// Why: #3028.
     #[test]
     fn repointing_an_entry_forgets_what_its_old_address_taught() {
         let mut r = FleetRoster::default();
@@ -151,9 +140,7 @@ mod tests {
         });
     }
 
-    /// (#2924 C-c) A field this binary does not know (an operator's
-    /// hand-added note) survives a load -> add -> save cycle, on the entry
-    /// being updated and on every other entry.
+    /// Why: #2924.
     #[test]
     #[serial]
     fn unknown_entry_fields_survive_a_rewrite() {
@@ -194,9 +181,6 @@ mod tests {
     #[test]
     #[serial]
     fn add_preserves_added_ts_on_re_add() {
-        // Idempotency: re-adding the same id mutates other fields but
-        // preserves the original added_unix_ms. The roster's "fleet age"
-        // signal stays honest.
         with_roster_env(|_| {
             let mut r = FleetRoster::default();
             add_machine(&mut r, "studio", "addr-1", None, None).unwrap();
@@ -213,8 +197,7 @@ mod tests {
         });
     }
 
-    // (#2768) `uid: Some(...)` always wins — the self-registration path
-    // re-resolves this host's own identity fresh on every call.
+    // Why: #2768.
     #[test]
     fn add_uid_some_overwrites_on_re_add() {
         let mut r = FleetRoster::default();
@@ -226,10 +209,7 @@ mod tests {
         );
     }
 
-    // (#2768, the "decide and document" case for a remote peer) `uid: None`
-    // must NOT clobber a uid this entry already carried — a plain
-    // `--description` update on a peer must not silently erase a prior
-    // resolution or an operator's hand-edit of the roster JSON.
+    // Why: #2768.
     #[test]
     fn add_uid_none_preserves_existing_uid() {
         let mut r = FleetRoster::default();
@@ -240,8 +220,6 @@ mod tests {
         assert_eq!(entry.description.as_deref(), Some("new desc"));
     }
 
-    // Inverted case: a fresh entry with `uid: None` throughout (the ordinary
-    // remote-peer shape) stays `None` — nothing invents a value.
     #[test]
     fn add_uid_none_on_fresh_entry_stays_none() {
         let mut r = FleetRoster::default();
@@ -280,7 +258,6 @@ mod tests {
 
     #[test]
     fn parse_address_handles_bare_ip() {
-        // Bare IP gets DEFAULT_DAEMON_PORT appended.
         let a = parse_address("127.0.0.1").unwrap();
         assert_eq!(a.port(), DEFAULT_DAEMON_PORT);
     }
@@ -299,10 +276,6 @@ mod tests {
 
     #[test]
     fn parse_address_returns_within_bounded_time_for_real_ip() {
-        // Sanity for the Wave-E.10 DNS timeout wrapper: real IPs
-        // resolve well under the 2s DNS_RESOLUTION_TIMEOUT cap and
-        // certainly under 1s. Catches a regression where the
-        // wrapper added ms-scale latency to the happy path.
         let start = std::time::Instant::now();
         let _ = parse_address("127.0.0.1:8765").expect("real IP resolves");
         let elapsed = start.elapsed();
@@ -314,10 +287,7 @@ mod tests {
 
     #[test]
     fn parse_address_returns_bounded_for_invalid_format() {
-        // A syntactically invalid input should bail fast (not wait the
-        // full DNS_RESOLUTION_TIMEOUT). resolve_with_timeout converts
-        // InvalidInput → Ok(None), so the caller's port-fallback path
-        // runs; total bounded by 2 × DNS_RESOLUTION_TIMEOUT worst case.
+        // Why: #255.
         let start = std::time::Instant::now();
         let _ = parse_address("not::a::valid::addr");
         let elapsed = start.elapsed();
@@ -329,16 +299,11 @@ mod tests {
 
     #[test]
     fn parse_address_dns_timeout_is_bounded() {
-        // Wave-E.10 invariant: even pathological-looking inputs
-        // (e.g. a `.invalid` TLD per RFC 6761 — guaranteed NXDOMAIN)
-        // must return within roughly DNS_RESOLUTION_TIMEOUT. The
-        // resolver typically returns NXDOMAIN well under the cap;
-        // this test asserts the WRAPPER bounds the worst case.
+        // `.invalid` is guaranteed NXDOMAIN (RFC 6761). Why: #255.
         let start = std::time::Instant::now();
         let _ = parse_address("definitely-not-a-real-hostname-12345.example.invalid");
         let elapsed = start.elapsed();
-        // 2× DNS_RESOLUTION_TIMEOUT covers the host-then-host:port
-        // double-attempt + scheduler jitter; still bounded.
+        // Twice the bound: the host and host:port attempts, plus scheduler jitter.
         assert!(
             elapsed < std::time::Duration::from_secs(6),
             "DNS-failed parse should bounce within ~2 * DNS_RESOLUTION_TIMEOUT; took {elapsed:?}"
@@ -347,7 +312,6 @@ mod tests {
 
     #[test]
     fn probe_reachability_returns_true_for_listening_port() {
-        // Bind a real listener on a free port; confirm probe sees it.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().unwrap();
         let r = probe_reachability(&addr.to_string());
@@ -360,7 +324,7 @@ mod tests {
 
     #[test]
     fn probe_reachability_returns_false_for_closed_port() {
-        // Port 1 (tcpmux) is well-known and unbound on a normal system.
+        // Port 1 (tcpmux) is unbound on a normal system.
         let r = probe_reachability("127.0.0.1:1");
         assert!(!r.reachable);
         assert!(r.error.is_some());
@@ -381,13 +345,11 @@ mod tests {
             add_machine(&mut r, "studio", "100.64.0.2:8765", None, None).unwrap();
             save_roster(&r).unwrap();
             let raw = std::fs::read_to_string(path).unwrap();
-            // Pretty-print means newlines + indent — at least one newline.
             assert!(raw.contains('\n'), "expected pretty JSON; got: {raw}");
             assert!(raw.contains("\"studio\""));
         });
     }
 
-    // ─── WorkJob::validate() (PR-C.2 boundary defense) ────────────────
 
     fn good_job() -> WorkJob {
         build_work_job(
@@ -486,12 +448,10 @@ mod tests {
         assert!(j.validate().is_ok());
     }
 
-    // ─── #[serde(deny_unknown_fields)] (PR-C.2) ───────────────────────
 
     #[test]
     fn workjob_deserialize_rejects_unknown_field() {
-        // A future-PR field smuggled by a malicious publisher must fail
-        // to deserialize, not silently roundtrip.
+        // Why: #246.
         let json = r#"{
             "role_id": "coder",
             "message": "hi",
@@ -516,7 +476,6 @@ mod tests {
 
     #[test]
     fn workjob_deserialize_accepts_known_fields_only() {
-        // Sanity: the strict shape still accepts a valid job.
         let json = r#"{
             "role_id": "coder",
             "message": "hi",
@@ -528,17 +487,13 @@ mod tests {
         let parsed: WorkJob = serde_json::from_str(json).expect("valid job parses");
         assert_eq!(parsed.role_id, "coder");
         assert_eq!(parsed.target_machine, "studio");
-        // (#2916) The job is addressed: `target_machine` is required.
         let unaddressed = json.replace(r#","target_machine": "studio""#, "").replace(",\n            \"target_machine\": \"studio\"", "");
         assert!(serde_json::from_str::<WorkJob>(&unaddressed).is_err(), "{unaddressed}");
     }
 
     #[test]
     fn workjob_deserialize_rejects_legacy_target_tier_field() {
-        // #590 wire break — the former `target_tier` routing key is gone.
-        // A "1"-era publisher's job (carrying target_tier) must fail to
-        // deserialize against the "2"-era shape rather than silently drop
-        // the field. deny_unknown_fields enforces the non-interop.
+        // Why: #590.
         let json = r#"{
             "target_tier": "inference",
             "role_id": "coder",

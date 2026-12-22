@@ -1,24 +1,9 @@
-//! Function scanning: locate functions in TS/TSX source text, extract their
-//! params/calls/branches, and the mechanical noise/ambient tables the fact
-//! families filter against.
-//!
-//! Ported from `bundler.py` (Phase A reference). **No `regex` crate** — the
-//! workspace's dependency discipline (see repo `CLAUDE.md`, "don't add
-//! dependencies casually") rules it out here, so every pattern below is a
-//! hand-rolled byte/char scanner. Two properties keep this safe over
-//! arbitrary UTF-8 source: (1) every delimiter this module tests for
-//! (`(`, `)`, `{`, `}`, `<`, `>`, `:`, `=`, `,`, `.`) is single-byte ASCII,
-//! so any byte offset landing on one of them is always a valid `str` char
-//! boundary; (2) the few places that fall back to "last byte scanned" when
-//! a scan runs off its bound (no regex backtracking equivalent) explicitly
-//! round down to a char boundary before slicing (`floor_boundary`).
+//! Hand-rolled scanners, no `regex` crate (#1236). Every delimiter is ASCII, so its offset is a char boundary;
+//! a scan that runs off its bound rounds down with `floor_boundary`.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-// ---------------------------------------------------------------------
-// Byte/char classification
-// ---------------------------------------------------------------------
 
 fn is_ident_start_byte(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
@@ -28,27 +13,12 @@ fn is_ident_cont_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
-/// `\w` scope used by the reference's `\b` boundary checks — ASCII
-/// alnum + underscore. Two documented rare edges (accepted for golden
-/// stability — fidelity on the common path beats chasing them):
-///
-/// - Python's default `\w` is unicode-aware; this is ASCII-only, so a
-///   NON-ASCII identifier character adjacent to a match reads as a word
-///   boundary here where Python's would not. TS identifiers in the
-///   validated corpus are ASCII throughout.
-/// - `$` is EXCLUDED, exactly matching Python's `\w` — so `count_refs`
-///   on param `x` counts the `x` inside `$x` as a boundary-satisfying
-///   hit in BOTH implementations. The `$`-prefixed-identifier boundary
-///   is a shared quirk inherited from the reference, not a port delta.
+/// Python's `\w`, ASCII only: `$` and any non-ASCII letter count as a word boundary. Known gaps, see #1236.
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Round `idx` down to the nearest `str` char boundary at or before it.
-/// Used only where a scan can run off its bound without ever landing on a
-/// known-ASCII delimiter (the reference's Python indexing is always safe
-/// since Python strings index by codepoint; Rust's byte-indexed slicing
-/// needs this guard for the same fallback paths).
+/// For a scan that ran off its bound without landing on an ASCII delimiter. Why: #1236.
 fn floor_boundary(s: &str, mut idx: usize) -> usize {
     let n = s.len();
     if idx > n {
@@ -60,11 +30,7 @@ fn floor_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-// ---------------------------------------------------------------------
-// NOISE / ORM_NOISE / KEYWORD_NAMES / STEM_STOPLIST / TS_EXCLUDE_DIRS
-// ---------------------------------------------------------------------
 
-/// Generic-language noise call names — never worth a call-fact line.
 const NOISE_WORDS: &[&str] = &[
     "if", "for", "while", "switch", "catch", "return", "function", "await", "async", "typeof",
     "new", "delete", "void", "const", "let", "var", "import", "export", "from", "class",
@@ -82,10 +48,7 @@ const NOISE_WORDS: &[&str] = &[
     "sum",
 ];
 
-/// Lucid/AdonisJS ORM query-builder chain verbs — near-universal noise in
-/// the corpus this bundler was validated against; excluded so fact budget
-/// goes to calls that carry real signal (project functions, ambient-time
-/// reads). Ported verbatim from `ORM_NOISE`.
+/// Query-builder verbs are near-universal noise in the validation corpus. Why: #1236.
 const ORM_NOISE_WORDS: &[&str] = &[
     "query", "where", "whereRaw", "whereIn", "whereNotIn", "whereNull", "whereNotNull",
     "orderBy", "select", "first", "firstOrFail", "save", "related", "preload", "load", "from",
@@ -109,25 +72,7 @@ pub fn is_noise(name: &str) -> bool {
     noise_set().contains(name)
 }
 
-/// Names `NAME_METHOD_RE` candidates are filtered against (control-flow
-/// keywords etc. that also happen to look like `ident(` at a line start).
-/// NOTE: this filter applies ONLY to method-style candidates in the
-/// reference — arrow/`function`-keyword candidates are never checked
-/// against it (ported faithfully, not "fixed"). This is `KEYWORD_NAMES`'
-/// ONLY use site (see `is_keyword_name` below and its single call in
-/// `find_all_functions_in_text`) — it does not double as a call-noise
-/// vocabulary (that's the separate `NOISE_WORDS`/`ORM_NOISE_WORDS`/
-/// `is_noise` above), so removing an entry here has exactly one effect:
-/// whether that name can be LOCATED as a function.
-///
-/// (#1756) `"constructor"` REMOVED: unlike every other entry here, it is
-/// not a language keyword at all — it's a valid, extremely common class
-/// method name. Filtering it out here meant `constructor(...) { ... }`
-/// was never located as its own function project-wide (it still reached
-/// a seat via the coarser toplevel fallback, but with zero per-function
-/// callee/sibling/param-flow enrichment). Every remaining entry is a
-/// genuine reserved word that can never legally be a method name, so
-/// this list still does exactly the job its doc describes.
+/// Filters method-style candidates only. `constructor` is absent: it is a legal method name. Why: #1756.
 const KEYWORD_NAMES: &[&str] = &[
     "if", "for", "while", "switch", "catch", "else", "function", "return", "typeof", "new",
     "await", "yield", "case",
@@ -139,11 +84,8 @@ fn is_keyword_name(name: &str) -> bool {
 
 const STEM_STOPLIST: &[&str] = &["get", "set", "is", "has", "the", "and", "all", "new", "for", "not"];
 
-/// Directories `iter_ts_files` never descends into.
 pub const TS_EXCLUDE_DIRS: &[&str] = &["node_modules", "dist", "build", ".git", "tmp", "migrations"];
 
-/// `path.endswith((".ts", ".tsx")) and not path.startswith("tests/") and
-/// "test" not in os.path.basename(path).lower()`.
 pub fn ts_file(path: &str) -> bool {
     if !(path.ends_with(".ts") || path.ends_with(".tsx")) {
         return false;
@@ -155,15 +97,8 @@ pub fn ts_file(path: &str) -> bool {
     !base.to_lowercase().contains("test")
 }
 
-// ---------------------------------------------------------------------
-// AMBIENT_PATTERNS
-// ---------------------------------------------------------------------
 
-/// Literal-substring search for `prefix` followed by `\s*(` anywhere in
-/// `text` — hand-rolled equivalent of e.g. `re.search(r"Math\.random\s*\(",
-/// text)`. Deliberately has NO word-boundary check before `prefix`
-/// (neither does the reference's regex), so e.g. `myMath.random(` also
-/// matches — ported faithfully.
+/// No word boundary before `prefix`, as in the reference: `myMath.random(` matches too. Why: #1236.
 fn call_after(text: &str, prefix: &str) -> bool {
     for (idx, _) in text.match_indices(prefix) {
         let rest = &text[idx + prefix.len()..];
@@ -175,8 +110,6 @@ fn call_after(text: &str, prefix: &str) -> bool {
     false
 }
 
-/// `new\s+Date\s*\(` — same no-boundary-before-`new` fidelity note as
-/// `call_after`.
 fn new_date_call(text: &str) -> bool {
     for (idx, _) in text.match_indices("new") {
         let rest = &text[idx + 3..];
@@ -195,8 +128,7 @@ fn new_date_call(text: &str) -> bool {
     false
 }
 
-/// First matching ambient-read pattern in `text`, checked in the
-/// reference's priority order, or `None`.
+/// First match wins; the order is the reference's. Why: #1236.
 pub fn ambient_label(text: &str) -> Option<&'static str> {
     if call_after(text, "DateTime.local") {
         return Some("DateTime.local()");
@@ -219,12 +151,7 @@ pub fn ambient_label(text: &str) -> Option<&'static str> {
     None
 }
 
-// ---------------------------------------------------------------------
-// Function location + parsing
-// ---------------------------------------------------------------------
 
-/// One located function: `start0`/`end0` are 0-indexed line numbers
-/// (inclusive) into the file's `lines`.
 #[derive(Debug, Clone)]
 pub struct FnDef {
     pub start0: usize,
@@ -233,14 +160,8 @@ pub struct FnDef {
     pub name: String,
 }
 
-/// Port of `find_body_brace`: from the char offset of a param list's
-/// closing `)`, find the body's opening `{`, depth-aware over `<>`/`()`
-/// so a return-type generic containing its own braces (e.g.
-/// `Promise<{ totalRevenue: number }>`) isn't mistaken for the body. Also
-/// rejects the two false-positive classes the reference's docstring
-/// documents: a call-site argument line (next non-ws char after the
-/// `)` is `,`/`)`/`;`/`=` at depth 0 — never a valid declaration tail),
-/// and a cast/index expression (`(x as Foo)[key]` / `(x as Foo).bar`).
+/// Skips `<>` and `()` nesting, so a brace inside `Promise<{..}>` is not the body; `None` for a call-site argument
+/// or a cast. Why: #1236.
 pub fn find_body_brace(text: &str, pclose: usize, max_scan: usize) -> Option<usize> {
     let b = text.as_bytes();
     let n = b.len();
@@ -326,9 +247,6 @@ fn eat_ident(s: &str, pos: usize) -> Option<(usize, &str)> {
     Some((i, &s[pos..i]))
 }
 
-/// Line-anchored equivalent of `NAME_ARROW_RE` — matches at column 0
-/// of `line` only (a Python `re.M` `^`-anchored match's span always
-/// starts exactly at the line's first character; see module docs).
 fn match_name_arrow(line: &str) -> Option<String> {
     let b = line.as_bytes();
     let mut pos = skip_ws(b, 0);
@@ -347,7 +265,6 @@ fn match_name_arrow(line: &str) -> Option<String> {
     let (p, name) = eat_ident(line, p)?;
     let name = name.to_string();
     let mut p = skip_ws(b, p);
-    // optional `(?::[^=]+)?` — a type annotation with >=1 non-'=' char.
     if p < b.len() && b[p] == b':' {
         let start = p + 1;
         let mut q = start;
@@ -377,7 +294,6 @@ fn match_name_arrow(line: &str) -> Option<String> {
 
 const METHOD_MODIFIERS: [&str; 7] = ["public", "private", "protected", "static", "async", "get", "set"];
 
-/// Line-anchored equivalent of `NAME_METHOD_RE`.
 fn match_name_method(line: &str) -> Option<String> {
     let b = line.as_bytes();
     let mut pos = skip_ws(b, 0);
@@ -411,8 +327,6 @@ fn match_name_method(line: &str) -> Option<String> {
     }
 }
 
-/// Equivalent of `NAME_FN_RE.finditer(text)` — scans the WHOLE joined
-/// text (not line-anchored) for `\bfunction\s+(ident)` occurrences.
 fn scan_function_keyword(text: &str) -> Vec<(usize, String)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -442,9 +356,7 @@ fn scan_function_keyword(text: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// Port of `find_all_functions_in_text`: offset-based scan over the WHOLE
-/// FILE text so multi-line signatures (params spanning several lines
-/// before the body's opening `{`) are handled correctly.
+/// Scans the whole text, not line by line: a signature may span lines. Why: #1236.
 pub fn find_all_functions_in_text(lines: &[String]) -> Vec<FnDef> {
     if lines.is_empty() {
         return Vec::new();
@@ -543,18 +455,7 @@ pub fn find_all_functions_in_text(lines: &[String]) -> Vec<FnDef> {
         let start_line = line_of(start_off);
         let end_line = line_of(close_pos);
         let key = (start_line, end_line);
-        // (2026-08-11) The SECOND size cap, and the one that actually bit.
-        // A function longer than this is never recorded as a function at
-        // all, so `build_bundles`'s own `MAX_BUNDLE_LINES` cap never sees
-        // it — raising that one alone was a silent no-op for anything in
-        // between. The lines are not lost (they fall through to the
-        // top-level path), but they arrive without function context,
-        // facts, or resolved callees.
-        //
-        // Kept slightly above `MAX_BUNDLE_LINES` so the BUNDLER's cap is
-        // the one that decides, and the decline is reported through
-        // `SkipReason::OverSizeCap` rather than vanishing into a scanner
-        // heuristic nothing surfaces.
+        // Above `MAX_BUNDLE_LINES` on purpose, so the bundler's cap decides and reports the decline. Why: #1764.
         if seen.contains(&key)
             || end_line.saturating_sub(start_line) > crate::lab::bundle::MAX_BUNDLE_LINES + 100
         {
@@ -572,7 +473,6 @@ pub fn find_all_functions_in_text(lines: &[String]) -> Vec<FnDef> {
     results
 }
 
-/// 1-indexed target line -> tightest enclosing `FnDef`, or `None`.
 pub fn enclosing_fn_for_line(all_fns: &[FnDef], ln1: u32) -> Option<&FnDef> {
     let ln0 = ln1.saturating_sub(1) as usize;
     let mut best: Option<&FnDef> = None;
@@ -588,15 +488,7 @@ pub fn enclosing_fn_for_line(all_fns: &[FnDef], ln1: u32) -> Option<&FnDef> {
     best
 }
 
-// ---------------------------------------------------------------------
-// Param list splitting (shared by extract_params / extract_calls args)
-// ---------------------------------------------------------------------
 
-/// Split `s` on top-level commas — depth-aware over `([{<` / `)]}>` so a
-/// nested type/generic/object doesn't get split. Empty (whitespace-only)
-/// parts are dropped, matching the reference's two call sites (the
-/// `split_top_commas` helper AND `extract_params`'s inlined copy of the
-/// identical algorithm collapse into this one function here).
 pub fn split_top_commas(s: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -619,9 +511,6 @@ pub fn split_top_commas(s: &str) -> Vec<String> {
     parts.into_iter().filter(|p| !p.trim().is_empty()).collect()
 }
 
-/// From the function's start line, capture the full (possibly multi-line)
-/// param list's raw `(...)` interior. `None` if no `(` is found in the
-/// 15-line scan window (matches the reference's `extract_params` window).
 fn param_list_inner(lines: &[String], start0: usize) -> Option<String> {
     if start0 >= lines.len() {
         return None;
@@ -670,8 +559,7 @@ fn param_name(raw: &str) -> Option<String> {
     Some(p[..i].to_string())
 }
 
-/// Port of `extract_params`: param names only (destructured/rest-ambiguous
-/// params skipped, matching the reference).
+/// Destructured and rest params are skipped, as in the reference. Why: #1236.
 pub fn extract_params(lines: &[String], start0: usize) -> Vec<String> {
     let Some(inner) = param_list_inner(lines, start0) else {
         return Vec::new();
@@ -682,12 +570,6 @@ pub fn extract_params(lines: &[String], start0: usize) -> Vec<String> {
         .collect()
 }
 
-/// `rest` is the param text right after the identifier name (e.g.
-/// `": number = 5"`, `" = 5"`, `""`). Depth-aware scan for a top-level
-/// `=` that isn't part of `==`/`=>`/`<=`/`>=`/`!=`, returning the
-/// trimmed text after it. **New logic (#1222 packet 3) — no Python
-/// precedent**; the reference never extracted default values, only
-/// param names (it deliberately throws away everything after the name).
 fn find_default_rhs(rest: &str) -> Option<String> {
     let chars: Vec<char> = rest.chars().collect();
     let mut d: i32 = 0;
@@ -719,9 +601,6 @@ fn find_default_rhs(rest: &str) -> Option<String> {
     None
 }
 
-/// Default-parameter facts input (#1222 packet 3 mandate — new, no Python
-/// precedent): `(name, default_expr)` for every non-destructured,
-/// non-rest param that declares a default value.
 pub fn extract_param_defaults(lines: &[String], start0: usize) -> Vec<(String, String)> {
     let Some(inner) = param_list_inner(lines, start0) else {
         return Vec::new();
@@ -749,8 +628,6 @@ pub fn extract_param_defaults(lines: &[String], start0: usize) -> Vec<(String, S
     out
 }
 
-/// `\b{name}\b` occurrence count — substring search with manual word-
-/// boundary checks either side.
 pub fn count_refs(text: &str, name: &str) -> usize {
     if name.is_empty() {
         return 0;
@@ -768,14 +645,7 @@ pub fn count_refs(text: &str, name: &str) -> usize {
     count
 }
 
-// ---------------------------------------------------------------------
-// Call-site extraction
-// ---------------------------------------------------------------------
 
-/// Maximal `[A-Za-z_$][\w$]*` identifier runs in `text`, as `(start,end)`
-/// byte offsets — the shared tokenization `extract_calls` walks to find
-/// `(prefix.)?name(` call sites (see module docs for why byte-level
-/// scanning here is safe over arbitrary UTF-8).
 fn ident_tokens(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let n = b.len();
@@ -796,12 +666,7 @@ fn ident_tokens(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Scan `text[open_idx..]` (bounded to 400 bytes) for the `)` that closes
-/// the `(` at `open_idx`, depth-aware. Falls back to the last byte
-/// scanned when no match closes within the window — matches the
-/// reference's Python for-loop variable-leakage semantics (a truncated
-/// `args` slice on a runaway/unclosed call), rounded to a char boundary
-/// for safe slicing.
+/// An unclosed call falls back to the last byte scanned, as the reference does. Why: #3953.
 fn find_call_close(text: &str, open_idx: usize) -> usize {
     let b = text.as_bytes();
     let n = b.len();
@@ -827,11 +692,7 @@ fn find_call_close(text: &str, open_idx: usize) -> usize {
     floor_boundary(text, last)
 }
 
-/// Port of `extract_calls`: `(bare_name, display_name, argc)` for every
-/// call site in `text`, filtering `NOISE`/`ORM_NOISE` and capitalized
-/// (constructor/class-like) names. `display_name` keeps a single-level
-/// object prefix (`DateTime.local`) when present; `bare_name` (the last
-/// identifier) drives noise filtering + callee resolution.
+/// Drops noise and capitalized names: a capitalized call is a constructor or class. Why: #1236.
 pub fn extract_calls(text: &str) -> Vec<(String, String, usize)> {
     let tokens = ident_tokens(text);
     let b = text.as_bytes();
@@ -877,9 +738,6 @@ pub fn extract_calls(text: &str) -> Vec<(String, String, usize)> {
     out
 }
 
-// ---------------------------------------------------------------------
-// switch/case branch splitting
-// ---------------------------------------------------------------------
 
 fn brace_delta(line: &str) -> i64 {
     line.matches('{').count() as i64 - line.matches('}').count() as i64
@@ -897,9 +755,6 @@ enum CaseOrDefault {
     Default,
 }
 
-/// `^(case\s+([^:]+)|default)\s*:\s*(\{)?\s*$` against the WHOLE
-/// `stripped` line. Returns the label text (already `.strip()`-ed; the
-/// caller applies the reference's `.strip("'\"")` quote-trim).
 fn match_case_label(stripped: &str) -> Option<String> {
     let (kind, after_group): (CaseOrDefault, &str) = if let Some(after_case) = stripped.strip_prefix("case") {
         let trimmed = after_case.trim_start_matches(char::is_whitespace);
@@ -926,8 +781,6 @@ fn match_case_label(stripped: &str) -> Option<String> {
         return None;
     }
     Some(match kind {
-        // `.strip("'\"")` — trim any leading/trailing quote characters
-        // (a `case 'a':` / `case "a":` label reads as bare `a`).
         CaseOrDefault::Case(expr) => expr.trim_matches(|c| c == '\'' || c == '"').to_string(),
         CaseOrDefault::Default => "default".to_string(),
     })
@@ -940,12 +793,7 @@ fn ends_with_bare_colon(line: &str) -> bool {
     s.ends_with(':')
 }
 
-/// Port of `split_switch_branches`: find the first top-level `switch` in
-/// `body_lines`; return `(labels, branch_lines)` per branch. A `case`/
-/// `default` label with no own body (immediately followed by another
-/// label, only blank lines between) merges into the FOLLOWING branch as
-/// an additional label — the caller (`facts::build_param_flow_facts`)
-/// reports these as `"<label> branch: fallthrough (no own block)"`.
+/// A label with no body merges into the next branch and is reported as fallthrough. Why: #1236.
 pub fn split_switch_branches(body_lines: &[String]) -> Vec<(Vec<String>, Vec<String>)> {
     let mut depth: i64 = 0;
     let mut switch_depth: Option<i64> = None;
@@ -1011,28 +859,9 @@ pub fn split_switch_branches(body_lines: &[String]) -> Vec<(Vec<String>, Vec<Str
     branches
 }
 
-// ---------------------------------------------------------------------
-// Identifier stem tokenization (siblings family)
-// ---------------------------------------------------------------------
 
-/// Manual camelCase/acronym tokenizer approximating
-/// `[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])` (Python `re.findall`, including its
-/// negative-lookahead acronym-boundary backtrack: a multi-letter
-/// uppercase run whose LAST letter is immediately followed by a
-/// lowercase/digit gives that last letter up to the following token,
-/// e.g. `"parseURLNow"` -> `["parse", "URL", "Now"]`). No `regex` crate
-/// available, so this is a direct manual re-implementation rather than a
-/// literal port — behavior verified to match on typical identifiers.
-///
-/// Known rare edges (documented, not chased — golden stability):
-/// ASCII-only classification, so non-ASCII identifier characters are
-/// skipped (Python's regex would also skip them, since its pattern names
-/// ASCII classes explicitly — but a unicode letter BETWEEN ASCII runs
-/// splits tokens identically in both, so parity holds except for exotic
-/// mixed-script names); digit-PREFIXED segments group with the lowercase
-/// run they open (`[a-z0-9]+` treats digits and lowercase as one class
-/// in both implementations, so `v2Parser` -> `v2` + `Parser` matches the
-/// reference).
+/// Hand-written `[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])`: `parseURLNow` gives `parse`, `URL`, `Now`. ASCII only.
+/// Why: #1236.
 fn camel_tokens(name: &str) -> Vec<String> {
     let chars: Vec<char> = name.chars().collect();
     let n = chars.len();
@@ -1066,9 +895,6 @@ fn camel_tokens(name: &str) -> Vec<String> {
                     i = j;
                 }
             } else if j < n && is_lower_or_digit(chars[j]) {
-                // The run's last uppercase letter actually starts the
-                // following camelCase word — give it back (the
-                // `(?![a-z])` backtrack).
                 tokens.push(chars[i..j - 1].iter().collect::<String>());
                 i = j - 1;
             } else {
@@ -1215,12 +1041,7 @@ mod tests {
 
     #[test]
     fn extract_calls_filters_noise_and_capitalized() {
-        // "if" is NOISE (a control-flow keyword); "Foo" is filtered for
-        // being capitalized (constructor/class-like). "console.log" is
-        // NOT noise-filtered by the reference — NOISE only excludes the
-        // bare name after any `.` prefix, and "log" isn't in that list
-        // (only "console" itself is, which would filter a bare
-        // `console(...)` call, not `console.log(...)`).
+        // Noise is matched on the bare name, so `console.log` is not filtered.
         let calls = extract_calls("if (x) { console.log(1); Foo(1); helper(1); }");
         let names: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
         assert!(!names.contains(&"if"));
@@ -1269,13 +1090,6 @@ mod tests {
 
     #[test]
     fn function_at_eof_without_trailing_newline_is_found() {
-        // `content.lines()` on a file with no trailing `\n` yields the same
-        // Vec<String> as one WITH a trailing `\n` (Rust's `str::lines()`
-        // doesn't distinguish), and `find_all_functions_in_text` rejoins
-        // with `\n` (no trailing newline added) — so the real edge here is
-        // whether the closing-brace scan correctly terminates when the
-        // last `}` is the final byte of the joined text, with nothing
-        // after it (no walk-off-the-end panic, correct end0).
         let content = "function foo(a) {\n  return a;\n}"; // no trailing \n
         let lines: Vec<String> = content.lines().map(String::from).collect();
         let fns = find_all_functions_in_text(&lines);
@@ -1287,11 +1101,6 @@ mod tests {
 
     #[test]
     fn nested_switch_only_splits_outer_branches() {
-        // A switch nested inside a `case` block of an outer switch must
-        // NOT contribute its own case/default labels to the outer split —
-        // `split_switch_branches` only ever tracks the FIRST top-level
-        // switch it finds; the inner switch's braces are just ordinary
-        // depth-tracked content within the outer `a` branch.
         let body: Vec<String> = vec![
             "switch (outer) {",
             "  case 'a': {",
@@ -1321,8 +1130,6 @@ mod tests {
             vec![&vec!["a".to_string()], &vec!["b".to_string()]],
             "inner switch's case 'x'/'y' must not leak into the outer branch list, got: {branches:?}"
         );
-        // The 'a' branch's own body must still carry the ENTIRE inner
-        // switch block (its content is preserved, just not split).
         let (_, a_lines) = &branches[0];
         let a_text = a_lines.join("\n");
         assert!(a_text.contains("doX();"));
@@ -1331,15 +1138,7 @@ mod tests {
 
     #[test]
     fn template_literal_with_balanced_braces_does_not_break_function_bounds() {
-        // A template-literal interpolation (`${...}`) is exactly the case
-        // the module docstring calls out (`Promise<{ totalRevenue: number
-        // }>`-style nested braces) — but this scanner has no string/
-        // template-literal awareness at all, so ANY `{`/`}` byte inside a
-        // template literal (interpolated or literal text) participates in
-        // the naive brace-depth count. When the literal's own braces are
-        // BALANCED (equal `{` and `}` count), the net depth delta is zero
-        // and the function's real closing brace is still found correctly
-        // — this is the common case and must keep working.
+        // Known gap: a brace inside a literal counts toward depth; this passes because they balance. Why: #1241.
         let lines: Vec<String> = vec![
             "function greet(name) {",
             "  const s = `hi ${name} {literal brace pair}`;",
@@ -1358,12 +1157,6 @@ mod tests {
 
     #[test]
     fn unicode_cjk_and_emoji_in_source_does_not_panic_scanner() {
-        // Byte/char-boundary stress: every delimiter this scanner tests
-        // for is single-byte ASCII, but multi-byte UTF-8 (CJK ideographs,
-        // emoji) is free to appear inside string literals, identifiers'
-        // surrounding text, and comments. The scanner must never panic on
-        // a byte-offset landing mid-codepoint, and must still locate the
-        // ASCII-named function correctly around the unicode content.
         let lines: Vec<String> = vec![
             "// 説明: emits a 挨拶 🎉 greeting".to_string(),
             "function 挨拶(name) {".to_string(),
@@ -1372,20 +1165,11 @@ mod tests {
             "  return msg;".to_string(),
             "}".to_string(),
         ];
-        // Must not panic across the whole scan surface this module
-        // exposes over arbitrary source text.
         let fns = find_all_functions_in_text(&lines);
         let calls = extract_calls(&lines.join("\n"));
         let _ = stem_tokens("挨拶");
         let _ = count_refs(&lines.join("\n"), "msg");
-        // The ASCII-identifier `helper(msg)` call must still be found
-        // even with multi-byte UTF-8 immediately surrounding it on the
-        // same line and in sibling lines.
         assert!(calls.iter().any(|(bare, _, _)| bare == "helper"));
-        // A unicode function NAME isn't `is_ident_start_byte`-recognized
-        // (ASCII-only identifier classification, documented at the top of
-        // this module) — so no FnDef is expected for a non-ASCII-named
-        // function, but the scan must still complete without panicking.
         assert!(fns.is_empty() || fns.iter().all(|f| f.name.is_ascii()));
     }
 }

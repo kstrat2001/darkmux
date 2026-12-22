@@ -1,12 +1,4 @@
-//! (#2916) The Redis work queue is retired: a running daemon with Redis
-//! configured must not create the old consumer group on `darkmux:work`, so it
-//! cannot be a consumer of jobs XADDed there. Before 4.0 any node that could
-//! write the hub's Redis could make a daemon run work this way.
-//!
-//! This lives on the release-binary harness because the test binary of
-//! `tests/cli.rs` is built with test-support, which scrubs `DARKMUX_REDIS_URL`:
-//! a daemon spawned from it never connected to Redis, so the check it held
-//! here passed whether or not the daemon still consumed the queue.
+//! Runs the release binary: the one `tests/cli.rs` spawns scrubs the Redis URL and never connects. Why: #2916.
 
 #![cfg(unix)]
 
@@ -38,9 +30,7 @@ fn serve_no_longer_takes_work_off_the_redis_queue() {
     let node = harness.node("node-a").expect("node-a");
     let client = redis::Client::open(node.redis_url.as_str()).unwrap();
     let mut conn = client.get_connection().unwrap();
-    // Anti-vacuity: the release binary really talks to this Redis (a CLI note
-    // lands on the flow stream), so a missing consumer group means the daemon
-    // chose not to consume, not that it never connected.
+    // Control: the release binary reaches this Redis, so a missing group means it chose not to consume.
     let note = node.cmd().args(["flow", "note", "--text", "queue probe", "--source", "orchestrator"]).output().unwrap();
     assert!(note.status.success(), "{}", String::from_utf8_lossy(&note.stderr));
     let stream = node.redis_stream.as_deref().unwrap_or("darkmux:flow");
@@ -52,8 +42,7 @@ fn serve_no_longer_takes_work_off_the_redis_queue() {
         .arg("darkmux:work").arg("*").arg("schema").arg("4").arg("record").arg(record)
         .query(&mut conn)
         .unwrap();
-    // The old runner blocked in 2 s rounds; give a live consumer every chance
-    // to create its group and claim the job.
+    // The retired runner blocked in 2 s rounds; this gives a live consumer time to claim the job.
     std::thread::sleep(Duration::from_secs(6));
     let groups: redis::Value = redis::cmd("XINFO").arg("GROUPS").arg("darkmux:work").query(&mut conn).unwrap();
     assert!(

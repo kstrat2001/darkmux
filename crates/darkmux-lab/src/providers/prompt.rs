@@ -1,8 +1,4 @@
-//! Trivial workload provider: "just answer this prompt."
-//! No sandbox; optional must_contain / must_not_contain keyword checks, and
-//! an optional structured-output check of the reply (`verify.expect`).
-//!
-//! Dispatches via darkmux's in-house internal runtime.
+//! Single-prompt workloads, checked by keywords and `verify.expect`. Why: #3350.
 
 use darkmux_types::Profile;
 use crate::lab::dispatch_end::{DispatchEnd, Dispatched};
@@ -44,9 +40,7 @@ impl WorkloadProvider for PromptProvider {
         profile: &Profile,
         profile_name: &str,
         config_path: Option<&str>,
-        // (#986) The prompt provider runs trivial single-prompt workloads with
-        // no compaction config to override — the loop lab targets coding-task
-        // workloads. Accepted to satisfy the trait; intentionally unused.
+        // Unused: the loop lab targets coding-task workloads. Why: #986.
         _loop_override: Option<&crate::lab::loop_report::LoopCompactionOverride>,
         run: &RunId,
         on_session_id: &mut dyn FnMut(&SessionId),
@@ -54,31 +48,21 @@ impl WorkloadProvider for PromptProvider {
         let prompt = resolve_prompt_from(loaded, prompt_base(loaded, sandbox_dir))?;
         let role = pick_role(loaded);
         let session_id = SessionId::adhoc(run.clone(), &role, &loaded.manifest.workload.id);
-        // (#2511) Report the id back to the lab harness BEFORE dispatching —
-        // this is the ONE mint for this run, so it is the run's own
-        // governing dispatch session.
+        // Reported before the dispatch: this is the run's one mint. Why: #2511.
         on_session_id(&session_id);
 
         let started = std::time::Instant::now();
-        // (#3825) The run's one read of `runtime.sandbox`: its dispatch runs
-        // in it (and is handed a pinned image only under Docker), and the
-        // manifest records it. (#3832 re-review F3) The preflight's read,
-        // when there was one: one batch, one placement.
+        // The run's one read of `runtime.sandbox`; a batch has one placement. Why: #3825, #3832.
         let sandbox = crate::providers::preflight_selection(loaded).unwrap_or_else(darkmux_sandbox::selection);
         let mut opts = run_dispatch_opts(loaded, &role, &prompt, &session_id, config_path, profile_name, &sandbox)?;
-        // Named and armed before the dispatch, so a dispatch that returns
-        // `Err` still leaves its trajectory in the run dir (the guard's Drop).
+        // Armed before the dispatch, so one that returns `Err` still leaves its trajectory. Why: #3351.
         let guard = PromptDispatchGuard::arm(&role, &loaded.manifest.workload.id, run_dir, &mut opts);
-        // (`replyRoom`) Worked out from the route the dispatch itself will
-        // take: its selected model's window and its own system prompt.
         let route = one_call_route(&opts, &loaded.manifest.workload.id, loaded.manifest.workload.reply_room, &prompt)?;
         opts.max_completion_tokens = route.reply_cap;
         let (dispatched, out_dir) = dispatch_via_internal(opts)?;
-        // Disarm before the one-call trajectory is written, so the guard
-        // does not then mark that finished trajectory interrupted.
+        // Disarmed before the one-call trajectory is written, or the guard would mark it interrupted. Why: #3351.
         let refused = guard.keep(out_dir.as_deref(), run_dir);
-        // The container path mounts a bookkeeping dir; the one-call path has
-        // none, and its trajectory is the one call's own counts.
+        // The one-call path mounts no out dir. Why: #3350.
         let one_call = out_dir.is_none();
         if one_call {
             write_one_call_trajectory(&dispatched.stdout, route.system_chars, prompt.chars().count(), run_dir, now_ms());
@@ -125,13 +109,10 @@ impl WorkloadProvider for PromptProvider {
             walltime_ms: meta.duration_ms.unwrap_or(0) as u128,
             turns: 1,
             compactions: 0,
-            // (#2094) A single-turn provider never rests (nothing to rest
-            // BETWEEN).
+            // A single turn has nothing to rest between. Why: #2094.
             rest_ms: 0,
             mode: None,
-            // (#2494) The typed twin of the note below; `None` when the
-            // workload declares no verify, so a run nothing checked never
-            // renders as a pass.
+            // `None` is nothing checked, never a pass. Why: #2494.
             verify: verify_outcome.as_ref().map(|v| crate::workloads::types::VerifyReport {
                 passed: v.passed,
                 details: v.details.clone(),
@@ -144,7 +125,6 @@ impl WorkloadProvider for PromptProvider {
     }
 }
 
-/// What `finish_run` needs besides the dispatch itself.
 pub(crate) struct FinishInputs<'a> {
     pub loaded: &'a LoadedWorkload,
     pub run_dir: &'a Path,
@@ -152,24 +132,16 @@ pub(crate) struct FinishInputs<'a> {
     pub profile_name: &'a str,
     pub session_id: &'a SessionId,
     pub duration_ms: u128,
-    /// The `max_completion_tokens` this run's dispatch actually sent, when
-    /// the workload asked for `replyRoom` and the dispatch was one call.
+    /// What the dispatch sent; `None` unless `replyRoom` was asked for on the one-call path. Why: #3350.
     pub reply_cap: Option<u32>,
-    /// The window of the model the one-call dispatch selected.
     pub n_ctx: Option<u32>,
-    /// Prompt tokens counted for that window (see [`counted_prompt_tokens`]).
     pub prompt_tokens_counted: Option<u32>,
-    /// Runtime files the run refused to copy. Empty leaves the manifest unchanged.
     pub refused: &'a [crate::providers::coding_task::RefusedArtifact],
-    /// (#3825) Where the dispatch ran ([`prompt_isolation`]); `None` leaves
-    /// the manifest without the block.
     pub isolation: Option<crate::lab::manifest::RunIsolation>,
 }
 
-/// Everything after the dispatch: persist its output, verify the reply, write
-/// the manifest and build the result. How the dispatch ended is derived HERE
-/// from the raw dispatch (never passed in), so an escalation reaches the
-/// manifest and the result, and a test can drive this without a runtime.
+/// How the dispatch ended is derived here, never passed in, so an escalation reaches the manifest and the result.
+/// Why: #3953.
 pub(crate) fn finish_run(f: &FinishInputs<'_>, d: &Dispatched) -> Result<RunResult> {
     let end = d.end();
     fs::write(f.run_dir.join("qa-reply.json"), &d.stdout)?;
@@ -208,8 +180,6 @@ pub(crate) fn finish_run(f: &FinishInputs<'_>, d: &Dispatched) -> Result<RunResu
     })
 }
 
-/// What a prompt run's `manifest.json` records, gathered after the dispatch so
-/// the manifest can be built and written without one (F2).
 pub struct ManifestInputs<'a> {
     pub workload_id: &'a str,
     pub profile_name: &'a str,
@@ -217,25 +187,14 @@ pub struct ManifestInputs<'a> {
     pub duration_ms: u128,
     pub session_id: &'a SessionId,
     pub verify: Option<&'a VerifyReport>,
-    /// How the dispatch ended; stamped onto the manifest so an escalation
-    /// reads as one on every surface that reads `manifest.json`.
     pub end: &'a DispatchEnd,
-    /// Runtime files the run refused to copy. Empty leaves the manifest unchanged.
     pub refused: &'a [crate::providers::coding_task::RefusedArtifact],
 }
 
-/// Build and write this run's `manifest.json`: the one place the prompt
-/// provider records a run, including the dispatch's escalation.
 pub fn write_manifest(run_dir: &Path, m: &ManifestInputs<'_>) -> Result<()> {
     let run_id = run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     let mut manifest = RunManifest {
-        // v2 added: run_id, profile (now the profile NAME), profile_description.
-        // v1 had: session_id, profile (was the description text), workload, provider, duration_ms, ok.
-        // v5 added: verify, the same field and version as the coding-task
-        // manifest (#2494). `null` is "not checked": the workload declares
-        // no verify. `darkmux run list` and `/runs` read `verify.passed`
-        // from here to show a failed verify beside a good dispatch.
-        // v6 (F2) may carry `escalation`, as in the coding-task manifest.
+        // v5 added `verify` (`null` is not checked); v6 may carry `escalation`. Why: #2494.
         schema_version: Some(6),
         manifest_schema_version: Some(darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION.to_string()),
         run_id: Some(run_id),
@@ -258,17 +217,12 @@ pub fn write_manifest(run_dir: &Path, m: &ManifestInputs<'_>) -> Result<()> {
     m.end.record_in(&mut manifest);
     manifest.refused_artifacts = crate::providers::coding_task::refused_records(m.refused);
     manifest.write(run_dir)?;
-    // The copy already warned that the file was not copied. Say it was recorded
-    // only now, after the field is on disk.
+    // Announced only once the field is on disk. Why: #3351.
     crate::providers::coding_task::announce_recorded(m.refused);
     Ok(())
 }
 
-/// Stamp the structured-output count and the reply cap onto the manifest
-/// `write_manifest` just wrote. The count sits in the verify object under the
-/// same names for every structured-output workload (`fields_correct`,
-/// `fields_expected`, `fields_missed`); the cap is top-level
-/// `max_completion_tokens`. A run with neither is left as written.
+/// The same field names for every structured-output workload. Why: #3350.
 fn record_structured_output(run_dir: &Path, fields: Option<&expect::FieldsReport>, reply_cap: Option<u32>) -> Result<()> {
     if fields.is_none() && reply_cap.is_none() {
         return Ok(());
@@ -286,9 +240,7 @@ fn record_structured_output(run_dir: &Path, fields: Option<&expect::FieldsReport
     Ok(())
 }
 
-/// Stamp the window the one-call dispatch selected, and the prompt tokens
-/// counted against it, onto the manifest `write_manifest` just wrote. A run
-/// that is not one call leaves both absent.
+/// Both stay absent unless the run was one call. Why: #3367.
 fn record_window(run_dir: &Path, n_ctx: Option<u32>, prompt_tokens_counted: Option<u32>) -> Result<()> {
     if n_ctx.is_none() && prompt_tokens_counted.is_none() {
         return Ok(());
@@ -299,8 +251,6 @@ fn record_window(run_dir: &Path, n_ctx: Option<u32>, prompt_tokens_counted: Opti
     manifest.write(run_dir)
 }
 
-/// (#3825) Stamp where the dispatch ran onto the manifest `write_manifest`
-/// just wrote. `None` leaves it as written.
 fn record_isolation(run_dir: &Path, isolation: Option<&crate::lab::manifest::RunIsolation>) -> Result<()> {
     let Some(isolation) = isolation else { return Ok(()) };
     let mut manifest = RunManifest::read(run_dir)?;
@@ -308,17 +258,12 @@ fn record_isolation(run_dir: &Path, isolation: Option<&crate::lab::manifest::Run
     manifest.write(run_dir)
 }
 
-/// (#3832) Whether a prompt run's dispatch ran in an image: one in a Docker
-/// sandbox, never a one-call dispatch (which runs in none).
+/// A one-call dispatch runs in no sandbox, so in no image. Why: #3832.
 fn ran_in_an_image(one_call: bool, kind: &std::result::Result<darkmux_sandbox::BackendKind, String>) -> bool {
     !one_call && kind.as_ref().is_ok_and(|k| *k == darkmux_sandbox::BackendKind::Docker)
 }
 
-/// (#3825) Where a prompt run's dispatch ran, for its manifest. A one-call
-/// dispatch (a tool-less role on an endpoint darkmux does not manage) runs in
-/// no sandbox and on no image, so it records no sandbox and names a pinned
-/// image as not used; any other runs in the run's sandbox, as a tool-bench
-/// trial does (`dispatch_isolation`).
+/// A one-call dispatch runs in no sandbox, so its pinned image is recorded as not used. Why: #3825.
 fn prompt_isolation(
     declared: Option<&str>,
     one_call: bool,
@@ -330,10 +275,7 @@ fn prompt_isolation(
     crate::providers::coding_task::dispatch_isolation(declared, sandbox)
 }
 
-/// (#3825) What a prompt run says on stderr about its pinned image: the
-/// note a run in a sandbox that does not use it says
-/// (`contained_command::image_not_used_note`), and nothing for a one-call
-/// dispatch, which runs in no sandbox, so the note's words would be false.
+/// Silent for a one-call dispatch: it ran in no sandbox, so the note would be false. Why: #3825.
 fn image_note(isolation: &crate::lab::manifest::RunIsolation, one_call: bool) -> Option<String> {
     if one_call {
         return None;
@@ -341,26 +283,17 @@ fn image_note(isolation: &crate::lab::manifest::RunIsolation, one_call: bool) ->
     isolation.image_not_used.as_deref().map(darkmux_crew::contained_command::image_not_used_note)
 }
 
-/// What a prompt run records of its finished dispatch, decided by how it ran.
 struct Recorded {
-    /// Where it ran ([`prompt_isolation`]), with darkmux's runtimes where it
-    /// ran in a sandbox on the host and the image's where it ran in Docker.
     isolation: crate::lab::manifest::RunIsolation,
-    /// What it says on stderr about its pinned image ([`image_note`]).
     image_note: Option<String>,
-    /// (#3397) Only the one-call path can send a `reasoning_effort` (a
-    /// container's runtime never does), and only what it sent is recorded.
+    /// Only the one-call path can send a `reasoning_effort`, and only what it sent is recorded. Why: #3397.
     effort: Option<String>,
-    /// Only the one-call path sends the cap; the container path's runtime
-    /// continues a reply in chunks and caps nothing. The window facts go
-    /// with it.
+    /// Only the one-call path sends a cap; the container's runtime continues a reply in chunks. Why: #3350.
     reply_cap: Option<u32>,
     n_ctx: Option<u32>,
     prompt_tokens_counted: Option<u32>,
 }
 
-/// [`Recorded`] for a dispatch that was `one_call` (else it ran in the
-/// sandbox `kind`), printed `stdout`, and was routed by `route`.
 fn recorded(
     loaded: &LoadedWorkload,
     one_call: bool,
@@ -384,8 +317,6 @@ fn recorded(
     }
 }
 
-/// The end of a prompt run: say its image note, then finish it
-/// ([`finish_run`]) and record the effort its call sent.
 fn finish_recorded(f: &FinishInputs<'_>, d: &Dispatched, image_note: Option<&str>, effort: Option<String>) -> Result<RunResult> {
     if let Some(note) = image_note {
         eprintln!("{note}");
@@ -395,7 +326,6 @@ fn finish_recorded(f: &FinishInputs<'_>, d: &Dispatched, image_note: Option<&str
     Ok(result)
 }
 
-/// The window and the counted prompt of the route this dispatch will take.
 struct OneCallFacts {
     reply_cap: Option<u32>,
     system_chars: usize,
@@ -403,9 +333,7 @@ struct OneCallFacts {
     prompt_tokens_counted: Option<u32>,
 }
 
-/// Resolve the one-call route once. A workload that asks for `replyRoom`
-/// surfaces a resolution error; any other workload keeps going with no
-/// window when the route cannot be read, as the system-char count did.
+/// A route that cannot be read is an error only for a workload that asks for `replyRoom`. Why: #3350.
 fn one_call_route(
     opts: &darkmux_crew::dispatch::DispatchOpts,
     workload_id: &str,
@@ -428,9 +356,7 @@ fn one_call_route(
     })
 }
 
-/// Where a `promptFile` resolves: the run's own copy of the fixture when the
-/// workload binds one (so the input is the one the recorded fixture commit
-/// holds), else beside the workload document.
+/// A fixture-bound workload reads its own clone, so the input is what the recorded commit holds. Why: #3350.
 fn prompt_base<'a>(loaded: &'a LoadedWorkload, sandbox_dir: &'a Path) -> &'a Path {
     match loaded.manifest.workload.requires_fixture {
         Some(_) => sandbox_dir,
@@ -438,16 +364,11 @@ fn prompt_base<'a>(loaded: &'a LoadedWorkload, sandbox_dir: &'a Path) -> &'a Pat
     }
 }
 
-/// Tokens of chat-template text a dispatch adds around the system prompt
-/// and the message, which the byte count below cannot see.
+/// Chat-template tokens around the prompt, which the byte count cannot see. Why: #3350.
 const REPLY_ROOM_OVERHEAD_TOKENS: u32 = 512;
-/// Below this the window is too small to be worth a dispatch.
 const REPLY_ROOM_MIN_TOKENS: u32 = 256;
 
-/// The reply room a `replyRoom: "context"` workload gets: the window of the
-/// model the dispatch selected minus everything it sends around the reply.
-/// `None` when the dispatch is not one call (`ctx` is `None`): the container
-/// path continues a reply in chunks and sends no cap to lift.
+/// `None` when the dispatch is not one call: the container path sends no cap to lift. Why: #3350.
 fn reply_room_for(ctx: Option<darkmux_crew::dispatch::OneCallContext>, prompt: &str, workload_id: &str) -> Result<Option<u32>> {
     let Some(ctx) = ctx else { return Ok(None) };
     let n_ctx = ctx.n_ctx.ok_or_else(|| {
@@ -467,21 +388,12 @@ fn reply_room_for(ctx: Option<darkmux_crew::dispatch::OneCallContext>, prompt: &
     }
 }
 
-/// One token per two UTF-8 bytes, plus the chat-template overhead.
 fn counted_prompt_tokens(prompt_bytes: usize) -> u32 {
     u32::try_from(prompt_bytes.div_ceil(2)).unwrap_or(u32::MAX).saturating_add(REPLY_ROOM_OVERHEAD_TOKENS)
 }
 
-/// The host has no tokenizer, so the prompt is counted at one token per two
-/// UTF-8 bytes, plus a fixed overhead for the chat template. English prose
-/// runs nearer four bytes a token and HTML, JSON or code nearer two or three,
-/// so this over-counts what lab prompts are made of and the reply gets a
-/// little less than the true remainder. It is an estimate, not a bound: a
-/// prompt that tokenizes worse than two bytes a token (dense CJK, emoji runs)
-/// can leave less room than the cap asks for, and the server then refuses or
-/// truncates. One token per byte would be a bound, but it refuses a ~23 KB
-/// extraction prompt on a 16K window that actually holds it with room to
-/// spare (6,144 tokens on a 1.7B model).
+/// An estimate, not a bound: dense CJK or emoji can exceed one token per two bytes and leave less room than
+/// the cap asks for. One token per byte refuses prompts the window holds. Why: #3953.
 fn reply_room_from(n_ctx: u32, prompt_bytes: usize, workload_id: &str) -> Result<u32> {
     let prompt_tokens = counted_prompt_tokens(prompt_bytes);
     let room = n_ctx.saturating_sub(prompt_tokens);
@@ -493,10 +405,6 @@ fn reply_room_from(n_ctx: u32, prompt_bytes: usize, workload_id: &str) -> Result
     Ok(room)
 }
 
-/// Dispatch via darkmux's internal Docker-bounded runtime through the
-/// crew::dispatch substrate. The runtime emits a JSON envelope per
-/// `runtime/src/lib.rs::build_json_envelope` which becomes the
-/// provider's stdout artifact.
 fn dispatch_via_internal(
     opts: darkmux_crew::dispatch::DispatchOpts,
 ) -> Result<(Dispatched, Option<std::path::PathBuf>)> {
@@ -504,23 +412,14 @@ fn dispatch_via_internal(
     Ok((Dispatched { exit_code: result.exit_code, stdout: result.stdout, stderr: result.stderr }, result.out_dir))
 }
 
-/// Copy the runtime's trajectory and findings into the run dir, as the
-/// coding-task provider does (#364): the run's numbers (`darkmux run stats`,
-/// `lab submit`) are read from the trajectory, and the dispatch's own out
-/// dir is a temp dir. Returns anything the copy refused, so the caller can
-/// record it. The one-call path has no out dir and writes no trajectory.
+/// The dispatch's out dir is a temp dir; the run's numbers are read from this copy. Why: #364.
 fn preserve_trajectory(out_dir: Option<&Path>, run_dir: &Path) -> Vec<crate::providers::coding_task::RefusedArtifact> {
     let Some(out) = out_dir else { return Vec::new() };
     crate::providers::coding_task::preserve_runtime_artifacts(out, run_dir, &["trajectory.jsonl", "findings.jsonl"]).refused
 }
 
-/// Names the out dir and arms preservation before a prompt dispatch. Drop
-/// copies the runtime's trajectory and findings into the run dir, closes an
-/// unterminated trajectory, and writes any refused copy onto the run manifest.
-/// That is the only copy a dispatch that returns `Err` gets: the lab writes
-/// no manifest for that outcome. [`Self::keep`] is the success path: it
-/// copies, returns what was refused, and disarms before a one-call trajectory
-/// is written, so Drop does not record the refusal a second time.
+/// Drop is the only copy a dispatch that returns `Err` gets; [`Self::keep`] is the success path and disarms it.
+/// Why: #3351.
 struct PromptDispatchGuard {
     preserve: crate::providers::coding_task::TrajectoryPreserver,
     run_dir: std::path::PathBuf,
@@ -551,9 +450,7 @@ impl Drop for PromptDispatchGuard {
     }
 }
 
-/// The error path's manifest: `finish_run` never runs, so this is the only
-/// writer. A dispatch that copied cleanly leaves no manifest. A refusal is
-/// described as recorded only after this write succeeds.
+/// The only manifest writer on the error path, where `finish_run` never runs. Why: #3351.
 fn write_refusal_manifest(run_dir: &Path, workload_id: &str, refused: &[crate::providers::coding_task::RefusedArtifact]) -> Result<()> {
     if refused.is_empty() {
         return Ok(());
@@ -566,7 +463,6 @@ fn write_refusal_manifest(run_dir: &Path, workload_id: &str, refused: &[crate::p
     Ok(())
 }
 
-/// What a refusal manifest says that the manifest does not say already.
 fn fill_refusal_defaults(manifest: &mut RunManifest, run_dir: &Path, workload_id: &str) {
     if manifest.schema_version.is_none() {
         manifest.schema_version = Some(6);
@@ -574,7 +470,7 @@ fn fill_refusal_defaults(manifest: &mut RunManifest, run_dir: &Path, workload_id
     if manifest.manifest_schema_version.is_none() {
         manifest.manifest_schema_version = Some(darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION.to_string());
     }
-    // `lab inspect` resolves a manifest's workload to read it.
+    // `lab inspect` cannot read a manifest with no workload. Why: #3356.
     if manifest.workload.is_none() {
         manifest.workload = Some(workload_id.to_string());
     }
@@ -589,12 +485,8 @@ fn fill_refusal_defaults(manifest: &mut RunManifest, run_dir: &Path, workload_id
     }
 }
 
-/// The trajectory of a one-call run, which has no runtime to write one: a
-/// header, the call's start, its one `model.completed` with the usage the
-/// endpoint reported, and its completion, all from the envelope the call
-/// returned (`DirectDispatchEnvelope`). The finish reason is the envelope's,
-/// and empty when it names none, never guessed. A reply that is not that
-/// envelope writes nothing.
+/// A one-call run has no runtime to write its trajectory. The finish reason is the envelope's, never guessed;
+/// a reply that is not that envelope writes nothing. Why: #3350.
 fn write_one_call_trajectory(stdout: &str, system_chars: usize, prompt_chars: usize, run_dir: &Path, end_ms: u64) {
     use darkmux_trajectory::event::{
         DispatchComplete, DispatchStart, Header, ModelCompleted, StreamingEnd, StreamingStart, TrajectoryEvent,
@@ -618,9 +510,7 @@ fn write_one_call_trajectory(stdout: &str, system_chars: usize, prompt_chars: us
             prompt_chars: prompt_chars as u64,
             tools: Vec::new(),
         }),
-        // The call is one stream, request to reply, as a runtime stream is
-        // timed: without it the run has no generation time, so no rate, and
-        // its one usage frame pairs with nothing.
+        // One stream, request to reply: without it the run has no rate. Why: #3356.
         TrajectoryEvent::StreamingStart(StreamingStart {
             seq: 1,
             ts: start_ms,
@@ -641,7 +531,7 @@ fn write_one_call_trajectory(stdout: &str, system_chars: usize, prompt_chars: us
         ts: end_ms,
         finish_reason: metrics.get("finish_reason").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
         usage: Some(usage),
-        // (#3397) What the endpoint said answered, for `lab submit`'s `servedModel`.
+        // For `lab submit`'s `servedModel`. Why: #3397.
         reported_model: metrics.get("reported_model").and_then(|v| v.as_str()).map(str::to_string),
         ..Default::default()
     }));
@@ -655,15 +545,12 @@ fn write_one_call_trajectory(stdout: &str, system_chars: usize, prompt_chars: us
     let _ = fs::write(run_dir.join(darkmux_trajectory::TRAJECTORY_FILE), lines.join("\n") + "\n");
 }
 
-/// (#3397) The `reasoning_effort` a hosted one-call dispatch says it sent
-/// (`metrics.reasoning_effort`, byte for byte); `None` for any other output.
+/// What the call says it sent, byte for byte. Why: #3397.
 fn effort_of(stdout: &str) -> Option<String> {
     let envelope = serde_json::from_str::<serde_json::Value>(stdout).ok()?;
     envelope.pointer("/metrics/reasoning_effort")?.as_str().map(str::to_string)
 }
 
-/// (#3397) Write the effort the dispatch sent into the run's manifest (run
-/// manifest 1.3, for `lab submit`); nothing when it sent none.
 fn record_effort(run_dir: &Path, effort: Option<String>) -> Result<()> {
     let Some(effort) = effort else { return Ok(()) };
     let mut manifest = RunManifest::read(run_dir)?;
@@ -671,10 +558,8 @@ fn record_effort(run_dir: &Path, effort: Option<String>) -> Result<()> {
     manifest.write(run_dir)
 }
 
-/// The first-output marks a hosted stream can support. One mark when the
-/// envelope says when the first text arrived; a second, at the end, when
-/// more than one chunk carried text, so decode speed has an interval. No
-/// mark when the call did not say, or said the first text arrived as it ended.
+/// No mark when the call did not say, or said its first text arrived as it ended. A second mark, at the end,
+/// only when more than one chunk carried text. Why: #3367.
 fn output_marks(metrics: &serde_json::Value, start_ms: u64, end_ms: u64) -> Vec<darkmux_trajectory::event::TrajectoryEvent> {
     let Some(wait) = metrics.get("first_token_ms").and_then(|v| v.as_u64()) else {
         return Vec::new();
@@ -707,8 +592,6 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The dispatch options a prompt run of `loaded` builds: (#3363) its role is
-/// the one `lab run` read from the eval before the run (`loaded.lab_inputs`).
 fn run_dispatch_opts(
     loaded: &LoadedWorkload,
     role_id: &str,
@@ -731,7 +614,6 @@ fn run_dispatch_opts(
     ))
 }
 
-/// The lab's dispatch options for one prompt run.
 #[allow(clippy::too_many_arguments)]
 fn dispatch_opts(
     role_id: &str,
@@ -745,15 +627,13 @@ fn dispatch_opts(
     sandbox: &std::result::Result<darkmux_sandbox::Selection, String>,
 ) -> darkmux_crew::dispatch::DispatchOpts {
     darkmux_crew::dispatch::DispatchOpts {
-        // (#3831) The workload's declared runtimes, read before the run.
         declared_runtimes: runtimes,
         workdir_git_writable: false,
         finding_sites: None,
-        // (#2914) The lab benchmarks candidate utility models.
+        // The lab benchmarks candidate utility models. Why: #2914.
         allow_utility_model: true,
         remote_origin: None,
-        // (#2928) A lab run is a measurement: no live samples, no
-        // sampling cost charged to the measured dispatch.
+        // A lab run is a measurement: no sampling cost is charged to it. Why: #2928.
         live_channel: false,
         brief_refs: Vec::new(),
         workspace_read_only: false,
@@ -772,33 +652,20 @@ fn dispatch_opts(
         phase_id: None,
         machine: None,
         wait: true,
-        // Prompt-only workloads don't accumulate context across turns
-        // (single-shot dispatches); leaving compaction at runtime
-        // defaults is fine. If future prompt workloads grow multi-
-        // turn, derive from profile like coding_task does.
+        // A single-shot prompt builds up no context to compact.
         compaction: darkmux_crew::dispatch::CompactionDispatchArgs::default(),
-        // (#549/#1199) Thread the RESOLVED profile name — the profile is part
-        // of the run's reproducibility key (and the scores.json artifact key),
-        // so the dispatch must name it explicitly rather than re-resolving the
-        // default. Matches coding_task's behavior.
+        // The resolved name: the profile is part of the run's reproducibility key. Why: #549, #1199.
         profile_name: Some(profile_name.to_string()),
-        // (#984) Propagate the lab `--profiles-file` so the dispatch's
-        // default-profile model resolution loads from it.
+        // The dispatch resolves its model from the lab's `--profiles-file` too. Why: #984.
         config_path: config_path.map(str::to_string),
-        // (#703 Slice 4) the workload's declared image, if any.
-        // (#1199) Bench-only knobs; defaults preserve existing behavior.
         force_container: false,
-        // (`replyRoom`) Set by the caller; read only by the one-call path a
-        // tool-less role on an unmanaged endpoint takes. `None` keeps that
-        // path's own default.
+        // Read only by the one-call path; `None` keeps that path's default. Why: #3350.
         max_completion_tokens: None,
-        // (#3825) Only under Docker: a host sandbox refuses an image.
         image: crate::providers::dispatch_image(image, Some(sandbox)),
         sandbox: Some(sandbox.clone()),
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only
         system_prompt_override: None,
-        // (#3363) The role from the eval, or darkmux's compiled-in one.
         lab_inputs: Some(lab_inputs),
     }
 }
@@ -823,19 +690,10 @@ fn resolve_prompt_from(loaded: &LoadedWorkload, base: &Path) -> Result<String> {
     ))
 }
 
-/// Resolve which darkmux role to dispatch the workload through.
-///
-/// Beat 36 directional principle: workloads reference DM role manifest
-/// ids, not OC agent personas. Default falls back to `code-reviewer`
-/// (the role best-suited to single-turn QA-flavored prompt workloads).
-/// Override via the workload's `role:` field or the
-/// `DARKMUX_DEFAULT_ROLE` env var.
 fn pick_role(loaded: &LoadedWorkload) -> String {
     if let Some(r) = loaded.manifest.workload.role.as_deref() {
         return r.to_string();
     }
-    // env(DARKMUX_DEFAULT_ROLE) > config.runtime.default_role > "code-reviewer"
-    // (#661 Slice 4).
     darkmux_types::config_access::default_role().unwrap_or_else(|| "code-reviewer".to_string())
 }
 
@@ -846,8 +704,6 @@ pub(crate) fn extract_reply_text(stdout: &str) -> String {
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout) else {
         return stdout.to_string();
     };
-    // darkmux internal-runtime --json envelope (Beat 36 / Phase-A):
-    // `{"final_assistant": "...", "result": "stop", ...}`.
     if let Some(final_assistant) = parsed.get("final_assistant").and_then(|v| v.as_str()) {
         return final_assistant.to_string();
     }
@@ -857,36 +713,27 @@ pub(crate) fn extract_reply_text(stdout: &str) -> String {
     String::new()
 }
 
-/// The workload's keyword verify over `text`. `None` when the workload
-/// declares no verify spec: nothing was checked, which is neither a pass nor
-/// a fail (#2982). This is the one place that decides it.
+/// `None` is nothing checked: neither a pass nor a fail. Why: #2982.
 pub(crate) fn run_verify(loaded: &LoadedWorkload, text: &str) -> Option<VerifyOutcome> {
     run_verify_with(loaded, text, false)
 }
 
-/// [`run_verify`], told whether the reply hit its length limit
-/// ([`hit_length_limit`]), so an unclosed answer is called cut off only then.
 pub(crate) fn run_verify_with(loaded: &LoadedWorkload, text: &str, hit_length: bool) -> Option<VerifyOutcome> {
     let v = loaded.manifest.workload.verify.as_ref()?;
     let Some(fields) = expect_report_with(loaded, text, hit_length) else { return Some(keyword_verify(v, text)) };
-    // (`verify.expect`) The structured-output check, and the keyword checks
-    // too when the workload also lists keywords: both must pass.
     let keywords = (!v.must_contain.is_empty() || !v.must_not_contain.is_empty()).then(|| keyword_verify(v, text));
     let passed = fields.passed() && keywords.as_ref().is_none_or(|k| k.passed);
     let details = [Some(fields.details()), keywords.map(|k| k.details)].into_iter().flatten().collect::<Vec<_>>().join("; ");
     Some(VerifyOutcome { passed, details })
 }
 
-/// The workload's `verify.expect` check of `text`, `None` when it has none.
 #[cfg(test)]
 pub(crate) fn expect_report(loaded: &LoadedWorkload, text: &str) -> Option<expect::FieldsReport> {
     expect_report_with(loaded, text, false)
 }
 
-/// The workload's `verify.expect` check, told whether the reply hit its length limit.
 pub(crate) fn expect_report_with(loaded: &LoadedWorkload, text: &str, hit_length: bool) -> Option<expect::FieldsReport> {
-    // Only a prompt run applies it (`lab run` refuses it on any other
-    // provider), so another provider's inspect never shows its verdict.
+    // Only a prompt run applies it, so another provider's inspect must not show its verdict. Why: #3350.
     if loaded.manifest.workload.provider != PromptProvider.id() {
         return None;
     }
@@ -894,11 +741,8 @@ pub(crate) fn expect_report_with(loaded: &LoadedWorkload, text: &str, hit_length
     Some(expect::grade_with(want, text, hit_length))
 }
 
-/// Whether the run's last model call finished on its length limit, read from
-/// the run's own trajectory (the runtime's, or the one call's). A container
-/// run continues a reply cut at `length`, so its last call ends on `length`
-/// only when the window itself ran out. No trajectory, or no finish reason,
-/// is not a hit.
+/// A container run continues a reply cut at `length`, so it ends on one only when its window ran out.
+/// No trajectory, or no finish reason, is not a hit. Why: #3351.
 fn hit_length_limit(run_dir: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(run_dir.join(darkmux_trajectory::TRAJECTORY_FILE)) else { return false };
     raw.lines()
@@ -908,30 +752,9 @@ fn hit_length_limit(run_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The keyword checks (`must_contain` / `must_not_contain`).
 fn keyword_verify(v: &crate::workloads::types::VerifySpec, text: &str) -> VerifyOutcome {
-    // (#2493, corrected by frontier review) Case sensitivity is a property
-    // of WHAT is being matched, never a blanket policy — the original fix
-    // lowercased unconditionally, which silently re-scoped every workload
-    // that ALSO carries a `command` (demo-quickstart, quick-coding,
-    // medium-coding): those manifests ask the model to quote a
-    // DETERMINISTIC test runner's own output verbatim in its reply
-    // ("Reply with... the OK / FAILED line"), and that keyword's casing is
-    // fixed by the runner, never the model, so lowering it gains nothing
-    // and actively breaks it two ways — a two-letter keyword like "ok"
-    // becomes a case-insensitive substring probe against ordinary prose
-    // ("looked", "book"), a false PASS; a negative keyword like "failed"
-    // now matches a CORRECT reply that narrates past failure ("the suite
-    // failed before my fix, it passes now"), a false FAILURE. A workload
-    // with no `command` (quick-q) has no deterministic anchor at all — the
-    // keyword there is checking whether the model's own free-form prose
-    // engaged with a concept, and the model is free to capitalize that
-    // word at a sentence boundary the prompt itself never did, which is
-    // what case-insensitivity is actually for.
-    //
-    // So: case-sensitive (verbatim) whenever `command` is set, since only
-    // THEN is the keyword standing in for a runner's own fixed-case token;
-    // case-insensitive otherwise, for the free-text-only shape.
+    // With a `command` the keyword quotes a test runner's fixed-case output, so case counts; without one it
+    // matches free prose, where case means nothing. Why: #2493, #2616.
     let case_sensitive = v.command.is_some();
     let matches = |haystack: &str, needle: &str| -> bool {
         if case_sensitive {
@@ -983,8 +806,6 @@ fn keyword_verify(v: &crate::workloads::types::VerifySpec, text: &str) -> Verify
     }
 }
 
-/// The inspect note for a keyword verify outcome, shared by every provider
-/// that reports one.
 pub(crate) fn verify_note(verify: Option<&VerifyOutcome>) -> String {
     match verify {
         Some(v) if v.passed => format!("verify: ok: {}", v.details),
@@ -997,8 +818,7 @@ pub(crate) fn verify_note(verify: Option<&VerifyOutcome>) -> String {
 mod tests {
     use super::*;
 
-    /// (#3832 re-review F6) A prompt run's dispatch ran in an image only in
-    /// a Docker sandbox, and never as a one-call dispatch, which runs in none.
+    /// Why: #3832.
     #[test]
     fn a_prompt_dispatch_ran_in_an_image_only_in_docker_and_never_as_one_call() {
         use darkmux_sandbox::BackendKind;
@@ -1048,12 +868,6 @@ mod tests {
         }
     }
 
-    /// (F2) `run inspect` names an escalation the provider's own manifest
-    /// recorded, and says nothing for a run that did not escalate: the
-    /// provider's `inspect` must read the key its own writer stamps.
-    /// (F2) The value a provider records comes from the dispatch itself: an
-    /// escalated dispatch (non-zero exit, escalation envelope) reaches both the
-    /// result and `manifest.json`, and is not an error; a plain failure is one.
     #[test]
     fn finish_run_records_how_the_dispatch_ended_from_the_dispatch_itself() {
         let tmp = TempDir::new().unwrap();
@@ -1121,8 +935,6 @@ mod tests {
         spec
     }
 
-    /// (`verify.expect`) The structured-output check decides the verdict and
-    /// names the fields count in the details.
     #[test]
     fn run_verify_grades_the_reply_against_verify_expect() {
         let tmp = TempDir::new().unwrap();
@@ -1133,7 +945,6 @@ mod tests {
         assert_eq!((fail.passed, fail.details.as_str()), (false, "fields 1/2: missed b"));
     }
 
-    /// Keywords beside `expect`: both must pass.
     #[test]
     fn run_verify_with_expect_and_keywords_needs_both() {
         let tmp = TempDir::new().unwrap();
@@ -1146,7 +957,6 @@ mod tests {
         assert_eq!(v.details, "fields 1/1: all match; disallowed keywords found: sorry");
     }
 
-    /// A workload without `expect` verifies exactly as before.
     #[test]
     fn run_verify_without_expect_is_the_keyword_check_unchanged() {
         let tmp = TempDir::new().unwrap();
@@ -1158,8 +968,6 @@ mod tests {
         assert!(expect_report(&loaded, "anything").is_none());
     }
 
-    /// The run's manifest carries the fields count in its verify object and
-    /// the reply cap the dispatch sent; a run with neither carries neither key.
     #[test]
     fn finish_run_records_the_fields_count_and_the_reply_cap() {
         let tmp = TempDir::new().unwrap();
@@ -1210,9 +1018,7 @@ mod tests {
         assert!(m["verify"].is_null(), "no verify spec: not checked, as before");
     }
 
-    /// The verdict calls an unclosed object "cut off" only when the run's
-    /// trajectory says its last model call finished on `length`. A reply
-    /// that stopped on its own and left the object open says so instead.
+    /// Why: #3351.
     #[test]
     fn finish_run_names_the_length_limit_only_when_the_reply_hit_it() {
         let tmp = TempDir::new().unwrap();
@@ -1241,24 +1047,16 @@ mod tests {
         }
     }
 
-    /// `replyRoom`: the window minus one token per two prompt bytes and the
-    /// fixed overhead. A window the prompt nearly fills is refused, not
-    /// dispatched.
     #[test]
     fn reply_room_is_the_window_minus_one_token_per_two_bytes() {
         assert_eq!(reply_room_from(32_768, 3_000, "w").unwrap(), 32_768 - 1_500 - REPLY_ROOM_OVERHEAD_TOKENS);
         assert_eq!(reply_room_from(8_192, 1, "w").unwrap(), 8_192 - 1 - REPLY_ROOM_OVERHEAD_TOKENS);
-        // A small model's 16K window must still run a ~23 KB extraction
-        // prompt (role, preamble and page). That one measured 6,144 tokens
-        // on a 1.7B model; one token per byte refused it outright.
+        // Measured: a ~23 KB extraction prompt was 6,144 tokens on a 1.7B model. Why: #3953.
         assert!(reply_room_from(16_384, 22_890, "w").unwrap() >= 4_000);
         let err = reply_room_from(4_096, 11_000, "w").unwrap_err().to_string();
         assert!(err.contains("raise the profile's n_ctx"), "{err}");
     }
 
-    /// The room counts the dispatch's own system prompt and the message in
-    /// bytes, needs the selected model's n_ctx, and is absent on a route that
-    /// is not one call.
     #[test]
     fn reply_room_follows_the_dispatchs_own_route() {
         use darkmux_crew::dispatch::OneCallContext;
@@ -1266,14 +1064,10 @@ mod tests {
         let ctx = |n_ctx| Some(OneCallContext { model: "m".into(), n_ctx, max_output_tokens: None, system_prompt_bytes: 5_700, system_prompt_chars: 5_700 });
         let err = reply_room_for(ctx(None), "x", "w").unwrap_err().to_string();
         assert!(err.contains("`m` declares no n_ctx"), "{err}");
-        // "日本" is six bytes, counted with the system prompt's 5,700: 5,706
-        // bytes, 2,853 tokens.
+        // "日本" is six bytes, on top of the system prompt's 5,700.
         assert_eq!(reply_room_for(ctx(Some(16_384)), "日本", "w").unwrap(), Some(16_384 - 2_853 - REPLY_ROOM_OVERHEAD_TOKENS));
     }
 
-    /// A model whose output limit is below what its window leaves gets its
-    /// output limit (a hosted Opus: 200K window, 128K output); one whose
-    /// limit is above it gets the window's remainder.
     #[test]
     fn reply_room_stops_at_the_models_output_limit() {
         use darkmux_crew::dispatch::OneCallContext;
@@ -1286,9 +1080,7 @@ mod tests {
         assert!(err.contains("declares max_output_tokens 0"), "{err}");
     }
 
-    /// (#3397) The effort a run records is the one its hosted call says it
-    /// sent, byte for byte; none for any other output (a container's envelope
-    /// carries none), and nothing is written when there is none.
+    /// Why: #3397.
     #[test]
     fn a_run_records_only_the_effort_its_call_sent() {
         let sent = serde_json::json!({"result": "stop", "final_assistant": "{}", "metrics": {
@@ -1306,8 +1098,6 @@ mod tests {
         assert_eq!((m.effort.as_deref(), m.ok), (Some("low"), Some(true)), "the rest of the manifest is kept");
     }
 
-    /// A one-call run writes the trajectory of its one call, from the counts
-    /// the call itself reported, so `run stats` and `lab submit` can read it.
     #[test]
     fn a_one_call_run_writes_the_trajectory_of_its_one_call() {
         let tmp = TempDir::new().unwrap();
@@ -1336,16 +1126,12 @@ mod tests {
         let text = fs::read_to_string(served.path().join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap();
         assert_eq!(crate::lab::manifest::served_model_in(&text).as_deref(), Some("claude-haiku-4-5-20251001"), "(#3397) the reply's model");
         let stats = crate::lab::stats::compute_from_dir(tmp.path(), &tmp.path().join("flows")).expect("the run's numbers can be read");
-        // The call is one stream, start to end, so the run has a rate and
-        // reconciles: no rate means `lab submit` uploads tokensPerSecond null.
+        // With no rate, `lab submit` uploads tokensPerSecond null. Why: #3356.
         assert_eq!(fold.streams.len(), 1);
         assert_eq!(fold.streams[0].ms(), 13_100);
         assert_eq!(stats.tok_per_s, Some(68.7));
         assert!(stats.checks.frames_match_streams && stats.checks.all_streams_billed);
         assert!(!stats.unreconciled().iter().any(|w| w.contains("streams")), "{:?}", stats.unreconciled());
-        // The call's finish reason, when the envelope carries it, is the
-        // trajectory's: the grade reads it to tell a cut-off reply from one
-        // that stopped on its own.
         let cut = TempDir::new().unwrap();
         let stdout = serde_json::json!({"result": "stop", "final_assistant": "{", "metrics": {
             "model": "m", "endpoint": "e", "wall_ms": 100, "turns": 1, "finish_reason": "length",
@@ -1357,15 +1143,12 @@ mod tests {
         assert_eq!(fold.model_calls, 1);
         crate::lab::stats::compute_from_dir(cut.path(), &cut.path().join("flows")).expect("a cut call's numbers read too");
         assert!(!hit_length_limit(tmp.path()), "no finish reason is not a hit");
-        // A reply that is not the one-call envelope leaves no file to misread.
         let other = TempDir::new().unwrap();
         write_one_call_trajectory("plain text", 1, 1, other.path(), 1_000_000);
         assert!(!other.path().join("trajectory.jsonl").exists());
     }
 
-    /// (#3367) A hosted stream that reported when its first text arrived gets
-    /// a first-token mark, and a second output chunk so decode speed is the
-    /// tokens after that mark. A call that names neither stays unmarked.
+    /// Why: #3367.
     #[test]
     fn a_one_call_run_marks_time_to_first_token_when_the_stream_reported_it() {
         let tmp = TempDir::new().unwrap();
@@ -1407,8 +1190,6 @@ mod tests {
         assert_eq!(stats.decode_tok_per_s, None);
     }
 
-    /// The runtime's trajectory lands in the run dir, where `run stats` and
-    /// `lab submit` read a run's numbers; no out dir copies nothing.
     #[test]
     fn the_runtime_trajectory_is_kept_in_the_run_dir() {
         let tmp = TempDir::new().unwrap();
@@ -1422,10 +1203,8 @@ mod tests {
         assert_eq!(fs::read_to_string(run_dir.join("trajectory.jsonl")).unwrap(), "{\"event\":\"x\"}\n");
     }
 
-    /// The named out dir lives in the process temp directory, not under the
-    /// test's `TempDir`, so it has to be removed explicitly. Its name is the
-    /// role and the clock's microseconds, so each test arms a role of its own:
-    /// two tests running in parallel could otherwise name the same dir.
+    /// The out dir is in the process temp directory, named by role and microseconds: each test arms its own role,
+    /// or two parallel tests could share one.
     struct RemoveOut(std::path::PathBuf);
     impl Drop for RemoveOut {
         fn drop(&mut self) {
@@ -1433,9 +1212,7 @@ mod tests {
         }
     }
 
-    /// A dispatch that returns `Err` never reaches the success-path copy.
-    /// The guard is armed with the named out dir before the call, and its
-    /// Drop is what keeps the trajectory and closes it.
+    /// Why: #3351.
     #[test]
     fn an_interrupted_prompt_dispatch_keeps_and_closes_its_trajectory() {
         let tmp = TempDir::new().unwrap();
@@ -1460,9 +1237,7 @@ mod tests {
         assert!(!run.join("manifest.json").exists(), "a clean copy writes no refusal manifest");
     }
 
-    /// A dispatch that returns `Err` never reaches `finish_run`, and the lab
-    /// writes no manifest for that outcome. A refused copy still has to land
-    /// on one: the warning used to say it had, while Drop threw the list away.
+    /// Why: #3351.
     #[test]
     fn a_dropped_prompt_guard_records_a_refused_copy_on_the_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -1485,7 +1260,7 @@ mod tests {
         let manifest: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(run.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["provider"], "prompt");
-        // `lab inspect` reads a manifest by its workload; without one it errors.
+        // Why: #3356.
         assert_eq!(manifest["workload"], "w");
         assert_eq!(manifest["ok"], false, "the dispatch did not complete");
         assert_eq!(manifest["schema_version"], 6);
@@ -1496,8 +1271,7 @@ mod tests {
         assert!(!copied.contains("HOST-SECRET-2869"));
     }
 
-    /// The success path copies, records a refusal, and disarms. Disarming
-    /// matters: the guard must not then mark the copied trajectory interrupted.
+    /// Why: #3351.
     #[test]
     fn a_kept_prompt_dispatch_records_a_refusal_and_does_not_close_the_trajectory() {
         let tmp = TempDir::new().unwrap();
@@ -1509,8 +1283,7 @@ mod tests {
         let out = opts.host_out.clone().unwrap();
         let _remove_out = RemoveOut(out.clone());
         fs::create_dir_all(out.join(".darkmux-runtime")).unwrap();
-        // Open on purpose. The success path copies it and must not close it;
-        // closing is the error path's job, and only when the runtime didn't.
+        // Open on purpose: only the error path closes a trajectory.
         let body = "{\"type\":\"dispatch.start\",\"ts\":1,\"model\":\"m\"}\n";
         fs::write(out.join(".darkmux-runtime/trajectory.jsonl"), body).unwrap();
         let secret = tmp.path().join("host-secret.txt");
@@ -1552,8 +1325,7 @@ mod tests {
         assert_eq!(fs::read_to_string(run.join("trajectory.jsonl")).unwrap(), body);
     }
 
-    /// A workload that binds a fixture reads its promptFile from the run's
-    /// copy of that fixture; one that does not, from beside the document.
+    /// Why: #3350.
     #[test]
     fn prompt_file_resolves_in_the_fixture_copy_when_the_workload_binds_one() {
         let tmp = TempDir::new().unwrap();
@@ -1572,13 +1344,7 @@ mod tests {
         assert_eq!(resolve_prompt_from(&bound, prompt_base(&bound, &sandbox)).unwrap(), "from the fixture");
     }
 
-    /// (#3363) A fixture-bound prompt run dispatches the role `lab run` read
-    /// from the eval: the opts its run builds carry those exact inputs (the
-    /// eval's bytes), never darkmux's compiled-in role, and with no role read
-    /// the run is refused rather than looking in the sandbox. Checked at the
-    /// `DispatchOpts` boundary, so it needs no Docker; that the dispatch
-    /// resolves its role from these inputs is the crew's
-    /// `writes_into_the_sandbox_after_the_role_is_read_cannot_change_the_prompt`.
+    /// Why: #3363.
     #[test]
     #[serial_test::serial]
     fn a_fixture_bound_prompt_run_dispatches_the_role_read_from_the_eval() {
@@ -1596,13 +1362,11 @@ mod tests {
         spec.requires_fixture = Some("biz@1.0".into());
         let mut loaded = make_loaded(spec, doc_dir);
         let registry = state.join("no-such-profiles-3363.json");
-        // With no role read, the run refuses before it dispatches.
         let err = PromptProvider
             .run(&loaded, &run_dir, &sandbox, &darkmux_types::Profile::default(), "p", registry.to_str(), None,
                 &RunId::lab("r3363").unwrap(), &mut |_: &SessionId| {})
             .unwrap_err();
         assert!(format!("{err:#}").contains("its eval's role was not read"), "{err:#}");
-        // With it read, the run's dispatch opts carry exactly those inputs.
         let inputs = darkmux_crew::dispatch::LabInputs::for_fixture(&eval, &darkmux_crew::dispatch::RoleLayout::Legacy { eval_dir: None }, "probe-3363").unwrap();
         loaded.lab_inputs = Some(inputs.clone());
         let session = SessionId::adhoc(RunId::lab("r3363").unwrap(), "probe-3363", "t");
@@ -1612,12 +1376,7 @@ mod tests {
         assert_eq!(carried.id, "probe-3363", "a role darkmux does not compile in, so not the Builtin inputs");
     }
 
-    /// (#3825) A prompt workload's pinned image goes to its dispatch only
-    /// under Docker, and the dispatch runs in the run's own read: under a
-    /// host sandbox (Seatbelt, Landlock) the dispatch refuses an image, so a
-    /// prompt workload that pins one failed at once on a Mac's default
-    /// sandbox. A refused read is carried as-is (the dispatch refuses with
-    /// it), with the image handed on as before.
+    /// Why: #3825.
     #[test]
     fn a_pinned_image_reaches_the_prompt_dispatch_only_under_docker() {
         use darkmux_sandbox::{BackendKind, Selection};
@@ -1642,10 +1401,7 @@ mod tests {
         assert_eq!(refused.sandbox, Some(Err("refused here".to_string())), "a refusal is carried, not read again");
     }
 
-    /// (#3825) A prompt run records where its dispatch ran: the run's sandbox
-    /// and a pinned image it did not use, as a tool-bench trial records; a
-    /// one-call dispatch ran in no sandbox and on no image. The block reaches
-    /// `manifest.json`.
+    /// Why: #3825.
     #[test]
     fn a_prompt_runs_isolation_is_recorded_in_its_manifest() {
         use crate::lab::manifest::RunIsolation;
@@ -1681,9 +1437,7 @@ mod tests {
         assert_eq!(written["isolation"], serde_json::json!({"sandbox": "seatbelt", "image_not_used": "node:22"}));
     }
 
-    /// (#3825) Only a dispatch that ran in a sandbox says its pinned image
-    /// was not used; a one-call dispatch, recorded with no sandbox, says
-    /// nothing, and an image that was used is never named.
+    /// Why: #3825.
     #[test]
     fn only_a_sandboxed_prompt_dispatch_announces_an_unused_image() {
         use darkmux_sandbox::BackendKind;
@@ -1696,11 +1450,7 @@ mod tests {
         assert_eq!(image_note(&docker, false), None, "Docker used the image");
     }
 
-    /// (#3397, #3825, #3832) What a prompt run records of its dispatch is
-    /// decided by how it ran: a one-call dispatch keeps its effort and its
-    /// window facts and records no sandbox, runtimes or note; one in a sandbox
-    /// on the host records darkmux's runtimes and announces an unused image;
-    /// one in Docker records what the preflight measured in the image.
+    /// Why: #3397, #3825, #3832.
     #[test]
     fn a_prompt_run_records_what_its_dispatch_actually_did() {
         use darkmux_sandbox::BackendKind;
@@ -1739,8 +1489,6 @@ mod tests {
         assert!(refused.isolation.runtimes.is_empty() && refused.isolation.image_runtimes.is_empty());
     }
 
-    /// The run's end: its manifest is written and the effort its call sent is
-    /// recorded in it, the note said on the way.
     #[test]
     fn finishing_a_prompt_run_records_its_effort() {
         let tmp = TempDir::new().unwrap();
@@ -1803,12 +1551,6 @@ mod tests {
         assert_eq!(pick_role(&loaded), "analyst");
     }
 
-    // `DARKMUX_DEFAULT_ROLE` is a process-global; this test removes it, so it
-    // needs the same `#[serial_test::serial]` its sibling twin
-    // (`coding_task::tests::pick_role_default_coder`) already carries for the
-    // identical mutation, or a concurrent unannotated test reading the var
-    // could observe it cleared mid-run. Unguarded, pre-existing (found
-    // 2026-09 auditing #2590's fixes for the same class of race).
     #[serial_test::serial]
     #[test]
     fn pick_role_default_code_reviewer() {
@@ -1820,7 +1562,6 @@ mod tests {
 
     #[test]
     fn extract_reply_handles_internal_runtime_envelope() {
-        // Phase-A's darkmux-runtime --json envelope.
         let json = r#"{"result":"stop","final_assistant":"hello from internal runtime","metrics":{"wall_ms":2135}}"#;
         assert_eq!(extract_reply_text(json), "hello from internal runtime");
     }
@@ -1855,8 +1596,7 @@ mod tests {
         assert!(run_verify(&loaded, "anything").is_none());
     }
 
-    /// Every verify state renders its own note; "nothing checked" never
-    /// reads as ok.
+    /// Why: #2982.
     #[test]
     fn verify_note_names_each_state() {
         let v = |passed| VerifyOutcome { passed, details: "d".into() };
@@ -1878,17 +1618,7 @@ mod tests {
         assert!(v.passed);
     }
 
-    /// (#2493 follow-up) NOT a claim about `quick-q`'s shipped manifest —
-    /// that keyword is back to the bare "active" (see
-    /// `quick_q_verify_keyword_is_the_bare_word_not_a_widened_stem` in
-    /// `workloads/load.rs`). This is a characterization of the matcher
-    /// itself for a `command`-less spec: a stem is still ordinary substring
-    /// matching, so a workload that deliberately WANTS one (unlike
-    /// `quick-q`) still gets it. It is not a guard by itself — every reply
-    /// here is already lowercase and already contains "activ" literally,
-    /// so it stays green under the pre-#2493 matcher too; see
-    /// `run_verify_bare_keyword_rejects_wrong_answers_using_other_inflections`
-    /// below for the case a stem actually gets wrong.
+    /// A characterization, not a guard: every reply is lowercase, so any matcher passes it. Why: #2616.
     #[test]
     fn run_verify_stem_matching_still_works_for_a_spec_that_chooses_one() {
         let tmp = TempDir::new().unwrap();
@@ -1909,15 +1639,7 @@ mod tests {
         }
     }
 
-    /// (#2493 follow-up) A bare, un-stemmed keyword — the shape `quick-q`
-    /// actually ships — REJECTS three wrong answers a widened `"activ"`
-    /// stem let through: a different mechanism entirely, the wrong
-    /// direction, and an explicit "no difference" (the exact negation of a
-    /// correct answer). None of the three contains the literal word
-    /// "active" as a substring — each uses a different inflection
-    /// ("activation", "activates", "activate") — so the bare keyword
-    /// correctly fails all three rather than passing them on the strength
-    /// of an unrelated inflected word appearing somewhere in the reply.
+    /// Why: #2616.
     #[test]
     fn run_verify_bare_keyword_rejects_wrong_answers_using_other_inflections() {
         let tmp = TempDir::new().unwrap();
@@ -1928,14 +1650,8 @@ mod tests {
         });
         let loaded = make_loaded(spec, tmp.path().to_path_buf());
         let wrong_answers = [
-            // Names a different mechanism entirely (quantization, not
-            // active-parameter count).
             "The difference comes from weight quantization, not parameter activation.",
-            // Describes the wrong direction (reverses which architecture
-            // activates fewer parameters).
             "The dense model activates fewer parameters per token than the MoE model.",
-            // Asserts there is no difference at all — the exact negation
-            // of a correct answer.
             "There is no observable difference between the two on Apple Silicon; both architectures activate the same number of parameters.",
         ];
         for reply in wrong_answers {
@@ -1944,10 +1660,7 @@ mod tests {
         }
     }
 
-    /// (#2493 follow-up) Case must not matter for a free-text, `command`-
-    /// less keyword check — a model is free to capitalize a word at a
-    /// sentence boundary the prompt itself never did, and that is not
-    /// evidence the answer missed the concept the check is guarding.
+    /// Why: #2493.
     #[test]
     fn run_verify_keyword_match_is_case_insensitive_without_a_command() {
         let tmp = TempDir::new().unwrap();
@@ -1961,14 +1674,7 @@ mod tests {
         assert!(v.passed, "expected a capitalized match to pass, got {v:?}");
     }
 
-    /// (#2493 follow-up, MUST FIX 2) A workload that ALSO carries a
-    /// `command` (demo-quickstart's, quick-coding's, medium-coding's
-    /// shape) asks the model to quote a deterministic test runner's own
-    /// output verbatim — that keyword's casing is fixed by the runner, so
-    /// matching stays case-SENSITIVE there. Without this, a two-letter
-    /// keyword like "OK" lowercases into a substring probe that any prose
-    /// mentioning "looked" or "book" satisfies by accident — a false PASS
-    /// on a reply that plainly says the suite was never run.
+    /// Why: #2616.
     #[test]
     fn run_verify_command_spec_keyword_match_stays_case_sensitive() {
         let tmp = TempDir::new().unwrap();
@@ -1986,12 +1692,7 @@ mod tests {
         );
     }
 
-    /// (#2493 follow-up, MUST FIX 2) The other direction of the same gap:
-    /// a `command`-spec's negative keyword ("FAILED") must not
-    /// case-insensitively match a CORRECT reply that narrates PAST failure
-    /// in prose ("failed before my fix, passes now") — that reply is
-    /// reporting a fix, not a current failure, and a case-insensitive
-    /// match would flip a passing run to a false failure.
+    /// Why: #2616.
     #[test]
     fn run_verify_command_spec_negative_keyword_does_not_false_fail_on_past_tense_prose() {
         let tmp = TempDir::new().unwrap();
@@ -2073,14 +1774,11 @@ mod tests {
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let report = PromptProvider.inspect(&loaded, &run_dir).unwrap();
         assert_eq!(report.workload_id, "t");
-        // run_id falls back to the run-dir basename when the manifest is missing.
         assert_eq!(report.run_id, "empty-run");
         assert_eq!(report.turns, 1);
         assert_eq!(report.compactions, 0);
     }
 
-    /// Forward-compat: when the manifest carries a `run_id`, inspect returns
-    /// that value rather than the dir basename. Locks the new schema (v2).
     #[test]
     fn inspect_uses_run_id_from_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -2098,8 +1796,7 @@ mod tests {
         assert_eq!(report.walltime_ms, 42);
     }
 
-    /// The error path's manifest: nothing refused writes nothing; a refusal
-    /// fills only what the manifest does not already say.
+    /// Why: #3351.
     #[test]
     fn a_refusal_manifest_fills_only_what_is_missing() {
         let tmp = TempDir::new().unwrap();

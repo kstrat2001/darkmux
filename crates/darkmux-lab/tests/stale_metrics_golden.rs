@@ -1,18 +1,5 @@
-//! Golden test (4.0, one token truth): an older run directory still reports
-//! its totals, through the one legacy path (`lab::inspect::run_trajectory`,
-//! a fold of the run's trajectory).
-//!
-//! Each fixture under `tests/fixtures/legacy-runs/` is a real pre-4.0 run
-//! directory, reduced and scrubbed: ids replaced with fake ones, tracker keys
-//! and internal names replaced with placeholders, home paths
-//! rewritten, long strings cut, and a stream's intermediate `model.partial`
-//! lines dropped (the fold keeps only a stream's largest cumulative count).
-//! `expected.json` was computed from the fixture's trajectory with `jq`,
-//! independently of the fold.
-//!
-//! - `stale-metrics`: a killed internal-runtime run whose `metrics.json` is
-//!   another run's copy (9 turns, 175,557 prompt tokens). The trajectory
-//!   says 27 turns; the stale file must not be read.
+//! Real pre-4.0 run directories, scrubbed. `expected.json` came from `jq`, independently of the fold, and the
+//! `metrics.json` here is another run's, which must not be read. Why: #2992, #3953.
 
 use darkmux_lab::lab::inspect::run_trajectory;
 use darkmux_lab::lab::stats::compute_from_dir;

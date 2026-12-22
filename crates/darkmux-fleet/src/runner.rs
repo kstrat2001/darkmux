@@ -1,11 +1,4 @@
-//! Running a submitted job on this machine (#2916).
-//!
-//! The work-submission listener (`darkmux-serve`'s `fleet_listener.rs`)
-//! admits a request, checks its scope, and hands the job here. Until 4.0 the
-//! same code sat behind a Redis claim loop (`darkmux:work`, consumer group
-//! `darkmux-runners`); that loop is gone, because the queue could not say
-//! who wrote an entry. What survived is the execution: the shape check, the
-//! workdir containment guard, and `dispatch_reconciled`, unchanged.
+//! Runs a submitted job the listener has already admitted and scope-checked: #2916.
 
 use crate::WorkJob;
 use anyhow::{Context, Result};
@@ -13,27 +6,14 @@ use darkmux_crew::dispatch::DispatchResult;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// (#2476 review round 2, MUST FIX 3) True while a submitted job is inside
-/// its one synchronous `dispatch_reconciled` call — the span that covers
-/// `dispatch_internal.rs`'s own post-wait interrupt check (the thing that
-/// actually issues `docker kill <container>`). The daemon's shutdown path
-/// polls [`dispatch_in_flight`], bounded, after signaling the interrupt, so
-/// that check gets a real window to run before the process exits.
-///
-/// (#2916 stage 2) A COUNT, not a flag: the listener now runs one job per
-/// local model and hosted jobs beside them, so several can be in flight, and
-/// the first to finish must not report the rest as done.
+/// The daemon's shutdown waits on this, so an interrupted run's container is stopped before it exits: #2476.
+/// A count, not a flag: several jobs can be in flight (#2916).
 static RUNNER_DISPATCH_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// True while a submitted job is inside `dispatch()` — see
-/// [`RUNNER_DISPATCH_IN_FLIGHT`]'s own doc. `darkmux-serve`'s shutdown path
-/// is the one caller.
 pub fn dispatch_in_flight() -> bool {
     RUNNER_DISPATCH_IN_FLIGHT.load(Ordering::SeqCst) > 0
 }
 
-/// RAII guard scoping [`RUNNER_DISPATCH_IN_FLIGHT`] to exactly the
-/// `dispatch()` call, on every exit path including a panic.
 struct DispatchInFlightGuard;
 
 impl DispatchInFlightGuard {
@@ -49,27 +29,11 @@ impl Drop for DispatchInFlightGuard {
     }
 }
 
-/// Run one admitted, in-scope job on THIS machine, on `profile` (the
-/// profile the scope check resolved and approved; never re-resolved here, so
-/// what runs is what was checked), for the peer `origin`.
-///
-/// The shape is re-validated, and a `workdir` must resolve (symlinks and
-/// all) under this machine's darkmux worktrees base (#840): a sender can
-/// never bind-mount an arbitrary directory of this machine as `/workspace`.
-/// The validated CANONICAL path is what gets mounted, closing the TOCTOU
-/// window a re-resolution would reopen. The dispatch is marked
-/// remote-origin, so it never mounts this machine's shared toolchain cache.
-///
-/// A dispatch that panics is caught and returned as an error, so one bad
-/// job cannot take the listener's worker down.
+/// `profile` is the one the scope check approved. The canonical `workdir` is what gets mounted, so a path
+/// swapped after its check cannot be. Why: #840.
 pub fn execute_job(job: WorkJob, profile: String, origin: String) -> Result<DispatchResult> {
-    // (#2628) `dispatch_reconciled`, not the raw primitive, so a submitted
-    // job gets the same Exclusive-reconcile + #1487 residency-lease
-    // protection a `darkmux dispatch` gets. (#2916 stage 2) The listener may
-    // now run jobs on different local models at once, in one process;
-    // `dispatch_reconciled`'s lease is a per-guard union that pins every
-    // live same-process sibling's model (#2651, #2663), so one job's
-    // reconcile does not evict another's.
+    // Not the raw primitive: its residency lease keeps concurrent jobs from evicting each other's model.
+    // Why: #2628, #2663.
     let primitive = match job.single_shot {
         Some(_) => darkmux_crew::dispatch_reconciled::dispatch_reconciled_single_shot,
         None => darkmux_crew::dispatch_reconciled::dispatch_reconciled,
@@ -77,9 +41,7 @@ pub fn execute_job(job: WorkJob, profile: String, origin: String) -> Result<Disp
     execute_job_with(job, profile, origin, primitive)
 }
 
-/// [`execute_job`] with the dispatch primitive injected, so what reaches
-/// dispatch (the resolved profile, the remote origin, the validated
-/// workdir) is testable without a container.
+/// The dispatch is injected, so tests need no container.
 pub fn execute_job_with(
     mut job: WorkJob,
     profile: String,
@@ -110,17 +72,8 @@ pub fn execute_job_with(
     }
 }
 
-/// The job's boundary against what execution resolves NOW. The scope check
-/// approved the job against the profile as it read then; dispatch resolves
-/// the profile by name again, so a registry edited in between could point it
-/// at a hosted endpoint the boundary forbids. This asks the resolution
-/// dispatch itself routes on (`dispatch_leaves_this_machine`, which fails closed)
-/// and refuses before anything is reconciled, loaded or sent.
-///
-/// Known residual: dispatch reads the registry once more after this check, a
-/// window of a few milliseconds in which a further edit still wins. The full
-/// fix is to carry the resolved target in `DispatchOpts` so dispatch never
-/// resolves it again; that field would touch every `DispatchOpts` literal.
+/// Dispatch resolves the profile by name again after the scope check, so this asks again. A further edit
+/// within a few milliseconds still wins, an accepted limit. Why: #3009.
 fn assert_boundary_still_holds(job: &WorkJob, profile: &str) -> Result<()> {
     let holds = match job.boundary {
         None => true,
@@ -138,12 +91,7 @@ fn assert_boundary_still_holds(job: &WorkJob, profile: &str) -> Result<()> {
     ))
 }
 
-/// Give a `single_shot` job's dispatch what the sender's local seat would
-/// have given it: the persona built from THIS machine's own `radio-host`
-/// template (a sender never sends prompt text), and a token budget of the
-/// smaller of the sender's ask and this machine's own cap. The dispatch
-/// primitive for such a job is the single-shot one ([`execute_job`]), which
-/// with an override skips the specialist preamble.
+/// The persona comes from this machine's own template; the budget is the smaller of the ask and its cap: #3005.
 fn apply_single_shot(opts: &mut darkmux_crew::dispatch::DispatchOpts, single_shot: crate::SingleShotJob) -> Result<()> {
     use darkmux_crew::radio_persona::{answering_system_prompt, peer_token_cap};
     opts.system_prompt_override = Some(answering_system_prompt(single_shot.humor, single_shot.surface)?);
@@ -152,82 +100,47 @@ fn apply_single_shot(opts: &mut darkmux_crew::dispatch::DispatchOpts, single_sho
 }
 
 impl WorkJob {
-    /// Convert a received `WorkJob` into the `DispatchOpts` shape the
-    /// dispatch entry point consumes: the one wire → in-process boundary.
     pub fn into_dispatch_opts(self) -> darkmux_crew::dispatch::DispatchOpts {
         use darkmux_crew::dispatch::DispatchOpts;
         DispatchOpts {
             declared_runtimes: Default::default(),
             workdir_git_writable: false,
             finding_sites: None,
-            // (#2914) Work never runs on the utility model.
+            // Work never runs on the utility model: #2914.
             allow_utility_model: false,
             remote_origin: None,
             live_channel: true,
-            // (#2265) A cross-machine job carries its brief as TEXT, so a
-            // `--finding`-briefed dispatch still reaches the runner with the
-            // finding's record inside `message`; only the keys field — this
-            // machine's provenance note about where that text came from — does
-            // not cross the wire, because `WorkJob` does not carry it.
+            // The brief's text is in `message`; its keys are the sender's provenance and do not cross: #2265.
             brief_refs: Vec::new(),
             workspace_read_only: false,
             record_context: None,
             resume_from: None,
             host_out: None,
             max_turns_override: None,
-            // (#2480 review, finding 7) `--timeout` does NOT cross to the
-            // other machine: `WorkJob` carries no field for it (adding one is a real
-            // wire break — the struct is `deny_unknown_fields` under a
-            // versioned `WORK_JOB_SCHEMA_VERSION`), so a cross-machine
-            // dispatch runs on the RUNNER's own
-            // `env > config > 600` inactivity budget. Disclosed in the flag's
-            // own `--help` ("Local dispatch only: ignored on a `--profile
-            // <p>@<machine>` dispatch"), the same way `--max-completion-tokens`
-            // states its own cross-machine limit.
-            // `self.timeout_seconds` below still crosses and still bounds the
-            // tool-less hosted path's `curl -m`; only the container path's
-            // inactivity override stops here.
+            // The sender's `--timeout` does not cross; this machine's own inactivity budget applies. Why: #2480.
             timeout_override_seconds: None,
             role_id: self.role_id,
             message: self.message,
             session: self.session_id,
             timeout_seconds: self.timeout_seconds,
             skip_preflight: false,
-            // Runner-side dispatches preserve today's human-readable
-            // stdout shape — JSON-envelope mode is operator-explicit
-            // and only fires when the originating CLI used --json.
-            // (When cross-machine plumbing eventually carries the flag
-            // through WorkJob, this can read self.json.)
+            // The sender's `--json` does not cross.
             json: false,
             workdir: self.workdir.map(PathBuf::from),
             phase_id: None,
-            // A received job runs HERE: never forwarded to another machine
-            // (that would bounce jobs between machines); always synchronous.
+            // Never forwarded, so a job cannot bounce between machines.
             machine: None,
             wait: true,
-            // Fleet-deserialized dispatch jobs: producer didn't
-            // capture compaction config (pre-#368 wire shape). Use
-            // runtime defaults. Future iteration could propagate via
-            // the job payload if cross-machine compaction tuning
-            // becomes a real requirement.
+            // The sender's compaction settings do not cross; this machine's defaults apply.
             compaction: darkmux_crew::dispatch::CompactionDispatchArgs::default(),
-            // (#2916) The job's own `profile` request; `execute_job`
-            // replaces it with the profile the scope check resolved.
+            // `execute_job` replaces it with the profile the scope check resolved.
             profile_name: self.profile,
-            // (#984) Fleet-deserialized jobs don't carry a profiles-file
-            // either — the runner resolves against its local registry.
+            // This machine's own registry.
             config_path: None,
-            // (#1199) Bench-only knobs; defaults preserve existing behavior.
             force_container: false,
             max_completion_tokens: None,
-            // (#703 Slice 4) Honor the image the publisher requested (carried
-            // on the WorkJob); the runner injects darkmux's binary into it.
-            // `None` → the runner's default slim image.
             image: self.image,
             sandbox: None,
-            // Mock-model harness (v1): not carried on a WorkJob today —
-            // fleet-published dispatches always target real LMStudio.
-            // `None` preserves that.
             model_base_url_override: None,
             step_id: None, // (#1483) set on the graph-step path only
             system_prompt_override: None,
@@ -238,10 +151,7 @@ impl WorkJob {
 
 #[cfg(test)]
 mod tests {
-    // Every test that runs a job is `#[serial_test::serial]`: the in-flight
-    // count (`dispatch_in_flight`) is process-wide, and `cargo test` runs
-    // tests on parallel threads (the coverage job does), so another test's
-    // job could be in flight while one asserts the count is zero.
+    // The in-flight count is process-wide, so every test that runs a job is `#[serial_test::serial]`.
     use super::*;
 
     fn job() -> WorkJob {
@@ -263,8 +173,6 @@ mod tests {
         }
     }
 
-    /// The conversion carries what crosses and never recurses to another
-    /// machine.
     #[test]
     fn into_dispatch_opts_carries_the_job_and_never_reroutes() {
         let o = job().into_dispatch_opts();
@@ -277,7 +185,6 @@ mod tests {
         assert!(!o.allow_utility_model);
     }
 
-    /// A job that fails its shape check never reaches dispatch.
     #[test]
     #[serial_test::serial]
     fn execute_job_refuses_a_malformed_job_before_dispatch() {
@@ -288,8 +195,6 @@ mod tests {
         assert!(!dispatch_in_flight());
     }
 
-    /// The last guard before execution: a boundary this darkmux does not
-    /// know fails closed, and the dispatch closure never runs.
     #[test]
     #[serial_test::serial]
     fn execute_job_refuses_an_unknown_boundary() {
@@ -300,7 +205,7 @@ mod tests {
         assert!(!dispatch_in_flight());
     }
 
-    /// A workdir outside the worktrees base is refused before dispatch.
+    /// Why: #840.
     #[test]
     #[serial_test::serial]
     fn execute_job_refuses_a_workdir_outside_the_worktrees_base() {
@@ -310,8 +215,7 @@ mod tests {
         assert!(format!("{err:#}").contains("workdir"), "{err:#}");
     }
 
-    /// (#2916 review C3/M2) What reaches dispatch: the RESOLVED profile
-    /// (not the job's own request), the remote origin, never a forward.
+    /// Why: #2916.
     #[test]
     #[serial_test::serial]
     fn execute_job_hands_dispatch_the_resolved_profile_and_the_origin() {
@@ -324,7 +228,6 @@ mod tests {
         assert_eq!(seen, Some((Some("resolved-host".into()), Some("laptop".into()), None)));
     }
 
-    /// Run `f` with `DARKMUX_PROFILES` naming a registry file holding `json`.
     fn with_profiles<T>(json: &str, f: impl FnOnce() -> T) -> T {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("profiles.json");
@@ -345,12 +248,7 @@ mod tests {
     const HOSTED_HOST: &str = r#"{"profiles":{"host":{"models":[{"id":"h","n_ctx":8000,"endpoint":"az"}]}},
         "endpoints":{"az":{"url":"https://example.invalid/v1"}}}"#;
 
-    /// The scope check resolved `host` as a managed seat and approved a
-    /// `managed_only` job; the operator (or anything that writes the
-    /// registry) then edited `host` to point at a hosted endpoint before the
-    /// job ran. Execution resolves the profile again, so the boundary is
-    /// asserted against what it resolves NOW: the job is refused and never
-    /// dispatched.
+    /// Why: #3009.
     #[test]
     #[serial_test::serial]
     fn a_managed_only_job_is_refused_when_its_profile_was_repointed_at_a_hosted_endpoint() {
@@ -394,10 +292,7 @@ mod tests {
         }
     }
 
-    /// The receiver builds the answering seat's persona from its OWN
-    /// `radio-host` template: every placeholder filled, the humor and
-    /// surface the sender named, no autonomous-dispatch preamble, and the
-    /// budget the sender asked for (under this machine's cap).
+    /// Why: #3005.
     #[test]
     #[serial_test::serial]
     fn a_single_shot_job_gets_the_receivers_own_persona_and_the_requested_budget() {
@@ -416,8 +311,6 @@ mod tests {
         assert_eq!(cap, Some(5_000));
     }
 
-    /// The machine that runs the model owns its limit: a sender asking for
-    /// more than this machine's cap runs under the cap.
     #[test]
     #[serial_test::serial]
     fn a_single_shot_budget_is_bounded_by_the_receivers_own_cap() {
@@ -430,7 +323,6 @@ mod tests {
         assert_eq!(seen, Some(darkmux_crew::radio_persona::answer_token_cap()));
     }
 
-    /// An ordinary job is untouched: no override, no budget.
     #[test]
     #[serial_test::serial]
     fn an_ordinary_job_carries_no_persona_and_no_budget() {
@@ -443,7 +335,6 @@ mod tests {
         assert_eq!(seen, Some((None, None)));
     }
 
-    /// `single_shot` on another role never reaches dispatch.
     #[test]
     #[serial_test::serial]
     fn a_single_shot_job_for_another_role_is_refused_before_dispatch() {
@@ -453,8 +344,7 @@ mod tests {
         assert!(format!("{err:#}").contains("only role `radio-host` has it"), "{err:#}");
     }
 
-    /// (#2916 stage 2) Several jobs may run at once: in-flight stays true
-    /// until the LAST one ends, so the daemon's shutdown still waits for it.
+    /// Why: #2916.
     #[test]
     #[serial_test::serial]
     fn in_flight_counts_every_running_job() {
@@ -468,7 +358,6 @@ mod tests {
             })
         });
         started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        // A second job starts and finishes while the first still runs.
         let short = execute_job_with(job(), "host".into(), "laptop".into(), |_| {
             Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), execution: None, out_dir: None, trajectory: None })
         });
@@ -479,7 +368,6 @@ mod tests {
         assert!(!dispatch_in_flight());
     }
 
-    /// A panicking dispatch is caught, reported, and the in-flight flag clears.
     #[test]
     #[serial_test::serial]
     fn execute_job_survives_a_panicking_dispatch() {

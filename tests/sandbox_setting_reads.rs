@@ -1,57 +1,8 @@
-//! Where the workspace reads `runtime.sandbox` and `runtime.tests_on_host`.
-//!
-//! Each unit of work (a dispatch, a lab run, a regrade, a gate step, a
-//! crawl unit) reads its placement settings once and carries the value: the
-//! prompt, the runtime image, the model URLs, the launch, a test run's
-//! sandbox, the manifest and the in-run grader all take it, so they agree
-//! by construction. Within one process the settings cannot change today
-//! (`config.json` is cached once per process, and nothing in darkmux sets
-//! `DARKMUX_SANDBOX`), so this does not fix a race; it keeps the agreement
-//! from resting on that cache. The reads that see different values are
-//! across processes: the daemon reads `config.json` per request, and a
-//! regrade is its own process (it reads the settings now, and says when
-//! that moves the suite from where the run's tests ran).
-//!
-//! darkmux-sandbox offers exactly two readers, `selection` and
-//! `selection_in` (its own test derives that from its source), and the
-//! types crate's accessors have unique names. So the guard is a plain token
-//! match: outside those two crates' own sources, each of the names below
-//! may appear only inside a named entry point, each its caller's one read.
-//! A token match still sees an alias (`sb::selection`), a function value
-//! (`let f = darkmux_sandbox::selection;`) and a `{self as sb}` import,
-//! since each spells the name; renaming one on import (`selection as f`) is
-//! refused everywhere, as is the field path spelled `runtime.sandbox` or
-//! `runtime.tests_on_host` in code (a binding named `runtime`, as in
-//! `if let Some(runtime) = &cfg.runtime`). Comments and string literals are
-//! not code; test code (an item under `cfg(test)` or `cfg(all(test, ...))`,
-//! a `_tests.rs` or `tests.rs` file, a `tests/` directory) is not scanned.
-//! Every other `cfg` attribute, `cfg(not(test))` and `cfg(any(test, ...))`
-//! included, may build into a shipped binary, so it is scanned.
-//!
-//! What it does NOT catch, stated so nobody reads more into a green run:
-//! - calling an entry point (or any function that calls one, such as
-//!   `RunPlacement::read` or `resolved_runtime_image`) from somewhere else:
-//!   the read is inside the entry, so a second unit of work can reuse an
-//!   entry to read again;
-//! - an entry is matched by file and function name, so a second function of
-//!   the same name in that file is allowed too, and a token after an entry
-//!   function's body but before the next `fn` (a `static`, a macro) counts
-//!   as inside it;
-//! - the generic enum resolver `config_enum::resolve_in(setting, ..)`, which
-//!   can read any enum setting given its handle;
-//! - a new accessor of either setting added inside darkmux-types (its
-//!   source is not scanned), until something outside calls it by a name
-//!   not on the list;
-//! - a raw config read through a closure or a chain
-//!   (`cfg.runtime.as_ref().and_then(|r| r.sandbox)`,
-//!   `cfg.runtime.as_ref()?.sandbox`), and the bare names
-//!   `sandbox` / `tests_on_host`, which every variable and field so named
-//!   would match.
+//! Each unit of work reads its placement settings once and carries the value; this guard keeps it so. Why: #3657.
+//! It matches tokens, so it misses reads through closures, `resolve_in` or a reused entry point. Why: #3953.
 
 use std::path::{Path, PathBuf};
 
-/// The readers: darkmux-sandbox's two, and the types crate's accessors of
-/// the two settings and of any enum setting.
 const READERS: [&str; 8] = [
     "selection",
     "selection_in",
@@ -63,8 +14,7 @@ const READERS: [&str; 8] = [
     "enum_bad_values",
 ];
 
-/// The entry points that read, by file and enclosing function, each with
-/// why it is its caller's one read.
+/// File, enclosing function, and why it is its caller's one read.
 const ENTRIES: [(&str, &str, &str); 18] = [
     ("crates/darkmux-crew/src/dispatch_internal.rs", "dispatch_sandbox", "a container dispatch, when its caller made no read"),
     ("crates/darkmux-crew/src/dispatch_internal.rs", "resolved_runtime_image", "a client preview's runtime image, for its Docker remedy"),
@@ -86,7 +36,6 @@ const ENTRIES: [(&str, &str, &str); 18] = [
     ("src/main.rs", "cmd_init", "`darkmux init`'s first steps: what is configured now"),
 ];
 
-/// Every hit outside an entry point, and every rename on import.
 fn stray_reads(root: &Path, files: &[PathBuf]) -> Vec<String> {
     let mut out = Vec::new();
     for path in files {
@@ -117,16 +66,12 @@ fn stray_reads(root: &Path, files: &[PathBuf]) -> Vec<String> {
     out
 }
 
-/// The field when the token at `i` starts `runtime.sandbox` or
-/// `runtime.tests_on_host` as code (a raw read of the config struct).
 fn raw_field_read<'a>(code: &str, tokens: &'a [(usize, String)], i: usize) -> Option<&'a str> {
     let ((at, word), (next_at, next)) = (&tokens[i], tokens.get(i + 1)?);
     let between = &code[at + word.len()..*next_at];
     (word == "runtime" && between.trim() == "." && matches!(next.as_str(), "sandbox" | "tests_on_host")).then_some(next.as_str())
 }
 
-/// The workspace's Rust sources outside the two crates that own the
-/// settings, and outside test code by path.
 fn scanned_files(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for top in ["crates", "src", "runtime"] {
@@ -161,8 +106,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// `src` with comments, string literals and char literals blanked to
-/// spaces (newlines kept), so offsets and line numbers still hold.
+/// Newlines are kept, so offsets and line numbers still hold.
 fn blank_comments_and_strings(src: &str) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -258,8 +202,6 @@ fn closing_paren(s: &str) -> Option<usize> {
     None
 }
 
-/// Whether a whitespace-free `cfg` predicate holds only under test: `test`,
-/// or `all(...)` with `test` among its top-level arguments.
 fn test_only_predicate(pred: &str) -> bool {
     let Some(args) = pred.strip_prefix("all(").and_then(|r| r.strip_suffix(')')) else {
         return pred == "test";
@@ -281,8 +223,6 @@ fn test_only_predicate(pred: &str) -> bool {
     parts.contains(&"test")
 }
 
-/// The end of the `#[cfg(...)]` attribute at `at` when its item builds only
-/// under test.
 fn test_only_cfg_end(code: &str, at: usize) -> Option<usize> {
     let open = at + "#[cfg(".len();
     let close = open + closing_paren(&code[open..])?;
@@ -291,10 +231,7 @@ fn test_only_cfg_end(code: &str, at: usize) -> Option<usize> {
     test_only_predicate(&pred).then_some(end)
 }
 
-/// `code` with every item that builds only under test blanked (`cfg(test)`,
-/// `cfg(all(test, ...))`): a test module, a test-only function or import.
-/// Any other `cfg` attribute (`not(test)`, `any(test, ...)`) may build into
-/// a shipped binary, so its item is scanned.
+/// Any other `cfg` (`not(test)`, `any(test, ...)`) may build into a shipped binary, so its item is scanned.
 fn production(code: &str) -> String {
     let b = code.as_bytes();
     let mut out = b.to_vec();
@@ -341,7 +278,6 @@ fn production(code: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// Every identifier in `code`, with its offset.
 fn identifiers(code: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     let mut start = None;
@@ -362,7 +298,7 @@ fn identifiers(code: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// The function a token sits in: the last `fn <name>` before it.
+/// An approximation: the last `fn <name>` before the token.
 fn enclosing_fn(before: &[(usize, String)]) -> Option<&str> {
     before.windows(2).rev().find(|w| w[0].1 == "fn").map(|w| w[1].1.as_str())
 }
@@ -375,8 +311,7 @@ fn workspace_root() -> PathBuf {
 fn the_placement_settings_are_read_only_at_named_entry_points() {
     let root = workspace_root();
     let files = scanned_files(&root);
-    // Anti-vacuity: the walk reaches the root crate, a workspace crate and
-    // the runtime, and every entry still exists where it is named.
+    // Control: the walk reaches these crates, and every entry still exists where it is named.
     for expected in ["src/main.rs", "crates/darkmux-crew/src/dispatch_internal.rs", "runtime/src/lib.rs"] {
         assert!(files.iter().any(|p| p.ends_with(expected)), "the walk missed {expected}");
     }
@@ -391,7 +326,6 @@ fn the_placement_settings_are_read_only_at_named_entry_points() {
     assert!(stray.is_empty(), "a placement setting is read outside a named entry point:\n{}", stray.join("\n"));
 }
 
-/// The scan sees each way of spelling a read, and nothing else.
 #[test]
 fn the_scan_finds_a_read_however_it_is_spelled() {
     let dir = tempfile::tempdir().unwrap();

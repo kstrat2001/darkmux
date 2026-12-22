@@ -1,37 +1,4 @@
-//! In-process mock LMStudio HTTP server for e2e testing.
-//!
-//! Binds to a random free port; responds to `POST /v1/chat/completions`
-//! with a canned response. Lets cross-machine dispatch tests run
-//! without needing a real LMStudio + model on the machine.
-//!
-//! ## Shape of canned responses
-//!
-//! Returns the OpenAI chat-completions response shape darkmux expects:
-//!
-//! ```json
-//! {
-//!   "id": "mock-<n>",
-//!   "object": "chat.completion",
-//!   "created": <unix-ms>,
-//!   "model": "mock-lmstudio",
-//!   "choices": [{"index": 0, "message": {"role": "assistant", "content": "<canned>"}, "finish_reason": "stop"}],
-//!   "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-//! }
-//! ```
-//!
-//! The `content` defaults to `MOCK_LMSTUDIO_DEFAULT_CONTENT`; tests can
-//! override via the `MockLmStudio` builder.
-//!
-//! ## Not yet wired
-//!
-//! - SSE streaming (the runtime's `chat_streaming` path). v1 only
-//!   covers non-streaming. Streaming tests will need an SSE-aware mock.
-//! - Tool-call responses. Real models emit `finish_reason: "tool_calls"`
-//!   with `tool_calls: [...]` arrays. The v1 mock returns plain text
-//!   completions; tool-call scenarios will need a per-test override.
-//! - Per-fixture canned responses by role/prompt. v1 returns one
-//!   response for all requests. Multi-scenario tests can add a
-//!   request-matching layer later.
+//! Known limits: no SSE streaming, no tool calls, one canned reply for every request. Why: #255.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -46,25 +13,13 @@ use axum::{
     Router,
 };
 
-/// Default mock-content payload returned to every chat completion when
-/// the test doesn't override. Short enough to read in test output;
-/// recognizable so a real LMStudio response can't accidentally pass
-/// for a mock one.
+/// Recognizable, so a real reply cannot pass for the mock's.
 pub const MOCK_LMSTUDIO_DEFAULT_CONTENT: &str =
     "[mock-lmstudio] canned completion — replace via MockLmStudio::with_content() in tests";
 
-/// Default artificial latency per `/v1/chat/completions` call. Zero by
-/// default; tests that exercise queue-depth or timeout behavior
-/// override via `with_response_delay()`.
 const DEFAULT_RESPONSE_DELAY: Duration = Duration::from_millis(0);
 
-/// Handle to a running mock LMStudio server. Returned by `spawn()`;
-/// drop semantics are best-effort (axum doesn't have a clean shutdown
-/// hook in this v1 shape — the process-exit kills the task).
-///
-/// The harness keeps the handle alive for the full test; `addr()`
-/// returns the bound address suitable for `DARKMUX_LMSTUDIO_URL` or the
-/// runtime's `--base-url`.
+/// No clean shutdown: the server thread ends with the process.
 pub struct MockLmStudio {
     addr: SocketAddr,
     #[allow(dead_code)] // consumed by Wave-E.2+ scenarios (parallel_dispatch_measured, etc.)
@@ -80,9 +35,7 @@ struct MockState {
 }
 
 impl MockLmStudio {
-    /// Spawn the mock on a random free port. The HTTP server runs on a
-    /// dedicated tokio runtime inside a `std::thread`, so callers don't
-    /// need to be tokio-aware — fits the test runner's sync style.
+    /// Runs its own tokio runtime on a thread, so callers can stay sync.
     pub fn spawn() -> std::io::Result<Self> {
         Self::spawn_with_content(MOCK_LMSTUDIO_DEFAULT_CONTENT)
     }
@@ -90,8 +43,6 @@ impl MockLmStudio {
     pub fn spawn_with_content(content: &str) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
-        // Convert to a tokio-compatible listener inside the runtime
-        // thread so we don't have to thread a tokio handle out.
         let std_listener = listener;
         std_listener.set_nonblocking(true)?;
 
@@ -130,7 +81,6 @@ impl MockLmStudio {
         })
     }
 
-    /// Bound address for daemons / runtime to point at.
     /// Use as `format!("http://{}/v1", mock.addr())`.
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -140,9 +90,6 @@ impl MockLmStudio {
         format!("http://{}/v1", self.addr)
     }
 
-    /// Number of `/v1/chat/completions` requests served so far. Tests
-    /// assert against this to verify dispatch fan-out actually reached
-    /// the mock. (Wave-E.2+ scenario hook.)
     #[allow(dead_code)]
     pub fn request_count(&self) -> usize {
         *self.request_count.lock().expect("request_count lock")

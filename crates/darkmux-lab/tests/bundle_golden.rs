@@ -1,13 +1,5 @@
-//! Golden test (#1222 Phase B packet 3, known-answer gate 10): a small
-//! synthetic TS worktree + diff under `tests/fixtures/bundle/`, asserted
-//! against a COMMITTED, pretty-printed `BundleSet` JSON fixture. All
-//! fixture content (the TS source, the diff, the golden output) is
-//! synthetic — authored for this test, not copied from any corpus.
-//!
-//! To regenerate `golden.json` after a deliberate behavior change, run:
-//! `DARKMUX_BUNDLE_UPDATE_GOLDEN=1 cargo test -p darkmux-lab --test bundle_golden`
-//! then review the diff before committing — this test is the fidelity
-//! gate, so a golden update should never be routine.
+//! The fixture is synthetic, not from any corpus. To regenerate after a deliberate change, set the update variable
+//! read below to `1`, rerun, and review the diff. Why: #1236.
 
 use darkmux_lab::lab::bundle::{build_bundles, FileSource};
 use std::path::PathBuf;
@@ -16,20 +8,8 @@ fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bundle")
 }
 
-// Ref-count note (frontier QA on #1236): the `placeOrder` bundles carry 8
-// code refs where naive enumeration expects 7 — the "extra"
-// `legacy/placeOrder.ts` full-body ref is INTENDED, a faithful
-// reproduction of two reference quirks: (1) `resolve_callees` scans the
-// whole function INCLUDING its declaration line, so `export function
-// placeOrder(` self-matches as a call site and resolves (other-path
-// preferred) to the legacy def as an inlined "callee"; (2) the caller
-// grep's name-followed-by-`(` pattern matches the legacy file's own
-// DECLARATION line, yielding a second legacy ref as a "caller excerpt".
-// Both behaviors exist verbatim in the Python reference (its
-// `resolve_callees(fn_lines, ...)` call site and caller-grep loop); the
-// port preserves them. So: 1 self + 4 callees (applyDiscount,
-// computeTotal, logOrder, self-resolved placeOrder) + 1 caller + 2
-// sibling header refs = 8.
+// The `placeOrder` bundles carry 8 refs where a naive count gives 7: two quirks of the Python reference, kept on
+// purpose. Why: #1236.
 #[test]
 fn golden_bundle_set_matches_fixture() {
     let dir = fixture_dir();
@@ -47,8 +27,7 @@ fn golden_bundle_set_matches_fixture() {
     }
 
     let expected = std::fs::read_to_string(&golden_path).expect("read golden.json — run with DARKMUX_BUNDLE_UPDATE_GOLDEN=1 to generate it");
-    // Compared as parsed JSON: key order is a serde_json feature detail, not
-    // part of the golden's meaning.
+    // Compared as parsed JSON, so key order is not part of the golden.
     let parse = |t: &str| serde_json::from_str::<serde_json::Value>(t).expect("golden is JSON");
     assert_eq!(
         parse(&actual),
@@ -59,9 +38,7 @@ fn golden_bundle_set_matches_fixture() {
          then review the diff before committing.",
         golden_path.display()
     );
-    // Sanity checks on the fixture's shape — these fail loud if the
-    // fixture stops exercising what it's meant to demonstrate (not just
-    // a byte-for-byte regression on the golden file itself).
+    // Fails when the fixture stops exercising what it is meant to demonstrate.
     assert!(set.bundles.iter().any(|b| b.fact_family == "param-flow"));
     assert!(set.bundles.iter().any(|b| b.fact_family == "differential"));
     assert!(set.bundles.iter().any(|b| b.fact_family == "siblings"));

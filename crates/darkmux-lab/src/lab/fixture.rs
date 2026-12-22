@@ -1,87 +1,40 @@
-//! Fixture manifest format — `.fixture.json` lives inside every
-//! registered fixture directory.
-//!
-//! Part of the lab-reproducibility cluster (#487, #489). A fixture
-//! is a self-contained directory (definition + artifact merged). The
-//! manifest declares what the fixture is, what it satisfies, how to
-//! verify it, and what's load-bearing for hashing.
-//!
-//! ## Shape
-//!
-//! ```json
-//! {
-//!   "name": "pepper-grinder",
-//!   "version": "1.0",
-//!   "satisfies": "node-pepper-grinder-js@2.0",
-//!   "language": "nodejs",
-//!   "verify_command": "npm test -- {test_files}",
-//!   "baseline": { "test_count": 14 },
-//!   "required_files": [
-//!     "src/tokenRotation.js"
-//!   ]
-//! }
-//! ```
-//!
-//! ## What's optional
-//!
-//! Minimum viable manifest: just `name`. Everything else has sensible
-//! defaults. A registered fixture with just `{"name": "demo"}` works.
+//! `.fixture.json`: what a fixture satisfies and how to verify it. Only `name` is required. Why: #489.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Parsed `.fixture.json`. Field naming uses snake_case to match
-/// existing manifest conventions in `workloads::types` (#489).
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct FixtureManifest {
-    /// (#3035) Data-shape version of this file (`darkmux_types::data_version::LAB_FIXTURE_SCHEMA_VERSION`).
-    /// Absent means written before the marker existed, which is accepted; a
-    /// newer value is refused by the unknown-key gate.
+    /// (#3035) Absent predates the marker and is accepted; a newer value is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<String>,
-    /// Logical name of the fixture. Used as the registry key. Operator
-    /// can override at register-time via `--name <name>`.
+    /// The registry key, unless `--name` overrides it (#491).
     pub name: String,
 
-    /// Operator-named version. Free-form string (typically semver but
-    /// not enforced). Pairs with `satisfies` for version requirements.
     #[serde(default = "default_version")]
     pub version: String,
 
-    /// What abstract fixture definition this artifact satisfies.
-    /// Format: `<definition-name>@<version>`. The resolver uses this
-    /// for the workload's `requires_fixture` resolution.
+    /// `<definition-name>@<version>`, matched against a workload's `requires_fixture` (#490).
     #[serde(default)]
     pub satisfies: Option<String>,
 
-    /// Free-form language hint (e.g. `"nodejs"`, `"python"`, `"rust"`).
-    /// Tools can use this to apply language-specific defaults; not
-    /// load-bearing for the runtime.
+    /// A hint only; the runtime does not depend on it (#489).
     #[serde(default)]
     pub language: Option<String>,
 
-    /// Verify-command template. `{test_files}` and other `{fixture.*}`
-    /// placeholders substituted at dispatch time by the workload's
-    /// verify-command template.
+    /// `{test_files}` and `{fixture.*}` are substituted at dispatch time (#490).
     #[serde(default)]
     pub verify_command: Option<String>,
 
-    /// Baseline expectations (operator-declared; `dm lab doctor`
-    /// surfaces mismatches as warnings). Free-form JSON object.
     #[serde(default)]
     pub baseline: serde_json::Value,
 
-    /// Files that MUST exist for this fixture to be valid. Doctor
-    /// fails the fixture if any required_file is missing.
     #[serde(default)]
     pub required_files: Vec<String>,
 
-    /// (#3361) The eval's own folder, relative to the fixture root: the
-    /// workload documents this fixture defines and their grading data. The
-    /// eval owns its workload and grader; darkmux only processes them.
-    /// `lab run` loads a workload the fixture defines from here, and a run's
-    /// sandbox never holds this folder, so the model never sees the grader.
+    /// (#3361) Holds the eval's workloads and grading data. A run's sandbox never holds it, so the model never sees
+    /// the grader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_dir: Option<String>,
 }
@@ -91,7 +44,6 @@ fn default_version() -> String {
 }
 
 impl FixtureManifest {
-    /// Read + parse `.fixture.json` from inside a fixture dir.
     pub(crate) fn load_from_dir(dir: &Path) -> Result<Self> {
         let manifest_path = dir.join(".fixture.json");
         if !manifest_path.exists() {
@@ -109,8 +61,6 @@ impl FixtureManifest {
         Ok(manifest)
     }
 
-    /// Verify the manifest's invariants. Cheap; doesn't touch disk
-    /// beyond the parent dir already known.
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() {
             return Err(anyhow!("fixture name cannot be empty"));
@@ -132,9 +82,7 @@ impl FixtureManifest {
         self.validate_eval_dir()
     }
 
-    /// `eval_dir`'s invariants: one plain folder name, bound by `satisfies`,
-    /// and declared by every fixture whose eval owns its roles (#3363). The
-    /// schema marker must parse first, since it decides that.
+    /// The schema marker must parse first: it decides whether the eval owns its roles (#3363).
     fn validate_eval_dir(&self) -> Result<()> {
         if let Some(problem) = self.schema_version.as_deref().and_then(unreadable_schema_version) {
             return Err(anyhow!("{problem}"));
@@ -162,11 +110,8 @@ impl FixtureManifest {
         Ok(())
     }
 
-    /// (#3396 re-review) Refuse an `eval_dir` the checkout holds only under
-    /// another case (`Eval/` for `eval`): a case-folding filesystem would open
-    /// it while every exact-name lookup misses it, and a case-sensitive one
-    /// would clone it into the model's sandbox. A declared folder that is
-    /// absent altogether is not this check's to refuse.
+    /// (#3396) A case-folding filesystem would open a folder cased differently, and a case-sensitive one would clone it
+    /// into the model's sandbox. An absent folder is not refused here.
     fn check_eval_dir_case(&self, dir: &Path) -> Result<()> {
         let Some(eval_dir) = &self.eval_dir else { return Ok(()) };
         let names: Vec<String> = std::fs::read_dir(dir)
@@ -181,8 +126,7 @@ impl FixtureManifest {
         }
     }
 
-    /// (#3363) Whether this eval owns its roles: its `schema_version` is
-    /// 1.2 or newer. Absent, older or unreadable is the legacy rule.
+    /// Schema 1.2 or newer; absent, older or unreadable is the legacy rule (#3363).
     pub(crate) fn owns_its_roles(&self) -> bool {
         use darkmux_types::data_version::{at_least, LAB_FIXTURE_EVAL_ROLES_SINCE};
         self.schema_version
@@ -190,8 +134,6 @@ impl FixtureManifest {
             .is_some_and(|v| at_least(&serde_json::Value::String(v.clone()), LAB_FIXTURE_EVAL_ROLES_SINCE))
     }
 
-    /// Check whether on-disk fixture dir has all `required_files`
-    /// present. Returns the list of missing paths (empty = all present).
     pub(crate) fn missing_required_files(&self, fixture_dir: &Path) -> Vec<String> {
         self.required_files
             .iter()
@@ -201,12 +143,7 @@ impl FixtureManifest {
     }
 }
 
-/// (#3396 review) Why a fixture's `schema_version` cannot be read, or
-/// `None` when it can. The marker decides where an eval's role comes from
-/// (1.2 or newer owns its roles), so a value darkmux cannot compare is
-/// refused rather than read as the legacy rule. `data_version::newer` reads
-/// such a value as "not newer" for every kind (5.8 did too); this refusal is
-/// the fixture's own, on top of that.
+/// (#3396) Refused rather than read as the legacy rule: the marker decides where an eval's role comes from.
 pub(crate) fn unreadable_schema_version(version: &str) -> Option<String> {
     let parsed = darkmux_types::data_version::parse(&serde_json::Value::String(version.to_string()));
     parsed.is_none().then(|| {
@@ -218,8 +155,6 @@ pub(crate) fn unreadable_schema_version(version: &str) -> Option<String> {
     })
 }
 
-/// [`unreadable_schema_version`] as a gate issue, for the unknown-key gate's
-/// `extra` (the lab-run preflight and `darkmux doctor`).
 pub(crate) fn schema_version_issues(doc: &serde_json::Value) -> Vec<darkmux_types::user_files::KeyIssue> {
     use darkmux_types::user_files::{Issue, KeyIssue};
     let Some(version) = doc.get("schema_version").and_then(serde_json::Value::as_str) else { return Vec::new() };
@@ -229,17 +164,12 @@ pub(crate) fn schema_version_issues(doc: &serde_json::Value) -> Vec<darkmux_type
         .collect()
 }
 
-/// One plain name: letters, digits, `.`, `_` and `-`, and not `.` or `..`.
-/// The grammar the site reads a workload path in, so a path built of these
-/// names is one it accepts; a name is also never a path that could leave the
-/// directory it is joined to.
+/// The grammar the site reads a workload path in; such a name cannot leave the directory it is joined to (#3361).
 pub(crate) fn is_plain_name(name: &str) -> bool {
     !matches!(name, "" | "." | "..") && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
-/// (#3361) The eval folder a fixture checkout declares, a name at its top: `None` when it has no `.fixture.json`, the manifest
-/// cannot be read, or it declares none. The sandbox clone prunes it and the
-/// grader's scope check skips it.
+/// (#3361) The sandbox clone prunes it and the grader's scope check skips it.
 pub(crate) fn eval_dir_of(fixture_dir: &Path) -> Option<String> {
     if !fixture_dir.join(".fixture.json").exists() {
         return None;
@@ -248,9 +178,7 @@ pub(crate) fn eval_dir_of(fixture_dir: &Path) -> Option<String> {
 }
 
 impl FixtureManifest {
-    /// (#3363) Where a lab run of a workload bound to this fixture takes its
-    /// role, which the fixture's schema decides. `validate` already refused
-    /// a 1.2 manifest without `eval_dir` and a marker that does not parse.
+    /// (#3363) `validate` already refused a 1.2 manifest without `eval_dir`.
     pub(crate) fn role_layout(&self) -> darkmux_crew::dispatch::RoleLayout {
         use darkmux_crew::dispatch::RoleLayout;
         match &self.eval_dir {
@@ -312,11 +240,7 @@ mod tests {
         assert_eq!(eval_dir_of(none.path()), None);
     }
 
-    /// (#3396 re-review) An `eval_dir` the checkout holds only under another
-    /// case (`Eval/` for `eval`) is refused, on every OS: macOS would open it
-    /// for the role lookup's purposes while the exact-name lookup and the
-    /// sandbox pruning disagree, and Linux would clone it into the sandbox.
-    /// A declared `eval_dir` with no folder at all is left to the run.
+    /// Why: #3396.
     #[test]
     fn an_eval_dir_cased_unlike_its_folder_is_refused() {
         let tmp = TempDir::new().unwrap();
@@ -344,8 +268,7 @@ mod tests {
         plain.validate().unwrap();
     }
 
-    /// (#3363) Fixture schema 1.2 means the eval owns its roles, at
-    /// `<eval_dir>/roles/`, so a 1.2 manifest must declare `eval_dir`.
+    /// Why: #3363.
     #[test]
     fn a_schema_1_2_fixture_must_declare_eval_dir() {
         let m: FixtureManifest =
@@ -359,9 +282,7 @@ mod tests {
         }
     }
 
-    /// (#3396 review) A `schema_version` darkmux cannot parse is refused,
-    /// naming the value, rather than read as the legacy rule: the marker
-    /// decides where the eval's role comes from.
+    /// Why: #3396.
     #[test]
     fn an_unparseable_schema_version_is_refused() {
         for bad in [" 1.2", "1.2 ", "v1.2", "1.2-rc1", ""] {
@@ -375,8 +296,7 @@ mod tests {
         }
     }
 
-    /// (#3363) The role layout is keyed on the fixture's declared schema:
-    /// 1.2 or newer owns its roles in `eval_dir`; below 1.2 or none is legacy.
+    /// Why: #3363.
     #[test]
     fn the_role_layout_follows_the_fixtures_schema() {
         use darkmux_crew::dispatch::RoleLayout;
@@ -440,7 +360,6 @@ mod tests {
     #[test]
     fn missing_required_files_reports_each() {
         let tmp = TempDir::new().unwrap();
-        // Create some files but not others.
         std::fs::create_dir_all(tmp.path().join("src")).unwrap();
         std::fs::write(tmp.path().join("src/exists.ts"), "x").unwrap();
         write_manifest(

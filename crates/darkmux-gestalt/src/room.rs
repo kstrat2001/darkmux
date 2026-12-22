@@ -1,41 +1,27 @@
-//! What a plan asks of the machine's one memory budget.
-//!
-//! The budget is the machine's, whatever engine holds a model (ENGINES.md,
-//! open question 2): an LM Studio load counts darkmux's idle engine servers
-//! (Tensorfold, rec's Flint) against the memory it loads into, and the
-//! caller stops them, least recently started first, until the plan fits
-//! (#3506). This module is the plan's half of that sum, pure like the rest
-//! of the core: the memory its loads take and the memory its own unloads
-//! free (#3508). The
-//! machine's half (what is free now, which servers are darkmux's and idle)
-//! is read and acted on by the caller, which has the I/O.
+//! A plan's half of the machine's one memory budget. The caller has the other half: it reads what is free and
+//! stops idle engine servers until the plan fits. Why: #3506, #3508.
 
 use crate::estimator::FootprintEstimator;
 use crate::facts::Facts;
 use crate::plan::{Action, Plan};
 use crate::planner::resident_bytes;
 
-/// A plan's memory: what its loads take and what its unloads free first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanRoom {
-    /// What every model the plan loads takes at its context (`est`'s
-    /// figure: weights, the KV cache at that context and a margin).
+    /// Weights, the KV cache at the asked context, and a margin.
     pub need_bytes: u64,
-    /// The footprint LM Studio reports for every resident the plan unloads
-    /// before it loads (an unknown size frees 0).
+    /// An unknown size frees 0.
     pub freed_bytes: u64,
 }
 
 impl PlanRoom {
-    /// Whether the plan's loads fit in `free` bytes once its unloads ran.
+    /// `free` is before the plan's own unloads.
     pub fn fits(&self, free: u64) -> bool {
         free.saturating_add(self.freed_bytes) >= self.need_bytes
     }
 }
 
-/// The memory `plan` needs, priced by `est`: `None` when it loads nothing,
-/// refuses (a plan with a `Block` loads nothing), or loads a model `est`
-/// cannot price, since a sum with an unknown term is no figure at all.
+/// `None` when it loads nothing, refuses, or loads a model `est` cannot price: no sum has an unknown term.
 pub fn plan_room(plan: &Plan, facts: &Facts, est: &dyn FootprintEstimator) -> Option<PlanRoom> {
     if plan.actions.iter().any(|a| matches!(a.action, Action::Block { .. })) {
         return None;
@@ -97,8 +83,6 @@ mod tests {
         ResidentFact { identifier: id.into(), model_key: id.trim_start_matches("darkmux:").into(), ctx: 8_000, est_bytes: bytes, parallel: 0 }
     }
 
-    /// The loads' estimates are the need; the plan's own unloads free their
-    /// reported footprint (an unknown one frees nothing).
     #[test]
     fn a_plan_needs_its_loads_weights_less_what_its_unloads_free() {
         let plan = Plan { actions: vec![unload("darkmux:old"), unload("darkmux:unsized"), load("a"), load("b")], ..Default::default() };
@@ -112,8 +96,6 @@ mod tests {
         assert!(!room.fits(24), "24 free plus 5 freed does not");
     }
 
-    /// No figure: nothing loads, the plan refuses, or a load the estimator
-    /// cannot price.
     #[test]
     fn a_plan_has_no_figure_without_a_sized_load() {
         let facts = Facts::default();
@@ -130,9 +112,7 @@ mod tests {
         assert_eq!(none(vec![load("a")]), Some(PlanRoom { need_bytes: 10, freed_bytes: 0 }));
     }
 
-    /// The pure core performs no I/O, reads no clock and no environment
-    /// (`lib.rs`'s crate rules): everything outside the ports and the mock
-    /// host, comments aside, names none of the calls that would.
+    /// Comments are not read, and `ports` and `mock` are exempt. Why: #1274.
     #[test]
     fn the_planning_core_performs_no_io() {
         let core = [

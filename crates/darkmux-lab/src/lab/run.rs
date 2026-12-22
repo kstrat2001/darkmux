@@ -1,4 +1,3 @@
-//! `darkmux lab run <workload> [opts]` — execute a workload and capture output.
 
 use crate::lab::artifact_dirs;
 use crate::lab::cow_clone::cow_clone_dir_excluding;
@@ -22,59 +21,36 @@ pub struct RunOpts {
     pub runs: u32,
     pub config_path: Option<String>,
     pub quiet: bool,
-    /// (#986) Loop lab: per-run compaction overrides applied on top of the
-    /// resolved profile's compaction config. `None` (the `lab run` /
-    /// `characterize` / `tune` paths) leaves the profile intact, so those
-    /// paths behave byte-identically to before.
+    /// Loop lab only; `None` leaves the profile's compaction as it is. Why: #986.
     pub loop_override: Option<crate::lab::loop_report::LoopCompactionOverride>,
-    /// (#1004) Engagement-context to PREPEND to the workload prompt before
-    /// dispatch — the loop-lab A/B's "with-context" arm. `None` (every other
-    /// path) leaves the prompt untouched. The caller (mission-run side) builds
-    /// the real injected blocks; the lab just splices them in front of the
-    /// workload's own prompt so the dispatch carries the same context a real
-    /// coder brief would.
+    /// Spliced in front of the workload's prompt: the loop lab's with-context arm. Why: #1004.
     pub inject_context: Option<String>,
 }
 
-/// One run of `lab_run`.
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
     pub run_id: String,
-    /// The run's own directory, created by this run alone (#2981).
+    /// Created by this run alone. Why: #2981.
     pub run_dir: std::path::PathBuf,
-    /// Did the dispatch itself complete successfully (runtime exit 0, reply
-    /// payload received)? Distinct from `verify_passed` — a dispatch can
-    /// succeed but its reply may not pass keyword/test verification.
+    /// The dispatch's outcome only; the verify's is `verify_passed`. Why: #2494.
     pub ok: bool,
-    /// Did the workload's verify spec pass? `None` if no verify was defined.
+    /// `None` when the workload declares no verify. Why: #2982.
     pub verify_passed: Option<bool>,
     pub duration_ms: u128,
     pub notes: Vec<String>,
-    /// (#2986) The error the provider raised, when the run ended before the
-    /// provider returned a result. `None` for a run that completed, whether
-    /// or not its dispatch succeeded. An errored run is a failed run: `ok`
-    /// is false.
+    /// Set when the provider raised an error instead of returning a result; `ok` is then false. Why: #2986.
     pub provider_error: Option<String>,
-    /// (F2) The runtime's `escalation_*` result when the dispatch stopped on
-    /// purpose and handed the work to a higher tier. `ok` is false then, but
-    /// the run did not error: the lab summary counts it in its own bucket.
+    /// The runtime's `escalation_*` result: `ok` is false, yet the run did not error. Why: #3039.
     pub escalation: Option<String>,
 }
 
 impl RunOutcome {
-    /// (#2986) The provider ran to completion and returned a result, so the
-    /// run's timing and verify are real measurements.
+    /// The provider returned a result, so the timing and verify are real measurements. Why: #2986.
     pub fn completed(&self) -> bool {
         self.provider_error.is_none()
     }
 
-    /// How this run's dispatch ended, for the surfaces that must tell an
-    /// escalation from an error (F2). Every lab surface that LABELS a run
-    /// (`characterize`, `tune`, `lab loop`, the per-run notes, the batch
-    /// summary) reads this instead of `ok`, which is false for both. The only
-    /// remaining `ok` readers are [`Self::passed`] (so the exit code) and the
-    /// serve scan of the manifest's `ok`, which reads the manifest's
-    /// `escalation` first.
+    /// Read this, not `ok`, to label a run: `ok` is false for an escalation and an error alike. Why: #3039.
     pub fn end(&self) -> crate::lab::dispatch_end::DispatchEnd {
         use crate::lab::dispatch_end::DispatchEnd;
         match (&self.escalation, self.ok) {
@@ -84,26 +60,18 @@ impl RunOutcome {
         }
     }
 
-    /// The workload's verify ran and failed. A verify nothing declared
-    /// (`None`) is not a failure.
     pub fn verify_failed(&self) -> bool {
         self.verify_passed == Some(false)
     }
 
-    /// (#2494) The run passed: the dispatch completed AND no declared verify
-    /// failed. `ok` alone lets a run whose tests failed read green.
+    /// `ok` alone would let a run whose tests failed read green. Why: #2494.
     pub fn passed(&self) -> bool {
         self.ok && !self.verify_failed()
     }
 }
 
-/// (#2986) The one-line count `lab run` prints over its per-run lines. An
-/// errored run is counted as errored, never as complete.
 pub fn batch_summary(outcomes: &[RunOutcome]) -> String {
     let completed = outcomes.iter().filter(|o| o.completed()).count();
-    // (F2) An escalation completed its run (the provider returned) and did
-    // not error; it gets its own clause, only when there is one, so the line
-    // never says "0 errored" over a run that printed an error.
     let escalated = outcomes.iter().filter(|o| o.escalation.is_some()).count();
     let escalated = if escalated > 0 { format!(", {escalated} escalated") } else { String::new() };
     format!(
@@ -113,10 +81,7 @@ pub fn batch_summary(outcomes: &[RunOutcome]) -> String {
     )
 }
 
-/// (#2494, #2982) The process exit code for every lab verb that runs
-/// workloads (`lab run`, `lab characterize`, `lab tune`): 0 when every run
-/// passed, 1 otherwise. An escalated run did not pass (its work is unfinished),
-/// so it exits 1 as well, but it is labeled an escalation, never an error.
+/// The one exit gate for every lab verb that runs workloads; an escalated run exits 1 too. Why: #2982.
 pub fn exit_code(outcomes: &[RunOutcome]) -> i32 {
     if outcomes.iter().all(RunOutcome::passed) {
         0
@@ -125,14 +90,10 @@ pub fn exit_code(outcomes: &[RunOutcome]) -> i32 {
     }
 }
 
-/// `replyRoom` and `verify.expect` are the prompt provider's, and
-/// `verify.grade` the coding-task provider's: any other provider would run
-/// without them, so a workload that sets one there is refused rather than run
-/// as if it had been checked.
+/// Any other provider would ignore these keys and run as if it had been checked. Why: #3350.
 fn refuse_keys_another_provider_ignores(loaded: &crate::workloads::types::LoadedWorkload) -> Result<()> {
     let w = &loaded.manifest.workload;
-    // (#3353) The grader is wired into the coding-task provider only so far:
-    // anywhere else it would never run.
+    // The grader is wired into the coding-task provider only. Why: #3353.
     if w.provider != "coding-task" && w.verify.as_ref().is_some_and(|v| v.grade.is_some()) {
         return Err(anyhow!(
             "workload \"{}\": verify.grade is graded for the `coding-task` provider only so far; this workload's provider is `{}`",
@@ -161,17 +122,7 @@ fn refuse_keys_another_provider_ignores(loaded: &crate::workloads::types::Loaded
     ))
 }
 
-/// (#1004) Loop-lab A/B "with-context" arm: splice the caller-built
-/// engagement-context blocks in FRONT of the workload's own prompt, so the
-/// dispatch carries the same context a real coder brief would. Resolves the
-/// workload's effective prompt (inline or from `promptFile`) first, then inlines
-/// the combined text into `prompt` (clearing `prompt_file`) — both providers read
-/// `manifest.workload.prompt` via `resolve_prompt`, so this one splice covers
-/// prompt + coding-task workloads with no provider change. A `None`/blank context
-/// (every non-A/B path, and the baseline arm) leaves the workload untouched.
-/// `prompt_dir` is where `promptFile` resolves: the bound fixture's checkout
-/// for a workload that binds one (the prompt provider reads it from the run's
-/// copy of that checkout), else the workload document's own directory.
+/// Resolves `promptFile` from `prompt_dir` and inlines the result, so every provider gets the splice. Why: #1004.
 fn apply_inject_context(
     loaded: &mut crate::workloads::types::LoadedWorkload,
     ctx: Option<&str>,
@@ -180,8 +131,6 @@ fn apply_inject_context(
     let Some(ctx) = ctx.filter(|c| !c.trim().is_empty()) else {
         return;
     };
-    // Resolve the effective prompt with shared borrows (clone / file read produce
-    // owned Strings), THEN mutate — no overlapping mut+shared borrow.
     let base = loaded.manifest.workload.prompt.clone().or_else(|| {
         loaded
             .manifest
@@ -196,17 +145,11 @@ fn apply_inject_context(
     }
 }
 
-/// The workload checks and edits that run before any run directory exists:
-/// refuse keys this provider would ignore, then splice an A/B context arm
-/// in front of the prompt, read from beside the workload document. A prompt
-/// workload that binds a fixture reads its `promptFile` from the run's copy
-/// of that fixture, which does not exist yet, so its splice waits for
-/// [`workload_for_run`].
+/// A fixture-bound prompt workload's splice waits for [`workload_for_run`]: its prompt is in the run's own copy.
+/// Why: #3350.
 fn prepare_workload(loaded: &mut crate::workloads::types::LoadedWorkload, ctx: Option<&str>) -> Result<()> {
     refuse_keys_another_provider_ignores(loaded)?;
-    // (#3386) A criteria registry the grader cannot grade is refused before any
-    // model runs; its anchors are checked once the fixture is resolved
-    // (`check_criteria_anchors`).
+    // Refused before any model runs; the anchors wait for the fixture (`check_criteria_anchors`). Why: #3386.
     if let Some(spec) = loaded.manifest.workload.verify.as_ref().and_then(|v| v.grade.as_ref()) {
         crate::lab::grade::check_criteria(spec, None)
             .with_context(|| format!("workload \"{}\"", loaded.manifest.workload.id))?;
@@ -218,8 +161,7 @@ fn prepare_workload(loaded: &mut crate::workloads::types::LoadedWorkload, ctx: O
     Ok(())
 }
 
-/// (#3386) A criteria registry's anchors, checked against the fixture the
-/// run will copy before any model runs (the grader checks them again).
+/// Checked before any model runs; the grader checks them again. Why: #3386.
 fn check_criteria_anchors(loaded: &crate::workloads::types::LoadedWorkload, paths: &paths::DarkmuxPaths) -> Result<()> {
     let Some(spec) = loaded.manifest.workload.verify.as_ref().and_then(|v| v.grade.as_ref()) else {
         return Ok(());
@@ -232,21 +174,16 @@ fn check_criteria_anchors(loaded: &crate::workloads::types::LoadedWorkload, path
     crate::lab::grade::check_criteria(spec, Some(&fixture)).with_context(|| format!("workload \"{id}\""))
 }
 
-/// (#3363) What each run's clone prunes from its source, settled before the
-/// first run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Prune {
-    /// The workload binds a fixture: the `eval_dir` its manifest declared at
-    /// the preflight. Never re-read, so a manifest that goes missing or stops
-    /// loading mid-`runs: N` cannot put the grader or the roles in a sandbox.
+    /// The `eval_dir` read at the preflight, never re-read: a manifest lost mid-batch must not expose the grader.
+    /// Why: #3396.
     Pinned(Option<String>),
-    /// The workload binds none: the source's own `.fixture.json`, read
-    /// leniently per run, so a file darkmux did not write never blocks it.
+    /// Read leniently per run: a stray `.fixture.json` must not block a run bound to no fixture. Why: #3396.
     Unbound,
 }
 
 impl Prune {
-    /// The folder to keep out of a clone of `source`.
     fn eval_dir(&self, source: &Path) -> Option<String> {
         match self {
             Prune::Pinned(eval_dir) => eval_dir.clone(),
@@ -255,16 +192,11 @@ impl Prune {
     }
 }
 
-/// The fixture a fixture-bound workload runs on, and its manifest, read once
-/// at the preflight.
 struct PinnedFixture {
     dir: std::path::PathBuf,
     manifest: crate::lab::fixture::FixtureManifest,
 }
 
-/// The pre-run checks against the fixture the run will copy: the criteria
-/// anchors (#3386), then the fixture's manifest and the eval's role, each
-/// read once (#3363). Returns what every run's clone prunes.
 fn check_fixture_and_read_role(
     loaded: &mut crate::workloads::types::LoadedWorkload,
     paths: &paths::DarkmuxPaths,
@@ -275,9 +207,6 @@ fn check_fixture_and_read_role(
     Ok(fixture.map_or(Prune::Unbound, |f| Prune::Pinned(f.manifest.eval_dir)))
 }
 
-/// The fixture a workload binds and its manifest, read once: `None` for a
-/// workload bound to none. A manifest that is missing or does not load
-/// refuses the run.
 fn pin_fixture(
     loaded: &crate::workloads::types::LoadedWorkload,
     paths: &paths::DarkmuxPaths,
@@ -291,16 +220,8 @@ fn pin_fixture(
     Ok(Some(PinnedFixture { dir, manifest }))
 }
 
-/// (#3363) An eval owns its roles. The role the workload dispatches as is
-/// read ONCE, here, before any run starts: for a workload bound to a
-/// fixture, from the fixture checkout every run copies, where the fixture's
-/// schema puts it (`<eval_dir>/roles/` at 1.2; below 1.2 or none, the root
-/// `roles/` when there, else darkmux's compiled-in role), kept as bytes that
-/// every run's dispatch uses (nothing reads them again, so nothing a run
-/// writes into its sandbox can change them); for one bound to none, a role
-/// darkmux compiles in. Refused before any model loads. Stored on the
-/// workload (`lab_inputs`), which every run's provider reads; left `None`
-/// when the provider names no role.
+/// Read once, before any run, and kept as bytes: nothing a run writes into its sandbox can change its role.
+/// Why: #3363.
 fn read_lab_inputs(loaded: &mut crate::workloads::types::LoadedWorkload, fixture: Option<&PinnedFixture>) -> Result<()> {
     use darkmux_crew::dispatch::LabInputs;
     let Some(role) = workload_role(loaded) else {
@@ -314,16 +235,11 @@ fn read_lab_inputs(loaded: &mut crate::workloads::types::LoadedWorkload, fixture
     Ok(())
 }
 
-/// Whether a workload's prompt comes from its run's copy of a fixture.
 fn context_reads_the_run_copy(loaded: &crate::workloads::types::LoadedWorkload) -> bool {
     let w = &loaded.manifest.workload;
     w.provider == "prompt" && w.requires_fixture.is_some()
 }
 
-/// The workload one run dispatches: for a prompt workload bound to a
-/// fixture, with the A/B context spliced in front of the prompt file in that
-/// run's own sandbox (the copy whose hash the manifest records); otherwise
-/// the workload as prepared.
 fn workload_for_run<'a>(
     loaded: &'a crate::workloads::types::LoadedWorkload,
     ctx: Option<&str>,
@@ -338,13 +254,8 @@ fn workload_for_run<'a>(
 }
 
 pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
-    // (#2947) Bad enum config refuses before a run directory is claimed.
-    // Every lab verb that runs a workload (`lab run`, `lab loop`, and the
-    // benches built on this function) comes through here.
-    //
-    // (#2590) The workload document resolves at the darkmux root. It is read
-    // (never written) before the preflight, which checks the fixture it binds; a workload that does
-    // not load still gets the preflight's precise refusal first.
+    // Before a run dir is claimed, so a refused setting leaves none behind (#2947).
+    // The workload resolves at the darkmux root, never the cwd (#2590).
     let user_workloads_root = paths::resolve(ResolveScope::ForceUser).root;
     let loaded = load(&opts.workload_id, Some(user_workloads_root.as_path()));
     crate::user_files::preflight_workload(
@@ -357,18 +268,13 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     paths::ensure(&paths)?;
     prepare_workload(&mut loaded_workload, opts.inject_context.as_deref())?;
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
-    // (#3831) The workload's declared runtimes, checked and installed now,
-    // before any model loads; (#3832) under Docker, measured in the image.
-    // (#3832 re-review F3) That read is the batch's placement: every run of
-    // it places its work by it (`LoadedWorkload::placement`).
+    // Read once, before any model loads: every run of the batch uses this placement. Why: #3831, #3832.
     let placement = crate::providers::coding_task::RunPlacement::read();
     loaded_workload.image_runtimes = crate::lab::runtimes::preflight(&loaded_workload, &placement)?;
     loaded_workload.placement = Some(placement);
 
     let registry_loaded = load_registry(opts.config_path.as_deref())?;
-    // (#2902) With no `--profile`, the run is on the profile bound to the
-    // role the PROVIDER dispatches as, else `default_profile`: the same
-    // precedence `darkmux dispatch <role>` resolves.
+    // With no `--profile`, the role's binding decides, as in `darkmux dispatch <role>`. Why: #2902.
     let run_role = workload_role(&loaded_workload);
     let mapped = run_role.as_deref().and_then(darkmux_types::config_access::role_profile);
     let profile_name = run_profile_name(
@@ -379,11 +285,9 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
         &registry_loaded.path,
     )?;
     let profile = get_profile(&registry_loaded.registry, &profile_name)?;
-    // (#3397) Which machine serves each of the profile's models, read now,
-    // before any run starts: an endpoint edited later never rewrites a run.
+    // Read now, so an endpoint edited later never rewrites a run. Why: #3397.
     let model_hardware = crate::lab::manifest::model_hardware_of(profile);
-    // (#3678) What the run's dispatch makes resident, resolved once, before
-    // any run, by the dispatch's own resolution.
+    // By the dispatch's own resolution, once for every run. Why: #3678.
     let plan = run_plan(&registry_loaded.registry, loaded_workload.lab_inputs.as_ref(), run_role.as_deref(), &profile_name);
     let planned = crate::lab::profile_check::planned_models(profile, &plan);
 
@@ -402,33 +306,24 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     (1..=runs).map(|i| run.run(i, runs, &mut envelope)).collect()
 }
 
-/// Everything one run of a `lab_run` invocation shares with the others.
 struct OneRun<'a> {
     opts: &'a RunOpts,
     paths: &'a paths::DarkmuxPaths,
     workload: &'a crate::workloads::types::LoadedWorkload,
     profile: &'a darkmux_types::Profile,
     profile_name: &'a str,
-    /// What each run's clone prunes, settled at the preflight.
     prune: &'a Prune,
-    /// (#3397) The profile's models' hardware as the registry said at start.
     model_hardware: &'a [crate::lab::manifest::ModelHardware],
-    /// (#3678) The models the run's dispatch makes resident, at the windows
-    /// it loads them at, for the envelope check.
     planned: &'a [crate::lab::profile_check::Planned],
 }
 
 impl OneRun<'_> {
-    /// Run `i` of `runs`: claim a run dir, materialize its sandbox, run the
-    /// provider, settle the verify verdict, and record the run complete.
     fn run(&self, i: u32, runs: u32, envelope: &mut EnvelopeWarnings) -> Result<RunOutcome> {
         let workload_id = &self.opts.workload_id;
         let source_sandbox_dir = resolve_source_sandbox(self.workload, self.paths)
             .with_context(|| format!("resolving source sandbox for workload `{workload_id}`"))?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        // Through `lab_dir()`, not `paths.runs`: the lab READER scans that
-        // root, it honors DARKMUX_LAB_DIR / config.dirs.lab, and it is
-        // cfg-isolated in test builds (#994).
+        // `lab_dir()`, not `paths.runs`: it is the root the lab reader scans, and test builds isolate it. Why: #994.
         let (run_id, run_dir) = claim_run_dir(
             &darkmux_types::config_access::lab_dir(),
             workload_id,
@@ -439,12 +334,8 @@ impl OneRun<'_> {
         if !self.opts.quiet {
             self.announce(i, runs, &run_id, envelope);
         }
-        // The lifecycle bookend comes directly after the dir exists and
-        // before the first fallible step, so a live run is visible from its
-        // first moment (#1937) and every `?` below leaves a terminal record
-        // (#1930).
+        // Before the first fallible step: a live run is visible (#1937) and every `?` leaves a terminal record (#1930).
         let lifecycle = lifecycle::RunLifecycle::start(&run_dir, &run_id, workload_id, self.profile_name)?;
-        // (#488) Each run works on a sandbox of its own under its run dir.
         let per_run_sandbox_dir = run_dir.join("sandbox");
         let eval_dir = self.prune.eval_dir(&source_sandbox_dir);
         let baseline_hash =
@@ -464,9 +355,6 @@ impl OneRun<'_> {
         self.completed(run_id, run_dir, started, &result, lifecycle, stopped)
     }
 
-    /// The outcome of a run whose provider completed: its notes said, its
-    /// lifecycle ended by [`end_run`] (`stopped`: the signal that stopped its
-    /// grader, when one did).
     fn completed(
         &self,
         run_id: String,
@@ -496,9 +384,7 @@ impl OneRun<'_> {
         })
     }
 
-    /// After the provider completed: enrich its manifest with the fixture's
-    /// provenance, then apply the work gate and settle the verify verdict.
-    /// The signal that stopped the grader, when one did (#3774).
+    /// Returns the signal that stopped the grader, if one did. Why: #3774.
     fn record_fixture_and_gate(
         &self,
         run_dir: &Path,
@@ -507,9 +393,7 @@ impl OneRun<'_> {
         baseline_hash: Option<&str>,
         result: &mut crate::workloads::types::RunResult,
     ) -> Option<anyhow::Error> {
-        // (#489) Best-effort: fixture provenance is observability, not
-        // correctness, so a manifest that cannot be enriched never fails
-        // the run.
+        // Best-effort: provenance is observability, so a failure here never fails the run. Why: #489.
         if let Err(e) = enrich_manifest_with_fixture_info(run_dir, baseline_hash, source) {
             warn(self.opts.quiet, &format!("enriching manifest with fixture info skipped: {e}"));
         }
@@ -521,8 +405,7 @@ impl OneRun<'_> {
                 warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
             }
         }
-        // (#2833) The write-the-tests work gate runs after the enrichment,
-        // so both hashes it compares are on disk.
+        // After the enrichment: the gate compares both hashes on disk. Why: #2833.
         let coverage_min_pct = self.workload.manifest.workload.verify.as_ref().and_then(|v| v.coverage_min_pct);
         let gate = crate::lab::verify_gate::apply(
             run_dir,
@@ -531,7 +414,6 @@ impl OneRun<'_> {
             result.end(),
             coverage_min_pct,
         );
-        // (#3353) The grader, when the workload declares one, on top of the gate.
         let gate = crate::lab::grade::apply(
             run_dir,
             source,
@@ -542,7 +424,7 @@ impl OneRun<'_> {
             gate,
             result.placement.clone(),
         );
-        // A graded run has a verdict even with no verify command of its own.
+        // A graded run has a verdict even with no verify command of its own. Why: #3353.
         if result.verify.is_none() && self.workload.manifest.workload.verify.as_ref().is_some_and(|v| v.grade.is_some()) {
             result.verify = Some(crate::workloads::types::VerifyOutcome { passed: true, details: String::new() });
         }
@@ -553,10 +435,7 @@ impl OneRun<'_> {
         stopped
     }
 
-    /// The run banner, naming the tier the workload resolved from (#2553),
-    /// and (#365/#544) a warning when the loaded models do not match the
-    /// profile this run is stamped with. Checked per run, since a model can
-    /// be evicted between runs.
+    /// Checked per run, since a model can be evicted between runs. Why: #365.
     fn announce(&self, i: u32, runs: u32, run_id: &str, envelope: &mut EnvelopeWarnings) {
         println!(
             "[lab] run {i}/{runs}: workload={} ({} tier) profile={} → {run_id}",
@@ -570,11 +449,7 @@ impl OneRun<'_> {
         }
     }
 
-    /// Set the provider up and run it against the per-run sandbox, handing
-    /// the lifecycle back to finish. A provider error is recorded on the
-    /// run's lifecycle (#1930) and fails this run only (#2986): the batch
-    /// goes on. A caught signal is the one error that ends the batch, recorded
-    /// as interrupted rather than as a provider failure (#2462).
+    /// A provider error fails this run only (#2986); a caught signal ends the batch as interrupted (#2462).
     fn run_provider(
         &self,
         run: &RunId,
@@ -593,9 +468,7 @@ impl OneRun<'_> {
                 self.profile_name,
                 self.opts.config_path.as_deref(),
                 self.opts.loop_override.as_ref(),
-                // (#2511) Called right after the provider mints its dispatch
-                // session id, before the dispatch fires, so a live run is
-                // joinable to its flow session for its whole dispatch phase.
+                // The provider calls this before its dispatch, so a live run can be joined to its session. Why: #2511.
                 run,
                 &mut |sid: &SessionId| lifecycle.set_session_id(sid),
             )
@@ -608,11 +481,7 @@ impl OneRun<'_> {
     }
 }
 
-/// Record the end of a run whose provider completed. `result.ok` is the
-/// WORK's outcome, carried in the outcome; the lifecycle records whether the
-/// run itself ran to its end: not when a signal stopped its grader (#3774),
-/// which ends it as [`record_failure`] says, the error handed back when the
-/// run failed rather than the batch.
+/// The lifecycle records whether the run reached its end, not whether its work passed. Why: #3774.
 fn end_run(lifecycle: lifecycle::RunLifecycle, stopped: Option<anyhow::Error>, run_dir: &Path) -> Result<Option<anyhow::Error>> {
     match stopped {
         Some(e) => record_failure(lifecycle, e, run_dir).map(Some),
@@ -623,12 +492,7 @@ fn end_run(lifecycle: lifecycle::RunLifecycle, stopped: Option<anyhow::Error>, r
     }
 }
 
-/// Record how a run that raised `e` ended. The operator's stop, by the one
-/// decider every record of a run's ending names it from (never the run's own
-/// bound), so this record and the run's flow terminal read the same ending:
-/// recorded interrupted and passed on, ending the batch (#2462). Any other
-/// error is recorded on the run's lifecycle and handed back: it fails this
-/// run only (#2986).
+/// Only the operator's stop ends the batch, as interrupted (#2462); any other error fails this run (#2986).
 fn record_failure(lifecycle: lifecycle::RunLifecycle, e: anyhow::Error, run_dir: &Path) -> Result<anyhow::Error> {
     if darkmux_types::interrupt::stop_reason().is_some() {
         lifecycle.finish_interrupted(&e);
@@ -640,9 +504,7 @@ fn record_failure(lifecycle: lifecycle::RunLifecycle, e: anyhow::Error, run_dir:
     Ok(e)
 }
 
-/// (#3774) The grader's verdict, split from the signal that stopped it. A
-/// stopped grading fails the verdict closed as not graded, and the stop is
-/// handed back so the run ends as stopped, never as complete.
+/// A stopped grading is not graded: the verdict fails closed and the stop is handed back. Why: #3774.
 fn grading_stop(
     gate: Result<Option<crate::lab::verify_gate::WorkGateResult>>,
 ) -> (Result<Option<crate::lab::verify_gate::WorkGateResult>>, Option<anyhow::Error>) {
@@ -655,14 +517,11 @@ fn grading_stop(
     }
 }
 
-/// How the provider's part of one run ended, short of a signal.
 enum ProviderRun {
     Completed(Box<(crate::workloads::types::RunResult, lifecycle::RunLifecycle)>),
     Errored(anyhow::Error),
 }
 
-/// (#2986) The outcome of a run whose provider raised an error: a failed run,
-/// kept alongside the batch's other outcomes rather than discarding them.
 fn errored_outcome(
     provider_id: &str,
     run_id: String,
@@ -683,16 +542,13 @@ fn errored_outcome(
     }
 }
 
-/// Envelope warnings already printed, so a mismatch that holds across
-/// `--repeat N` warns once rather than once per run.
+/// Warns once for a mismatch that holds across runs. Why: #365.
 #[derive(Default)]
 struct EnvelopeWarnings {
     last: Option<Vec<String>>,
 }
 
 impl EnvelopeWarnings {
-    /// The warnings to print for this run: all of them when they differ from
-    /// the last run's, none when they are the same.
     fn fresh(&mut self, warns: Vec<String>) -> Vec<String> {
         if self.last.as_ref() == Some(&warns) {
             return Vec::new();
@@ -702,12 +558,7 @@ impl EnvelopeWarnings {
     }
 }
 
-/// (#3678) The plan for this run's dispatch: the role the provider
-/// dispatches as, read the way the dispatch reads it (`lab_role` over the
-/// inputs `lab run` pinned), on the run's profile. A provider that names no
-/// role, or a role that does not load (the dispatch then refuses on its
-/// own), leaves no selection, and the profile's default model stands in as
-/// the work model, as before #3678.
+/// With no role to select for, the profile's default model stands in as the work model. Why: #3678.
 fn run_plan(
     registry: &darkmux_types::ProfileRegistry,
     inputs: Option<&darkmux_crew::dispatch::LabInputs>,
@@ -718,18 +569,14 @@ fn run_plan(
     crate::lab::profile_check::dispatch_plan(registry, role.as_ref(), profile_name)
 }
 
-/// The models the run's dispatch makes resident against what is resident
-/// now. A failed `lms ps` is its own warning, so a run whose profile tag
-/// went unverified says so.
+/// A failed model listing is its own warning: the run's profile tag went unverified. Why: #365.
 fn envelope_check(planned: &[crate::lab::profile_check::Planned], profile_name: &str) -> Vec<String> {
     use crate::lab::profile_check::{envelope_warnings, on_lm_studio};
-    // (#316) A dispatch with nothing on LM Studio (every model on the default
-    // engine or another unmanaged endpoint) has nothing there to verify.
+    // Nothing on LM Studio, so nothing there to verify. Why: #316.
     if !planned.iter().any(|p| p.model.is_managed()) {
         return Vec::new();
     }
-    // (#3450) A model on a server darkmux starts is checked against its
-    // record; `lms ps` is asked only when an LM Studio model needs it.
+    // `lms ps` is asked only when an LM Studio model needs it. Why: #3450.
     let servers = engine::server::listed(&engine::server::Dirs::under_home());
     let recs_own = recs_own_address(planned);
     let recs_own = recs_own.as_deref();
@@ -745,8 +592,7 @@ fn envelope_check(planned: &[crate::lab::profile_check::Planned], profile_name: 
     }
 }
 
-/// (#3574) Where rec's own server is up, from `rec status`, asked only when
-/// the dispatch runs a Flint model.
+/// Asked only when the dispatch runs a Flint model. Why: #3574.
 fn recs_own_address(planned: &[crate::lab::profile_check::Planned]) -> Option<String> {
     let flint = |m: &darkmux_types::ProfileModel| {
         m.endpoint_kind().is_ok_and(|k| k == darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Flint))
@@ -761,12 +607,7 @@ fn warn(quiet: bool, msg: &str) {
     }
 }
 
-/// (#488, #489, #496) Materialize the per-run sandbox. With a source, it is
-/// a COW clone of it with run-artifact dirs and `eval_dir` (#3361, settled
-/// at the preflight: [`Prune`]) pruned, and the returned baseline hash is of
-/// the CLONE (byte-identical, and immune to a writer racing the source).
-/// Without one, the provider's setup populates an empty dir and there is no
-/// baseline hash. A hash failure warns and yields none.
+/// The baseline hash is of the clone, so a writer racing the source cannot skew it. Why: #489.
 fn materialize_sandbox(source: &Path, per_run: &Path, eval_dir: Option<&str>, quiet: bool) -> Result<Option<String>> {
     if !source.exists() {
         fs::create_dir_all(per_run)
@@ -777,14 +618,12 @@ fn materialize_sandbox(source: &Path, per_run: &Path, eval_dir: Option<&str>, qu
     Ok(baseline_hash(per_run, quiet))
 }
 
-/// The COW clone of `source` at `per_run`, leaving out [`clone_excludes`].
 fn clone_source(source: &Path, per_run: &Path, eval_dir: Option<&str>) -> Result<()> {
     let excluded = clone_excludes(source, eval_dir)?;
     cow_clone_dir_excluding(source, per_run, &excluded)
         .with_context(|| format!("cow-cloning source sandbox {} → {}", source.display(), per_run.display()))
 }
 
-/// The clone's baseline hash; a failure warns and yields none.
 fn baseline_hash(per_run: &Path, quiet: bool) -> Option<String> {
     match hash_sandbox_dir(per_run) {
         Ok(h) => Some(h),
@@ -795,10 +634,8 @@ fn baseline_hash(per_run: &Path, quiet: bool) -> Option<String> {
     }
 }
 
-/// What a clone of `source` leaves out: the run-artifact dirs, and the
-/// eval's own folder (its workloads, grading data and roles), which the
-/// model must never see (#3361, #3363). A linked `eval_dir` is refused: the
-/// clone cannot keep a link's target out.
+/// The model must never see the eval's folder; a linked `eval_dir` is refused: the clone cannot keep its target out.
+/// Why: #3361.
 fn clone_excludes<'a>(source: &Path, eval_dir: Option<&'a str>) -> Result<Vec<&'a str>> {
     if let Some(dir) = eval_dir {
         if fs::symlink_metadata(source.join(dir)).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -812,11 +649,7 @@ fn clone_excludes<'a>(source: &Path, eval_dir: Option<&'a str>) -> Result<Vec<&'
     Ok(excluded)
 }
 
-/// (#2833) Bring the in-memory verify in line with the work gate, so the
-/// outcome and the notes agree with what the gate wrote to `manifest.json`.
-/// A gate that could not be applied at all fails the verify CLOSED, even
-/// though nothing could be persisted. Returns the warning to show for that
-/// case.
+/// A gate that could not be applied fails the verify closed. Why: #2833.
 fn settle_verify(
     verify: Option<&mut crate::workloads::types::VerifyOutcome>,
     gate: Result<Option<crate::lab::verify_gate::WorkGateResult>>,
@@ -839,7 +672,6 @@ fn settle_verify(
     warning
 }
 
-/// The one-line summary `lab run` prints per run.
 fn run_notes(provider_id: &str, result: &crate::workloads::types::RunResult) -> Vec<String> {
     let mut notes = vec![
         format!("provider={provider_id}"),
@@ -856,20 +688,12 @@ fn run_notes(provider_id: &str, result: &crate::workloads::types::RunResult) -> 
     notes
 }
 
-/// A run id: `<workload>-<profile>-<epoch_secs>-<n>`. `stats` reads the
-/// stamp back as the second-to-last dash-separated segment, so `n` never
-/// contains a dash.
+/// `stats` reads the stamp as the second-to-last dash segment, so `n` never holds a dash. Why: #2981.
 fn run_id(workload: &str, profile: &str, stamp: u64, n: &str) -> String {
     format!("{workload}-{profile}-{stamp}-{n}")
 }
 
-/// Claim a run directory of this run's own under `root`, created
-/// EXCLUSIVELY, and return its id with it (#2981). The first candidate's
-/// last segment is the run's ordinal `i`; when that directory already exists
-/// (an earlier run of the same workload and profile in the same second, from
-/// this process or another), the next candidates are `i.2`, `i.3`, and so
-/// on. A run id therefore names exactly one run, and a run never writes into
-/// a directory it did not create.
+/// Created exclusively: a run never writes into a directory it did not create. Why: #2981.
 fn claim_run_dir(
     root: &Path,
     workload: &str,
@@ -892,20 +716,11 @@ fn claim_run_dir(
 }
 
 pub fn lab_workloads() -> Vec<String> {
-    // Matches `lab_run`'s workload user-tier resolution above.
     let user_root = paths::resolve(ResolveScope::ForceUser).root;
     list_available(Some(&user_root))
 }
 
-/// (#489) Phase 2 — read the provider-written `<run_dir>/manifest.json`,
-/// merge in a `fixture` section carrying baseline_hash + source path,
-/// bump schema_version to 4, write it back. Provider stays unaware of
-/// fixture provenance; lab is the orchestration layer that knows what
-/// source fed the COW clone.
-///
-/// Best-effort: errors are returned (caller decides how loudly to log)
-/// but never abort the dispatch — fixture metadata is observability,
-/// not correctness.
+/// Best-effort: the caller logs an error and the run goes on. Why: #489.
 fn enrich_manifest_with_fixture_info(
     run_dir: &Path,
     baseline_hash: Option<&str>,
@@ -917,19 +732,7 @@ fn enrich_manifest_with_fixture_info(
     }
     let mut manifest = RunManifest::read(run_dir)?;
 
-    // The fixture object names what the model started from. Phase 3
-    // will add `name` + `satisfies` + `manifest_version` once the
-    // registry resolver is wired in.
-    //
-    // (#496) source_path semantics for `dm lab compare`'s cross-run
-    // string-equality:
-    //   - source exists → canonicalized absolute path (stable across
-    //     runs; the rare canonicalize failure on an existing dir, e.g.
-    //     a permissions quirk, falls back to the raw path).
-    //   - source does NOT exist (self-contained workload populated by
-    //     the provider's setup()) → `null`, an explicit "no
-    //     source" signal rather than a non-canonical raw path that
-    //     would spuriously mismatch a canonicalized run.
+    // `null` when the source does not exist: a raw path would falsely mismatch in `lab compare`. Why: #496.
     let source_path = source_sandbox_dir.exists().then(|| {
         source_sandbox_dir
             .canonicalize()
@@ -942,16 +745,11 @@ fn enrich_manifest_with_fixture_info(
         baseline_hash: Some(baseline_hash.map(str::to_string)),
         extras: Default::default(),
     });
-    // (#2494) RAISE to 4, never lower. This enricher mints v4 to mean
-    // "has a `fixture` block", but it runs AFTER the provider, which
-    // may already have written a HIGHER version for a field of its own
-    // (v5 = "has `verify`"). An unconditional insert here silently
-    // downgraded that, stamping v4 onto a manifest that really is v5.
+    // Raise, never lower: the provider may have written a higher version. Why: #2494.
     manifest.raise_schema_version(4);
-    // What built this darkmux, so a shared result names it (`lab submit`).
+    // A shared result names the darkmux that produced it. Why: #3342.
     manifest.darkmux = Some(darkmux_types::build_info());
-    // The OS name at the run. A rolling release has no install time, so a
-    // later submit cannot recover the name from the machine (#3367).
+    // A rolling release has no install time, so a later submit cannot recover the name. Why: #3367.
     if manifest.os.is_none() {
         manifest.os = darkmux_platform::current().os_release().map(|r| r.name).filter(|n| !n.is_empty());
     }
@@ -959,27 +757,19 @@ fn enrich_manifest_with_fixture_info(
     Ok(())
 }
 
-/// (#3397) Write the snapshot taken when the run started into its manifest,
-/// with the model its replies said answered, for `lab submit` (run manifest
-/// 1.3). Best-effort like the fixture
-/// enrichment: a run whose provider wrote no manifest cannot be submitted
-/// anyway.
+/// Best-effort: a run with no manifest cannot be submitted anyway. Why: #3397.
 fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::ModelHardware]) -> Result<()> {
     if !run_dir.join(MANIFEST_FILE).exists() {
         return Ok(());
     }
     let mut manifest = RunManifest::read(run_dir)?;
     manifest.model_hardware = Some(snapshot.to_vec());
-    // The model the run's replies said answered, now that they are all in.
     let trajectory = fs::read_to_string(run_dir.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap_or_default();
     manifest.served_model = crate::lab::manifest::served_model_in(&trajectory);
     manifest.write(run_dir)
 }
 
-/// (#3361) Name the eval's own workload document in the run's `fixture`
-/// block: `eval_dir`, the document's path relative to the fixture, and its
-/// sha256, so `lab submit` can prove the run used the document at the
-/// fixture commit it names.
+/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361.
 fn record_eval_workload(run_dir: &Path, home: &crate::workloads::load::EvalHome, id: &str) -> Result<()> {
     let doc = home.document(id).ok_or_else(|| anyhow!("the eval no longer defines workload `{id}`"))?;
     let rel = doc
@@ -998,48 +788,17 @@ fn record_eval_workload(run_dir: &Path, home: &crate::workloads::load::EvalHome,
     manifest.write(run_dir)
 }
 
-/// (#490, #2613) Phase 3 — resolve the source sandbox for a workload.
-///
-/// Resolution order:
-///   1. If `workload.requires_fixture` is set, look up a registered
-///      fixture satisfying it via the lab registry. The registry is
-///      consulted at the darkmux root — `ResolveScope::ForceUser`, independent
-///      of `paths` below. With `DARKMUX_HOME` unset, or set to an absolute
-///      path, a fixture registered once is visible from every directory. A
-///      `DARKMUX_HOME` set to a RELATIVE path
-///      is a separate, pre-existing gap `paths::resolve` still has: the
-///      value is used verbatim after tilde expansion with no
-///      canonicalization, so it resolves against cwd and reproduces the
-///      exact #2613 symptom (register from one directory, "vanish" from
-///      another) even with the override set. Not fixed here — tracked
-///      separately for `paths::resolve` itself as #2664. If found, use
-///      that fixture's path as the source. If no fixture satisfies,
-///      return an operator-actionable error pointing at
-///      `dm lab fixture register`.
-///   2. Otherwise fall back to `{paths.sandboxes}/<workload-id>/` (the
-///      default location for workloads with `setupContent` or no external
-///      dependency).
-///
-/// The pre-#490 `DARKMUX_SANDBOX_<WORKLOAD-ID>` env-var path has been
-/// removed cleanly per the `no-compat-baggage-pre-1.0` doctrine. The
-/// fixture registry (Phase 2 + 4) is the only persistent binding.
+/// The registry resolves at the darkmux root, never from `paths` or the cwd. Why: #2613.
 pub(crate) fn resolve_source_sandbox(
     loaded: &crate::workloads::types::LoadedWorkload,
     paths: &paths::DarkmuxPaths,
 ) -> Result<std::path::PathBuf> {
-    // (#3361) A workload its eval defines runs on that eval's fixture (the
-    // load already checked it binds it), never on another that satisfies
-    // the same requirement.
+    // An eval's workload runs on that eval's fixture, never on another that satisfies the requirement. Why: #3361.
     if let Some(home) = crate::workloads::load::eval_home_of(loaded) {
         return Ok(home.fixture_dir);
     }
     if let Some(requires) = &loaded.manifest.workload.requires_fixture {
-        // (#871) Fixture matching is LITERAL today — `find_satisfying` compares
-        // the `satisfies` string for exact equality. A semver range operator in
-        // the version part would therefore silently never match a registered
-        // fixture, surfacing as a confusing "no fixture matches" for one that IS
-        // registered. Reject the operator syntax loudly with a pointer instead
-        // (full semver tracked in #496).
+        // Matching is literal (#496), so a range operator would silently never match. Why: #871.
         if let Some((name, ver)) = requires.split_once('@') {
             if ver.starts_with(['>', '<', '^', '~', '=']) {
                 return Err(anyhow!(
@@ -1080,8 +839,7 @@ pub(crate) fn resolve_source_sandbox(
     }
 }
 
-/// (#3361) When the eval's own document won over a copy in the user tier,
-/// say so: the copy is not what ran.
+/// Says when the eval's document won over a copy in the user tier. Why: #3361.
 fn shadowed_note(loaded: &crate::workloads::types::LoadedWorkload, user_root: &Path) -> Option<String> {
     if loaded.source != crate::workloads::types::WorkloadSource::Eval {
         return None;
@@ -1097,26 +855,19 @@ fn shadowed_note(loaded: &crate::workloads::types::LoadedWorkload, user_root: &P
     ))
 }
 
-/// (#2902 re-review C3) The role `loaded`'s provider dispatches as; `None`
-/// when the provider is not registered or dispatches no single role.
+/// `None` when the provider dispatches as no single role. Why: #2902.
 fn workload_role(loaded: &crate::workloads::types::LoadedWorkload) -> Option<String> {
     with_provider(&loaded.manifest.workload.provider, |p| p.dispatch_role(loaded)).ok().flatten()
 }
 
-/// (#2902 re-review C4) The role workload `workload_id` dispatches as, for a
-/// caller that sizes something for that dispatch before the run (the loop
-/// lab's A/B brief). Loads the workload the way `lab run` does.
+/// For a caller that sizes something before the run, such as the loop lab's brief. Why: #2902.
 pub fn workload_dispatch_role(workload_id: &str) -> Option<String> {
     let user_workloads_root = paths::resolve(ResolveScope::ForceUser).root;
     let loaded = load(workload_id, Some(user_workloads_root.as_path())).ok()?;
     workload_role(&loaded)
 }
 
-/// The profile a lab run is on (see the call site): an explicit
-/// `--profile`, else the role's `role_profiles` binding (`mapped`, which must
-/// name a defined profile: a loud error otherwise, contract 7), else
-/// `default_profile`. Pure over `mapped` so the bound arm is testable
-/// (`config_access` is empty under test builds, #811).
+/// `mapped` is a parameter because config reads are empty in test builds. Why: #811.
 fn run_profile_name(
     requested: Option<&str>,
     role: Option<&str>,
@@ -1144,11 +895,7 @@ fn run_profile_name(
 
 #[cfg(test)]
 mod tests {
-    /// (#2947) `lab run` (via `lab_run`) refuses an unregistered value in
-    /// every setting the `LabRun` scope consumes, under its OWN label,
-    /// before writing anything: a refusal from the dispatch primitive
-    /// further down would read `dispatch:` and would mean a run directory
-    /// was already minted.
+    /// A refusal further down would come after a run dir was minted. Why: #2947.
     #[serial_test::serial]
     #[test]
     fn lab_run_refuses_bad_enum_config_before_minting() {
@@ -1185,9 +932,7 @@ mod tests {
         assert!(exercised >= 3, "only {exercised} LabRun-scope settings exercised");
     }
 
-    /// (#2902 re-review C3) `lab run` picks the profile for the role the
-    /// PROVIDER reports it dispatches, not the manifest role or
-    /// `runtime.default_role` guessed on its behalf.
+    /// Why: #2902.
     #[test]
     fn the_run_role_is_the_providers_dispatch_role() {
         use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, WorkloadProvider};
@@ -1236,10 +981,7 @@ mod tests {
         assert_eq!(super::workload_role(&loaded).as_deref(), Some("provider-role"));
     }
 
-    /// (#2902) A lab run with no `--profile` is stamped (and run) on the
-    /// profile its role is bound to, like `darkmux dispatch <role>`; an
-    /// explicit `--profile` still wins; unbound falls to `default_profile`;
-    /// a binding to an undefined profile is loud.
+    /// Why: #2902.
     #[test]
     fn a_lab_run_honors_the_roles_profile_binding() {
         let reg: darkmux_types::ProfileRegistry = serde_json::from_str(
@@ -1259,17 +1001,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// RAII guard that changes the process cwd for the test's duration and
-    /// restores it on drop — mirrors `workloads::load`'s test-only `CwdGuard`
-    /// (#2432/#2553). Every caller MUST be `#[serial_test::serial]` — cwd is
-    /// a process-global resource, and `serial_test` only coordinates among
-    /// ANNOTATED tests, not any unannotated test elsewhere in this crate
-    /// that happens to read/write cwd too. RAII (not manual set/restore)
-    /// matters here specifically because these tests assert on the fix
-    /// under test: an assertion panic mid-test must still restore cwd, or a
-    /// red-proof run (which is EXPECTED to panic when the fix is reverted)
-    /// leaks the temp cwd into every test that runs after it in the same
-    /// `cargo test` process.
+    /// Restores the cwd on unwind too; every caller needs `#[serial_test::serial]`. Why: #2553.
     struct CwdGuard {
         prev: std::path::PathBuf,
     }
@@ -1288,28 +1020,7 @@ mod tests {
         }
     }
 
-    /// RAII guard for the darkmux state root, for the same
-    /// red-proof-must-still-clean-up reason as `CwdGuard`.
-    ///
-    /// (#2718) Backed by
-    /// [`darkmux_types::test_isolation::IsolatedState`], which pins EVERY
-    /// darkmux write destination under one throwaway root — then re-points
-    /// the ones this fixture stages at `dir`.
-    ///
-    /// The `DARKMUX_HOME`-only version this replaces was the guard class
-    /// #2693 retired in `darkmux-crew` and left standing here: correct
-    /// about its one variable and silent about the other twelve. It is
-    /// insufficient in BOTH directions. `lab_dir()` reads
-    /// `env(DARKMUX_LAB_DIR) > config.dirs.runs > <root>/runs`, so an
-    /// operator with `DARKMUX_LAB_DIR` exported had `list_runs` scan THAT
-    /// directory rather than the fixture — the same shape as the ambient
-    /// `DARKMUX_HOME` failure the old doc comment describes, one variable
-    /// over. And in the other direction, every destination the test never
-    /// names stayed pointed at the operator's real tree.
-    ///
-    /// No `Drop` of its own: `IsolatedState` recorded the pre-guard value
-    /// of each variable at construction, including the three re-pointed
-    /// below, so its own restore hands all of them back exactly.
+    /// Isolates every write destination, then re-points this fixture's own at `dir`. Why: #2718.
     pub(super) struct HomeGuard {
         _isolated: darkmux_types::test_isolation::IsolatedState,
     }
@@ -1319,27 +1030,15 @@ mod tests {
             let isolated = darkmux_types::test_isolation::IsolatedState::new();
             // SAFETY: every caller holds `#[serial_test::serial]`.
             unsafe {
-                // OUTRANKS `DARKMUX_HOME` in `user_state_root()`.
                 std::env::set_var("DARKMUX_HOME", dir);
-                // OUTRANKS it in `lab_dir()`, which is what `list_runs`
-                // and `run` actually resolve through.
+                // `lab_dir()` reads this ahead of the darkmux root.
                 std::env::set_var("DARKMUX_LAB_DIR", dir.join("runs"));
             }
             Self { _isolated: isolated }
         }
     }
 
-    /// RAII guard that scopes the REAL `HOME` env var (which
-    /// `dirs::home_dir()` reads) and force-clears `DARKMUX_HOME` for the
-    /// duration, restoring both on drop. `HomeGuard` above sets
-    /// `DARKMUX_HOME`, the bootstrap override that short-circuits
-    /// `paths::resolve` — the wrong tool for a test that wants the default
-    /// `~/.darkmux` root. Setting `HOME` instead moves `dirs::home_dir()`'s
-    /// answer without pre-empting that default. Clearing
-    /// `DARKMUX_HOME` too matters for the same reason the operator's
-    /// standing note does (`env -u DARKMUX_HOME HOME=<tmp>`): an ambient
-    /// `DARKMUX_HOME` in the shell running `cargo test` would otherwise
-    /// still win and mask the test's real HOME override.
+    /// Moves the real home and clears the darkmux home override, which would win over it. Why: #2613.
     struct RealHomeGuard {
         prev_home: Option<std::ffi::OsString>,
         prev_darkmux_home: Option<std::ffi::OsString>,
@@ -1375,23 +1074,14 @@ mod tests {
         }
     }
 
-    // (#2590) `lab_workloads()` resolves the workload user tier via
-    // `paths::resolve(ResolveScope::ForceUser)`, which reads `DARKMUX_HOME` —
-    // a process-global. This test itself mutates neither, but a concurrent
-    // unannotated test could still be surprised by an in-flight guard from a
-    // SERIAL test above it if it asserted on the resolved root; it doesn't
-    // (panic-freedom only, and `list_available` tolerates any dir, existing
-    // or not), so it's serial here purely for auditability, not necessity.
+    // Serial because the workload user tier reads a process-global. Why: #2590.
     #[serial_test::serial]
     #[test]
     fn workloads_returns_strings_without_panicking() {
-        // Just verify the function doesn't panic on a fresh user dir.
         let _ = lab_workloads();
     }
 
-    /// The workload USER tier is not cwd-sensitive: a
-    /// `.darkmux/workloads/<id>.json` planted in the shell's cwd must not
-    /// resolve, and must not appear in `lab workload list`.
+    /// Why: #2590.
     #[serial_test::serial]
     #[test]
     fn workload_listing_ignores_a_cwd_local_darkmux_dir() {
@@ -1407,8 +1097,6 @@ mod tests {
         )
         .unwrap();
 
-        // An empty, isolated home — nothing here defines `cwd-only-ghost`,
-        // so if it resolves at all, it can only have come from the cwd.
         let home = TempDir::new().unwrap();
         let _home_guard = RealHomeGuard::set(home.path());
         let _cwd_guard = CwdGuard::new(project.path());
@@ -1420,18 +1108,13 @@ mod tests {
             "a cwd-local .darkmux/workloads/<id>.json must not resolve as a \
              workload — the user tier is forced home (#2590); ids={ids:?}"
         );
-        // Sanity: the embedded set is still there — this isn't an empty
-        // list masquerading as a pass.
         assert!(
             ids.contains(&"quick-q".to_string()),
             "the embedded built-ins must still be listed; ids={ids:?}"
         );
     }
 
-    /// The counterpart of `workload_listing_ignores_a_cwd_local_darkmux_dir`
-    /// for the actual DISPATCH path, not just the listing: `lab_run` must
-    /// also refuse to resolve a workload id that exists ONLY in a cwd-local
-    /// `.darkmux/workloads/`.
+    /// Why: #2590.
     #[serial_test::serial]
     #[test]
     fn run_ignores_a_cwd_local_darkmux_dir_for_workload_lookup() {
@@ -1447,8 +1130,6 @@ mod tests {
         )
         .unwrap();
 
-        // An empty, isolated home — nothing here defines `cwd-only-ghost`
-        // either, so the ONLY way it could resolve is via the cwd.
         let home = TempDir::new().unwrap();
         let _home_guard = RealHomeGuard::set(home.path());
         let _cwd_guard = CwdGuard::new(project.path());
@@ -1471,34 +1152,19 @@ mod tests {
         );
     }
 
-    // (#488) Phase 1 — per-run COW sandbox isolation invariants. These
-    // tests exercise the lab/run.rs orchestration directly (not via
-    // provider dispatch) so they don't require a live runtime / docker /
-    // LMStudio. The provider-side `sandbox` field substitution is
-    // tested elsewhere in coding_task.rs's test module.
 
-    /// Two consecutive runs against the same workload must produce
-    /// two distinct per-run sandbox dirs, each independent of the
-    /// other. This is the load-bearing isolation that eliminates
-    /// the cross-run contamination surfaced in Beat 55.
-    ///
-    /// Test-only flow: we invoke `cow_clone_dir` + `per_run_sandbox`
-    /// construction directly, simulating what `lab_run` does without
-    /// requiring a working provider/runtime stack.
+    /// Why: #488.
     #[test]
     fn per_run_sandbox_dirs_are_isolated() {
         use crate::lab::cow_clone::cow_clone_dir;
 
         let tmp = TempDir::new().unwrap();
-        // Simulate a source sandbox (what a workload's
-        // resolve_sandbox_dir() would return).
         let source_sandbox = tmp.path().join("source-sandbox");
         std::fs::create_dir_all(&source_sandbox).unwrap();
         std::fs::write(source_sandbox.join("baseline.txt"), "baseline").unwrap();
         std::fs::create_dir_all(source_sandbox.join("tests")).unwrap();
         std::fs::write(source_sandbox.join("tests/a.test.js"), "test('a')").unwrap();
 
-        // Simulate two per-run dirs (what lab_run loops produce).
         let runs_dir = tmp.path().join("runs");
         std::fs::create_dir_all(&runs_dir).unwrap();
         let run_1_dir = runs_dir.join("run-1");
@@ -1512,7 +1178,6 @@ mod tests {
         cow_clone_dir(&source_sandbox, &run_1_sandbox).unwrap();
         cow_clone_dir(&source_sandbox, &run_2_sandbox).unwrap();
 
-        // Each per-run sandbox has the baseline content.
         assert_eq!(
             std::fs::read_to_string(run_1_sandbox.join("baseline.txt")).unwrap(),
             "baseline"
@@ -1522,11 +1187,9 @@ mod tests {
             "baseline"
         );
 
-        // Mutate run 1 — it should NOT affect run 2 OR the source.
         std::fs::write(run_1_sandbox.join("baseline.txt"), "run-1-edit").unwrap();
         std::fs::write(run_1_sandbox.join("tests/a.test.js"), "test('a-modified')").unwrap();
 
-        // Run 2 still has the original baseline.
         assert_eq!(
             std::fs::read_to_string(run_2_sandbox.join("baseline.txt")).unwrap(),
             "baseline",
@@ -1538,7 +1201,6 @@ mod tests {
             "run 2's test file got run 1's edit — isolation broken"
         );
 
-        // Source is also untouched.
         assert_eq!(
             std::fs::read_to_string(source_sandbox.join("baseline.txt")).unwrap(),
             "baseline",
@@ -1546,9 +1208,6 @@ mod tests {
         );
     }
 
-    /// (#490) Phase 3 — `resolve_source_sandbox` returns the
-    /// default-path location when the workload has no
-    /// `requires_fixture` field.
     #[test]
     fn resolver_falls_back_to_default_sandbox_when_no_requires_fixture() {
         use crate::workloads::types::{LoadedWorkload, WorkloadManifest, WorkloadSource, WorkloadSpec};
@@ -1591,10 +1250,7 @@ mod tests {
         assert_eq!(resolved, paths.sandboxes.join("demo"));
     }
 
-    /// (#871) A semver range operator in `requires_fixture` is rejected LOUDLY
-    /// — matching is literal today (#496 tracks real semver), so a `>=`-style
-    /// requirement that would silently never match a registered fixture must
-    /// error with a clear pointer instead.
+    /// Why: #871.
     #[test]
     fn resolver_rejects_semver_operator_in_requires_fixture() {
         use crate::workloads::types::{LoadedWorkload, WorkloadManifest, WorkloadSource, WorkloadSpec};
@@ -1643,11 +1299,7 @@ mod tests {
         );
     }
 
-    /// (#490) Phase 3 — happy path: register a fixture whose
-    /// `.fixture.json::satisfies` matches a workload's
-    /// `requires_fixture`, resolve → returns the fixture's path.
-    /// (#3361) A registered fixture with an `eval_dir` at `dir`, defining
-    /// workload `id` (bound to `satisfies` unless `requires` says otherwise).
+    /// `requires` defaults to `satisfies`.
     fn eval_fixture(dir: &Path, satisfies: &str, id: &str, requires: Option<&str>) {
         std::fs::create_dir_all(dir.join("eval/workloads")).unwrap();
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -1677,11 +1329,7 @@ mod tests {
         registry.save(&default_registry_path(&paths::DarkmuxPaths::under_root(root.to_path_buf()))).unwrap();
     }
 
-    /// (#3396 re-review) A registered fixture whose manifest does not load
-    /// defines workloads nobody can look up. `lab run <id>` of a workload it
-    /// defines names that fixture, its manifest and the problem, instead of
-    /// a bare "not found": for an unreadable `schema_version` and for a 1.2
-    /// manifest without `eval_dir`, through the one mechanism.
+    /// Why: #3396.
     #[test]
     #[serial_test::serial]
     fn a_workload_of_an_unreadable_registered_fixture_names_the_fixture_not_not_found() {
@@ -1702,8 +1350,7 @@ mod tests {
         }
     }
 
-    /// (#3386) A criterion's anchor is checked against the fixture the run
-    /// will copy before any model runs, not first when the run is graded.
+    /// Why: #3386.
     #[test]
     #[serial_test::serial]
     fn a_criterion_anchor_missing_from_the_fixture_is_refused_before_the_run() {
@@ -1730,7 +1377,6 @@ mod tests {
         assert!(err.contains("workload \"pg\"") && err.contains("occurs 0 times in src/a.js"), "{err}");
     }
 
-    /// (#3363) Rewrite a fixture's `.fixture.json` to declare `schema`.
     fn declare_schema(dir: &Path, schema: &str) {
         let path = dir.join(".fixture.json");
         let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -1750,15 +1396,11 @@ mod tests {
         }
     }
 
-    /// (#3363) A schema-1.2 eval owns its roles: a workload bound to it whose
-    /// checkout lacks `eval/roles/<id>.json` or `.md` is refused before any
-    /// run directory is claimed or any model chosen, naming the missing file,
-    /// although darkmux compiles the role in. Once the eval carries both, the
-    /// run reads them and records `eval`.
+    /// Why: #3363.
     #[test]
     #[serial_test::serial]
     fn a_workload_whose_schema_1_2_eval_lacks_its_role_is_refused_before_the_run() {
-        // The role is the provider's to name, as `main` registers them.
+        // The role is the provider's to name, so the real providers must be registered.
         let _ = crate::providers::register_builtins();
         let tmp = TempDir::new().unwrap();
         let _home_guard = HomeGuard::set(tmp.path());
@@ -1768,7 +1410,6 @@ mod tests {
         register_all(tmp.path(), &[("eval-fx", &eval)]);
 
         let err = format!("{:#}", lab_run(one_run("pg")).unwrap_err());
-        // The prompt provider's default role; the registry canonicalizes the checkout's path.
         assert!(err.contains("eval-fx/eval/roles/code-reviewer.json is missing"), "names the missing role file: {err}");
         assert!(err.contains("the eval must carry its roles"), "{err}");
         assert!(!tmp.path().join("runs").exists(), "refused before a run directory is claimed");
@@ -1789,9 +1430,7 @@ mod tests {
         assert_eq!(inputs.source(), darkmux_flow::payload::RoleInputSource::Eval);
     }
 
-    /// (#3831) A workload whose declared runtimes darkmux cannot supply is
-    /// refused by `lab run` before a run directory is claimed, a profile is
-    /// chosen or any model loads, naming the runtime and the version.
+    /// Why: #3831.
     #[test]
     #[serial_test::serial]
     fn a_workload_declaring_a_runtime_darkmux_cannot_supply_is_refused_before_the_run() {
@@ -1811,13 +1450,7 @@ mod tests {
         assert!(!tmp.path().join("runs").exists(), "refused before a run directory is claimed");
     }
 
-    /// (#3363) darkmux still runs pepper-grinder 2.2 unchanged: its shape is a
-    /// `.fixture.json` at schema 1.1 with `eval_dir: "eval"`, a coding-task
-    /// workload in `eval/workloads/` running `coder`, and no roles anywhere.
-    /// The run reads darkmux's compiled-in coder (recorded `builtin`). That
-    /// the dispatch then sends the compiled-in bytes, whatever the home
-    /// folder holds, is the crew's
-    /// `a_legacy_eval_with_no_roles_runs_the_builtin_role_and_records_builtin`.
+    /// The shape of pepper-grinder 2.2, which must keep running unchanged. Why: #3363.
     #[test]
     #[serial_test::serial]
     fn a_schema_1_1_eval_with_no_roles_runs_on_darkmuxs_builtin_role() {
@@ -1840,7 +1473,6 @@ mod tests {
         check_fixture_and_read_role(&mut loaded, &paths).expect("a legacy eval with no roles runs the built-in coder");
         assert_eq!(loaded.lab_inputs, Some(darkmux_crew::dispatch::LabInputs::Builtin));
 
-        // With `roles/coder.*` at its root, the same eval runs those (legacy).
         std::fs::create_dir_all(eval.join("roles")).unwrap();
         let builtin_json = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/builtin/roles/coder.json"),
@@ -1853,8 +1485,7 @@ mod tests {
         assert_eq!(inputs.source(), darkmux_flow::payload::RoleInputSource::LegacyRoot);
     }
 
-    /// (#3363) A schema-1.2 eval's role files live in its `eval_dir`, so they
-    /// never reach the model's sandbox; a legacy eval's root `roles/` does.
+    /// Why: #3363.
     #[test]
     #[serial_test::serial]
     fn a_schema_1_2_evals_role_files_never_reach_the_sandbox() {
@@ -1877,8 +1508,7 @@ mod tests {
         assert!(reached.is_empty(), "the eval's role reached the model's sandbox: {reached:?}");
         assert!(!per_run.join("eval").exists());
 
-        // The inverse, which is the difference the schema makes: a legacy
-        // eval's root `roles/` is cloned into the sandbox like any file.
+        // The inverse: a legacy eval's root `roles/` is cloned like any file.
         let legacy = tmp.path().join("legacy-fx");
         eval_fixture(&legacy, "pg@2.0", "pg-legacy", None);
         declare_schema(&legacy, "1.1");
@@ -1891,12 +1521,7 @@ mod tests {
         assert!(!legacy_run.join("eval").exists(), "the eval folder is pruned at every schema");
     }
 
-    /// (#3396 re-review, from #3361) A fixture-bound run prunes the
-    /// `eval_dir` its manifest declared at the preflight, and never reads the
-    /// manifest again: one that goes missing (a dangling link, a checkout to
-    /// a commit without it) or stops loading mid-`runs: N` still keeps the
-    /// grader and the roles out of every run's sandbox. A manifest that is
-    /// already missing at the preflight refuses the run.
+    /// Why: #3396.
     #[test]
     #[serial_test::serial]
     fn a_bound_fixtures_eval_dir_is_pinned_at_the_preflight_and_never_reread() {
@@ -1922,7 +1547,6 @@ mod tests {
             assert!(!per_run.join("eval").exists(), "{change}: the grader's folder reached the model's sandbox");
         }
 
-        // Missing before the run: a workload bound to it is refused at the preflight.
         std::fs::remove_file(eval.join(".fixture.json")).unwrap();
         std::fs::create_dir_all(tmp.path().join("workloads")).unwrap();
         std::fs::write(
@@ -1935,10 +1559,7 @@ mod tests {
         assert!(err.contains(".fixture.json"), "{err}");
     }
 
-    /// (#3396 re-review) A run bound to no fixture clones its
-    /// `{sandboxes}/<id>/` source as before, even when a `.fixture.json`
-    /// darkmux did not write sits there: it is read leniently, and never
-    /// blocks the run.
+    /// Why: #3396.
     #[test]
     #[serial_test::serial]
     fn a_run_bound_to_no_fixture_clones_past_a_stray_fixture_json() {
@@ -1954,7 +1575,6 @@ mod tests {
         assert!(per_run.join("a.txt").is_file());
     }
 
-    /// A workload with no source sandbox gets an empty one, and no baseline.
     #[test]
     fn a_missing_source_materializes_an_empty_sandbox() {
         let tmp = TempDir::new().unwrap();
@@ -1963,7 +1583,6 @@ mod tests {
         assert!(per_run.is_dir());
     }
 
-    /// Every file under `dir`, recursively.
     fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -1982,7 +1601,7 @@ mod tests {
     fn an_eval_defined_workload_wins_over_a_user_copy_and_runs_on_its_own_fixture() {
         let tmp = TempDir::new().unwrap();
         let _home_guard = HomeGuard::set(tmp.path());
-        // Another checkout satisfying the same requirement, registered first by name.
+        // Satisfies the same requirement and sorts first by name.
         let other = tmp.path().join("a-other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join(".fixture.json"), r#"{"name": "a", "satisfies": "pg@2.1"}"#).unwrap();
@@ -2057,8 +1676,7 @@ mod tests {
         assert_eq!(written["fixture"]["baseline_hash"], "h");
     }
 
-    /// (#3361 review) A checkout cannot point the eval's workload at a file
-    /// outside it, or its eval folder at a folder the sandbox would keep.
+    /// Why: #3361.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
@@ -2069,7 +1687,6 @@ mod tests {
         let outside = tmp.path().join("outside.json");
         std::fs::write(&outside, r#"{"workload":{"id":"pg","provider":"prompt","prompt":"outside","requires_fixture":"pg@2.1"}}"#).unwrap();
 
-        // The document itself is a link out of the checkout.
         let linked_doc = tmp.path().join("linked-doc");
         eval_fixture(&linked_doc, "pg@2.1", "pg", None);
         std::fs::remove_file(linked_doc.join("eval/workloads/pg.json")).unwrap();
@@ -2086,7 +1703,6 @@ mod tests {
             assert!(home.document(id).is_none(), "{id}");
         }
 
-        // The eval folder itself is a link: the clone refuses it.
         let linked_dir = tmp.path().join("linked-dir");
         std::fs::create_dir_all(linked_dir.join("secret")).unwrap();
         std::fs::write(linked_dir.join("secret/mutant.txt"), "secret").unwrap();
@@ -2099,8 +1715,7 @@ mod tests {
         assert!(!per_run.join("secret").exists());
     }
 
-    /// (#3361 review) The document that runs is the one that is recorded: a
-    /// file must be named for the id it declares.
+    /// Why: #3361.
     #[test]
     #[serial_test::serial]
     fn an_eval_document_must_be_named_for_its_id() {
@@ -2118,8 +1733,7 @@ mod tests {
         assert!(err.contains("declares id \"other\"") && err.contains("named for \"pg\""), "{err}");
     }
 
-    /// (#3361 review) The preflight checks the fixture the eval workload runs
-    /// on, not the first registered one satisfying the same requirement.
+    /// Why: #3361.
     #[test]
     #[serial_test::serial]
     fn the_preflight_checks_the_evals_own_fixture() {
@@ -2140,7 +1754,6 @@ mod tests {
         assert!(refusal.contains("bogus_key"), "the eval's own bad manifest went unchecked: {refusal}");
     }
 
-    /// Pins the load-bearing end-to-end resolution.
     #[test]
     #[serial_test::serial]
     fn resolver_returns_registered_fixture_path_when_requires_matches() {
@@ -2150,15 +1763,9 @@ mod tests {
         };
         use std::collections::BTreeMap;
         let tmp = TempDir::new().unwrap();
-        // The registry lookup inside `resolve_source_sandbox` resolves
-        // independently via `ResolveScope::ForceUser`, NOT through the `paths`
-        // argument below. Point `DARKMUX_HOME` at this same tmp root so the fixture this test registers at
-        // `default_registry_path(&paths)` is the SAME file the resolver
-        // actually reads.
+        // The resolver reads the registry at the darkmux root, not from `paths`. Why: #2613.
         let _home_guard = HomeGuard::set(tmp.path());
-        // Realistic darkmux home layout — registry lives at root.
         let paths = paths::DarkmuxPaths::under_root(tmp.path().to_path_buf());
-        // Create fixture dir with .fixture.json declaring satisfies.
         let fixture_dir = tmp.path().join("my-fx");
         std::fs::create_dir_all(&fixture_dir).unwrap();
         std::fs::write(
@@ -2168,12 +1775,10 @@ mod tests {
         .unwrap();
         std::fs::write(fixture_dir.join("source.txt"), "baseline").unwrap();
 
-        // Register the fixture (mimics what dm lab register does).
         let mut registry = LabRegistry::default();
         registry.register(&fixture_dir, None, false).unwrap();
         registry.save(&default_registry_path(&paths)).unwrap();
 
-        // Workload declares the matching requires_fixture.
         let loaded = LoadedWorkload {
             manifest: WorkloadManifest {
                 schema_version: None,
@@ -2208,16 +1813,11 @@ mod tests {
         };
 
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
-        // Expect the canonicalized fixture dir.
         let expected = fixture_dir.canonicalize().unwrap();
         assert_eq!(resolved, expected);
     }
 
-    /// (#490, #496) Phase 3 ships LITERAL string-matching in
-    /// `find_satisfying`. Workloads that use semver operators like
-    /// `>=1.0` will NOT resolve against fixtures declaring `1.0`.
-    /// This test pins the gap until semver matching lands so the
-    /// behavior change becomes explicit if/when semver is added.
+    /// Pins the gap: matching is literal until #496 lands, then this flips.
     #[test]
     #[serial_test::serial]
     fn resolver_does_not_match_semver_operator_yet() {
@@ -2240,9 +1840,6 @@ mod tests {
         registry.register(&fixture_dir, None, false).unwrap();
         registry.save(&default_registry_path(&paths)).unwrap();
 
-        // Workload uses semver operator — current resolver does
-        // literal compare, so this MUST NOT match. When semver
-        // lands, this test flips intentionally.
         let loaded = LoadedWorkload {
             manifest: WorkloadManifest {
                 schema_version: None,
@@ -2283,19 +1880,12 @@ mod tests {
         );
     }
 
-    /// (#490) Phase 3 — when `requires_fixture` is set, the resolver
-    /// consults the lab registry. Missing registry / unsatisfied
-    /// requirement → operator-actionable error pointing at the
-    /// registry CLI verbs.
     #[test]
     #[serial_test::serial]
     fn resolver_errors_when_required_fixture_not_registered() {
         use crate::workloads::types::{LoadedWorkload, WorkloadManifest, WorkloadSource, WorkloadSpec};
         use std::collections::BTreeMap;
         let tmp = TempDir::new().unwrap();
-        // (#2613) See the comment in `resolver_returns_registered_fixture_path_when_requires_matches`
-        // — the registry lookup resolves independently via `ForceUser`, so
-        // point `DARKMUX_HOME` at this test's tmp root.
         let _home_guard = HomeGuard::set(tmp.path());
         let paths = paths::DarkmuxPaths::under_root(tmp.path().to_path_buf());
         let loaded = LoadedWorkload {
@@ -2335,22 +1925,13 @@ mod tests {
         assert!(msg.contains("never-registered@1.0"), "got: {msg}");
         assert!(msg.contains("darkmux lab fixture register"), "got: {msg}");
         assert!(msg.contains("darkmux lab fixture list"), "got: {msg}");
-        // (#2613) The registry error still names the exact path consulted —
-        // that visibility guarantee from the #2590 follow-up is preserved,
-        // it just now always names the home-tier registry rather than
-        // hedging on which of two roots was consulted.
         assert!(
             msg.contains(&paths.root.join("lab-registry.json").display().to_string()),
             "error must name the registry path actually consulted: got: {msg}"
         );
     }
 
-    /// (#2613) THE core regression: the fixture registry must resolve the
-    /// SAME root regardless of a project-local `.darkmux/` in cwd — no
-    /// `DARKMUX_HOME` override involved, just a genuine `HOME` plus a
-    /// project directory that happens to have its own `.darkmux/`. Before
-    /// this fix, `resolve_source_sandbox`'s registry lookup could land on a
-    /// project-local registry; it must not.
+    /// Why: #2613.
     #[test]
     #[serial_test::serial]
     fn resolver_fixture_registry_ignores_project_local_darkmux_in_cwd() {
@@ -2360,7 +1941,6 @@ mod tests {
         let real_home = TempDir::new().unwrap();
         let _real_home_guard = RealHomeGuard::set(real_home.path());
 
-        // A project-local `.darkmux/` exists in cwd; it must change nothing.
         let project = TempDir::new().unwrap();
         std::fs::create_dir_all(project.path().join(".darkmux")).unwrap();
         let _cwd_guard = CwdGuard::new(project.path());
@@ -2400,7 +1980,6 @@ mod tests {
             image_runtimes: Default::default(),
             placement: None,
         };
-        // The registry lookup lands on the home tier.
         let err = resolve_source_sandbox(&loaded, &auto_paths).unwrap_err();
         let msg = format!("{err:#}");
 
@@ -2417,15 +1996,7 @@ mod tests {
         );
     }
 
-    /// (#2613) The positive twin of the not-found test above: a fixture
-    /// genuinely registered at the home root must actually RESOLVE — not
-    /// merely fail-to-be-not-found — when the caller's cwd has its own
-    /// project-local `.darkmux/`. The not-found test alone can't catch a
-    /// bug where the registry lookup starts consulting the right PATH in
-    /// its error text but still reads an empty/different registry at that
-    /// path (e.g. a stray canonicalization mismatch between where
-    /// `cmd_register` writes and where `resolve_source_sandbox` reads);
-    /// only an assertion on the successful resolved path closes that gap.
+    /// The positive twin: naming the right path in an error does not prove it was read. Why: #2613.
     #[test]
     #[serial_test::serial]
     fn resolver_fixture_registry_resolves_from_project_local_cwd_when_registered_at_home() {
@@ -2436,9 +2007,6 @@ mod tests {
         let real_home = TempDir::new().unwrap();
         let _real_home_guard = RealHomeGuard::set(real_home.path());
 
-        // Register the fixture at the home root BEFORE the project cwd is
-        // set up — mimics `dm lab fixture register` run earlier from
-        // anywhere, then a later dispatch from a project directory.
         let fixture_dir = real_home.path().join("my-fx");
         std::fs::create_dir_all(&fixture_dir).unwrap();
         std::fs::write(
@@ -2453,7 +2021,6 @@ mod tests {
         registry.register(&fixture_dir, None, false).unwrap();
         registry.save(&default_registry_path(&home_paths)).unwrap();
 
-        // NOW a project-local `.darkmux/` exists in cwd; it must change nothing.
         let project = TempDir::new().unwrap();
         std::fs::create_dir_all(project.path().join(".darkmux")).unwrap();
         let _cwd_guard = CwdGuard::new(project.path());
@@ -2494,16 +2061,12 @@ mod tests {
             placement: None,
         };
 
-        // The registry lookup finds the home-registered fixture.
         let resolved = resolve_source_sandbox(&loaded, &auto_paths).unwrap();
         let expected = fixture_dir.canonicalize().unwrap();
         assert_eq!(resolved, expected);
     }
 
-    /// (#2613) `DARKMUX_HOME` still wins for the registry when set —
-    /// even with a project-local `.darkmux/` also sitting in cwd. This is
-    /// pinned here so a future change to the registry's resolution can't
-    /// silently drop the override tier.
+    /// Why: #2613.
     #[test]
     #[serial_test::serial]
     fn resolver_fixture_registry_honors_darkmux_home_override() {
@@ -2572,12 +2135,7 @@ mod tests {
         );
     }
 
-    /// (#2494) The enricher RAISES schema_version, never lowers it. It
-    /// mints v4 to mean "has a `fixture` block", but runs AFTER the
-    /// provider, which writes v5 when it recorded a `verify` object. An
-    /// unconditional `insert(4)` silently downgraded those manifests, so a
-    /// consumer gating on `>= 5` stopped believing a `verify` that was
-    /// right there in the file.
+    /// Why: #2494.
     #[test]
     fn enrich_never_lowers_a_higher_schema_version_the_provider_wrote() {
         let tmp = TempDir::new().unwrap();
@@ -2608,9 +2166,7 @@ mod tests {
         assert!(parsed.get("fixture").is_some(), "fixture still added");
     }
 
-    /// (#489) Phase 2 — `enrich_manifest_with_fixture_info` adds the
-    /// `fixture` section to a provider-written manifest.json, bumps
-    /// schema_version to 4, preserves all existing fields.
+    /// Why: #489.
     #[test]
     fn enrich_adds_fixture_section_to_existing_manifest() {
         let tmp = TempDir::new().unwrap();
@@ -2618,8 +2174,6 @@ mod tests {
         std::fs::create_dir_all(&run_dir).unwrap();
         let source_sandbox = tmp.path().join("source-sandbox");
         std::fs::create_dir_all(&source_sandbox).unwrap();
-        // Pretend the provider already wrote manifest.json with v3
-        // shape (Phase 1's shape: has final_hash but no fixture obj).
         std::fs::write(
             run_dir.join("manifest.json"),
             r#"{
@@ -2640,17 +2194,13 @@ mod tests {
 
         let raw = std::fs::read_to_string(run_dir.join("manifest.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        // Schema bumped to v4.
         assert_eq!(parsed["schema_version"], 4);
-        // Existing fields preserved.
         assert_eq!(parsed["run_id"], "test-run-1");
         assert_eq!(parsed["final_hash"], "blake3:abc");
-        // New fixture section.
         assert_eq!(parsed["fixture"]["baseline_hash"], "blake3:source-hash");
         assert!(parsed["fixture"]["source_path"].is_string());
     }
 
-    /// (run manifest 1.1) The enricher records the darkmux that ran the run.
     #[test]
     fn enrich_records_the_darkmux_build_that_ran() {
         let tmp = TempDir::new().unwrap();
@@ -2669,10 +2219,6 @@ mod tests {
         assert_eq!(parsed["os"].as_str().map(str::to_string), live, "the OS name is recorded with the run");
     }
 
-    /// `baseline_hash: None` is recorded as JSON null (operator-visible
-    /// "this run had no baseline" — distinct from missing key). Source
-    /// dir exists here, so the concern under test is purely the
-    /// baseline, not the source_path.
     #[test]
     fn enrich_records_null_when_baseline_hash_missing() {
         let tmp = TempDir::new().unwrap();
@@ -2692,21 +2238,15 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(run_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert!(parsed["fixture"]["baseline_hash"].is_null());
-        // Source exists → canonical string path, not null.
         assert!(parsed["fixture"]["source_path"].is_string());
     }
 
-    /// (#496) When the source sandbox doesn't exist (self-contained
-    /// workload populated by the provider's setup()), `source_path` is
-    /// recorded as JSON `null` — an explicit "no source" signal rather
-    /// than a non-canonical raw path that would spuriously mismatch a
-    /// canonicalized run under `dm lab compare`.
+    /// Why: #496.
     #[test]
     fn enrich_records_null_source_path_when_source_missing() {
         let tmp = TempDir::new().unwrap();
         let run_dir = tmp.path().join("run-1");
         std::fs::create_dir_all(&run_dir).unwrap();
-        // Deliberately NOT created — self-contained workload.
         let source_sandbox = tmp.path().join("does-not-exist");
         std::fs::write(
             run_dir.join("manifest.json"),
@@ -2735,9 +2275,6 @@ mod tests {
         assert!(err.to_string().contains("manifest.json not present"), "got: {err}");
     }
 
-    /// If the source sandbox doesn't exist (self-contained workload
-    /// that will be populated by setupContent), the per-run dir is
-    /// created empty for the provider's setup() to fill in.
     #[test]
     fn missing_source_sandbox_yields_empty_per_run_dir() {
         let tmp = TempDir::new().unwrap();
@@ -2748,8 +2285,7 @@ mod tests {
         std::fs::create_dir_all(&run_dir).unwrap();
         let per_run_sandbox = run_dir.join("sandbox");
 
-        // The orchestration in lab_run does: if source exists → COW,
-        // else create_dir_all. Mirror that here.
+        // Copies `materialize_sandbox`'s branch rather than calling it.
         if source.exists() {
             crate::lab::cow_clone::cow_clone_dir(&source, &per_run_sandbox).unwrap();
         } else {
@@ -2758,7 +2294,6 @@ mod tests {
 
         assert!(per_run_sandbox.exists());
         assert!(per_run_sandbox.is_dir());
-        // Empty: ready for the provider's setupContent.
         let entries: Vec<_> = std::fs::read_dir(&per_run_sandbox).unwrap().collect();
         assert_eq!(entries.len(), 0, "per-run sandbox should be empty");
     }
@@ -2767,21 +2302,13 @@ mod tests {
     #[test]
     fn run_errors_when_no_default_profile_and_no_explicit() {
         let tmp = TempDir::new().unwrap();
-        // Set up a registry without default_profile.
         let cfg = tmp.path().join("profiles.json");
         fs::write(
             &cfg,
             r#"{"profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#,
         )
         .unwrap();
-        // (#2590) The workload user tier is forced HOME now, not cwd — a
-        // `.darkmux/workloads/` planted in the shell's cwd (this test's
-        // pre-#2590 setup) no longer resolves. Plant the workload manifest
-        // under a `DARKMUX_HOME`-scoped home dir instead; `DARKMUX_HOME` IS
-        // the darkmux root directly (no nested `.darkmux/`), so the
-        // manifest lives at `<home>/workloads/q.json`. The RAII guard also
-        // isolates `paths::resolve`'s root (used by `lab_run` for
-        // run-artifact placement + `paths::ensure`).
+        // The workload user tier is the darkmux root, never the cwd. Why: #2590.
         let home = tmp.path().join("home");
         fs::create_dir_all(home.join("workloads")).unwrap();
         fs::write(
@@ -2800,19 +2327,10 @@ mod tests {
             inject_context: None,
         })
         .unwrap_err();
-        // The same fix wording `darkmux dispatch` gives (one builder).
         assert!(err.to_string().contains("Set `\"default_profile\": \"<name>\"`"), "{err}");
     }
 
-    /// (#2511) End-to-end wiring proof, with zero dispatch/docker/LMStudio
-    /// involvement: a stub provider (registered the same way
-    /// `workloads::registry`'s own test module registers one) reports a
-    /// session id via `on_session_id`, and `lab_run` must have wired that
-    /// callback all the way to `RunLifecycle::set_session_id` — so the
-    /// run's `lifecycle.json` carries it once the run finishes. This is the
-    /// one link `lifecycle_tests.rs` (the method itself) and
-    /// `darkmux-serve`'s `scan_lab_runs` tests (the read side) can't cover
-    /// on their own: the closure plumbing inside `lab_run` between the two.
+    /// Covers the closure wiring inside `lab_run`, which the lifecycle and serve tests cannot. Why: #2511.
     #[test]
     #[serial_test::serial]
     fn lab_run_wires_the_providers_session_id_to_the_lifecycle_record() {
@@ -2840,8 +2358,6 @@ mod tests {
                 run: &darkmux_types::session_id::RunId,
                 on_session_id: &mut dyn FnMut(&darkmux_types::session_id::SessionId),
             ) -> Result<RunResult> {
-                // Mirrors what `coding-task`/`prompt` do for real: mint,
-                // report, THEN would dispatch. No real dispatch here.
                 on_session_id(&darkmux_types::session_id::SessionId::adhoc(run.clone(), "stub", "darkmux-stub-2511-session-join-test"));
                 Ok(RunResult {
                     escalation: None,
@@ -2856,10 +2372,7 @@ mod tests {
                 Ok(InspectionReport::default())
             }
         }
-        // Registration is process-global and errors on a second call with
-        // the same id — harmless if some earlier run of this same test left
-        // it registered (the global registry never unregisters), so an
-        // `Err` here is ignored rather than unwrapped.
+        // Registration is process-global and refuses a second call.
         let _ = crate::workloads::registry::register(Box::new(StubProvider2511));
 
         let tmp = TempDir::new().unwrap();
@@ -2901,30 +2414,7 @@ mod tests {
         );
     }
 
-    /// (#2511 review CONSIDER 4) The test above only reads the lifecycle
-    /// record AFTER `lab_run` has fully returned — it cannot tell "reported
-    /// before dispatching" from "reported only at the terminal write",
-    /// because its stub never dispatches at all. `coding_task.rs`/
-    /// `prompt.rs` call `on_session_id` BEFORE their real dispatch fires
-    /// (see `coding_task.rs`'s own `run()`), which is what makes a live
-    /// lab row joinable to its session for the run's WHOLE duration rather
-    /// than only its last instant — but nothing before this test would
-    /// have caught a regression that moved the call to AFTER dispatching:
-    /// every existing test, including the one above, would stay green,
-    /// because they only ever observe the record post-completion.
-    ///
-    /// This stub stands in for the real dispatch with a blocking wait
-    /// instead — mint, report, THEN block (simulating "the dispatch is
-    /// still in flight") — and the test reads `lifecycle.json` from disk
-    /// WHILE the stub is still blocked, on a separate thread. If the
-    /// report call were moved to after the block (mirroring "after
-    /// dispatch"), the mid-flight read below would time out with no
-    /// session id ever landing before completion.
-    /// (#3832 re-review F3) One batch, one placement, through `lab_run`
-    /// itself: the preflight reads `runtime.sandbox` once (Docker here), and
-    /// every run's provider gets that read on its `LoadedWorkload`, even after
-    /// the setting changes under it (each run's `setup` flips it to
-    /// Seatbelt, which a fresh read would now return).
+    /// Each `setup` flips the setting under the batch, so a fresh read would show here. Why: #3832.
     #[test]
     #[serial_test::serial]
     fn every_run_of_a_batch_gets_the_placement_the_preflight_read() {
@@ -3013,10 +2503,7 @@ mod tests {
         use std::sync::{Condvar, Mutex, OnceLock};
         use std::time::{Duration, Instant};
 
-        // Process-global, matching the process-global provider registry
-        // this stub also lives in. Reset to "held" at the top of the test
-        // rather than relying on Drop, since a prior failed run of this
-        // same test could have left it released.
+        // Process-global like the registry; reset at the top, since a failed run may leave it released.
         static GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
         fn gate() -> &'static (Mutex<bool>, Condvar) {
             GATE.get_or_init(|| (Mutex::new(false), Condvar::new()))
@@ -3043,10 +2530,7 @@ mod tests {
                 run: &darkmux_types::session_id::RunId,
                 on_session_id: &mut dyn FnMut(&darkmux_types::session_id::SessionId),
             ) -> Result<RunResult> {
-                // Mirrors the REAL order in `coding_task.rs`/`prompt.rs`:
-                // mint + report, THEN dispatch. The block below stands in
-                // for the dispatch — real code would be calling into
-                // `dispatch_via_internal` at exactly this point.
+                // The wait stands in for the dispatch: a report moved after it would time out below. Why: #2511.
                 on_session_id(&darkmux_types::session_id::SessionId::adhoc(run.clone(), "stub", "darkmux-stub-2511-ordering-test"));
                 let (lock, cvar) = gate();
                 let released = lock.lock().unwrap();
@@ -3088,9 +2572,6 @@ mod tests {
         .unwrap();
         let _home_guard = HomeGuard::set(&home);
 
-        // `HomeGuard` mutates a process-global env var, so the background
-        // thread below inherits it without needing its own guard — the two
-        // threads share one process environment either way.
         let cfg_str = cfg.to_str().unwrap().to_string();
         let handle = std::thread::spawn(move || {
             lab_run(RunOpts {
@@ -3104,11 +2585,7 @@ mod tests {
             })
         });
 
-        // Poll for the run directory (name carries a wall-clock second
-        // stamp this test doesn't control) rather than computing it, then
-        // poll for the session id landing on its lifecycle record — both
-        // races against the background thread, bounded so a genuine
-        // regression fails the test instead of hanging the suite.
+        // Bounded polls, so a regression fails instead of hanging; the run dir's name holds a clock stamp.
         let lab_dir = darkmux_types::config_access::lab_dir();
         let prefix = format!("{workload_id}-fast-");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3154,7 +2631,6 @@ mod tests {
         );
         assert_eq!(mid_flight.session_id.as_deref(), Some(darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::lab(mid_flight.run_id.clone()).unwrap(), "stub", "darkmux-stub-2511-ordering-test").wire().as_str()));
 
-        // Release the stub so it can finish and the background thread joins.
         *gate().0.lock().unwrap() = true;
         gate().1.notify_all();
 
@@ -3162,9 +2638,7 @@ mod tests {
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     }
 
-    /// (#1004) `apply_inject_context` prepends the engagement-context in front
-    /// of the workload's own prompt (the A/B "with" arm), and is a no-op for a
-    /// `None`/blank context (every other path, and the baseline arm).
+    /// Why: #1004.
     #[test]
     fn apply_inject_context_prepends_or_noops() {
         use crate::workloads::types::{
@@ -3205,7 +2679,6 @@ mod tests {
             placement: None,
         };
 
-        // With context → prepended ahead of the original prompt.
         let mut w = mk();
         let dir = w.base_dir.clone();
         apply_inject_context(&mut w, Some("<lessons>\n- rule\n</lessons>"), &dir);
@@ -3213,7 +2686,6 @@ mod tests {
         assert!(p.starts_with("<lessons>"), "context goes first: {p:?}");
         assert!(p.ends_with("Do the task."), "original prompt preserved: {p:?}");
 
-        // None / blank → untouched (baseline arm + every non-A/B path).
         let mut w2 = mk();
         let dir2 = w2.base_dir.clone();
         apply_inject_context(&mut w2, None, &dir2);
@@ -3222,8 +2694,6 @@ mod tests {
         assert_eq!(w2.manifest.workload.prompt.as_deref(), Some("Do the task."));
     }
 
-    /// `replyRoom` and `verify.expect` are refused on any provider but
-    /// `prompt`, naming each key set; a prompt workload passes.
     #[test]
     fn keys_only_the_prompt_provider_applies_are_refused_elsewhere() {
         let doc = |provider: &str| -> crate::workloads::types::LoadedWorkload {
@@ -3244,8 +2714,7 @@ mod tests {
         assert!(err.contains("replyRoom and verify.expect applies only to the `prompt` provider"), "{err}");
     }
 
-    /// (#3353) `verify.grade` is wired into the coding-task provider only, so
-    /// any other provider refuses it rather than running ungraded.
+    /// Why: #3353.
     #[test]
     fn a_grader_is_refused_outside_the_coding_task_provider() {
         let doc = |provider: &str| -> crate::workloads::types::LoadedWorkload {
@@ -3268,8 +2737,6 @@ mod tests {
         }
     }
 
-    /// The with-context arm reads `promptFile` from the directory it is given
-    /// (the bound fixture's checkout), not the workload document's.
     #[test]
     fn apply_inject_context_reads_the_prompt_file_where_it_is_told() {
         let tmp = TempDir::new().unwrap();
@@ -3291,9 +2758,6 @@ mod tests {
         assert_eq!(w.manifest.workload.prompt.as_deref(), Some("CTX\n\nfrom the fixture"));
     }
 
-    /// A prompt workload bound to a fixture splices the A/B context into the
-    /// run's own copy of the prompt file; any other workload splices it, as
-    /// before, from beside the workload document.
     #[test]
     fn the_context_arm_reads_the_run_copy_only_for_a_fixture_bound_prompt_workload() {
         let tmp = TempDir::new().unwrap();

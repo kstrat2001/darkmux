@@ -1,48 +1,23 @@
-//! Unified-diff parsing — vendored from `darkmux-lab`'s
-//! `lab::bundle::diff` (itself a straight port of the Python reference's
-//! `parse_diff`, `bundler.py`, Phase A). Splits a multi-file unified
-//! diff into per-file hunks.
-//!
-//! DELIBERATELY vendored, not path-dependency-reused: this plugin lives
-//! OUTSIDE darkmux's own Cargo workspace, with zero darkmux dependencies,
-//! so it's a genuine simulation of what a real third-party `--bundler`
-//! plugin author's experience is — no privileged access to darkmux's
-//! internal crates, just the publicly documented JSON contract (see
-//! `contract.rs`). This ~90-line parser is stable, rarely-changing, and
-//! small enough that duplicating it here is a better tradeoff than
-//! reaching back into the host project.
-//!
-//! No `regex` crate — the two line shapes this parses (`+++ b/<path>`
-//! and `@@ -a,b +c,d @@`) are simple enough for hand-rolled
-//! prefix/token parsing.
+//! Splits a unified diff into per-file hunks. A copy of darkmux-lab's parser: this plugin uses no darkmux crate,
+//! as a third-party one could not. Why: #1319.
 
 use std::collections::BTreeSet;
 
-/// One `@@ ... @@` hunk within a file's diff.
 #[derive(Debug, Clone, Default)]
 pub struct Hunk {
-    /// The hunk's starting line number in the NEW file (1-indexed), from
-    /// the `@@ -a,b +c,d @@` header's `+c`.
+    /// 1-indexed, from the header's `+c`.
     pub new_start: u32,
-    /// Every line number (1-indexed, in the NEW file) touched by this
-    /// hunk — added lines AND unchanged context lines (a changed
-    /// function can be located via a context line inside it just as
-    /// well as an added one).
+    /// Added and unchanged context lines: a context line locates a changed function just as well.
     pub new_lines: BTreeSet<u32>,
-    /// Every line of the pre-image within this hunk's span: removed
-    /// lines AND unchanged context lines, in order.
+    /// Removed and context lines, in order.
     pub old_block: Vec<String>,
-    /// Every line of the post-image within this hunk's span: added
-    /// lines AND unchanged context lines, in order.
+    /// Added and context lines, in order.
     pub new_block: Vec<String>,
-    /// Just the added lines (`+` prefix), in order.
     pub added: Vec<String>,
-    /// Just the removed lines (`-` prefix), in order.
     pub removed: Vec<String>,
 }
 
-/// Split a unified multi-file diff into per-file hunks. Returns
-/// `(path, hunks)` pairs in first-appearance order.
+/// In first-appearance order.
 pub fn parse_diff(diff_text: &str) -> Vec<(String, Vec<Hunk>)> {
     let mut files: Vec<(String, Vec<Hunk>)> = Vec::new();
     let mut path: Option<String> = None;
@@ -100,16 +75,12 @@ pub fn parse_diff(diff_text: &str) -> Vec<(String, Vec<Hunk>)> {
             h.new_lines.insert(new_ln);
             new_ln += 1;
         }
-        // Other lines (e.g. `\ No newline at end of file`, the `---
-        // a/<path>` line, `diff --git` headers) carry no line-content
-        // signal — ignored.
     }
     flush(&mut files, &path, &mut cur);
     files
 }
 
-/// Parse `@@ -a[,b] +c[,d] @@...` and return `c` (the new-file start
-/// line), or `None` if `ln` isn't a hunk header.
+/// The `c` of `@@ -a[,b] +c[,d] @@`, or `None` when `ln` is no hunk header.
 fn parse_hunk_header(ln: &str) -> Option<u32> {
     let rest = ln.strip_prefix("@@ -")?;
     let space = rest.find(' ')?;

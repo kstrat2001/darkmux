@@ -1,19 +1,9 @@
-//! The frozen `--bundler` JSON contract types — vendored from
-//! `darkmux-lab`'s `lab::bundle::{Bundle, BundleRef, BundleSet}` shape
-//! EXACTLY (same field names, same serde attributes, same semantics).
-//! Not reused via a path dependency, deliberately: matching the public
-//! contract by re-declaring it here (the way a real third-party plugin
-//! author — who has no access to darkmux's internal crates at all —
-//! would have to) is the honest test of whether the contract, as
-//! documented, is actually sufficient on its own.
-//!
-//! This JSON shape is FROZEN. `manifest`/`truncated` are additive
-//! fields — safe for an older consumer to ignore.
+//! The frozen `--bundler` JSON contract, declared again here rather than imported: a plugin author has only
+//! the documented contract, and this crate proves that is enough. Why: #1319.
 
 use serde::{Deserialize, Serialize};
 
-/// A single (path, line-span) pointer into a source file. 1-indexed,
-/// inclusive on both ends.
+/// Line numbers are 1-indexed and inclusive on both ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleRef {
     pub path: String,
@@ -21,21 +11,17 @@ pub struct BundleRef {
     pub end: u32,
 }
 
-/// One bundle: a changed function's code + one fact family's mechanical
-/// findings about it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bundle {
-    /// `"<fn>@<path>"` — shared across a function's family-variant
-    /// bundles so a probe-runner can group them.
+    /// `"<fn>@<path>"`, so a consumer can group one function's bundles.
     pub id: String,
     pub code: Vec<BundleRef>,
     pub facts: Vec<String>,
     pub fact_family: String,
-    /// External symbols referenced in `code` but not defined within it.
+    /// Symbols `code` uses but does not define.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manifest: Vec<String>,
-    /// True when any region in `code` shows less than the full extent
-    /// of the function it starts at.
+    /// True when `code` shows less than a whole function.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
 }

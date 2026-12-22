@@ -1,32 +1,16 @@
-//! The three mechanical fact families (param-flow, differential,
-//! siblings) plus the round-robin per-branch call-fact budget and the
-//! new default-parameter facts (#1222 packet 3 mandate — no Python
-//! precedent). Also owns the repo-wide function index + callee/sibling
-//! resolution that feed those families, since both are meaningless
-//! without a `FileSource` to resolve against.
-//!
-//! The fact emitter NEVER ranks or interprets a finding — every string
-//! this module produces is a mechanically-derived count, a call-site
-//! signature, or a presence/absence check. Judgment stays with whatever
-//! reviews the bundle downstream.
+//! Mechanical facts only: counts, call signatures, presence checks. Never rank or interpret here. Why: #1236.
 
 use super::scan::{self, FnDef};
 use super::source::{self, FileSource};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
-/// Scoping-law target for a bundle's fact count is ~8-20; a couple of
-/// lines of headroom lets the per-branch call+ambient-enrichment pair
-/// survive on functions with many switch branches (else the enrichment
-/// line — the most diagnostic fact this family computes — gets cut).
+/// Headroom over the 8-20 target keeps each branch's ambient-read line from being cut. Why: #3953.
 pub const MAX_FACT_LINES: usize = 24;
 pub const MAX_CALLERS: usize = 4;
 pub const MAX_SIBLINGS: usize = 4;
 pub const MAX_CALLEE_BODY_LINES: usize = 40;
 
-// ---------------------------------------------------------------------
-// Repo-wide function index
-// ---------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct FnRecord {
@@ -38,11 +22,7 @@ pub struct FnRecord {
     pub body_text: String,
 }
 
-/// `name -> [defs]` across every candidate file, in FIRST-SEEN
-/// (insertion) order — deliberately NOT a `HashMap` so `find_siblings`'s
-/// stem-overlap scoring iterates in a deterministic, reproducible order
-/// (mirrors Python's insertion-ordered `dict` semantics, which the
-/// reference's stable sort relies on for tie-breaking).
+/// First-seen order, never a `HashMap`: sibling tie-breaks depend on it. Why: #1236.
 #[derive(Debug, Default)]
 pub struct RepoIndex {
     entries: Vec<(String, Vec<FnRecord>)>,
@@ -66,30 +46,10 @@ impl RepoIndex {
     }
 }
 
-/// (#1756 MUST-FIX follow-up) `"constructor"` is never indexed here, even
-/// though `scan::find_all_functions_in_text` locates it (that location fix
-/// is correct and stays — see `scan::KEYWORD_NAMES`'s doc). Unlike every
-/// other function name, `constructor` carries NO distinguishing signal: it
-/// is the one method name every class in a multi-class file/repo shares,
-/// so a repo-wide index keyed by name turns it into "one entry per class,
-/// all indistinguishable by name" — exactly the shape `resolve_callees`'s
-/// same-name heuristic and `find_siblings`'s same-name match assume can't
-/// happen for a real identifier. A constructor is also never CALLED by its
-/// bare name in real TS/JS (`new Foo()`, not `constructor()`), so it has
-/// no legitimate callee/sibling relationship for those two families to
-/// resolve in the first place — omitting it from the index is a correction
-/// to what should count as an indexable name, not a loss of real cross-
-/// reference data. A changed constructor is still located, still bundled,
-/// and still gets its own param-flow/differential facts (that path scans
-/// the file directly via `scan::find_all_functions_in_text`, independent
-/// of this index).
+/// Every class shares this name, so indexing it attaches another class's constructor. Why: #1761.
 const NON_INDEXABLE_NAMES: &[&str] = &["constructor"];
 
-/// Port of `build_repo_function_index`, generalized over `FileSource`:
-/// scans every file in `candidate_files` (the source's own fidelity
-/// boundary — full tree for `Worktree`, bounded diff+import-hop set for
-/// `GithubApi`), skipping files over 3000 lines (pathological generated
-/// files, matching the reference).
+/// A file over 3000 lines is taken as generated and skipped. Why: #3953.
 pub fn build_repo_index(source: &FileSource, candidate_files: &[String]) -> Result<RepoIndex> {
     let mut index = RepoIndex::default();
     for rel in candidate_files {
@@ -122,14 +82,7 @@ pub fn build_repo_index(source: &FileSource, candidate_files: &[String]) -> Resu
     Ok(index)
 }
 
-/// (#1753) Given a call `name`'s import binding (if any) in the calling
-/// file, try to confirm WHICH of `defs` (all same-named repo-index
-/// entries) the caller actually imports — resolve the binding's module
-/// specifier to a repo-relative path and match it against each
-/// candidate's own `path`. `None` when there's no binding for this name,
-/// the binding is a bare-package specifier (not `./`/`../`-relative, so
-/// there's nothing in the repo tree to resolve against), or the resolved
-/// path doesn't match any candidate (e.g. the module wasn't scanned).
+/// `None` also covers a bare-package specifier and a module that was not scanned. Why: #1753.
 fn resolve_via_import_binding<'a>(
     name: &str,
     own_path: &str,
@@ -144,31 +97,8 @@ fn resolve_via_import_binding<'a>(
     defs.iter().find(|d| candidates.contains(&d.path))
 }
 
-/// Port of `resolve_callees`: for each distinct call name in
-/// `fn_body_lines`, the best-match repo def. Returned in FIRST-CALL-
-/// APPEARANCE order — the Python reference builds its `out` dict in
-/// `names` order (first appearance in the body text) and iterates it in
-/// insertion order, so downstream callee code-ref emission matches the
-/// reference exactly. Callers needing name lookup build a `HashMap` view
-/// over the pairs (the `callee_index`); this Vec is the ordering-bearing
-/// surface.
-///
-/// (#1753) `import_bindings` (the CALLING file's own `name -> module
-/// specifier` map, from `source::parse_import_bindings` over the whole
-/// file's text — not just this function's body) is consulted FIRST: when
-/// the caller's binding resolves to one of the candidates, that one wins,
-/// no matter how the reference's name-only heuristic would have picked.
-/// Falls back to the OLD heuristic (prefer a def NOT in `own_path`, else
-/// the same-path one) only when there's no binding for this name at all —
-/// preserving the reference's behavior for calls the caller never
-/// explicitly imports (a same-file recursive call, an ambient global,
-/// etc.). When a binding EXISTS but can't be confirmed against any
-/// candidate AND more than one same-named candidate exists, the callee is
-/// OMITTED rather than guessed: the caller told us it imports this name
-/// from somewhere specific, so attaching an unrelated same-named function
-/// under that name would show a seat a confidently WRONG body — worse
-/// than showing it nothing at all. No ambiguity (a single candidate) is
-/// never omitted, since there's nothing to guess between.
+/// In first-call order. The caller's import binding wins; one that matches no candidate, with several to pick from,
+/// omits the callee, because a wrong body is worse than none. Why: #1753.
 pub fn resolve_callees<'a>(
     fn_body_lines: &[String],
     repo_index: &'a RepoIndex,
@@ -193,10 +123,6 @@ pub fn resolve_callees<'a>(
             out.push((name, bound));
             continue;
         }
-        // No binding confirmed a specific candidate. If the caller's file
-        // DOES import this name from somewhere (just not somewhere we
-        // could confirm), and there's genuine ambiguity to guess among,
-        // omit rather than attach a possibly-wrong body (#1753).
         if defs.len() > 1 && import_bindings.contains_key(&name) {
             continue;
         }
@@ -218,8 +144,6 @@ pub struct Sibling {
     pub start0: usize,
 }
 
-/// Port of `find_siblings`: same-name-other-path matches first, then
-/// stem-overlap matches, capped at `MAX_SIBLINGS` total.
 pub fn find_siblings(fn_name: &str, own_path: &str, repo_index: &RepoIndex) -> Vec<Sibling> {
     let mut out: Vec<Sibling> = Vec::new();
     if let Some(defs) = repo_index.get(fn_name) {
@@ -267,13 +191,7 @@ pub fn find_siblings(fn_name: &str, own_path: &str, repo_index: &RepoIndex) -> V
     out
 }
 
-// ---------------------------------------------------------------------
-// param-flow fact family
-// ---------------------------------------------------------------------
 
-/// `^\s*(case\s+|default\s*:)` against an already-stripped line — a
-/// PREFIX match (no `$`), so any line merely STARTING with a case/default
-/// label counts, regardless of trailing content on the same line.
 fn is_case_or_default_label_line(stripped: &str) -> bool {
     if let Some(rest) = stripped.strip_prefix("case") {
         let ws_len = rest.len() - rest.trim_start_matches(char::is_whitespace).len();
@@ -285,9 +203,7 @@ fn is_case_or_default_label_line(stripped: &str) -> bool {
     false
 }
 
-/// Port of `call_facts_for`: ranked, deduped, budget-capped call facts
-/// for `text`. `single=true` (per-branch usage) stops after the top-
-/// ranked call so the round-robin across branches stays fair.
+/// `single` stops after the top-ranked call, so the round-robin across branches stays fair. Why: #1236.
 fn call_facts_for(
     text: &str,
     callee_index: &HashMap<String, &FnRecord>,
@@ -356,13 +272,8 @@ fn call_facts_for(
     facts
 }
 
-/// Port of `build_param_flow_facts`, extended with the default-parameter
-/// facts mandate (#1222 packet 3 — new, no Python precedent): when
-/// `default_params` is non-empty, a single mechanical fact line names
-/// every declared default up front (never crowded out by the branch
-/// budget below it) — the measured FP class this closes is an arity
-/// claim ("callee expects 3 args, caller passed 1") that ignores a
-/// default filling the gap.
+/// Defaults come first, outside the branch budget: an arity claim that ignores one is a known false positive.
+/// Why: #1236.
 pub fn build_param_flow_facts(
     fn_lines: &[String],
     params: &[String],
@@ -428,12 +339,7 @@ pub fn build_param_flow_facts(
     facts
 }
 
-// ---------------------------------------------------------------------
-// differential fact family
-// ---------------------------------------------------------------------
 
-/// Port of `build_differential_facts`: calls present in the function's
-/// pre-image that were never re-added anywhere in the diff.
 pub fn build_differential_facts(fn_old_block: &[String], global_added_calls: &HashSet<String>) -> Vec<String> {
     if fn_old_block.is_empty() {
         return Vec::new();
@@ -452,11 +358,7 @@ pub fn build_differential_facts(fn_old_block: &[String], global_added_calls: &Ha
         .collect()
 }
 
-// ---------------------------------------------------------------------
-// siblings fact family
-// ---------------------------------------------------------------------
 
-/// Port of `build_siblings_facts`.
 pub fn build_siblings_facts(siblings: &[Sibling]) -> Vec<String> {
     let mut facts: Vec<String> = siblings
         .iter()
@@ -478,8 +380,6 @@ pub fn build_siblings_facts(siblings: &[Sibling]) -> Vec<String> {
     facts
 }
 
-/// Just enough of `FnDef` re-exported for `mod.rs`'s manifest/truncation
-/// helpers, which also need to re-scan a file's functions.
 pub type ScannedFn = FnDef;
 
 #[cfg(test)]
@@ -499,9 +399,6 @@ mod tests {
 
     #[test]
     fn branch_param_ref_counts_are_exact_including_zero() {
-        // `id` and `total` are BOTH parameters; the `'a'` branch touches
-        // neither, so per-branch counting must emit an EXACT `0` for
-        // both, not silently drop the fact for an unreferenced param.
         let fn_lines: Vec<String> = vec![
             "function f(kind, id, total) {".to_string(),
             "  switch (kind) {".to_string(),
@@ -535,12 +432,6 @@ mod tests {
 
     #[test]
     fn short_callee_is_inlined_full_body_in_call_facts_index() {
-        // A callee at/under MAX_CALLEE_BODY_LINES resolves as a full-body
-        // FnRecord (the code_ref inlining decision itself lives in
-        // `mod.rs::build_bundles`; here we confirm the callee_index this
-        // family reads from carries the FULL body, not a header stub —
-        // the positive control paired with
-        // `mod::tests::truncated_callee_marks_bundle_and_slice_marker`.
         let short_body = "function helper(x) {\n  return x + 1;\n}";
         let helper = rec("src/helpers.ts", 0, 2, &["x"], short_body);
         assert!(helper.end0 - helper.start0 < MAX_CALLEE_BODY_LINES);
@@ -582,9 +473,6 @@ mod tests {
 
     #[test]
     fn round_robin_call_budget_no_branch_starvation() {
-        // Three branches, each referencing several distinct calls — with
-        // a tight budget every branch must still get at least one call
-        // fact (no single branch can consume the whole budget).
         let body: Vec<String> = vec![
             "switch (kind) {".to_string(),
             "  case 'a': {".to_string(),
@@ -662,11 +550,6 @@ mod tests {
 
     #[test]
     fn zero_params_zero_calls_produces_no_facts() {
-        // A changed function with an empty param list and a body that
-        // makes no calls at all (no branches, no callees, no defaults)
-        // must produce an EMPTY fact list — not a spurious "0 references"
-        // line (there are no params to count references for) and not a
-        // panic on the empty ranked-calls path in `call_facts_for`.
         let fn_lines: Vec<String> =
             vec!["function noop() {".to_string(), "  // does nothing".to_string(), "}".to_string()];
         let callee_index: HashMap<String, &FnRecord> = HashMap::new();
@@ -676,9 +559,6 @@ mod tests {
 
     #[test]
     fn resolve_callees_preserves_first_call_appearance_order() {
-        // The reference's dict insertion order = first appearance in the
-        // body text; the ported Vec must match (zebra called first even
-        // though alpha sorts first).
         let mut idx = RepoIndex::default();
         idx.push("zebra".to_string(), rec("src/z.ts", 0, 2, &[], "function zebra() {}"));
         idx.push("alpha".to_string(), rec("src/a.ts", 0, 2, &[], "function alpha() {}"));

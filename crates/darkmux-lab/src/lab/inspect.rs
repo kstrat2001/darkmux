@@ -1,4 +1,3 @@
-//! `darkmux lab inspect <run-id-or-path>` — analyze a run via its provider.
 
 use crate::lab::paths::{self, ResolveScope};
 use crate::workloads::load::load;
@@ -8,15 +7,7 @@ use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A lab run directory's trajectory, folded: THE way every lab reader
-/// (`stats`, `inspect`, `loop`, the compaction-summary view) reads a
-/// recorded run's turns, tokens, rests and detector firings.
-///
-/// The trajectory is `<run>/trajectory.jsonl`, copied there when the run
-/// finished (#364). A run directory without it folds to nothing; its
-/// sandbox is never read (it is model-writable). A run directory's
-/// `metrics.json` (written until 4.0) is never read: its numbers are all in
-/// the trajectory.
+/// Never reads the sandbox, which the model can write. With no `trajectory.jsonl` the fold is empty (#364).
 pub fn run_trajectory(run_dir: &Path) -> darkmux_trajectory::TrajectoryFold {
     let own = run_dir.join(darkmux_trajectory::TRAJECTORY_FILE);
     if own.exists() {
@@ -29,9 +20,7 @@ pub fn resolve_run_path(run_path: &str) -> PathBuf {
     resolve_run_dir(run_path)
 }
 
-/// (#2986) A run with a lifecycle record but no manifest ended before its
-/// provider finished (it errored, or was interrupted or killed): report what
-/// the lifecycle recorded, its status and its error, instead of failing.
+/// (#2986) No manifest means the run ended before its provider finished: report its status and error instead.
 fn report_from_lifecycle(rec: &crate::lab::lifecycle::LifecycleRecord) -> InspectionReport {
     let status = serde_json::to_value(rec.status)
         .ok()
@@ -69,8 +58,7 @@ pub fn lab_inspect(run_path: &str) -> Result<InspectionReport> {
         .with_context(|| format!("reading {}", manifest_path.display()))?;
     let meta: serde_json::Value = serde_json::from_str(&raw)
         .with_context(|| format!("parsing {}", manifest_path.display()))?;
-    // (#3035) A run recorded by a newer darkmux may carry fields this binary
-    // cannot place: refuse it rather than inspect a partial reading.
+    // (#3035) A newer darkmux's run may carry fields this build cannot place.
     let known = darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION;
     if let Some(file_version) = darkmux_types::data_version::newer_under(&meta, darkmux_types::data_version::RUN_MANIFEST_KEY, known) {
         let why = darkmux_types::data_version::newer_refusal("run manifest", &file_version, known);
@@ -88,8 +76,7 @@ pub fn lab_inspect(run_path: &str) -> Result<InspectionReport> {
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("manifest missing 'provider' field"))?;
 
-    // The workload document resolves at the darkmux root, like `lab_run` and
-    // `lab_workloads`.
+    // Never a project-local directory. Why: #2590.
     let user_workloads_root = paths::resolve(ResolveScope::ForceUser).root;
     let loaded = load(workload_id, Some(&user_workloads_root))?;
 
@@ -97,10 +84,7 @@ pub fn lab_inspect(run_path: &str) -> Result<InspectionReport> {
     Ok(report)
 }
 
-/// (#3035) [`run_trajectory`], refused when the trajectory's header names a
-/// data shape newer than this binary reads: its counts could silently omit
-/// what the newer shape added. THE one check every strict trajectory reader
-/// (`lab inspect`, `run stats`, the loop report) goes through.
+/// (#3035) The one check for every strict reader: counts could silently omit what a newer shape added.
 pub fn checked_run_trajectory(run_dir: &Path) -> Result<darkmux_trajectory::TrajectoryFold> {
     let fold = run_trajectory(run_dir);
     let known = darkmux_trajectory::TRAJECTORY_SCHEMA_VERSION;
@@ -114,10 +98,7 @@ pub fn checked_run_trajectory(run_dir: &Path) -> Result<darkmux_trajectory::Traj
     Ok(fold)
 }
 
-/// A run named by a path (it contains a `/`) is that path; a bare id is a run
-/// under the lab dir, never a same-named directory in the cwd. `lab_dir()`,
-/// not a second resolution of the lab root: inspect must look where `lab run`
-/// actually wrote (#1882).
+/// A bare id is always under the lab dir, never a same-named directory in the cwd (#1882).
 pub(crate) fn resolve_run_dir(path: &str) -> PathBuf {
     if path.contains('/') {
         return PathBuf::from(path);
@@ -130,10 +111,7 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// RAII guard that changes the process cwd for the test's duration and
-    /// restores it on drop — mirrors `workloads::load`'s and `lab::run`'s
-    /// test-only `CwdGuard` (#2432/#2553/#2590). Every caller MUST be
-    /// `#[serial_test::serial]` — cwd is a process-global resource.
+    /// The cwd is process-global: every caller must be `#[serial_test::serial]`.
     struct CwdGuard {
         prev: PathBuf,
     }
@@ -152,13 +130,7 @@ mod tests {
         }
     }
 
-    /// RAII guard that scopes the REAL `HOME` env var (which
-    /// `dirs::home_dir()` reads) and force-clears `DARKMUX_HOME` for the
-    /// duration, restoring both on drop. Mirrors `lab::run::tests::RealHomeGuard`
-    /// — `DARKMUX_HOME` short-circuits `paths::resolve` before the
-    /// `Auto`/`ForceUser` distinction under test is ever evaluated, so a
-    /// test exercising that distinction must move `HOME` instead and clear
-    /// any ambient `DARKMUX_HOME` in the shell running `cargo test`.
+    /// Moves the real home: the override variable short-circuits the lookup under test (#2590).
     struct RealHomeGuard {
         prev_home: Option<std::ffi::OsString>,
         prev_darkmux_home: Option<std::ffi::OsString>,
@@ -194,15 +166,7 @@ mod tests {
         }
     }
 
-    /// (#2590) The third document-lookup site, missed by the original fix:
-    /// `lab_inspect` must not resolve a workload id that exists ONLY in a
-    /// cwd-local `.darkmux/workloads/`, matching `lab_run`/`lab_workloads`'s
-    /// `ForceUser` fix. Red-proved: reverting `lab_inspect`'s
-    /// `ResolveScope::ForceUser` (the workload-user-dir resolution, not
-    /// `resolve_run_dir`'s cwd-sensitive run-artifact lookup, which is
-    /// untouched and correct) back to `Auto` makes this resolve the cwd
-    /// document and proceed to `with_provider` instead of erroring
-    /// "not found".
+    /// Why: #2590.
     #[serial_test::serial]
     #[test]
     fn lab_inspect_ignores_a_cwd_local_darkmux_dir_for_workload_lookup() {
@@ -218,9 +182,7 @@ mod tests {
         )
         .unwrap();
 
-        // A real run dir naming that cwd-only-only id in its manifest, so
-        // `lab_inspect` gets past the manifest-exists check and reaches the
-        // workload-document lookup under test.
+        // Gets past the manifest check, to the workload lookup under test.
         let run_dir = TempDir::new().unwrap();
         std::fs::write(
             run_dir.path().join("manifest.json"),
@@ -228,8 +190,7 @@ mod tests {
         )
         .unwrap();
 
-        // An empty, isolated home — nothing here defines `cwd-only-ghost`
-        // either, so the ONLY way it could resolve is via the cwd.
+        // Defines nothing, so the id could only resolve through the cwd.
         let home = TempDir::new().unwrap();
         let _home_guard = RealHomeGuard::set(home.path());
         let _cwd_guard = CwdGuard::new(project.path());
@@ -244,8 +205,7 @@ mod tests {
         );
     }
 
-    /// (#3035) A manifest naming a newer shared marker is refused with the
-    /// upgrade message; the same or an absent marker inspects as before.
+    /// Why: #3035.
     #[test]
     fn lab_inspect_refuses_a_run_manifest_from_a_newer_darkmux() {
         let run_dir = TempDir::new().unwrap();
@@ -283,17 +243,12 @@ mod tests {
         assert_eq!(p, PathBuf::from("./local/run"));
     }
 
-    /// Serial: both sides read `lab_dir()`, which tests holding
-    /// `IsolatedState` (or a `DARKMUX_LAB_DIR` pin) re-point. Unserialized,
-    /// another test could change it between the two reads under plain
-    /// `cargo test`, and the paths came back under two different roots.
+    /// Serial: another test could re-point `lab_dir()` between the two reads.
     #[test]
     #[serial_test::serial]
     fn resolve_run_dir_id_resolves_under_the_lab_dir_even_when_missing() {
         let p = resolve_run_dir("just-an-id");
-        // An id that doesn't exist under the lab dir still resolves there:
-        // the existence check happens later in lab_inspect, and its error
-        // names the place that was looked in.
+        // Existence is checked later, and that error names the place that was looked in.
         assert_eq!(p, darkmux_types::config_access::lab_dir().join("just-an-id"));
     }
 
@@ -304,8 +259,6 @@ mod tests {
         assert!(err.to_string().contains("no run manifest"));
     }
 
-    /// A run directory without its own trajectory folds to nothing: the
-    /// sandbox its manifest names and a `metrics.json` are never read.
     #[test]
     fn a_run_without_its_own_trajectory_folds_to_nothing() {
         let run = TempDir::new().unwrap();

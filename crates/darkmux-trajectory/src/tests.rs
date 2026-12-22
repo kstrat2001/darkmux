@@ -1,7 +1,6 @@
 use super::*;
 
-/// Lines copied from real run directories (text fields shortened). They are
-/// the append-only archive this crate must keep reading.
+/// From real run directories, text shortened: the append-only archive this crate must keep reading.
 const ARCHIVE: &[&str] = &[
     r#"{"model":"darkmux:qwen3.6-35b-a3b-turboquant-mlx","prompt_chars":3202,"system_chars":13159,"tools":["search","read","edit","write","bash","create_mod"],"ts":1790328432569,"type":"dispatch.start"}"#,
     r#"{"prompt_chars":3202,"seq":1,"system_chars":13159,"ts":1790328432570,"type":"model.streaming.start"}"#,
@@ -38,9 +37,7 @@ fn every_archive_line_parses_to_its_own_variant() {
     assert!(events.iter().all(|e| !matches!(e, E::Unknown)), "every archive type is known: {events:?}");
 }
 
-/// (#3035) The header names the file's shape; the fold records the version
-/// and counts nothing for it, so a trajectory with only a header is still
-/// the empty one and the wall clock is the events'.
+/// Why: #3035.
 #[test]
 fn the_header_is_recorded_by_the_fold_and_never_counted() {
     let header = format!(r#"{{"type":"trajectory.header","schema_version":"{TRAJECTORY_SCHEMA_VERSION}"}}"#);
@@ -58,12 +55,10 @@ fn an_unknown_type_reads_as_unknown_and_a_broken_line_is_skipped() {
     assert_eq!(parse_line(r#"{"type":"from.the.future","x":1}"#), Some(TrajectoryEvent::Unknown));
     assert_eq!(parse_line(r#"{"type":"model.completed","seq":1,"usa"#), None, "a partial last line");
     assert_eq!(parse_line("   "), None);
-    // A known type with a field of the wrong JSON type: skipped, not guessed.
     assert_eq!(parse_line(r#"{"type":"runtime.rest","ms":"a lot"}"#), None);
 }
 
-/// The wire spelling of every event type. Archives are append-only, so a
-/// rename would make every recorded run unreadable: this list may only grow.
+/// Archives are append-only, so a rename would make recorded runs unreadable: this list may only grow.
 #[test]
 fn the_wire_names_are_fixed() {
     let names = [
@@ -116,9 +111,7 @@ fn fold(lines: &[&str]) -> TrajectoryFold {
     TrajectoryFold::from_lines(&lines.join("\n"))
 }
 
-/// (B1) A call the runtime cut has no usage. Its estimate is kept apart from
-/// the reported sum, and the call is counted as unreported so a total read
-/// beside it is known to be a floor.
+/// Why: #3018.
 #[test]
 fn a_cut_call_is_counted_unreported_with_its_estimate_kept_out_of_the_reported_sum() {
     let f = fold(&[
@@ -150,10 +143,7 @@ fn a_continuation_is_the_same_turn_and_its_usage_still_counts() {
     assert_eq!(null_count.tokens.total, 7);
 }
 
-/// A hand-back resume records its first call under the checkpoint's last
-/// turn (`seq` = that turn), so its own trajectory folds to the turns IT made:
-/// one here, though the whole task has made three. Two runs' `turns` must
-/// therefore not be summed across a resume (the shared turn counts twice).
+/// The resumed call reuses the checkpoint's last `seq`, so `turns` must not be summed across a resume.
 #[test]
 fn a_resumed_run_counts_only_its_own_turns() {
     let resumed = fold(&[r#"{"type":"model.completed","seq":3,"finish_reason":"stop","usage":null}"#]);
@@ -201,12 +191,7 @@ fn tool_calls_that_never_ran_are_bucketed_by_why() {
     assert_eq!((f.tool_calls_invalid_name, f.tool_calls_ungranted), (5, 2));
 }
 
-/// (#3839) A turn the endpoint refused is a turn the runtime counted (it
-/// counts against `max_turns`), and its call is a tool call that never ran:
-/// a name the request did not offer lands in the bucket the same output
-/// would on LM Studio (its `reason`), and a call the endpoint could not parse
-/// in its own. A refusal on a turn that also completed a call (a checkpoint
-/// continuation) is still one turn.
+/// A refusal on a turn that also completed a call is still one turn. Why: #3839.
 #[test]
 fn a_refused_turn_is_a_turn_and_its_call_one_that_never_ran() {
     let f = fold(&[
@@ -284,8 +269,7 @@ fn detector_firings_are_counted_and_promotions_summed() {
     assert_eq!(f.compactions(), 1);
 }
 
-/// (#1959) A run that decayed and recovered must not read healthier than a
-/// clean one: the minimum is the running minimum, never the last value.
+/// Why: #1963.
 #[test]
 fn checkpoint_ratios_report_the_worst_and_the_mean() {
     let f = fold(&[
@@ -299,12 +283,7 @@ fn checkpoint_ratios_report_the_worst_and_the_mean() {
     assert_eq!(fold(&[]).checkpoint_tail_ratios(), (None, None));
 }
 
-/// One TEXT field of the wrong JSON type must not drop a whole known event:
-/// an older runtime's non-string `args` would otherwise lose the tool from
-/// every count. Such a field reads as absent (its default). A number or
-/// flag is what a count is built from, and `seq` identifies the turn, so a
-/// bad one of those still rejects the event (the partner case above:
-/// `runtime.rest` with `"ms":"a lot"`).
+/// Why: #2992.
 #[test]
 fn a_mistyped_text_field_reads_as_absent_and_keeps_the_event() {
     let f = fold(&[
@@ -324,7 +303,6 @@ fn a_mistyped_text_field_reads_as_absent_and_keeps_the_event() {
     );
 }
 
-// ---- the runtime's `--json` envelope ----------------------------------------
 
 fn success_envelope() -> RuntimeEnvelope {
     RuntimeEnvelope {
@@ -336,8 +314,7 @@ fn success_envelope() -> RuntimeEnvelope {
     }
 }
 
-/// The keys are printed in the order a reader has always seen them: the host
-/// appends its own blocks after these, so the order is part of the contract.
+/// The host appends its own blocks after these keys, so their order is part of the contract.
 #[test]
 fn the_success_envelope_names_its_keys_in_order() {
     let line = serde_json::to_string(&success_envelope()).unwrap();
@@ -349,10 +326,7 @@ fn the_success_envelope_names_its_keys_in_order() {
     assert_eq!(v["resumed_from"]["turn_index"], 4);
 }
 
-/// The inverse: an execution that resumed nothing and failed nothing to run
-/// prints no `resumed_from`, and the error envelope prints no
-/// `failed_tool_invocations` at all (absent, never an empty list that would
-/// read as "an honest run").
+/// Absent, never an empty list, which would read as an honest run.
 #[test]
 fn the_error_envelope_is_the_same_shape_without_the_optional_keys() {
     let v = serde_json::to_value(RuntimeEnvelope::error("/t".into())).unwrap();
@@ -368,8 +342,6 @@ fn the_error_envelope_is_the_same_shape_without_the_optional_keys() {
     assert!(v.get("resumed_from").is_none(), "{v}");
 }
 
-/// A reader tolerates a partial envelope (an older or foreign runtime): the
-/// missing keys read as empty, and a written envelope reads back equal.
 #[test]
 fn an_envelope_reads_back_and_a_partial_one_reads_as_empty() {
     let e = success_envelope();
@@ -382,8 +354,6 @@ fn an_envelope_reads_back_and_a_partial_one_reads_as_empty() {
     assert_eq!(partial.failed_tool_invocations, None);
 }
 
-/// A key the envelope did not carry stays absent when it is printed again: no
-/// `"result": ""` or `"trajectory_path": ""` invented for a partial envelope.
 #[test]
 fn a_partial_envelope_prints_no_empty_string_for_what_it_lacked() {
     let partial: RuntimeEnvelope = serde_json::from_str(r#"{"final_assistant":"hi"}"#).unwrap();
@@ -392,8 +362,7 @@ fn a_partial_envelope_prints_no_empty_string_for_what_it_lacked() {
     assert_eq!(v["final_assistant"], "hi");
 }
 
-/// (#3014) A killed execution's copy gets a terminal `interrupted` record;
-/// one that already ended, or has nothing in it, is left alone.
+/// Why: #3014.
 #[test]
 fn an_unterminated_trajectory_is_closed_as_interrupted_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -425,9 +394,7 @@ fn an_unterminated_trajectory_is_closed_as_interrupted_once() {
     assert_eq!(TrajectoryFold::from_path(&ended).complete.unwrap().result, "stop");
 }
 
-/// A kill that tears a multibyte character makes the tail invalid UTF-8.
-/// That drops the torn line. The lines already written still fold, and the
-/// file can still be closed.
+/// Why: #3074.
 #[test]
 fn a_torn_multibyte_tail_keeps_the_lines_already_written() {
     let dir = tempfile::tempdir().unwrap();
@@ -457,8 +424,7 @@ fn a_torn_multibyte_tail_keeps_the_lines_already_written() {
     assert_eq!(TrajectoryFold::from_path(&dir.path().join("missing.jsonl")).events, 0);
 }
 
-/// (F2) One typed parse of a terminal `result`: every runtime escalation
-/// reason reads as `Escalated`, never as an error.
+/// Why: #3039.
 #[test]
 fn terminal_result_types_every_runtime_result_and_every_escalation_reason() {
     assert_eq!(TerminalResult::parse("stop"), TerminalResult::Stop);
@@ -475,8 +441,7 @@ fn terminal_result_types_every_runtime_result_and_every_escalation_reason() {
     assert_eq!(TerminalResult::parse("something_new"), TerminalResult::Other);
 }
 
-/// (#3035) An enum value a newer runtime wrote reads as `Unknown`, so the one
-/// event still parses and every count it feeds survives.
+/// Why: #3035.
 #[test]
 fn an_enum_value_from_a_newer_runtime_reads_as_unknown_not_a_dropped_event() {
     use TrajectoryEvent as E;
@@ -488,13 +453,12 @@ fn an_enum_value_from_a_newer_runtime_reads_as_unknown_not_a_dropped_event() {
     assert!(matches!(c, Some(E::Checkpoint(ref c)) if c.verdict == Verdict::Unknown), "{c:?}");
     let w = parse_line(r#"{"type":"model.tool_call.writing","seq":1,"phase":"from_the_future"}"#);
     assert!(matches!(w, Some(E::ToolCallWriting(ref w)) if w.phase == StreamPhase::Unknown), "{w:?}");
-    // The malformed calls still count, in a bucket of their own: neither
-    // "invalid name" nor "not granted" is claimed for a cause nobody read.
+    // Neither named bucket may claim a cause nobody read.
     let fold = TrajectoryFold::from_lines(r#"{"type":"dispatch.tool.malformed_names","count":2,"reason":"from_the_future"}"#);
     assert_eq!((fold.tool_calls_invalid_name, fold.tool_calls_ungranted, fold.tool_calls_unclassified), (0, 0, 2));
 }
 
-/// (#3210) Prefill progress reads back with its counts, under its turn.
+/// Why: #3210.
 #[test]
 fn a_prompt_progress_event_reads_back_with_its_turn_and_counts() {
     let e = parse_line(r#"{"type":"model.prompt.progress","seq":4,"ts":9,"processed":1024,"total":2516}"#);
@@ -506,9 +470,7 @@ fn a_prompt_progress_event_reads_back_with_its_turn_and_counts() {
     assert_eq!((e.seq(), e.ts()), (Some(4), Some(9)));
 }
 
-/// (#3839, trajectory 1.2) The endpoint ended a stream over the model's tool
-/// call: the turn it ended, the server's message, and where the turn stands
-/// against the malformed-turn bound.
+/// Why: #3839.
 #[test]
 fn an_endpoint_refusal_reads_back_with_its_message_and_count() {
     let line = r#"{"type":"dispatch.endpoint.tool_call_refused","seq":3,"ts":9,"message":"The model called 'read_file' which is not among the offered tools","consecutive_malformed_turns":2,"limit":3}"#;
@@ -523,9 +485,7 @@ fn an_endpoint_refusal_reads_back_with_its_message_and_count() {
     assert_eq!(parse_line(&serde_json::to_string(&e).unwrap()), Some(e));
 }
 
-/// Every event's turn and clock, by type: the clock for every type but the
-/// header (and an unknown type), the turn for every type but the execution
-/// bookends, the compaction events and the pre-send bound.
+/// No clock: the header and unknown types. No turn: the bookends, compaction and the pre-send bound.
 #[test]
 fn every_event_type_reports_its_turn_and_clock() {
     let no_turn = [
@@ -554,11 +514,7 @@ fn every_event_type_reports_its_turn_and_clock() {
     assert_eq!((TrajectoryEvent::Unknown.seq(), TrajectoryEvent::Unknown.ts()), (None, None));
 }
 
-/// (Kain, 2026-10-23) Time to first token: the stream opens before the
-/// request is sent, so the gap to its first output is the prompt's
-/// processing (prefill) plus transport. Output is `generated_chars` growing
-/// (#2877: answer, reasoning and tool-call arguments), so a role-only empty
-/// first chunk is not output and reasoning is.
+/// A role-only empty first chunk is not output; reasoning is. Why: #2877.
 #[test]
 fn a_stream_marks_its_first_output_not_its_first_chunk() {
     let f = fold(&[
@@ -580,11 +536,7 @@ fn a_stream_marks_its_first_output_not_its_first_chunk() {
     assert_eq!(chunks, vec![2, 1, 0], "a chunk that grew nothing is not output");
 }
 
-/// (Argon review) A runtime from before #2877 sends no `generated_chars`, so
-/// a thinking model's reasoning chunks look empty and its first answer chunk
-/// would read the whole think as prefill. No mark, rather than a wrong one;
-/// likewise a partial with no clock, one before its stream's start, and one
-/// after the stream closed.
+/// Why: #2877.
 #[test]
 fn first_output_is_unknown_rather_than_guessed() {
     let f = fold(&[
@@ -600,8 +552,6 @@ fn first_output_is_unknown_rather_than_guessed() {
     assert!(f.streams.iter().all(|s| s.first_output_ms.is_none() && s.output_chunks == 0), "{:?}", f.streams);
 }
 
-/// The largest prompt any one call sent: how much of the window the run
-/// used at its fullest. A call that reported no prompt count adds nothing.
 #[test]
 fn the_context_peak_is_the_largest_prompt_of_any_call() {
     let f = fold(&[

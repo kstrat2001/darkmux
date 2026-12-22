@@ -1,54 +1,19 @@
-//! The structured-output check of a `prompt` workload: `verify.expect`.
-//!
-//! The workload names the answer it expects, field by field, and the reply's
-//! first JSON object is compared against it. darkmux makes no assumption
-//! about what a value means: strings compare exactly (case, punctuation and
-//! inner spacing all count), with only leading and trailing whitespace
-//! trimmed. Where more than one answer is right (a name with or without
-//! "LLC", a phone written two ways on the page), the workload lists each one;
-//! darkmux never decides that two spellings are the same.
-//!
-//! An expected value is one of:
-//! - a string, boolean or null: equal to the reply's value;
-//! - a number: the same number (`1` and `1.0` are one value; an integer past
-//!   2^53 is not the float it rounds to);
-//! - `{"anyOf": [v, ...]}`: any one of the listed values;
-//! - `{"includes": [v, ...]}`: a list holding each listed item, extras allowed;
-//! - `{"items": [v, ...], "optional": [v, ...]}`: a list holding each of
-//!   `items`, and otherwise only entries of `optional` (each at most once):
-//!   answers that are true but were not asked for, such as a free offer
-//!   listed among prices;
-//! - a plain list: a list holding exactly these items, in any order;
-//! - any other object: an object whose listed keys each match (keys the
-//!   expected object does not list are not checked).
-//!
-//! In `includes` and `items`/`optional`, each entry takes its own reply item,
-//! so one reply item never satisfies two entries.
-//!
-//! A one-key object named `anyOf` or `includes`, and a two-key object of
-//! `items` and `optional`, are always read as the keyword, so fields of those
-//! names cannot be expected inside a value.
-//!
-//! The verdict is all or nothing (every top-level field matches); the count
-//! of fields right out of fields expected is recorded beside it, the same
-//! measure for every structured-output workload.
+//! `verify.expect`: a prompt workload's expected answer, compared field by field with the reply's first JSON object.
+//! The value forms and the all-or-nothing verdict: #3350.
 
 use serde_json::{Map, Value};
 
-/// How a reply fared against `verify.expect`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FieldsReport {
     pub correct: usize,
     pub expected: usize,
-    /// The top-level fields that did not match, in the workload's order.
     pub missed: Vec<String>,
-    /// Why nothing could be compared (no JSON object in the reply), if so.
     pub unreadable: Option<String>,
 }
 
 impl FieldsReport {
     pub(crate) fn passed(&self) -> bool {
-        // An empty expectation checks nothing, so it never reads as a pass.
+        // An empty expectation checks nothing, so it never reads as a pass. Why: #3350.
         self.unreadable.is_none() && self.missed.is_empty() && self.expected > 0
     }
 
@@ -71,16 +36,12 @@ impl FieldsReport {
     }
 }
 
-/// Compare the reply's first JSON object against `expect`, for a reply not
-/// known to have hit its length limit.
 #[cfg(test)]
 pub(crate) fn grade(expect: &Map<String, Value>, reply: &str) -> FieldsReport {
     grade_with(expect, reply, false)
 }
 
-/// Compare the reply's first JSON object against `expect`, told whether the
-/// reply hit its length limit (its last model call finished on `length`).
-/// Only then is an object that ends before it closes called cut off.
+/// `hit_length`: the last model call finished on `length`. Only then is an unclosed object called cut off (#3351).
 pub(crate) fn grade_with(expect: &Map<String, Value>, reply: &str, hit_length: bool) -> FieldsReport {
     let expected = expect.len();
     let answer = match first_object(reply) {
@@ -107,14 +68,10 @@ pub(crate) fn grade_with(expect: &Map<String, Value>, reply: &str, hit_length: b
     }
 }
 
-/// Why a reply has no answer to grade.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Unparsed {
-    /// No `{` in the reply at all.
     NoObject,
-    /// Every `{` began something that is not JSON.
     Malformed,
-    /// A `{` began an object the reply ends inside.
     Incomplete,
 }
 
@@ -129,11 +86,8 @@ impl Unparsed {
     }
 }
 
-/// The first JSON object in the reply that parses. A ```json fence or prose
-/// before it is tolerated, including a `{` that is not itself JSON. A `{`
-/// that begins an object the reply ends inside is the reply's answer, and it
-/// has none: an object nested inside it is never graded in its place. What
-/// follows a parsed object is not read.
+/// An object the reply ends inside is its answer, and it has none: an object nested in it is never graded.
+/// Why: #3350.
 fn first_object(reply: &str) -> Result<Map<String, Value>, Unparsed> {
     let mut rest = reply;
     let mut malformed = false;
@@ -141,7 +95,6 @@ fn first_object(reply: &str) -> Result<Map<String, Value>, Unparsed> {
         let Some(rel) = rest.find('{') else {
             return Err(if malformed { Unparsed::Malformed } else { Unparsed::NoObject });
         };
-        // `{` is one byte, and `find` returns a char boundary.
         let candidate = &rest[rel..];
         let mut stream = serde_json::Deserializer::from_str(candidate).into_iter::<Value>();
         match stream.next() {
@@ -172,10 +125,7 @@ fn matches(want: &Value, got: Option<&Value>) -> bool {
     }
 }
 
-/// Two JSON numbers are the same value. Integers compare as integers, so
-/// values past 2^53 (where `f64` can no longer tell neighbors apart) stay
-/// distinct. A float matches an integer only when the integer is exactly
-/// that float (`1` and `1.0`, `0.5` and `5e-1`).
+/// Integers compare as integers: past 2^53 an `f64` cannot tell neighbors apart. Why: #3351.
 fn numbers_equal(want: &serde_json::Number, got: &serde_json::Number) -> bool {
     if let (Some(a), Some(b)) = (want.as_i64(), got.as_i64()) {
         return a == b;
@@ -189,11 +139,7 @@ fn numbers_equal(want: &serde_json::Number, got: &serde_json::Number) -> bool {
     }
 }
 
-/// The number as an `f64` only when that `f64` is exactly the same value.
-/// An integer that does not round-trip through `f64` is `None`, so it cannot
-/// compare equal to the float it collapses into. `as i64` saturates, so the
-/// check uses a wider integer: `i64::MAX as f64 as i64` is `i64::MAX` even
-/// though the float is 2^63.
+/// Checked in a wider integer because `as i64` saturates: `i64::MAX as f64` is 2^63. Why: #3351.
 fn exact_f64(n: &serde_json::Number) -> Option<f64> {
     if let Some(i) = n.as_i64() {
         let f = i as f64;
@@ -206,8 +152,7 @@ fn exact_f64(n: &serde_json::Number) -> Option<f64> {
     n.as_f64().filter(|f| f.is_finite())
 }
 
-/// The verdict of an expected value written as a keyword (`anyOf`,
-/// `includes`, `items`/`optional`); `None` for any other value.
+/// These keywords are always read as keywords, so a value cannot expect fields of those names. Why: #3953.
 fn keyword_match(want: &Value, got: Option<&Value>) -> Option<bool> {
     if let Some(alts) = keyword_list(want, "anyOf") {
         return Some(alts.iter().any(|alt| matches(alt, got)));
@@ -223,7 +168,6 @@ fn keyword_match(want: &Value, got: Option<&Value>) -> Option<bool> {
     Some(have.is_some_and(|have| pair_with_optional(items, optional, have, &mut vec![false; have.len()])))
 }
 
-/// `{"<keyword>": [...]}` and nothing else.
 fn keyword_list<'a>(want: &'a Value, keyword: &str) -> Option<&'a Vec<Value>> {
     match want {
         Value::Object(o) if o.len() == 1 => o.get(keyword)?.as_array(),
@@ -231,7 +175,6 @@ fn keyword_list<'a>(want: &'a Value, keyword: &str) -> Option<&'a Vec<Value>> {
     }
 }
 
-/// `{"items": [...], "optional": [...]}` and nothing else.
 fn items_and_optional(want: &Value) -> Option<(&Vec<Value>, &Vec<Value>)> {
     match want {
         Value::Object(o) if o.len() == 2 => Some((o.get("items")?.as_array()?, o.get("optional")?.as_array()?)),
@@ -239,10 +182,8 @@ fn items_and_optional(want: &Value) -> Option<(&Vec<Value>, &Vec<Value>)> {
     }
 }
 
-/// Each required item matched to its own reply item, then every reply item
-/// left over matched to its own optional entry. Backtracks over the required
-/// pairing too: a reply item a required `anyOf` took may be the only one an
-/// optional entry could cover.
+/// Backtracks over the required pairing too: a reply item a required `anyOf` took may be the only one an
+/// optional entry could cover. Why: #3350.
 fn pair_with_optional(items: &[Value], optional: &[Value], got: &[Value], used: &mut Vec<bool>) -> bool {
     let Some((first, rest)) = items.split_first() else {
         let left: Vec<&Value> = got.iter().zip(used.iter()).filter(|(_, u)| !**u).map(|(g, _)| g).collect();
@@ -260,7 +201,6 @@ fn pair_with_optional(items: &[Value], optional: &[Value], got: &[Value], used: 
     false
 }
 
-/// Whether each reply item can be matched to its own optional entry.
 fn cover(left: &[&Value], optional: &[Value], taken: &mut Vec<bool>) -> bool {
     let Some((first, rest)) = left.split_first() else {
         return true;
@@ -277,9 +217,7 @@ fn cover(left: &[&Value], optional: &[Value], taken: &mut Vec<bool>) -> bool {
     false
 }
 
-/// Whether each expected item can be matched to its own reply item. Small
-/// lists, so a plain backtracking search: with `anyOf` items a greedy pairing
-/// could take the one reply item a later expected item needed.
+/// Backtracks: with `anyOf`, a greedy pairing could take the one reply item a later item needs. Why: #3350.
 fn pair_off(want: &[Value], got: &[Value], used: &mut Vec<bool>) -> bool {
     let Some((first, rest)) = want.split_first() else {
         return true;
@@ -309,7 +247,6 @@ mod tests {
     fn strings_compare_exactly_after_trimming_the_ends() {
         let e = expect(json!({"name": "Copperleaf Cycle Works"}));
         assert!(grade(&e, r#"{"name": "  Copperleaf Cycle Works\n"}"#).passed());
-        // Case, punctuation and inner spacing all count.
         for off in [
             "copperleaf cycle works",
             "Copperleaf Cycle Works.",
@@ -383,35 +320,26 @@ mod tests {
             "items": [{"price": "$79"}, {"price": "$15"}],
             "optional": [{"price": "Free"}, {"price": {"anyOf": ["Call for a quote", "Varies"]}}]
         }}));
-        // The required items alone, in any order.
         assert!(grade(&e, r#"{"prices": [{"price": "$15"}, {"price": "$79"}]}"#).passed());
-        // Plus any of the optional ones.
         assert!(grade(&e, r#"{"prices": [{"price": "$79"}, {"price": "Free"}, {"price": "$15"}, {"price": "Varies"}]}"#).passed());
-        // An item that is neither fails the field.
         assert!(!grade(&e, r#"{"prices": [{"price": "$79"}, {"price": "$15"}, {"price": "$5"}]}"#).passed());
-        // A missing required item fails it, however many optional ones are there.
         assert!(!grade(&e, r#"{"prices": [{"price": "$79"}, {"price": "Free"}]}"#).passed());
-        // Each optional entry is used once: a repeat is an item it does not cover.
         assert!(!grade(&e, r#"{"prices": [{"price": "$79"}, {"price": "$15"}, {"price": "Free"}, {"price": "Free"}]}"#).passed());
         assert!(!grade(&e, r#"{"prices": "Free"}"#).passed());
     }
 
     #[test]
     fn optional_pairing_backtracks_over_the_required_items_too() {
-        // "a" must go to the optional entry, "b" to the required anyOf.
         let e = expect(json!({"x": {"items": [{"anyOf": ["a", "b"]}], "optional": ["a"]}}));
         assert!(grade(&e, r#"{"x": ["a", "b"]}"#).passed());
-        // A reply item a failed try took is free again, so it still counts.
         let none = expect(json!({"x": {"items": [{"anyOf": ["a", "b"]}], "optional": []}}));
         assert!(!grade(&none, r#"{"x": ["a", "b"]}"#).passed());
-        // Leftover items backtrack over the optional entries as well.
         let opt = expect(json!({"x": {"items": [], "optional": [{"anyOf": ["a", "b"]}, "a"]}}));
         assert!(grade(&opt, r#"{"x": ["a", "b"]}"#).passed());
     }
 
     #[test]
     fn list_items_can_list_their_own_accepted_spellings() {
-        // Case is the fixture's call, made in its data: here either casing counts.
         let e = expect(json!({"services": [{"anyOf": ["Tune-up", "tune-up"]}, "Flat repair"]}));
         assert!(grade(&e, r#"{"services": ["tune-up", "Flat repair"]}"#).passed());
         assert!(!grade(&e, r#"{"services": ["TUNE-UP", "Flat repair"]}"#).passed());
@@ -448,14 +376,10 @@ mod tests {
         assert!(grade(&e, r#"{"n": 5, "ok": true, "none": null}"#).passed());
         let r = grade(&e, r#"{"n": "5", "ok": "true"}"#);
         assert_eq!(r.missed, vec!["n", "ok", "none"], "in the workload's order");
-        // null is a value: a missing key is not null.
         assert_eq!(
             grade(&expect(json!({"none": null})), "{}").missed,
             vec!["none"]
         );
-        // A number is its value, however the JSON spells it, when that
-        // spelling is exact. `1` and `1.0` are one value; so are `0.5` and
-        // `5e-1`.
         let one = expect(json!({"n": 1}));
         assert!(grade(&one, r#"{"n": 1.0}"#).passed());
         assert!(grade(&expect(json!({"n": 1.0})), r#"{"n": 1}"#).passed());
@@ -463,9 +387,7 @@ mod tests {
         assert!(grade(&expect(json!({"n": 0.5})), r#"{"n": 5e-1}"#).passed());
     }
 
-    /// Past 2^53 a JSON integer is not the f64 it rounds to. Two integers
-    /// one apart must not compare equal, and neither equals the float the
-    /// other collapses into.
+    /// Why: #3351.
     #[test]
     fn integers_past_the_f64_mantissa_stay_distinct() {
         let big = "9007199254740993"; // 2^53 + 1
@@ -537,9 +459,7 @@ mod tests {
         }
     }
 
-    /// A reply cut off mid-object has no answer, even when an object nested
-    /// inside it would match on its own. A `{` that is not JSON is not that
-    /// object: the reply's answer is the first object that parses.
+    /// Why: #3350.
     #[test]
     fn a_cut_off_reply_is_never_graded_by_an_object_nested_inside_it() {
         let e = expect(json!({"a": "1", "b": "2"}));
@@ -557,9 +477,7 @@ mod tests {
         }
     }
 
-    /// A reply that stopped on its own and wrote broken JSON is not "cut
-    /// off", and it is not "no JSON object" either: it is an object that
-    /// does not parse. The length limit is named only when the reply hit it.
+    /// Why: #3351.
     #[test]
     fn a_reply_that_stopped_with_broken_json_is_not_called_cut_off() {
         let e = expect(json!({"a": "1"}));

@@ -1,17 +1,6 @@
-//! `darkmux lab submit`: turning lab runs into a darkmux evals bundle, and
-//! sending it to the darkmux evals site (evals.darkmux.com).
-//!
-//! A port of the site's `evals:bundle` reading (darklyenergized
-//! `app/lib/darkmux_evals/lab_run.ts`), so anyone running darkmux can share a
-//! result: the same refusals, the same as-of-run rule, the same weights hash.
-//! The site parses every bundle strictly and is the authority; this side
-//! refuses early what the site would, and never sends a path.
-//!
-//! What cannot be vouched for as of the run is `null` ("not reported"), never
-//! guessed, and [`Built::notes`] says why. The pure readings are here and
-//! tested; [`gather`] probes the machine (the platform, the engine, git).
+//! `darkmux lab submit`: lab runs as a darkmux evals bundle. The site is the authority; this side refuses early
+//! what it would, and leaves what it cannot vouch for as of the run null. Why: #3342.
 
-/// SHA-256, shared with the managed Node's archive check (#3561).
 pub use darkmux_types::sha256;
 pub mod isolation;
 pub mod upload;
@@ -23,60 +12,29 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
-/// 3 adds what built darkmux (`darkmuxCommit`, `darkmuxBuild`). 4 adds the
-/// structured-output count (`detail.verify.fieldsCorrect`, `fieldsExpected`,
-/// `fieldsMissed`) and the reply cap the dispatch sent
-/// (`stack.maxCompletionTokens`). A bundle none of whose runs carries either
-/// is still written as 3, without those keys, so a site that reads only 3
-/// keeps taking every other result. 5 adds the eval's own workload document
-/// each run used (`workloadPath`, `workloadSha256`, #3361), which every
-/// bundle `lab submit` writes carries. 6 adds each run's criteria, met or
-/// missed (`criteria`, #3386), written only when a run's grader recorded them.
-/// 7 adds which machine served each run (`stack.hardware`, #3397), with the
-/// model the endpoint said answered (`stack.servedModel`) and the reasoning
-/// effort it was sent (`stack.effort`), every run of a 7 carrying all three;
-/// written only when a run's hardware is `unknown`: a bundle whose runs were all
-/// served on the submitting machine stays 6 or older, byte for byte, so a
-/// site that reads only up to 6 keeps taking it. A site that reads only up
-/// to 6 refuses a 7 for its version, and also names each of its keys it does
-/// not know (`stack.hardware`, `stack.servedModel`, `stack.effort`).
-/// 8 adds where each run's work ran (`isolation`: the sandbox, where its
-/// tests ran, the image under Docker, and each runtime's version, #3832;
-/// the shape is [`isolation`]'s), written when any run's manifest recorded
-/// it (run manifest 1.4 on); every run of an 8 carries the key, null for a
-/// run that recorded none, and everything a 7 carries. A bundle none of whose
-/// runs recorded it stays 7 or older, byte for byte.
+/// Each format is written only when a run carries what it added, so an older site keeps taking the rest.
+/// Why: #3350 (4), #3361 (5), #3386 (6), #3397 (7), #3832 (8).
 pub const BUNDLE_FORMAT_VERSION: u64 = isolation::ISOLATION_SINCE;
-/// The version a bundle with a run whose hardware is unknown, and no run
-/// that recorded its isolation, is written as.
 const BUNDLE_FORMAT_VERSION_HARDWARE: u64 = 7;
-/// The version a bundle with criteria, every run served on the submitting machine, is written as.
 const BUNDLE_FORMAT_VERSION_CRITERIA: u64 = 6;
-/// The version a bundle naming its workloads, with no criteria, is written as.
 const BUNDLE_FORMAT_VERSION_WORKLOAD: u64 = 5;
-/// The version a bundle with format 4's fields and no workload is written as.
 const BUNDLE_FORMAT_VERSION_FIELDS: u64 = 4;
-/// The version a bundle with nothing format 4 added is written as.
 const BUNDLE_FORMAT_VERSION_BEFORE_FIELDS: u64 = 3;
-/// Where results are shared unless `--site` says otherwise.
 pub const DEFAULT_SITE: &str = "https://evals.darkmux.com";
 
-/// The site's bounds: a figure outside them is left out, so a run is never refused for it.
+/// A figure outside the site's bounds is left out, so a run is never refused for it.
 const MAX_COUNT: f64 = 1e9;
 const MAX_SECONDS: f64 = 7.0 * 24.0 * 3600.0;
 const MAX_STATES: usize = 8;
 
-/// A filesystem path, a home directory or a share, also when URL-encoded:
-/// the site's `looksLikePath`, so a bundle this side writes is not refused there.
+/// The site's `looksLikePath`: the two must agree. Why: #3342.
 pub fn looks_like_path(value: &str) -> bool {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
             // `(?-u:\b)`: an ASCII word boundary, as in the site's JavaScript.
             r"(?i)/(?:users|home|root|private|var|tmp|opt|volumes|mnt|media|srv)(?:/|(?-u:\b))",
-            // (#3832) `/Library` is a macOS folder, and also every official
-            // image's namespace on a registry (`docker.io/library/node`): a
-            // path only where no host or folder name runs into its slash.
+            // `/Library` is also every official image's registry namespace (`docker.io/library/node`). Why: #3860.
             r"(?i)(?:^|[^A-Za-z0-9._-])/library(?:/|(?-u:\b))",
             r"(?i)(?-u:\b)file:",
             r"~[A-Za-z0-9._-]*/",
@@ -91,8 +49,7 @@ pub fn looks_like_path(value: &str) -> bool {
     patterns.iter().any(|re| re.is_match(value) || decoded.as_deref().is_some_and(|d| re.is_match(d)))
 }
 
-/// An email, an IP or MAC address, or a UUID: what free text may carry that
-/// names a person or a machine. Free text with one is not shared.
+/// Free text holding one is not shared. Why: #3346.
 pub fn looks_personal(value: &str) -> bool {
     static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
@@ -111,8 +68,7 @@ pub fn looks_personal(value: &str) -> bool {
     patterns.iter().any(|re| re.is_match(value))
 }
 
-/// Whether `value` holds one of `names` as a whole word, in any case. A
-/// name under three characters is too common to judge by.
+/// A name under three characters is too common to judge by. Why: #3346.
 pub fn names_any(value: &str, names: &[String]) -> bool {
     let fold = |t: &str| t.to_lowercase().replace('\u{2019}', "'");
     let hay = fold(value);
@@ -126,7 +82,6 @@ pub fn names_any(value: &str, names: &[String]) -> bool {
     })
 }
 
-/// Every string in a value, or key, that holds one of `names`, by where it is.
 pub fn names_in(v: &Value, at: &str, names: &[String], found: &mut Vec<String>) {
     match v {
         Value::String(s) if names_any(s, names) => found.push(at.to_string()),
@@ -161,8 +116,6 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Every string in a value that looks like a path, by where it is. Empty is
-/// the only shareable answer.
 pub fn paths_in(v: &Value, at: &str, found: &mut Vec<String>) {
     match v {
         Value::String(s) if looks_like_path(s) => found.push(at.to_string()),
@@ -179,13 +132,12 @@ pub fn paths_in(v: &Value, at: &str, found: &mut Vec<String>) {
     }
 }
 
-/// darkmux namespaces the models it loads (`darkmux:<id>`, contract 4); the id is the rest.
+/// The id without darkmux's namespace (contract 4).
 pub fn model_id_from(dispatched: Option<&str>) -> Option<String> {
     let id = dispatched?.strip_prefix("darkmux:").unwrap_or(dispatched?);
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// `git@github.com:o/r.git` or `https://github.com/o/r(.git)` → `o/r`.
 pub fn repo_from_remote(url: &str) -> Option<String> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -195,13 +147,12 @@ pub fn repo_from_remote(url: &str) -> Option<String> {
     Some(format!("{}/{}", &c[1], &c[2]))
 }
 
-/// Only `passed: true` in the manifest's verify object is a pass (#2833).
+/// Only `passed: true` is a pass. Why: #2833.
 pub fn passed_from(manifest: &Value) -> bool {
     manifest.get("verify").and_then(|v| v.get("passed")) == Some(&Value::Bool(true))
 }
 
-/// Why a run cannot be shared, or `None`. Only a run that reached a model,
-/// completed cleanly and carries a gated verdict is a result about the model.
+/// Only a run that reached a model, completed cleanly and carries a gated verdict is shared. Why: #3342.
 pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     if stats.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
         return Some("it never reached a model");
@@ -221,18 +172,13 @@ pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     None
 }
 
-/// (#3774) The grader recorded that it did not finish (a signal stopped it,
-/// or it could not run): the `grader` row, which it writes for nothing else.
-/// Not a verdict about the model, whatever the run's verdict says.
+/// The `grader` row is written for nothing else. Why: #3774.
 fn grader_did_not_finish(manifest: &Value) -> bool {
     let checks = manifest.pointer("/verify/grade/checks").and_then(Value::as_array);
     checks.into_iter().flatten().any(|c| c.get("id").and_then(Value::as_str) == Some(crate::lab::grade::GRADER_CHECK))
 }
 
-/// (#3774) Why a run of the workload document `doc` is not shared, or `None`:
-/// a document that declares `verify.grade` is shared only with the grade the
-/// run reached. A run carrying none was never graded (a grader stopped before
-/// it recorded, or a darkmux that did not grade), however its verify reads.
+/// A run with no grade was never graded, however its verify reads. Why: #3774.
 pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
     let doc: Value = serde_json::from_slice(doc).ok()?;
     let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
@@ -240,9 +186,7 @@ pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
     (declares && !graded).then_some("declares a grader, but it was not graded")
 }
 
-/// The commit `HEAD` was on through these runs, from `git reflog show
-/// --date=unix --format='%H %gd' HEAD` (newest first). Committer dates say
-/// when a commit was made, not when it was checked out.
+/// Read from the reflog: a committer date says when a commit was made, not checked out. Why: #3953.
 pub fn commit_at_time(reflog: &str, first_start_ms: u64, last_start_ms: u64) -> std::result::Result<String, String> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"^([0-9a-f]{40}) \S*@\{(\d+)\}").expect("valid pattern"));
@@ -254,8 +198,7 @@ pub fn commit_at_time(reflog: &str, first_start_ms: u64, last_start_ms: u64) -> 
     let Some(first) = entries.iter().position(|(_, when)| *when <= first_start_ms) else {
         return Err("the reflog does not reach back to these runs; pass --commit <sha>".into());
     };
-    // Every entry from the first run's to the last's: a checkout away and
-    // back between them leaves the ends agreeing and a middle run elsewhere.
+    // A checkout away and back leaves the ends agreeing and a middle run elsewhere. Why: #3356.
     let last = entries.iter().position(|(_, when)| *when <= last_start_ms).unwrap_or(first);
     let sha = &entries[first].0;
     if entries[last.min(first)..=first].iter().any(|(s, _)| s != sha) {
@@ -264,9 +207,7 @@ pub fn commit_at_time(reflog: &str, first_start_ms: u64, last_start_ms: u64) -> 
     Ok(sha.clone())
 }
 
-/// The files the weights hash covers: tensors and the model's own config,
-/// tokenizer and chat template. An engine's own files beside them (a lock, a
-/// manifest it rewrites) are neither hashed nor dated.
+/// An engine's own files beside the weights (a lock, a manifest it rewrites) are left out. Why: #3953.
 pub fn is_model_file(name: &str) -> bool {
     const TENSORS: [&str; 6] = ["safetensors", "gguf", "bin", "npz", "pt", "pth"];
     const NAMED: [&str; 14] = [
@@ -289,8 +230,7 @@ pub fn is_model_file(name: &str) -> bool {
     ext.is_some_and(|e| TENSORS.contains(&e.as_str())) || NAMED.contains(&name)
 }
 
-/// The weights hash: SHA-256 over each file's relative path and SHA-256,
-/// sorted by path (`<path>\0<sha256>\n` each), the site's `weightsHashOf`.
+/// The site's `weightsHashOf`: the two must agree. Why: #3342.
 pub fn weights_hash_of(files: &[(String, String)]) -> Option<String> {
     if files.is_empty() {
         return None;
@@ -304,8 +244,7 @@ pub fn weights_hash_of(files: &[(String, String)]) -> Option<String> {
     Some(h.hex())
 }
 
-/// A fact read now holds for a run only if it last changed before the run
-/// began; otherwise, or when either time is unknown, it is not reported.
+/// A fact read now holds for a run only if it last changed before the run began. Why: #3342.
 pub fn as_of_run<T>(value: Option<T>, changed_at_ms: Option<u64>, run_start_ms: Option<u64>) -> Option<T> {
     match (value, changed_at_ms, run_start_ms) {
         (Some(v), Some(changed), Some(start)) if changed <= start => Some(v),
@@ -341,16 +280,15 @@ fn flag(v: Option<&Value>) -> Value {
     v.filter(|b| b.is_boolean()).cloned().unwrap_or(Value::Null)
 }
 
-/// Text to share, or null: never a path, never longer than the site takes.
 fn shareable(v: Option<&Value>, max: usize, names: &[String]) -> Value {
     let Some(t) = v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) else {
         return Value::Null;
     };
-    // Judged whole, before any cut: a name cut in half would no longer read as one.
+    // Judged before any cut: half a name would no longer read as one. Why: #3346.
     if looks_like_path(t) || looks_personal(t) || names_any(t, names) {
         return Value::Null;
     }
-    // The site counts UTF-16 units; a char never takes fewer, so this never runs over.
+    // The site counts UTF-16 units.
     if t.encode_utf16().count() > max {
         let mut cut = String::new();
         for c in t.chars() {
@@ -364,7 +302,6 @@ fn shareable(v: Option<&Value>, max: usize, names: &[String]) -> Value {
     json!(t)
 }
 
-/// Why the verdict is what it is: the verify summary and the work gate's counts.
 pub fn verify_detail_from(manifest: &Value, names: &[String]) -> Value {
     let Some(v) = manifest.get("verify").filter(|v| v.is_object()) else {
         return Value::Null;
@@ -385,19 +322,13 @@ pub fn verify_detail_from(manifest: &Value, names: &[String]) -> Value {
         "coveragePct": measure(g.get("coverage_pct"), 100.0),
         "coverageMinPct": measure(g.get("coverage_min_pct"), 100.0),
         "commandPassed": flag(g.get("command_passed")),
-        // A structured-output workload's count (`verify.expect`), the same
-        // names for every one; null for any other workload.
         "fieldsCorrect": fields_correct,
         "fieldsExpected": fields_expected,
         "fieldsMissed": fields_missed,
     })
 }
 
-/// A structured-output run's count as the site takes it: all three, or all
-/// three null when they do not add up (`correct` over `expected`, no field
-/// expected, a missed list that is not `expected - correct` distinct names,
-/// or a name outside `[A-Za-z0-9_.-]{1,60}`, which also keeps any path or
-/// personal text out).
+/// All three, or all three null when they do not add up: the site's own rule. Why: #3350.
 fn fields_count(v: &Value) -> (Value, Value, Value) {
     static NAME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let name = NAME.get_or_init(|| regex::Regex::new(r"^[A-Za-z0-9_.-]{1,60}$").expect("valid pattern"));
@@ -415,16 +346,12 @@ fn fields_count(v: &Value) -> (Value, Value, Value) {
     (json!(correct), json!(expected), json!(names))
 }
 
-/// Whether every stream's tokens were billed: a rate over only some of the
-/// generation is not quoted.
+/// A rate over only some of the generation is not quoted.
 fn all_streams_billed(stats: &Value) -> bool {
     stats.get("checks").and_then(|c| c.get("all_streams_billed")) != Some(&Value::Bool(false))
 }
 
-/// The detail beyond the basics. Host figures describe the machine that
-/// served the run, or are null: null for a run another machine served
-/// (`hardware`, the stack's), whatever this machine's telemetry read while
-/// it ran, and null with no busy samples, never zero.
+/// Host figures are null for a run another machine served, whatever this one's telemetry read. Why: #3644.
 pub fn detail_from(manifest: &Value, stats: &Value, names: &[String], hardware: darkmux_types::Hardware) -> Value {
     let served_here = hardware == darkmux_types::Hardware::SubmittingMachine;
     let sampled = served_here && stats.get("samples_busy").and_then(Value::as_u64).is_some_and(|n| n > 0);
@@ -438,7 +365,6 @@ pub fn detail_from(manifest: &Value, stats: &Value, names: &[String], hardware: 
             })
             .filter_map(|(k, n)| count(Some(n)).as_u64().map(|n| (k, n)))
             .collect();
-        // The states seen most, as many as the site takes.
         kept.sort_by_key(|k| std::cmp::Reverse(k.1));
         kept.truncate(MAX_STATES);
         kept.into_iter().map(|(k, n)| (k.clone(), json!(n))).collect::<Map<String, Value>>()
@@ -461,12 +387,7 @@ pub fn detail_from(manifest: &Value, stats: &Value, names: &[String], hardware: 
         "thermalStates": host(thermal.filter(|t| !t.is_empty()).map_or(Value::Null, Value::Object)),
         "cpuSpeedLimitMinPct": host(count(s("cpu_speed_limit_min"))),
         "throttledSamples": host(count(s("throttled_samples"))),
-        // (5.5.0) The model's side of the run, beside the machine's: how often
-        // the context was compacted, how full it got, how long each call
-        // waited for its first token (prefill), and generation speed with
-        // that wait left out. The site takes them only once darklyenergized#316
-        // is deployed (it keeps a detail number it does not know yet); until
-        // then it refuses the bundle, and `site_refusals` does not catch that.
+        // `site_refusals` does not catch a site too old to take these. Why: #3352.
         "compactions": count(s("compactions")),
         "contextPeakTokens": count(s("context_peak_tokens")),
         "firstTokenMsMedian": count(s("first_token_ms_median")),
@@ -476,17 +397,14 @@ pub fn detail_from(manifest: &Value, stats: &Value, names: &[String], hardware: 
     })
 }
 
-/// What built the darkmux that ran a run, as far as it is known.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RanBy {
     pub version: Option<String>,
     pub commit: Option<String>,
-    /// `release` or `dev`.
     pub build: Option<String>,
 }
 
-/// One run's stack: the field names are the site's. No `Default`: which
-/// machine served a run is never assumed.
+/// No `Default`: which machine served a run is never assumed. Why: #3397.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stack {
     pub chip: String,
@@ -500,23 +418,18 @@ pub struct Stack {
     pub weights_hash: Option<String>,
     pub quant: Option<String>,
     pub context_length: Option<u64>,
-    /// Physical cores per CPU cluster by the OS's name, fastest first; empty when not read.
     pub cpu_cores: Vec<(String, u32)>,
     pub gpu_cores: Option<u32>,
-    /// The Mac's model identifier (`Mac16,5`).
     pub model_id: Option<String>,
-    /// (#3397) Which machine served the run. The submitting machine's own
-    /// fields above are sent either way; the site decides what to show.
+    /// Why: #3397.
     pub hardware: darkmux_types::Hardware,
-    /// (#3397) The model the endpoint said answered, as the run recorded it.
+    /// As the endpoint said, not as darkmux asked. Why: #3397.
     pub served_model: Option<String>,
-    /// (#3397) The reasoning effort the endpoint was sent, verbatim.
     pub effort: Option<String>,
 }
 
-/// (#3397) The stack keys format 7 adds, all three on every run of a 7.
+/// What format 7 adds. Why: #3397.
 const HARDWARE_KEYS: [&str; 3] = ["hardware", "servedModel", "effort"];
-/// The longest `effort` the site takes.
 const MAX_EFFORT: usize = 20;
 
 impl Stack {
@@ -539,14 +452,12 @@ impl Stack {
             }),
             "gpuCores": self.gpu_cores,
             "modelId": self.model_id,
-            // Left out again unless a run's hardware is unknown (format 7).
             "hardware": self.hardware.as_str(),
             "servedModel": self.served_model,
             "effort": self.effort,
         })
     }
 
-    /// The fields left null, for the notes.
     pub fn unreported(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for (name, missing) in [
@@ -572,7 +483,6 @@ impl Stack {
     }
 }
 
-/// One run as the site takes it.
 pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy, stack: &Stack, names: &[String]) -> Value {
     let active = stats.get("active_ms").and_then(Value::as_f64).filter(|n| *n > 0.0);
     let all_billed = all_streams_billed(stats);
@@ -584,7 +494,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "darkmuxBuild": ran_by.build,
         "passed": passed_from(manifest),
         "activeSeconds": active.map(|ms| (ms / 100.0).round() / 10.0),
-        // A rate over part of the generation is quoted with its share, never alone.
+        // Quoted only with its share, never alone.
         "tokensPerSecond": stats.get("tok_per_s").and_then(Value::as_f64).filter(|_| all_billed),
         // darkmux reports machine-wide memory pressure, not the run's own peak.
         "peakMemoryGb": null,
@@ -595,8 +505,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
     })
 }
 
-/// (#3386) Each criterion the grader recorded (`verify.grade.criteria`), as
-/// `{id, passed}`; null when it recorded none.
+/// Why: #3386.
 pub fn criteria_from(manifest: &Value) -> Value {
     let Some(list) = manifest.pointer("/verify/grade/criteria").and_then(Value::as_array) else {
         return Value::Null;
@@ -615,14 +524,12 @@ pub fn criteria_from(manifest: &Value) -> Value {
     }
 }
 
-/// The stack with the reply cap the run's dispatch sent (`replyRoom`), null
-/// when darkmux sent none of its own.
 fn with_reply_cap(mut stack: Value, manifest: &Value) -> Value {
     stack["maxCompletionTokens"] = count(manifest.get("max_completion_tokens"));
     stack
 }
 
-/// Unix milliseconds as `2026-10-22T08:02:00.000Z` (JavaScript's `toISOString`).
+/// As JavaScript's `toISOString`.
 pub fn iso_utc(ms: u64) -> String {
     let secs = ms / 1000;
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
@@ -651,7 +558,7 @@ pub fn assemble(repo: &str, commit_sha: &str, fixture_manifest: &Value, runs: Ve
         .and_then(Value::as_str)
         .filter(|n| !n.trim().is_empty())
         .ok_or_else(|| anyhow!("the fixture's .fixture.json has no name"))?;
-    // darkmux reads a fixture with no version as 1.0; a number reads as JavaScript writes it (2.0 is "2").
+    // A fixture with no version is 1.0; a number reads as JavaScript writes it (2.0 is "2").
     let version = match fixture_manifest.get("version") {
         None | Some(Value::Null) => "1.0".to_string(),
         Some(Value::String(s)) => s.clone(),
@@ -670,11 +577,7 @@ pub fn assemble(repo: &str, commit_sha: &str, fixture_manifest: &Value, runs: Ve
     }))
 }
 
-/// Format 8 when any run recorded its isolation; otherwise without that
-/// key, 7 when any run's hardware is unknown; otherwise without that key,
-/// 6 when any run carries criteria; otherwise without that key, 5 when any
-/// names its workload, 4 when any carries what 4 added, else 3, with those
-/// keys (null in every run) left out.
+/// The oldest format that carries what the runs do, so an older site keeps taking them. Why: #3397, #3832.
 fn format_for(runs: Vec<Value>) -> (u64, Vec<Value>) {
     match without_isolation(runs) {
         Err(runs) => (BUNDLE_FORMAT_VERSION, runs),
@@ -682,8 +585,7 @@ fn format_for(runs: Vec<Value>) -> (u64, Vec<Value>) {
     }
 }
 
-/// (#3832) The runs without their `isolation` key when none recorded any
-/// (`Ok`), or as they are when one did (`Err`: format 8).
+/// `Err` hands the runs back as they are: format 8. Why: #3832.
 fn without_isolation(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec<Value>> {
     if runs.iter().any(|r| r.get("isolation").is_some_and(|v| !v.is_null())) {
         return Err(runs);
@@ -694,7 +596,6 @@ fn without_isolation(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Ve
     Ok(runs)
 }
 
-/// A bundle no run of which recorded its isolation: the version its other keys need.
 fn format_before_isolation(runs: Vec<Value>) -> (u64, Vec<Value>) {
     match without_hardware(runs) {
         Err(runs) => (BUNDLE_FORMAT_VERSION_HARDWARE, runs),
@@ -705,9 +606,7 @@ fn format_before_isolation(runs: Vec<Value>) -> (u64, Vec<Value>) {
     }
 }
 
-/// (#3397) The runs without `stack.hardware` when every one was served on
-/// the submitting machine (`Ok`), or as they are when one was not (`Err`:
-/// format 7, where every run says which).
+/// `Err` hands the runs back as they are: format 7. Why: #3397.
 fn without_hardware(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec<Value>> {
     let unknown = darkmux_types::Hardware::Unknown.as_str();
     if runs.iter().any(|r| r["stack"]["hardware"] == unknown) {
@@ -721,7 +620,6 @@ fn without_hardware(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec
     Ok(runs)
 }
 
-/// A bundle with no criteria: the version its other keys need.
 fn format_before_criteria(mut runs: Vec<Value>) -> (u64, Vec<Value>) {
     if runs.iter().any(|r| r.get("workloadSha256").is_some_and(|v| !v.is_null())) {
         return (BUNDLE_FORMAT_VERSION_WORKLOAD, runs);
@@ -746,8 +644,7 @@ fn format_before_criteria(mut runs: Vec<Value>) -> (u64, Vec<Value>) {
     (BUNDLE_FORMAT_VERSION_BEFORE_FIELDS, runs)
 }
 
-/// (#3386) The runs without their `criteria` key when none carries any
-/// (`Ok`), or as they are when one does (`Err`: format 6).
+/// `Err` hands the runs back as they are: format 6. Why: #3386.
 fn without_criteria(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec<Value>> {
     if runs.iter().any(|r| r.get("criteria").is_some_and(|v| !v.is_null())) {
         return Err(runs);
@@ -758,10 +655,7 @@ fn without_criteria(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec
     Ok(runs)
 }
 
-/// What the site's strict parser (`parseBundle`) would refuse in a bundle,
-/// by where: the bounds and forms a bundle written here can miss (a stated
-/// value, a chip name, a repeated run). Empty means it takes it. The site
-/// stays the authority; this saves an upload it would refuse.
+/// What the site's `parseBundle` would refuse, by where. The site stays the authority. Why: #3342.
 pub fn site_refusals(bundle: &Value) -> Vec<String> {
     let forms = Forms::new();
     let mut r = Refusals::default();
@@ -795,7 +689,6 @@ pub fn site_refusals(bundle: &Value) -> Vec<String> {
     errs
 }
 
-/// The forms `parseBundle` holds a bundle's strings to.
 struct Forms {
     semverish: regex::Regex,
     hex64: regex::Regex,
@@ -806,11 +699,9 @@ struct Forms {
     os: regex::Regex,
     model_id: regex::Regex,
     cluster: regex::Regex,
-    /// The site's `STACK_TEXT`, its no-double-space lookahead written as a
-    /// space that must be followed by one of the allowed characters.
+    /// The site's `STACK_TEXT`; its no-double-space lookahead is a space one allowed character must follow.
     stack_text: regex::Regex,
-    /// The site's `LINK` (its stack strings' `noLinks`): a scheme, a `www.`,
-    /// or anything shaped like an email address.
+    /// The site's `noLinks`. Why: #3399.
     link: regex::Regex,
 }
 
@@ -833,7 +724,6 @@ impl Forms {
     }
 }
 
-/// What `site_refusals` has found: the strings' refusals, then the numbers'.
 #[derive(Default)]
 struct Refusals {
     errs: Vec<String>,
@@ -841,10 +731,7 @@ struct Refusals {
 }
 
 impl Refusals {
-    /// (#3397) The stack keys format 7 adds, as the site's strict parser
-    /// reads them (its `hardwareFields`): in 7 and 8 every run carries all three,
-    /// `hardware` one of its two values, `servedModel` and `effort` a stack
-    /// string or null; below 7 each is an unknown key.
+    /// The site's `hardwareFields`: every run carries all three from 7 on, none below. Why: #3397.
     fn hardware(&mut self, i: usize, stack: &Value, version: u64, forms: &Forms) {
         let st = |k: &str| format!("runs[{i}].stack.{k}");
         if version < BUNDLE_FORMAT_VERSION_HARDWARE {
@@ -870,9 +757,7 @@ impl Refusals {
         }
     }
 
-    /// (#3399 review) A stack string as the site holds it (`stackText`): a
-    /// string or null, within `max`, its own characters (where darkmux
-    /// mirrors that form) and never a link or an email address (`noLinks`).
+    /// The site's `stackText`. Why: #3399.
     fn stack_text(&mut self, v: &Value, at: &str, max: usize, form: Option<&regex::Regex>, forms: &Forms) {
         let before = self.errs.len();
         self.text(v, at, max, form, true);
@@ -881,7 +766,6 @@ impl Refusals {
         }
     }
 
-    /// A non-blank string within `max` UTF-16 units, in `form` when given; null when `nullable`.
     fn text(&mut self, v: &Value, at: &str, max: usize, form: Option<&regex::Regex>, nullable: bool) {
         match v {
             Value::Null if nullable => {}
@@ -935,7 +819,6 @@ impl Refusals {
     }
 }
 
-/// What the operator states by hand, for what the machine cannot say.
 #[derive(Debug, Clone, Default)]
 pub struct Stated {
     pub engine: Option<String>,
@@ -945,30 +828,22 @@ pub struct Stated {
     pub weights_dir: Option<PathBuf>,
     pub darkmux_version: Option<String>,
     pub commit: Option<String>,
-    /// (#3397) `--hardware`: which machine served runs on an endpoint the
-    /// provider registry does not list, for a run recorded before the
-    /// snapshot or one that recorded the wrong one.
+    /// For a run whose recorded hardware is missing or wrong. Why: #3397.
     pub hardware: Option<darkmux_types::Hardware>,
 }
 
-/// A bundle, and what it leaves out and why.
 #[derive(Debug)]
 pub struct Built {
     pub bundle: Value,
-    /// One line per run: its verdict, its model, what it does not report;
-    /// then a line per hardware check that disagrees, one per run whose
-    /// isolation leaves something out, and one for format 7 or 8.
     pub notes: Vec<String>,
     /// `owner/repo@sha7 (name version)`.
     pub fixture: String,
 }
 
-/// Reads the runs and the machine and builds one bundle. Reads only.
 pub fn gather(runs: &[String], stated: &Stated, progress: &mut dyn FnMut(&str)) -> Result<Built> {
     gather_on(&Machine::here()?, runs, stated, &darkmux_types::config_access::flows_dir(), progress)
 }
 
-/// [`gather`] on a given machine, reading run stats against `flows_dir`.
 pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Built> {
     refuse_repeats(runs)?;
     let inputs = read_runs(runs, flows_dir)?;
@@ -985,7 +860,6 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
 }
 
-/// (#3397, #3832) What a format 7 or 8 bundle needs of the site, said beside its runs.
 fn format_note(bundle: &Value) -> Option<String> {
     let (version, why) = match bundle["formatVersion"].as_u64()? {
         BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it records where each run's work ran (its sandbox and runtimes)"),
@@ -995,13 +869,11 @@ fn format_note(bundle: &Value) -> Option<String> {
     Some(format!("the bundle is format {version}, since {why}: a site that reads formats up to {} refuses it", version - 1))
 }
 
-/// Both refusals a finished bundle must clear before it can leave this machine.
 fn refuse_unshareable_bundle(bundle: &Value, identifying: &[String]) -> Result<()> {
     refuse_identifying(bundle, identifying)?;
     refuse_unshareable(bundle)
 }
 
-/// `repo@sha7 (name version)`: the line a submit shows for its fixture.
 fn fixture_label(repo: &str, commit_sha: &str, bundle: &Value) -> String {
     let f = &bundle["fixture"];
     format!(
@@ -1012,7 +884,6 @@ fn fixture_label(repo: &str, commit_sha: &str, bundle: &Value) -> String {
     )
 }
 
-/// Every input as a bundle run, with its note and start time.
 struct Bundled {
     runs: Vec<Value>,
     notes: Vec<String>,
@@ -1033,8 +904,7 @@ fn bundle_all(
         out.starts.push(input.started());
         out.runs.push(run);
         out.notes.push(note);
-        // (#3397) A claim the run's own GPU reading disagrees with is said,
-        // for the submitter and the site's owner to weigh; never refused.
+        // Said for the submitter to weigh, never refused. Why: #3397.
         if let Some(check) = hardware_check(by.hardware, &input.stats) {
             out.notes.push(format!("{}: check the hardware: {check}", input.run_id));
         }
@@ -1042,15 +912,12 @@ fn bundle_all(
     Ok(out)
 }
 
-/// (#3397) Which machine served one run, and how darkmux knows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ServedBy {
     pub hardware: darkmux_types::Hardware,
-    /// The provider registry's name for the host, which fills `engine`.
     pub provider: Option<String>,
-    /// A managed (LM Studio) model: its provenance is read from LM Studio.
     pub lmstudio: bool,
-    /// The snapshot's value, when `--hardware` corrected a different one.
+    /// The snapshot's value, when `--hardware` corrected it.
     pub corrected: Option<darkmux_types::Hardware>,
 }
 
@@ -1060,23 +927,8 @@ impl ServedBy {
     }
 }
 
-/// (#3397) THE precedence for one run's hardware. What darkmux knows on its
-/// own is fixed: a managed model is the submitting machine, a host on the
-/// provider registry is `unknown`, and a `--hardware` that contradicts
-/// either is refused. For any other endpoint the flag corrects the run's
-/// snapshot in one direction only: `unknown` may correct a recorded
-/// `submitting-machine`, but `submitting-machine` never downgrades a recorded
-/// `unknown` (that is refused, naming the run). The snapshot stands in for no
-/// flag, and with neither the run is refused, naming what to set. An
-/// endpoint whose host darkmux cannot read unambiguously is refused outright. A run recorded
-/// before the snapshot (run manifest 1.3) reads the registry as it is now for
-/// a managed model or a listed host only: an endpoint's declaration today is
-/// not the run's. A model the registry does not list reads as LM Studio's,
-/// as before. `dispatched` is the model name the run sent, namespace and
-/// all: it picks the snapshot entries, or with none the registry's models
-/// (`current`, from [`profile_models_named`]), that it could be
-/// ([`crate::lab::manifest::by_wire_name`]). Each answers by the rules above;
-/// several that agree decide ([`one_answer`]).
+/// THE precedence for one run's hardware: what darkmux knows itself, then `--hardware`, then the snapshot.
+/// `dispatched` keeps its namespace, which picks the entries. Why: #3397, #3644.
 pub fn served_by(
     run_id: &str,
     dispatched: &str,
@@ -1094,15 +946,12 @@ pub fn served_by(
     one_answer(run_id, &model_id, answers, flag.is_some())
 }
 
-/// The `n_ctx` every one of `models` declares, when they agree.
 fn agreed_n_ctx(models: &[darkmux_types::ProfileModel]) -> Option<u64> {
     let first = models.first()?.n_ctx;
     models.iter().all(|m| m.n_ctx == first).then_some(first).flatten().map(u64::from)
 }
 
-/// The models of a profile a dispatched name could be, by the same rule
-/// as the run's snapshot: the wire name's kind first, and `flint` names a
-/// managed Flint model.
+/// The same rule as the run's snapshot, so the two pick the same entry. Why: #3644.
 pub fn profile_models_named(models: &[darkmux_types::ProfileModel], dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
     let managed = |m: &darkmux_types::ProfileModel| m.is_managed();
     // A managed Flint server answers to `flint` whatever its model's id.
@@ -1120,11 +969,7 @@ pub fn profile_models_named(models: &[darkmux_types::ProfileModel], dispatched: 
         .collect()
 }
 
-/// One run's machine from what each model it could be answered, each
-/// under the same `--hardware` guards as a single one. One answer stands
-/// as it is. With a flag, the models it does not contradict decide (each
-/// answers the flag's value), and when it contradicts every one the first
-/// refusal stands. Without one, every model must answer and agree.
+/// With a flag, the models it does not contradict decide; without one, all must agree. Why: #3644.
 fn one_answer(
     run_id: &str,
     model_id: &str,
@@ -1151,9 +996,7 @@ fn one_answer(
     }
 }
 
-/// Several answers as one, when they name one machine: the provider and
-/// correction they share, and LM Studio's provenance only when every one
-/// is a managed model.
+/// LM Studio's provenance only when every one is a managed model. Why: #3644.
 fn merged(answers: &[ServedBy]) -> Option<ServedBy> {
     let first = answers.first()?;
     let all = |same: &dyn Fn(&ServedBy) -> bool| answers.iter().all(same);
@@ -1165,7 +1008,6 @@ fn merged(answers: &[ServedBy]) -> Option<ServedBy> {
     })
 }
 
-/// The refusal for a name whose models do not agree on a machine.
 fn ambiguous(run_id: &str, model_id: &str) -> String {
     format!(
         "{run_id}: {model_id} names more than one model of the run's profile, and they do not agree on which machine \
@@ -1174,7 +1016,6 @@ fn ambiguous(run_id: &str, model_id: &str) -> String {
     )
 }
 
-/// [`served_by`] for the run's own snapshot entry, when it has one.
 fn served_by_entry(
     run_id: &str,
     model_id: &str,
@@ -1196,18 +1037,14 @@ fn served_by_entry(
     }
 }
 
-/// What darkmux knows of a run's machine before any flag.
 enum Known {
-    /// A managed model or a listed host: not the operator's to change.
+    /// Not the operator's to change. Why: #3397.
     Fixed(ServedBy),
-    /// Any other endpoint: what the run recorded, and the endpoint's id.
     Endpoint { recorded: Option<darkmux_types::Hardware>, endpoint: Option<String> },
-    /// (#3399 review) An endpoint whose host darkmux cannot read
-    /// unambiguously, and why: no answer is taken for it, not even a flag.
+    /// No answer is taken for it, not even a flag. Why: #3399.
     Unreadable(String),
 }
 
-/// From the run's own snapshot entry.
 fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
     use crate::lab::manifest::HardwareFrom;
     use darkmux_types::Hardware;
@@ -1218,9 +1055,8 @@ fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
     }
 }
 
-/// For a run recorded before the snapshot: the registry as it is now, for a
-/// managed model or a listed host only. An endpoint's declaration today was
-/// not the run's, so it is never read.
+/// For a run from before the snapshot. An endpoint's declaration today was not the run's, so it is not read.
+/// Why: #3397.
 fn known_from_registry(current: Option<&darkmux_types::ProfileModel>) -> Known {
     use darkmux_types::{Hardware, HardwareBasis};
     let ep = current.and_then(|m| m.endpoint.as_ref());
@@ -1234,7 +1070,6 @@ fn known_from_registry(current: Option<&darkmux_types::ProfileModel>) -> Known {
     }
 }
 
-/// A fixed answer, and a `--hardware` that contradicts it refused.
 fn fixed_against_flag(
     run_id: &str,
     model_id: &str,
@@ -1254,10 +1089,7 @@ fn fixed_against_flag(
     }
 }
 
-/// Any other endpoint: the flag corrects what the run recorded, except that
-/// it never downgrades a recorded `unknown` to `submitting-machine`; what the
-/// run recorded stands in for no flag; with neither, the refusal names what
-/// to set.
+/// The flag never downgrades a recorded `unknown` to `submitting-machine`. Why: #3399.
 fn endpoint_hardware(
     run_id: &str,
     model_id: &str,
@@ -1286,17 +1118,8 @@ fn endpoint_hardware(
     }
 }
 
-/// (#3397, macOS) What the run's own GPU reading says against the stated
-/// hardware, when they disagree: the GPU idle while stated as served on the
-/// submitting machine, or busy while stated as served elsewhere. Busy needs
-/// both readings to say so (#3402): samples at or above the utilization
-/// line (`stats::BUSY_GPU_PCT`), drawing on average more than background
-/// work does (`stats::IDLE_GPU_W`); idle needs no busy sample and no sample
-/// drawing more than that. `None` when they agree, and when the run has no
-/// GPU utilization or power reading (Omarchy, or no telemetry): a note,
-/// never a refusal. The reading is the whole machine's, so a hosted run that
-/// overlapped a local one (on this machine, in another process) can read
-/// busy, and the note then misfires; it asks a person to look, nothing more.
+/// A note, never a refusal (#3402). The reading is the whole machine's, so a hosted run that overlapped a
+/// local one can misfire. Why: #3953.
 pub fn hardware_check(hardware: darkmux_types::Hardware, stats: &Value) -> Option<String> {
     let duty = machine_reading(stats, "gpu_duty_pct")?;
     let busy = stats.get("samples_busy").and_then(Value::as_u64)?;
@@ -1313,15 +1136,12 @@ pub fn hardware_check(hardware: darkmux_types::Hardware, stats: &Value) -> Optio
     }
 }
 
-/// This machine's own reading of `key` over a run's window: from
-/// `this_machine`, where `run stats` keeps it for a run another machine
-/// served, or else the run's own figure.
+/// `this_machine` is where `run stats` keeps it for a run another machine served. Why: #3644.
 fn machine_reading(stats: &Value, key: &str) -> Option<f64> {
     stats.pointer(&format!("/this_machine/{key}")).and_then(Value::as_f64).or_else(|| stats.get(key).and_then(Value::as_f64))
 }
 
-/// (#3361) Each run states the eval workload it used, proven against the
-/// fixture commit.
+/// Why: #3361.
 fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
     for (run, w) in bundled.iter_mut().zip(workloads) {
         run["workloadPath"] = json!(w.path);
@@ -1329,9 +1149,7 @@ fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
     }
 }
 
-/// (#3832) Each run states where its work ran (`isolation`), from its own
-/// manifest and the workload document proven to be the one it used; a note
-/// per run for what that leaves out.
+/// Why: #3832.
 fn share_isolation(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWorkload]) -> Vec<String> {
     let mut notes = Vec::new();
     for ((run, input), w) in bundled.iter_mut().zip(inputs).zip(workloads) {
@@ -1345,8 +1163,7 @@ fn share_isolation(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWor
     notes
 }
 
-/// (#3361) A run's workload document, proven to be the eval's own at the
-/// fixture commit: its path there, its SHA-256 and its bytes.
+/// Proven to be the eval's own at the fixture commit. Why: #3361.
 struct EvalWorkload {
     path: String,
     sha256: String,
@@ -1363,9 +1180,7 @@ fn refuse_repeats(runs: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The machine's serial, hardware id or names, or its user's, anywhere in a
-/// run. The fixture is left out: it is a public repo's, approved as it is.
-/// The refusal says where, never what.
+/// The fixture is a public repo's, so it is left out. The refusal says where, never what. Why: #3346.
 fn refuse_identifying(bundle: &Value, names: &[String]) -> Result<()> {
     let mut found = Vec::new();
     names_in(&bundle["runs"], "bundle.runs", names, &mut found);
@@ -1378,7 +1193,6 @@ fn refuse_identifying(bundle: &Value, names: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// A file path anywhere in it, or anything the site would refuse.
 fn refuse_unshareable(bundle: &Value) -> Result<()> {
     let mut paths = Vec::new();
     paths_in(bundle, "bundle", &mut paths);
@@ -1392,7 +1206,6 @@ fn refuse_unshareable(bundle: &Value) -> Result<()> {
     Ok(())
 }
 
-/// One run as read: its id, its manifest, its stats.
 struct Input {
     run_id: String,
     manifest: Value,
@@ -1409,7 +1222,7 @@ impl Input {
     }
 }
 
-/// Reads and checks every run first, so a refusal names them all.
+/// Every run is checked first, so a refusal names them all.
 fn read_runs(runs: &[String], flows_dir: &Path) -> Result<Vec<Input>> {
     let mut inputs = Vec::new();
     let mut refused = Vec::new();
@@ -1425,7 +1238,6 @@ fn read_runs(runs: &[String], flows_dir: &Path) -> Result<Vec<Input>> {
     Ok(inputs)
 }
 
-/// A run that can be submitted, or why not.
 fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, String>> {
     let dir = crate::lab::inspect::resolve_run_dir(run);
     let run_id = dir.file_name().map_or_else(|| run.to_string(), |n| n.to_string_lossy().into_owned());
@@ -1437,7 +1249,7 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         Ok(s) => serde_json::to_value(s)?,
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
-    // (#3832) A verdict a regrade reached elsewhere is not the run's.
+    // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
     let refused = refusal_for(&manifest, &stats).map(str::to_string).or_else(|| isolation::regrade_moved(&manifest));
     Ok(match refused {
         Some(why) => Err(format!("{run_id}: {why}")),
@@ -1445,7 +1257,6 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
     })
 }
 
-/// The one fixture checkout the runs share; refuses runs of several.
 fn one_fixture(inputs: &[Input]) -> Result<PathBuf> {
     let sources: BTreeSet<Option<String>> = inputs.iter().map(|i| fixture_field(&i.manifest, "source_path")).collect();
     let baselines: BTreeSet<Option<String>> = inputs.iter().map(|i| fixture_field(&i.manifest, "baseline_hash")).collect();
@@ -1459,9 +1270,7 @@ fn one_fixture(inputs: &[Input]) -> Result<PathBuf> {
     Ok(source)
 }
 
-/// (#3402) The flags that describe a model hold for the one model the runs
-/// not on a provider's host used; a provider's run takes none of them. With
-/// only provider runs they describe nothing, and each run says so.
+/// A provider's run takes none of these flags, so it does not count as a second model. Why: #3402.
 fn refuse_stated_model(inputs: &[Input], served: &[ServedBy], stated: &Stated) -> Result<()> {
     if !stated.describes_a_model() {
         return Ok(());
@@ -1490,7 +1299,6 @@ fn provider_refusal(input: &Input, provider: &str) -> String {
 }
 
 impl Stated {
-    /// Whether it states anything that holds for one model only.
     fn describes_a_model(&self) -> bool {
         [
             self.engine.is_some(),
@@ -1503,10 +1311,8 @@ impl Stated {
     }
 }
 
-/// What LM Studio says of a model, by its key.
 pub type ProvenanceOf = Box<dyn Fn(&str) -> Option<darkmux_profiles::engine::ModelProvenance>>;
 
-/// What the machine says of itself, read once.
 pub struct Machine {
     pub chip: String,
     pub ram_gb: Option<u64>,
@@ -1514,19 +1320,14 @@ pub struct Machine {
     pub config: darkmux_platform::MachineConfig,
     pub os_release: Option<darkmux_platform::OsRelease>,
     pub registry: Option<darkmux_types::ProfileRegistry>,
-    /// The darkmux installed here, and when its binary was written.
     pub installed: darkmux_types::BuildInfo,
     pub installed_at: Option<u64>,
     pub provenance: ProvenanceOf,
-    /// What identifies this machine and its user (serial, hardware id, host
-    /// and login names): read to check the bundle against, never sent.
+    /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
 }
 
-/// The platform's identifying strings and the user's names (`$USER`,
-/// `$LOGNAME`, the home folder's, and git's `user.name`), each also by its
-/// own words: a computer named "Kain’s MacBook Pro" is named in text by
-/// "Kain" too. Words that name a product, not a person, are not counted.
+/// Each name also counts by its own words: "Kain’s MacBook Pro" is named by "Kain" too. Why: #3346.
 pub fn identifying_here(
     platform: Vec<String>,
     user: Option<String>,
@@ -1549,8 +1350,7 @@ pub fn identifying_here(
     out
 }
 
-/// A name's words of three or more characters with a letter, possessive
-/// dropped, less the words Apple names its machines with.
+/// Less the words Apple names its machines with, which name no person. Why: #3346.
 fn name_words(name: &str) -> Vec<String> {
     const PRODUCT: [&str; 10] = [
         "macbook", "pro", "air", "max", "mac", "mini", "studio", "imac", "ultra", "local",
@@ -1566,24 +1366,21 @@ fn name_words(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// git's `user.name`, which a run's text may carry.
 fn git_user_name() -> Option<String> {
     git_user_name_in(&std::env::current_dir().ok()?)
 }
 
-/// git's `user.name` as git reads it in `here`.
 fn git_user_name_in(here: &std::path::Path) -> Option<String> {
     let out = darkmux_types::host_git::HostGit::trusted(here).output(&["config", "--get", "user.name"]).ok()?;
     user_name_from(out.status.success(), &out.stdout)
 }
 
-/// The name `git config --get user.name` printed: nothing when it failed or printed only space.
 fn user_name_from(success: bool, stdout: &[u8]) -> Option<String> {
     let name = String::from_utf8_lossy(stdout).trim().to_string();
     (success && !name.is_empty()).then_some(name)
 }
 
-/// The chip, when it is Apple Silicon: the only results the site takes.
+/// Apple Silicon results are the only ones the site takes.
 pub fn apple_chip(brand: Option<String>) -> Result<String> {
     match brand {
         Some(chip) if chip.starts_with("Apple M") => Ok(chip),
@@ -1618,8 +1415,6 @@ impl Machine {
         })
     }
 
-    /// (#3397) Which machine served each run, every refusal named at once;
-    /// then whether the flags that describe a model fit those runs (#3402).
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
         let mut served = Vec::new();
         let mut refused = Vec::new();
@@ -1642,7 +1437,6 @@ impl Machine {
         Ok(served)
     }
 
-    /// One run's bundle entry, and its note: its verdict, its model, what it does not report.
     fn bundle_one(
         &self,
         input: &Input,
@@ -1655,13 +1449,11 @@ impl Machine {
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
         let dispatched = input.stats.get("model").and_then(Value::as_str).unwrap_or_default();
-        // The context the profile's models give, when every one it could be agrees.
         let profile_n_ctx = agreed_n_ctx(&self.profile_models(&input.manifest, dispatched));
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
         }
-        // (#3397) A provider's model: its name is the engine, and nothing of
-        // it is on this machine to read or hash.
+        // A provider's model has nothing on this machine to read or hash. Why: #3397.
         if let Some(p) = &served.provider {
             why.push(format!("hardware unknown: served by {p}"));
         }
@@ -1697,7 +1489,6 @@ impl Machine {
                 200,
                 &mut why,
             ),
-            // What the run's dispatch sent, byte for byte (run manifest 1.3).
             effort: stack_string(
                 "effort",
                 input.manifest.get("effort").and_then(Value::as_str).map(str::to_string),
@@ -1709,8 +1500,7 @@ impl Machine {
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
-    /// What LM Studio says of a model this side served, and its weights' hash
-    /// and last change. Only a managed model's provenance is read (contract 1).
+    /// Only a managed model's provenance is read (contract 1). Why: #3342.
     #[allow(clippy::too_many_arguments)]
     fn model_on_this_side(
         &self,
@@ -1740,7 +1530,6 @@ impl Machine {
         Ok((provenance, weights_hash, weights_changed))
     }
 
-    /// The models of the run's profile its dispatched name could be.
     fn profile_models(&self, manifest: &Value, dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
         let Some(profile) = self.registry.as_ref().and_then(|r| r.profiles.get(manifest.get("profile").and_then(Value::as_str)?)) else {
             return Vec::new();
@@ -1748,8 +1537,6 @@ impl Machine {
         profile_models_named(&profile.models, dispatched)
     }
 
-    /// The darkmux that ran it: stated, recorded in the manifest, or the
-    /// installed one when it was installed before the run.
     fn ran_by(&self, manifest: &Value, stated: &Stated, started: Option<u64>, why: &mut Vec<String>) -> RanBy {
         if let Some(v) = &stated.darkmux_version {
             // A stated version says nothing of what built it.
@@ -1763,7 +1550,7 @@ impl Machine {
         RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
     }
 
-    /// The OS the run recorded, else the one installed before it began.
+    /// A rolling release has no install time, so the run's own record comes first. Why: #3367.
     fn os_as_of(&self, manifest: &Value, started: Option<u64>, why: &mut Vec<String>) -> Option<String> {
         if let Some(name) = manifest.get("os").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
             return os_the_site_takes(name, why);
@@ -1779,9 +1566,7 @@ impl Machine {
     }
 }
 
-/// (#3397) A stack string the site takes (its `stackText`: its own
-/// characters, within `max`, no link and no path), or null with the reason:
-/// a value it refuses would fail the whole bundle, and null is allowed.
+/// A value the site refuses would fail the whole bundle; null is allowed. Why: #3399.
 fn stack_string(key: &str, value: Option<String>, max: usize, why: &mut Vec<String>) -> Option<String> {
     let v = value?;
     let forms = Forms::new();
@@ -1792,13 +1577,11 @@ fn stack_string(key: &str, value: Option<String>, max: usize, why: &mut Vec<Stri
     ok.then_some(v)
 }
 
-/// The window the run recorded (`n_ctx`), when it recorded one.
 fn recorded_n_ctx(manifest: &Value) -> Option<u64> {
     manifest.get("n_ctx").and_then(Value::as_u64).filter(|n| *n > 0)
 }
 
-/// A name `parseBundle` accepts, or nothing: a string it refuses would fail
-/// the whole bundle, and null is a value it allows.
+/// A name the site refuses would fail the whole bundle; null is allowed. Why: #3372.
 fn os_the_site_takes(name: &str, why: &mut Vec<String>) -> Option<String> {
     let name = name.trim();
     if Forms::new().os.is_match(name) {
@@ -1809,7 +1592,6 @@ fn os_the_site_takes(name: &str, why: &mut Vec<String>) -> Option<String> {
     }
 }
 
-/// A run's note: its verdict, its model, what it does not report and why.
 fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> String {
     format!(
         "{}: {}, {model_id}; not reported: {}{}",
@@ -1820,8 +1602,6 @@ fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> Str
     )
 }
 
-/// The engine fields of a stack: stated by hand, or read from LM Studio and
-/// held only when they had not changed since the run.
 #[derive(Default)]
 struct EngineFields {
     engine: Option<String>,
@@ -1861,11 +1641,9 @@ fn engine_of(
     }
 }
 
-/// What one submit has asked LM Studio and hashed, so each is done once.
 #[derive(Default)]
 struct Caches {
     provenance: BTreeMap<String, Option<darkmux_profiles::engine::ModelProvenance>>,
-    /// A weights folder's hash, and its newest file's mtime.
     weights: BTreeMap<PathBuf, (Option<String>, Option<u64>)>,
 }
 
@@ -1874,7 +1652,7 @@ impl Caches {
         self.provenance.entry(model_id.to_string()).or_insert_with(|| of(model_id)).clone()
     }
 
-    /// The weights' hash as of the run (None when they changed after it), and when they last changed.
+    /// `None` for the hash when the weights changed after the run.
     fn weights(
         &mut self,
         path: &Path,
@@ -1897,7 +1675,6 @@ impl Caches {
     }
 }
 
-/// A weights folder's hash, and its newest file's mtime.
 fn hash_weights(path: &Path, run_id: &str, model_id: &str, progress: &mut dyn FnMut(&str)) -> Result<(Option<String>, Option<u64>)> {
     let files = model_files(path);
     if files.is_empty() {
@@ -1913,8 +1690,7 @@ fn hash_weights(path: &Path, run_id: &str, model_id: &str, progress: &mut dyn Fn
     Ok((weights_hash_of(&hashed), newest))
 }
 
-/// The fixture: a GitHub repo at the commit its checkout was on through the
-/// runs, and its `.fixture.json` as it was at that commit.
+/// The commit is the one checked out through the runs, not the one there now. Why: #3356.
 pub fn fixture_at(source: &Path, starts: &[Option<u64>], stated_commit: Option<&str>) -> Result<(String, String, Value)> {
     let host = darkmux_types::host_git::HostGit::trusted(source);
     let git = |args: &[&str]| -> Option<String> {
@@ -1939,11 +1715,7 @@ pub fn fixture_at(source: &Path, starts: &[Option<u64>], stated_commit: Option<&
     Ok((repo, commit_sha, manifest))
 }
 
-/// (#3361) Each run's workload document, proved to be the eval's own at the
-/// fixture commit, per run, in order. The eval owns its
-/// workload and grader, so a fixture with no `eval_dir` at that commit, a run
-/// whose workload came from anywhere else, or a document that differs from
-/// the commit's is refused, every run named.
+/// The eval owns its workload and grader, so any other document is refused, every run named. Why: #3361.
 fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<Vec<EvalWorkload>> {
     let short = &commit_sha[..7.min(commit_sha.len())];
     let Some(eval_dir) = fixture_manifest.get("eval_dir").and_then(Value::as_str) else {
@@ -1984,8 +1756,7 @@ fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inp
     Ok(proved)
 }
 
-/// A `.json` document inside `eval_dir`, every part of its path a plain name:
-/// what the site reads, and never a path that climbs out of the fixture.
+/// Never a path that climbs out of the fixture. Why: #3361.
 fn is_eval_document(path: &str, eval_dir: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     parts.len() > 1
@@ -1994,8 +1765,7 @@ fn is_eval_document(path: &str, eval_dir: &str) -> bool {
         && parts.iter().all(|part| crate::lab::fixture::is_plain_name(part))
 }
 
-/// The commit HEAD was on from the first run's start to the last's, by the
-/// reflog. A run with no start time cannot be placed, so it is refused.
+/// A run with no start time cannot be placed, so it is refused. Why: #3356.
 fn commit_through(reflog: &str, starts: &[Option<u64>]) -> Result<String> {
     let Some(starts) = starts.iter().copied().collect::<Option<Vec<u64>>>() else {
         bail!("the fixture commit: a run carries no start time; pass --commit <sha>");
@@ -2023,7 +1793,7 @@ fn mtime_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-/// The model files under a folder (links followed, hidden ones left out), or the file itself.
+/// Links followed, hidden files left out.
 pub fn model_files(path: &Path) -> Vec<PathBuf> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
@@ -2050,7 +1820,6 @@ pub fn model_files(path: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// A file's path under the weights folder with `/` separators; the file's name when the weights are one file.
 fn rel_path(root: &Path, file: &Path) -> String {
     match file.strip_prefix(root) {
         Ok(rel) if !rel.as_os_str().is_empty() => {

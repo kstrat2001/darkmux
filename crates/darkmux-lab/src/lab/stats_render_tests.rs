@@ -1,6 +1,3 @@
-//! (#2855) What `run stats` prints. CI's mutation job found every line
-//! of the renderer could be deleted with the suite green; each test below
-//! pins a promise the text makes to the person reading it.
 
 use super::*;
 use crate::lab::stats::{RunChecks, RunStats};
@@ -49,8 +46,7 @@ fn run(name: &str) -> RunStats {
     }
 }
 
-/// The first line that STARTS with `prefix` (so a table header that merely
-/// contains the word does not match).
+/// Starts with, so a table header that merely contains the word does not match.
 fn line_starting<'a>(text: &'a str, prefix: &str) -> &'a str {
     text.lines().find(|l| l.starts_with(prefix)).unwrap_or_else(|| panic!("no line starting {prefix:?} in:\n{text}"))
 }
@@ -59,18 +55,14 @@ fn line_with<'a>(text: &'a str, needle: &str) -> &'a str {
     text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no line with {needle:?} in:\n{text}"))
 }
 
-// ---- one run ---------------------------------------------------------------
 
-/// Rest prints beside wall and active on ONE line, in seconds, so a rested
-/// run's wall clock cannot be read as a slow model.
 #[test]
 fn rest_is_printed_beside_wall_and_active() {
     let t = run_text(&run("r"));
     assert_eq!(line_with(&t, "wall").trim(), "time         wall 400s   rest 120s   active 280s");
 }
 
-/// Both gates print, always, even with nothing to report. One "detection"
-/// line is what let a reader take one gate's silence for the whole answer.
+/// Why: #2859.
 #[test]
 fn both_gates_always_print() {
     let t = run_text(&run("r"));
@@ -78,7 +70,6 @@ fn both_gates_always_print() {
     assert!(t.contains("checkpoint   0 observations   0 degenerate   0 cut"), "{t}");
 }
 
-/// Tok/s names the share of generation it rests on.
 #[test]
 fn throughput_names_its_billed_share() {
     let mut s = run("r");
@@ -92,8 +83,7 @@ fn throughput_names_its_billed_share() {
     assert!(run_text(&s).contains("(no billed generation recorded)"));
 }
 
-/// A tail ratio prints at the precision that keeps a sub-threshold value
-/// from reading as the threshold itself.
+/// Why: #2859.
 #[test]
 fn a_tail_ratio_prints_at_six_decimals() {
     let mut s = run("r");
@@ -103,8 +93,7 @@ fn a_tail_ratio_prints_at_six_decimals() {
     assert!(line_with(&t, "checkpoint").contains("min ratio 0.249984   policy=observe"), "{t}");
 }
 
-/// Rests and the ratchet print only when there were rests; the ratchet note
-/// only when it fired.
+/// Why: #2870.
 #[test]
 fn rests_print_their_distinct_delays_and_the_ratchet() {
     let mut s = run("r");
@@ -116,12 +105,7 @@ fn rests_print_their_distinct_delays_and_the_ratchet() {
     assert!(t.contains("3 rests, delays [15000, 30000]ms  (ratchet fired)"), "{t}");
 }
 
-/// Power, energy and thermals print from telemetry, with energy in kJ.
-///
-/// (#2855 review) The kJ figure is mean BUSY-sample watts × busy time, not
-/// the run's total draw — idle and rest samples are excluded. "over the
-/// run" reads as the whole run and overstates it; the label must say
-/// "while busy" instead.
+/// Why: #2870.
 #[test]
 fn power_and_energy_print_when_measured() {
     let mut s = run("r");
@@ -137,9 +121,7 @@ fn power_and_energy_print_when_measured() {
     assert!(!run_text(&s).contains("power "), "no telemetry, no power line");
 }
 
-/// (#3331) Omarchy reads one package total, no GPU utilization and board
-/// temperatures: the line prints the package alone, says the busy share came
-/// from the model streams, and the board temperature prints on its own line.
+/// Why: #3331.
 #[test]
 fn a_package_only_host_prints_its_package_and_board_temperature() {
     let mut s = run("r");
@@ -157,8 +139,7 @@ fn a_package_only_host_prints_its_package_and_board_temperature() {
     assert!(run_text(&s).contains("board        hottest sensor 54.4 °C"), "board sensors print without power");
 }
 
-/// A run another machine served prints no power, energy or thermal line of
-/// its own: it says they were not measured for this run, and why.
+/// Why: #3644.
 #[test]
 fn a_run_served_elsewhere_says_its_host_figures_were_not_measured() {
     let mut s = run("r");
@@ -174,8 +155,7 @@ fn a_run_served_elsewhere_says_its_host_figures_were_not_measured() {
     assert!(!t.contains("38 W") && !t.contains("energy  "), "this machine's draw is never printed as the run's: {t}");
 }
 
-/// A run that recorded no hardware prints no power line of its own: it
-/// says why its readings are not attributed.
+/// Why: #3644.
 #[test]
 fn a_run_with_unrecorded_hardware_says_its_host_figures_were_not_measured() {
     let mut s = run("r");
@@ -188,7 +168,6 @@ fn a_run_with_unrecorded_hardware_says_its_host_figures_were_not_measured() {
     assert!(!t.contains("package 38 W"), "{t}");
 }
 
-/// The caveats print beneath the figures, and only when a check failed.
 #[test]
 fn caveats_print_beneath_the_figures_when_a_check_failed() {
     let clean = run_text(&run("r"));
@@ -201,13 +180,11 @@ fn caveats_print_beneath_the_figures_when_a_check_failed() {
     assert!(t[caveats..].contains("tok/s and energy per token cover only the billed streams"));
 }
 
-// ---- a set -----------------------------------------------------------------
 
 fn set(runs: Vec<RunStats>) -> StatsSet {
     StatsSet { runs, errors: vec![], duplicates: vec![] }
 }
 
-/// One row per run, with its flags, or `ok` when it has none.
 #[test]
 fn the_table_has_one_row_per_run_with_its_flags() {
     let mut bad = run("bad-run");
@@ -215,7 +192,6 @@ fn the_table_has_one_row_per_run_with_its_flags() {
     let t = sets_text(&set(vec![run("good-run"), bad]), None);
     assert!(line_with(&t, "good-run").trim_end().ends_with("ok"), "{t}");
     assert!(line_with(&t, "bad-run").trim_end().ends_with("UNBILLED"), "{t}");
-    // Every figure column is filled from the run, not left blank.
     let row: Vec<&str> = line_with(&t, "good-run").split_whitespace().collect();
     assert_eq!(
         row,
@@ -223,9 +199,7 @@ fn the_table_has_one_row_per_run_with_its_flags() {
     );
 }
 
-/// (#3067) `run stats` counts a run's COMPLETION tokens only (the stream the
-/// throughput is measured over), never the total `run list` shows. Its table
-/// column and its set row say so, so the two are not read as one figure.
+/// Why: #3067.
 #[test]
 fn the_completion_only_token_count_is_labeled_as_completion_tokens() {
     let t = sets_text(&set(vec![run("good-run")]), None);
@@ -235,7 +209,6 @@ fn the_completion_only_token_count_is_labeled_as_completion_tokens() {
     assert!(!t.contains("  tokens  "), "no bare `tokens` row: {t}");
 }
 
-/// Set figures print as ranges, and the cost per success is shown.
 #[test]
 fn the_set_summary_prints_ranges_and_cost_per_success() {
     let mut b = run("b");
@@ -243,14 +216,10 @@ fn the_set_summary_prints_ranges_and_cost_per_success() {
     let t = sets_text(&set(vec![run("a"), b]), None);
     assert_eq!(line_starting(&t, "  active").trim_end(), "  active           380s (280s–480s)");
     assert!(t.contains("cost per successful run"), "{t}");
-    // (Frontier review, 2026-09-23) "energy (busy)" — consistent with the
-    // single-run "kJ while busy" label; a bare "energy" reads as the run's
-    // total draw, which this figure is not.
     assert!(line_with(&t, "  energy (busy)").contains("10.6 kJ"), "{t}");
     assert!(line_with(&t, "set ").contains("2 of 2 passed"), "{t}");
 }
 
-/// A comparison prints both sides and the ratio between them.
 #[test]
 fn a_comparison_prints_what_moved() {
     let mut fast = run("fast");
@@ -260,7 +229,6 @@ fn a_comparison_prints_what_moved() {
     assert!(line_starting(&t, "tok/s").trim_end().ends_with("2.00x"), "{t}");
 }
 
-/// What could not be counted is said, beneath the figures.
 #[test]
 fn unread_duplicate_and_unverified_runs_are_named() {
     let mut s = set(vec![run("a")]);
@@ -276,7 +244,7 @@ fn unread_duplicate_and_unverified_runs_are_named() {
     assert!(line_with(&t, "set ").contains("1 of 2 passed, 1 unverified"), "{t}");
 }
 
-/// A pass from a run whose runtime errored is called out.
+/// Why: #2859.
 #[test]
 fn a_pass_from_an_errored_run_is_called_out() {
     let mut e = run("e");
@@ -285,7 +253,6 @@ fn a_pass_from_an_errored_run_is_called_out() {
     assert!(t.contains("1 of the 2 passes came from runs whose runtime result was `error`"), "{t}");
 }
 
-// ---- JSON and exit code ----------------------------------------------------
 
 #[test]
 fn the_set_json_carries_runs_summary_and_what_was_not_counted() {
@@ -300,7 +267,6 @@ fn the_set_json_carries_runs_summary_and_what_was_not_counted() {
     assert_eq!(j["baseline"]["runs"][0]["run"], "b");
 }
 
-/// A run that could not be read fails the command; a duplicate does not.
 #[test]
 fn only_an_unread_run_makes_the_exit_code_non_zero() {
     let ok = set(vec![run("a")]);
@@ -314,7 +280,6 @@ fn only_an_unread_run_makes_the_exit_code_non_zero() {
     assert_eq!(exit_code(&ok, Some(&bad)), 1, "an unread baseline run counts too");
 }
 
-/// Unread runs on BOTH sides of a comparison are counted together.
 #[test]
 fn unread_runs_are_counted_across_both_sets() {
     let mut cand = set(vec![run("a")]);
@@ -325,11 +290,8 @@ fn unread_runs_are_counted_across_both_sets() {
     assert!(t.contains("2 listed run(s) are not in the figures above"), "{t}");
 }
 
-// ---- Same run named in both arms (#2855 review) -----------------------------
 
-/// `stats X --baseline X` prints a 1.00x comparison and exits 0 with no
-/// indication the two arms are the same data. A notice, same shape as the
-/// existing duplicates notice, must say so.
+/// Why: #2870.
 #[test]
 fn a_run_named_in_both_arms_gets_a_notice() {
     let cand = set(vec![run("x"), run("y")]);
@@ -345,18 +307,14 @@ fn a_run_named_in_both_arms_gets_a_notice() {
     assert_eq!(j["cross_arm_overlap"], serde_json::json!(["x"]));
 }
 
-/// No overlap, no notice.
 #[test]
 fn distinct_arms_get_no_cross_arm_overlap_notice() {
     let t = sets_text(&set(vec![run("x")]), Some(&set(vec![run("y")])));
     assert!(!t.contains("is in both the candidate and the baseline"), "{t}");
 }
 
-// ---- Terminal control characters (#2855 review, security) ------------------
 
-/// `model`, `result`, `verify` and the checkpoint `policy` ride the
-/// trajectory, which the sandbox's model-writable `/darkmux-out` can shape.
-/// An ESC/OSC payload in any of them must not reach the terminal.
+/// Why: #2870.
 #[test]
 fn control_characters_in_model_facing_strings_are_stripped_before_printing() {
     let mut s = run("r");
@@ -372,10 +330,7 @@ fn control_characters_in_model_facing_strings_are_stripped_before_printing() {
     assert!(line_with(&t, "policy=").contains("policy=observe[0m"));
 }
 
-/// (Frontier review, 2026-09-23) The SET view has its own untrusted-string
-/// print sites — the table's `verify` column and the "models:" line(s) —
-/// that the single-run control-char test above never exercised, because
-/// `sets_text`/`table_text` are a separate code path from `run_text`.
+/// The set view prints through its own path, not `run_text`. Why: #2870.
 #[test]
 fn control_characters_in_the_set_view_are_stripped_too() {
     let mut a = run("a");
@@ -387,7 +342,6 @@ fn control_characters_in_the_set_view_are_stripped_too() {
     assert!(t.contains("models: m[31m-evil"), "the set's models line: {t:?}");
 }
 
-/// Same, for a baseline comparison — the "models" row prints BOTH arms.
 #[test]
 fn control_characters_in_a_baseline_comparisons_models_row_are_stripped() {
     let mut cand = run("x");
@@ -399,8 +353,7 @@ fn control_characters_in_a_baseline_comparisons_models_row_are_stripped() {
     assert!(line_starting(&t, "models").contains("base[32m") && line_starting(&t, "models").contains("cand[31m"));
 }
 
-/// (#3236) The workspace line says what the measure saw, in each state, and
-/// never claims "no changes" for what it did not look at.
+/// Why: #3236.
 #[test]
 fn the_workspace_line_describes_each_state_and_what_it_left_out() {
     use darkmux_flow::payload::{WorkspaceChanges, WorkspaceMethod};
@@ -447,7 +400,6 @@ fn the_workspace_line_describes_each_state_and_what_it_left_out() {
     assert_eq!(line(Some(unread)), "workspace    not measured: walk [2Jfailed", "the reason is sanitized");
 }
 
-/// The line is printed, beside the work line.
 #[test]
 fn run_text_prints_the_workspace_line() {
     let s = RunStats { checks: clean_checks(), ..RunStats::default() };

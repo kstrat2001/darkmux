@@ -1,29 +1,19 @@
-//! The utility hold reaches the planner only if every production launcher
-//! builds its `Facts` through `standing_facts`. A launcher that writes
-//! `Facts::default()` (or a literal with no binding) forfeits the protection
-//! and no planner test notices, because the planner tests hand-build `Facts`.
-//! Two launchers (`mission launch`, the ACP panel) drive the real LMStudio
-//! host and cannot be exercised through their seam, so this pins the source:
-//! each launcher calls the one builder, and no other non-test code builds a
-//! `Facts` literal.
+//! Two launchers drive the real LM Studio host and have no test seam, so this pins their source. Why: #3017.
 
 use std::path::{Path, PathBuf};
 
-/// The non-test portion of a source file (everything before its test module).
 fn production_source(path: &str) -> String {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
         .unwrap_or_else(|e| panic!("read {path}: {e}"));
     production_part(&text).to_string()
 }
 
-/// Everything before the file's `mod tests` block.
 fn production_part(text: &str) -> &str {
     let cut = text.find("\nmod tests {").or_else(|| text.find("\n#[cfg(test)]\nmod ")).unwrap_or(text.len());
     &text[..cut]
 }
 
-/// True when `line` names the gestalt `Facts` type being built (a literal or
-/// `::default()`), not a longer identifier that merely ends in `Facts`.
+/// Not a longer identifier that merely ends in `Facts`.
 fn builds_facts(line: &str) -> bool {
     let mut from = 0;
     while let Some(i) = line[from..].find("Facts") {
@@ -49,8 +39,6 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every launcher that hands a scheduler its `Facts`, by the builder call it
-/// must contain.
 const LAUNCHERS: [(&str, &str); 3] = [
     ("src/mission_launch.rs", "standing_facts(None)"),
     ("src/acp_panel.rs", "standing_facts(None)"),
@@ -69,9 +57,7 @@ fn every_launcher_builds_its_facts_through_standing_facts() {
 
 #[test]
 fn no_production_code_builds_a_facts_literal_outside_the_builder_and_the_planner_seam() {
-    // `concurrent_dispatch.rs` builds the per-reconcile snapshot from the
-    // binding it is handed; `standing_facts` lives there too. `mock.rs` is the
-    // test host. Nothing else may write `Facts {` or `Facts::default()`.
+    // `concurrent_dispatch.rs` holds `standing_facts`; `mock.rs` is the test host.
     let allowed = ["concurrent_dispatch.rs", "mock.rs", "facts.rs"];
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
