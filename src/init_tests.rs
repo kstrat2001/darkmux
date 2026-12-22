@@ -57,6 +57,10 @@ impl Confirm for Says<'_> {
     }
 }
 
+fn init_saying_yes() -> Result<InitReport> {
+    init_asking(&opts(), &mut Says::new(Some(true)))
+}
+
 fn gap(r: &InitReport) -> &ConfigGap {
     r.config_gap.as_ref().expect("the config lacks settings")
 }
@@ -638,7 +642,7 @@ fn a_registry_that_cannot_be_written_is_reported_by_both_halves() {
     if !make_read_only(&env.registry()) {
         return;
     }
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
     let reason = r.worker_model_unfilled_reason.expect("a reason");
     assert!(reason.starts_with("writing ") && reason.contains("profiles.json"), "{reason}");
     assert_eq!(r.worker_model_filled, None);
@@ -648,7 +652,7 @@ fn a_registry_that_cannot_be_written_is_reported_by_both_halves() {
     env.write_registry(&example_without_placeholder());
     env.lms(&[model("other-4b", 2 * GB, "llm")], &[]);
     assert!(make_read_only(&env.registry()));
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
     let reason = r.utility_model_unfilled_reason.expect("a reason");
     assert!(reason.starts_with("writing ") && reason.contains("profiles.json"), "{reason}");
     assert_eq!(r.utility_model_filled, None);
@@ -718,7 +722,7 @@ fn the_utility_fill_rewrites_only_the_shipped_binding_and_only_when_it_is_missin
         let env = InitEnv::new();
         env.write_registry(&case.registry);
         env.lms(&case.catalog, &[]);
-        let r = init(&opts()).unwrap();
+        let r = init_saying_yes().unwrap();
         let after = env.read_registry();
         assert_eq!(r.worker_model_unfilled_reason, None, "{}", case.name);
         match case.want {
@@ -765,7 +769,7 @@ fn an_8gb_machine_with_no_ai_headroom_registers_no_utility_model() {
         env.lms(&catalog, &[]);
         env.headroom(Some(0));
 
-        let r = init(&opts()).unwrap();
+        let r = init_saying_yes().unwrap();
 
         let reg = load(&env);
         assert_eq!(reg.utility_model_id(), None, "{name}: no utility registered: {}", env.read_registry());
@@ -793,7 +797,7 @@ fn a_tight_machine_gets_the_utility_window_its_headroom_can_hold() {
     let rate = darkmux_profiles::model_ledger::fallback_kv_rate_for_size(utility);
     env.headroom(Some(worker + utility + 2 * 64_000 * rate));
 
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
 
     assert_eq!(r.utility_model_n_ctx, Some(64_000));
     assert_eq!(r.utility_model_unregistered_reason, None);
@@ -813,7 +817,7 @@ fn a_utility_window_below_the_smallest_worker_window_is_not_registered() {
     let rate = darkmux_profiles::model_ledger::fallback_kv_rate_for_size(utility);
     env.headroom(Some(utility + 2 * 20_000 * rate));
 
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
 
     let reason = r.utility_model_unregistered_reason.unwrap_or_default();
     assert!(reason.contains("20000-token") && reason.contains("32000 tokens"), "{reason}");
@@ -1739,9 +1743,257 @@ fn a_symlinked_registry_stays_a_link_when_init_fills_it() {
     std::os::unix::fs::symlink(&real, env.registry()).unwrap();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
 
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
 
     assert_eq!(r.worker_model_filled.as_deref(), Some("tiny-llm"));
     assert!(fs::symlink_metadata(env.registry()).unwrap().file_type().is_symlink(), "still a link");
     assert!(fs::read_to_string(&real).unwrap().contains("tiny-llm"));
+}
+
+// ── a registry `init` did not create ──────────────────────────────────────
+
+impl InitEnv {
+    fn xdg_registry(&self, text: &str) -> PathBuf {
+        let path = self.home.path().join(".config").join("darkmux").join("profiles.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// `~/.darkmux`, with `DARKMUX_HOME` unset.
+    fn default_root(&mut self) -> PathBuf {
+        self.unset("DARKMUX_HOME");
+        self.home.path().join(".darkmux")
+    }
+}
+
+fn left(why: LeftWhy, changes: &[String]) -> RegistryLeft {
+    RegistryLeft { why, changes: changes.to_vec() }
+}
+
+/// Why: #3725.
+#[test]
+#[serial_test::serial]
+fn init_leaves_a_registry_it_did_not_create_byte_identical_and_names_what_it_would_change() {
+    darkmux_types::run_in_own_process!();
+    let nothing: Vec<Value> = Vec::new();
+    let one_llm = vec![model("tiny-llm", TINY, "llm"), model("other-4b", 2 * GB, "llm")];
+    let unbind = format!("remove the utility model binding (`{}`): this machine cannot serve it", shipped_utility());
+    let rebind = format!("bind the utility model `other-4b` in place of `{}`", shipped_utility());
+    let fill = "name `other-4b` as the worker model in place of `<your-worker-model-id>`".to_string();
+    let cases = [
+        (example_without_placeholder(), nothing, vec![unbind]),
+        (EXAMPLE_PROFILES_JSON.to_string(), one_llm, vec![fill, rebind]),
+    ];
+    for home_set in [false, true] {
+        for (registry, catalog, changes) in &cases {
+            let mut env = InitEnv::new();
+            let root = if home_set { env.state.join("") } else { env.default_root() };
+            let xdg = env.xdg_registry(registry);
+            env.lms(catalog, &["other-4b"]);
+
+            let r = init(&opts()).unwrap();
+
+            let label = format!("DARKMUX_HOME set: {home_set}, {changes:?}");
+            assert_eq!(r.profile_registry_path.as_deref(), Some(xdg.as_path()), "{label}");
+            assert!(r.profile_registry_already_present && !r.profile_registry_created, "{label}");
+            assert_eq!(&fs::read_to_string(&xdg).unwrap(), registry, "{label}: byte-identical");
+            assert!(!root.join("profiles.json").exists(), "{label}: no second registry shadows it");
+            assert!(root.join("config.json").is_file(), "{label}: the rest of init still ran");
+            assert_eq!(r.registry_left.as_ref(), Some(&left(LeftWhy::NotCreatedByInit, changes)), "{label}");
+            assert_eq!(r.worker_model_filled, None, "{label}");
+            assert_eq!(r.utility_model_filled, None, "{label}");
+            assert_eq!(r.utility_model_n_ctx, None, "{label}");
+            assert_eq!(r.utility_model_unregistered_reason, None, "{label}");
+        }
+    }
+}
+
+/// Why: #3725.
+#[test]
+#[serial_test::serial]
+fn init_adds_an_endpoint_to_a_registry_it_did_not_create_only_when_engine_url_names_it() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    let xdg = env.xdg_registry(EXAMPLE_PROFILES_JSON);
+    let (base, server) = serve_models(&["m/one"], 1);
+    env.lms_missing();
+
+    let r = init(&opts()).unwrap();
+    server.join().unwrap();
+
+    assert_eq!(fs::read_to_string(&xdg).unwrap(), EXAMPLE_PROFILES_JSON);
+    let why = r.engine_unrecorded.expect("the endpoint is not recorded");
+    assert!(why.contains(&xdg.display().to_string()) && why.contains(&base), "{why}");
+    assert!(why.contains(&format!("darkmux init --engine-url {base}")), "{why}");
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(env.config()).unwrap()).unwrap();
+    assert_eq!(cfg["default_engine"], "lmstudio", "an engine with no endpoint is never the default");
+
+    let (base, server) = serve_models(&["m/one"], 1);
+    let r = init(&InitOptions { engine_url: Some(base.clone()), ..opts() }).unwrap();
+    server.join().unwrap();
+
+    assert_eq!(r.engine_unrecorded, None);
+    let text = fs::read_to_string(&xdg).unwrap();
+    assert!(text.contains(&base), "the flag is consent to add the endpoint");
+    assert!(has_placeholder_slot(&text), "but not to fill the models");
+    assert_eq!(utility_in(&text), shipped_utility());
+    assert!(r.registry_left.is_some_and(|l| l.changes.iter().any(|l| l.contains("`m/one`"))));
+    assert!(!env.registry().exists());
+}
+
+/// Why: #3725.
+#[test]
+#[serial_test::serial]
+fn a_registry_that_would_not_change_is_left_with_nothing_to_name() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.xdg_registry(&example_without_placeholder());
+    env.lms(&[model("tiny-llm", TINY, "llm"), model(shipped_utility(), 2 * GB, "llm")], &[]);
+
+    assert_eq!(init(&opts()).unwrap().registry_left, Some(left(LeftWhy::NotCreatedByInit, &[])));
+
+    let root = env.registry();
+    fs::write(&root, example_without_placeholder()).unwrap();
+    assert_eq!(init(&opts()).unwrap().registry_left, None, "darkmux's own registry");
+}
+
+#[test]
+fn the_registry_lines_say_which_file_is_in_use_and_what_was_left_out() {
+    let path = Path::new("/h/.config/darkmux/profiles.json");
+    let lines = |r: &InitReport| registry_lines(path, r);
+    let left_for = |why| InitReport {
+        registry_left: Some(left(why, &["do a thing".to_string()])),
+        profile_registry_already_present: true,
+        ..Default::default()
+    };
+    let not_ours = "profile registry: in use at /h/.config/darkmux/profiles.json, which init did not create; ";
+    let heads = [
+        (LeftWhy::NotCreatedByInit, format!("{not_ours}left as it is")),
+        (LeftWhy::Declined, "profile registry: left as it is at /h/.config/darkmux/profiles.json: not confirmed".to_string()),
+        (
+            LeftWhy::NoTerminal,
+            "profile registry: left as it is at /h/.config/darkmux/profiles.json: it already existed, and there is no terminal to ask on".to_string(),
+        ),
+        (
+            LeftWhy::WouldAsk,
+            "profile registry: already present at /h/.config/darkmux/profiles.json; a run on a terminal would ask before filling in its models".to_string(),
+        ),
+    ];
+    for (why, head) in heads {
+        assert_eq!(lines(&left_for(why)), [head, "  init would do a thing; edit the file to do it".to_string()]);
+    }
+    let named = |added, unrecorded: Option<&str>| {
+        let found = crate::init_engine::Found::Server { id: None, url: "http://h/v1".into(), models: vec![] };
+        let engine = Outcome::Chosen { found, endpoint: Some("h".into()), added, others: vec![], how: crate::init_engine::How::Only };
+        lines(&InitReport { engine: Some(engine), engine_unrecorded: unrecorded.map(String::from), ..left_for(LeftWhy::NotCreatedByInit) }).remove(0)
+    };
+    assert_eq!(named(true, None), format!("{not_ours}only the `--engine-url` endpoint is added to it"));
+    assert_eq!(named(false, None), format!("{not_ours}left as it is"));
+    assert_eq!(named(true, Some("refused")), format!("{not_ours}left as it is"));
+    let present = InitReport { profile_registry_already_present: true, ..Default::default() };
+    assert_eq!(lines(&present), ["profile registry: already present at /h/.config/darkmux/profiles.json"]);
+    let created = InitReport { profile_registry_created: true, ..Default::default() };
+    assert_eq!(lines(&created), ["profile registry: created at /h/.config/darkmux/profiles.json"]);
+    assert!(lines(&InitReport::default()).is_empty());
+}
+
+#[test]
+fn a_utility_change_names_the_window_and_the_binding_only_when_they_moved() {
+    let sized = set_utility_binding(EXAMPLE_PROFILES_JSON, shipped_utility(), Some(4096)).unwrap();
+    assert_eq!(utility_changes(EXAMPLE_PROFILES_JSON, &sized), ["size the utility model's window to 4096 tokens"]);
+    assert!(utility_changes(EXAMPLE_PROFILES_JSON, EXAMPLE_PROFILES_JSON).is_empty());
+    assert!(utility_changes("{}", "{}").is_empty());
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_existing_registry_is_filled_only_after_a_yes() {
+    darkmux_types::run_in_own_process!();
+    let changes = [
+        "name `other-4b` as the worker model in place of `<your-worker-model-id>`".to_string(),
+        format!("bind the utility model `other-4b` in place of `{}`", shipped_utility()),
+    ];
+    for (answer, why) in [(Some(true), None), (Some(false), Some(LeftWhy::Declined)), (None, Some(LeftWhy::NoTerminal))] {
+        let env = InitEnv::new();
+        env.lms(&[], &[]);
+        init(&opts()).unwrap();
+        env.write_registry(EXAMPLE_PROFILES_JSON);
+        env.lms(&[model("tiny-llm", TINY, "llm"), model("other-4b", 2 * GB, "llm")], &["other-4b"]);
+        let mut says = Says::new(answer);
+
+        let r = init_asking(&opts(), &mut says).unwrap();
+
+        let question = format!(
+            "darkmux init: {} already exists. Should init {} and {}?", env.registry().display(), changes[0], changes[1]
+        );
+        assert_eq!(says.asked, [question], "{answer:?}");
+        assert_eq!(r.registry_left, why.map(|w| left(w, &changes)), "{answer:?}");
+        let filled = why.is_none().then_some("other-4b");
+        assert_eq!(r.worker_model_filled.as_deref(), filled, "{answer:?}");
+        assert_eq!(r.utility_model_filled.as_deref(), filled, "{answer:?}");
+        assert_eq!(env.read_registry() == EXAMPLE_PROFILES_JSON, why.is_some(), "{answer:?}");
+        assert_eq!(first_fix(&r).is_some(), why.is_some(), "an unfilled registry is said again at the end: {answer:?}");
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_registry_edited_while_the_fill_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[], &[]);
+    init(&opts()).unwrap();
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    env.lms(&[model("other-4b", 2 * GB, "llm")], &["other-4b"]);
+    let mine = format!("{EXAMPLE_PROFILES_JSON}\n\n");
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| env.write_registry(&mine));
+
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    drop(yes);
+
+    assert_eq!(env.read_registry(), mine);
+    assert_eq!((r.worker_model_filled, r.utility_model_filled), (None, None));
+    assert!(r.worker_model_unfilled_reason.is_some());
+}
+
+/// Why: #3725, #3962.
+#[test]
+#[serial_test::serial]
+fn a_dry_run_says_which_registry_it_would_leave_or_ask_about() {
+    darkmux_types::run_in_own_process!();
+    let left_by = |env: &InitEnv| {
+        env.lms(&[model("other-4b", 2 * GB, "llm")], &[]);
+        init(&InitOptions { dry_run: true, ..opts() }).unwrap().registry_left
+    };
+    let env = InitEnv::new();
+    assert_eq!(left_by(&env), None, "no registry yet");
+    env.write_registry(&example_without_placeholder());
+    assert_eq!(left_by(&env), None, "nothing to fill");
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    assert_eq!(left_by(&env), Some(left(LeftWhy::WouldAsk, &[])));
+    let env = InitEnv::new();
+    env.xdg_registry(EXAMPLE_PROFILES_JSON);
+    assert_eq!(left_by(&env), Some(left(LeftWhy::NotCreatedByInit, &[])));
+}
+
+/// Why: #3725, #3962.
+#[test]
+#[serial_test::serial]
+fn the_engine_question_names_no_fill_for_a_registry_init_did_not_create() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    let xdg = env.xdg_registry(EXAMPLE_PROFILES_JSON);
+    let found = crate::init_engine::Found::Server { id: None, url: "http://127.0.0.1:9/v1".into(), models: vec!["m/one".into()] };
+    let says = |owned, named| {
+        let config = env.config();
+        writes_if_picked(&found, &EngineFiles::read(&xdg, &config, owned, named))
+    };
+    assert!(says(true, false).unwrap().contains("set every worker profile's model to `m/one`"));
+    assert_eq!(says(false, false), None, "the endpoint would be refused");
+    let named = says(false, true).unwrap();
+    assert!(named.contains("add that endpoint") && !named.contains("model"), "{named}");
 }

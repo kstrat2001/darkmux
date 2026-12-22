@@ -94,11 +94,22 @@ pub fn load_config_snapshot(mission_id: &str) -> Result<Option<crate::mission_co
     Ok(Some(config))
 }
 
+/// Refuses any identifier that could traverse outside its mission directory: #3741.
+fn check_path_segment(label: &str, value: &str) -> Result<()> {
+    if value.is_empty() || value == "." || value.contains(['/', '\\', '\0']) || value.contains("..") {
+        bail!("{label} is not a safe path segment: {value:?}");
+    }
+    Ok(())
+}
+
 pub fn save_mission(mission: &Mission) -> Result<()> {
+    check_path_segment("mission id", &mission.id)?;
     save_state(StateKind::Mission, &mission_path(&mission.id), mission)
 }
 
 pub fn save_phase(phase: &Phase) -> Result<()> {
+    check_path_segment("mission id", &phase.mission_id)?;
+    check_path_segment("phase id", &phase.id)?;
     save_state(StateKind::Phase, &phase_path(&phase.mission_id, &phase.id), phase)
 }
 
@@ -130,10 +141,16 @@ pub fn step_path(mission_id: &str, phase_id: &str, step_id: &str) -> PathBuf {
 }
 
 pub fn save_task(mission_id: &str, task: &crate::types::Task) -> Result<()> {
+    check_path_segment("mission id", mission_id)?;
+    check_path_segment("phase id", &task.phase_id)?;
+    check_path_segment("task id", &task.id)?;
     save_state(StateKind::Task, &task_path(mission_id, &task.phase_id, &task.id), task)
 }
 
 pub fn load_task(mission_id: &str, phase_id: &str, task_id: &str) -> Result<crate::types::Task> {
+    check_path_segment("mission id", mission_id)?;
+    check_path_segment("phase id", phase_id)?;
+    check_path_segment("task id", task_id)?;
     let path = task_path(mission_id, phase_id, task_id);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?;
@@ -141,15 +158,23 @@ pub fn load_task(mission_id: &str, phase_id: &str, task_id: &str) -> Result<crat
 }
 
 pub fn load_tasks_for_phase(mission_id: &str, phase_id: &str) -> Result<Vec<crate::types::Task>> {
+    check_path_segment("mission id", mission_id)?;
+    check_path_segment("phase id", phase_id)?;
     load_json_dir(StateKind::Task, &tasks_dir(mission_id, phase_id))
 }
 
 /// The caller supplies `phase_id`: a `Step` carries only its `task_id`.
 pub fn save_step(mission_id: &str, phase_id: &str, step: &crate::types::Step) -> Result<()> {
+    check_path_segment("mission id", mission_id)?;
+    check_path_segment("phase id", phase_id)?;
+    check_path_segment("step id", &step.id)?;
     save_state(StateKind::Step, &step_path(mission_id, phase_id, &step.id), step)
 }
 
 pub fn load_step(mission_id: &str, phase_id: &str, step_id: &str) -> Result<crate::types::Step> {
+    check_path_segment("mission id", mission_id)?;
+    check_path_segment("phase id", phase_id)?;
+    check_path_segment("step id", step_id)?;
     let path = step_path(mission_id, phase_id, step_id);
     let text = std::fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?;
@@ -157,6 +182,8 @@ pub fn load_step(mission_id: &str, phase_id: &str, step_id: &str) -> Result<crat
 }
 
 pub fn load_steps_for_phase(mission_id: &str, phase_id: &str) -> Result<Vec<crate::types::Step>> {
+    check_path_segment("mission id", mission_id)?;
+    check_path_segment("phase id", phase_id)?;
     load_json_dir(StateKind::Step, &steps_dir(mission_id, phase_id))
 }
 
@@ -1780,5 +1807,64 @@ mod task_step_storage_tests {
         )
         .unwrap();
         assert!(reconcile_phase_warning("m-rw", &live, None).contains("reconciled to Abandoned"));
+    }
+
+    /// Why: #3741.
+    #[test]
+    #[serial]
+    fn every_record_path_refuses_an_id_that_is_not_one_path_segment() {
+        let _g = CrewGuard::new();
+        let task = |phase: &str, id: &str| -> crate::types::Task {
+            serde_json::from_value(serde_json::json!({"id": id, "phase_id": phase, "description": "d", "created_ts": 1})).unwrap()
+        };
+        let step = |id: &str| -> crate::types::Step {
+            serde_json::from_value(serde_json::json!({"id": id, "task_id": "t", "kind": "procedural.noop", "created_ts": 1})).unwrap()
+        };
+        let mission = |id: &str| -> Mission {
+            serde_json::from_value(serde_json::json!({"id": id, "description": "d", "status": "active", "created_ts": 1})).unwrap()
+        };
+        let phase = |m: &str, id: &str| -> Phase {
+            serde_json::from_value(serde_json::json!({"id": id, "mission_id": m, "description": "d", "status": "planned", "created_ts": 1})).unwrap()
+        };
+        for bad in ["../escape", "a/b", "a\\b", "..", ".", "", "a..b", "a\0b"] {
+            let refused = [
+                ("save_mission", save_mission(&mission(bad))),
+                ("save_phase mission", save_phase(&phase(bad, "p"))),
+                ("save_phase phase", save_phase(&phase("m", bad))),
+                ("save_task mission", save_task(bad, &task("p", "t"))),
+                ("save_task phase", save_task("m", &task(bad, "t"))),
+                ("save_task task", save_task("m", &task("p", bad))),
+                ("save_step mission", save_step(bad, "p", &step("s"))),
+                ("save_step phase", save_step("m", bad, &step("s"))),
+                ("save_step step", save_step("m", "p", &step(bad))),
+                ("load_task mission", load_task(bad, "p", "t").map(|_| ())),
+                ("load_task phase", load_task("m", bad, "t").map(|_| ())),
+                ("load_task task", load_task("m", "p", bad).map(|_| ())),
+                ("load_step mission", load_step(bad, "p", "s").map(|_| ())),
+                ("load_step phase", load_step("m", bad, "s").map(|_| ())),
+                ("load_step step", load_step("m", "p", bad).map(|_| ())),
+                ("load_tasks mission", load_tasks_for_phase(bad, "p").map(|_| ())),
+                ("load_tasks phase", load_tasks_for_phase("m", bad).map(|_| ())),
+                ("load_steps mission", load_steps_for_phase(bad, "p").map(|_| ())),
+                ("load_steps phase", load_steps_for_phase("m", bad).map(|_| ())),
+            ];
+            for (what, result) in refused {
+                let err = result.expect_err(what).to_string();
+                assert!(err.contains("is not a safe path segment"), "{what} {bad:?}: {err}");
+            }
+        }
+    }
+
+    /// Ids an older darkmux stored keep loading: the record paths refuse only what leaves the directory.
+    #[test]
+    #[serial]
+    fn a_stored_id_with_dots_or_uppercase_still_round_trips() {
+        let _g = CrewGuard::new();
+        let step: crate::types::Step = serde_json::from_value(
+            serde_json::json!({"id": "unit-src.Foo", "task_id": "t", "kind": "procedural.noop", "created_ts": 1}),
+        )
+        .unwrap();
+        save_step("M-1", "Build.v2", &step).unwrap();
+        assert_eq!(load_step("M-1", "Build.v2", "unit-src.Foo").unwrap().id, "unit-src.Foo");
     }
 }

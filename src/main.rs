@@ -1692,25 +1692,24 @@ fn print_init_skills(report: &init::InitReport) {
     }
 }
 
+fn print_init_registry(report: &init::InitReport) {
+    let Some(p) = report.profile_registry_path.as_ref() else { return };
+    init::registry_lines(p, report).iter().for_each(|l| println!("{l}"));
+    let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
+    if let Some(id) = report.worker_model_filled.as_deref() {
+        println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
+    } else if let Some(reason) = report.worker_model_unfilled_reason.as_deref() {
+        println!("worker model: not set. {reason}");
+    }
+    print_init_utility_model(report, p);
+}
+
 fn cmd_init(opts: init::InitOptions) -> Result<i32> {
     let dry_run = opts.dry_run;
     let report = init::init(&opts)?;
     print_init_engine(&report, dry_run);
     let add_refused = print_init_detected(&report);
-    if let Some(p) = report.profile_registry_path.as_ref() {
-        if report.profile_registry_already_present {
-            println!("profile registry: already present at {}", p.display());
-        } else if report.profile_registry_created {
-            println!("profile registry: created at {}", p.display());
-        }
-        let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
-        if let Some(id) = report.worker_model_filled.as_deref() {
-            println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
-        } else if let Some(reason) = report.worker_model_unfilled_reason.as_deref() {
-            println!("worker model: not set. {reason}");
-        }
-        print_init_utility_model(&report, p);
-    }
+    print_init_registry(&report);
     if let Some(line) = init::config_line(&report) {
         println!("{line}");
     }

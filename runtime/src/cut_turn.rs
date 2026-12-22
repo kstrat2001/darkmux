@@ -44,6 +44,12 @@ pub const CUT_TURN_NOTE_OPEN: &str = concat!(
     " This is what it had written:\n\n<previous_turn>\n"
 );
 
+/// Opens a note whose reasoning is longer than one call can write: #3866.
+pub const CUT_TURN_NOTE_OPEN_TAIL: &str = concat!(
+    cut_off!(),
+    " This is the last part of what it had written; the beginning of its reasoning was left out:\n\n<previous_turn>\n"
+);
+
 /// For a turn still being written.
 pub const CUT_TURN_NOTE_CONTINUE: &str = concat!("\n</previous_turn>\n\n", continue_exactly!());
 
@@ -55,33 +61,85 @@ written.";
 
 /// `concluded`: the turn's reasoning is closed.
 pub fn note(written: &str, concluded: bool) -> String {
-    let close = if concluded {
-        CUT_TURN_NOTE_CONCLUDE
-    } else {
-        CUT_TURN_NOTE_CONTINUE
-    };
-    format!("{CUT_TURN_NOTE_OPEN}{written}{close}")
+    wrap(CUT_TURN_NOTE_OPEN, written, concluded)
 }
 
-/// Splits a leading think block off as `(reasoning, rest)`; an unclosed one is all
-/// reasoning: #3833.
-pub fn split_leading_think(content: &str) -> (&str, &str) {
-    let open = crate::budget_request::THINK_OPEN.trim();
+/// `note` for a turn whose reasoning lost its beginning: #3866.
+pub fn tail_note(written: &str, concluded: bool) -> String {
+    wrap(CUT_TURN_NOTE_OPEN_TAIL, written, concluded)
+}
+
+fn wrap(open: &str, written: &str, concluded: bool) -> String {
+    let close = if concluded { CUT_TURN_NOTE_CONCLUDE } else { CUT_TURN_NOTE_CONTINUE };
+    format!("{open}{written}{close}")
+}
+
+/// The think block a reply opens with: #3833.
+#[derive(Debug, PartialEq, Eq)]
+pub struct LeadingThink<'a> {
+    pub reasoning: &'a str,
+    pub closed: bool,
+    pub rest: &'a str,
+}
+
+pub fn leading_think(content: &str) -> Option<LeadingThink<'_>> {
     let close = crate::budget_request::THINK_CLOSE.trim();
-    let Some(after) = content.trim_start().strip_prefix(open) else {
-        return ("", content);
+    let after = without_opener(content)?;
+    let Some(at) = after.find(close) else {
+        return Some(LeadingThink { reasoning: after, closed: false, rest: "" });
     };
-    let after = after.strip_prefix('\n').unwrap_or(after);
-    match after.find(close) {
-        Some(at) => {
-            let inner = &after[..at];
-            (
-                inner.strip_suffix('\n').unwrap_or(inner),
-                after[at + close.len()..].trim_start(),
-            )
-        }
-        None => (after, ""),
+    let inner = &after[..at];
+    Some(LeadingThink {
+        reasoning: inner.strip_suffix('\n').unwrap_or(inner),
+        closed: true,
+        rest: after[at + close.len()..].trim_start_matches(['\n', '\r']),
+    })
+}
+
+pub fn without_opener(text: &str) -> Option<&str> {
+    let after = text.trim_start().strip_prefix(crate::budget_request::THINK_OPEN.trim())?;
+    Some(after.strip_prefix('\n').unwrap_or(after))
+}
+
+/// One reply's reasoning, once when both channels carry the same text: #3856.
+pub fn join_reasoning(separate: &str, inline: &str) -> String {
+    if separate.trim() == inline.trim() {
+        inline.to_string()
+    } else {
+        format!("{separate}{inline}")
     }
+}
+
+pub fn tail(text: &str, max_bytes: usize) -> &str {
+    let mut from = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
+}
+
+/// Why most of the three-word runs, and how that was measured: #3866.
+pub fn mostly_repeats(handed: &str, reply: &str) -> bool {
+    let handed = words(handed);
+    let known: std::collections::HashSet<&[String]> = handed.windows(MIN_OVERLAP_WORDS).collect();
+    let reply = words(reply);
+    let runs = reply.windows(MIN_OVERLAP_WORDS);
+    let total = runs.len();
+    2 * runs.filter(|run| known.contains(run)).count() > total && !mostly_new_words(&handed, &reply)
+}
+
+/// Why a patterned line about a new item is not a repeat: #3866.
+fn mostly_new_words(handed: &[String], reply: &[String]) -> bool {
+    let held: std::collections::HashSet<&String> = handed.iter().collect();
+    let distinct: std::collections::HashSet<&String> = reply.iter().collect();
+    2 * distinct.difference(&held).count() >= distinct.len()
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Why sixteen characters: #3894.
@@ -96,10 +154,7 @@ pub const OVERLAP_WINDOW_BYTES: usize = 8192;
 /// `reply` without the longest prefix that is also a suffix of `banked`, at word
 /// boundaries and meeting both minimums; `reply` itself when there is none.
 pub fn trim_overlap<'a>(banked: &str, reply: &'a str) -> &'a str {
-    let mut from = banked.len().saturating_sub(OVERLAP_WINDOW_BYTES);
-    while !banked.is_char_boundary(from) {
-        from += 1;
-    }
+    let from = banked.len() - tail(banked, OVERLAP_WINDOW_BYTES).len();
     // Counted down as the start advances, so the scan stays linear.
     let mut remaining = banked[from..].chars().count();
     for (i, c) in banked[from..].char_indices().map(|(i, c)| (i + from, c)) {
@@ -174,24 +229,28 @@ mod tests {
              complete. Do not reason further: write your final answer now, continuing it where it stopped if it \
              had begun, without repeating anything already written."
         );
+        for concluded in [false, true] {
+            let whole = note("<think>\nso I", concluded);
+            assert_eq!(
+                tail_note("<think>\nso I", concluded),
+                whole.replace(
+                    " This is what it had written:",
+                    " This is the last part of what it had written; the beginning of its reasoning was left out:"
+                )
+            );
+            assert_ne!(tail_note("<think>\nso I", concluded), whole);
+        }
     }
 
     #[test]
     fn a_leading_think_block_splits_off_as_reasoning() {
-        assert_eq!(
-            split_leading_think("<think>\nmore\n</think>\n\nends here."),
-            ("more", "ends here.")
-        );
-        assert_eq!(
-            split_leading_think("  <think>still going"),
-            ("still going", "")
-        );
-        assert_eq!(split_leading_think("ends here."), ("", "ends here."));
-        assert_eq!(
-            split_leading_think("quote <think> later"),
-            ("", "quote <think> later")
-        );
-        assert_eq!(split_leading_think(""), ("", ""));
+        let block = |reasoning, closed, rest| Some(LeadingThink { reasoning, closed, rest });
+        assert_eq!(leading_think("<think>\nmore\n</think>\n\nends here."), block("more", true, "ends here."));
+        assert_eq!(leading_think("<think>a</think>\r\n    x"), block("a", true, "    x"));
+        assert_eq!(leading_think("  <think>still going"), block("still going", false, ""));
+        for plain in ["ends here.", "quote <think> later", ""] {
+            assert_eq!(leading_think(plain), None, "{plain}");
+        }
     }
 
     #[test]
@@ -269,5 +328,39 @@ mod tests {
             "y ".repeat(OVERLAP_WINDOW_BYTES)
         );
         assert!(trim_overlap(&far, "words that repeat far back z").starts_with("words"));
+    }
+
+    #[test]
+    fn a_tail_never_splits_a_character() {
+        assert_eq!(tail("ab日本", 6), "日本");
+        assert_eq!(tail("ab日本", 5), "本");
+        assert_eq!(tail("ab", 2), "ab");
+        assert_eq!(tail("ab", usize::MAX), "ab");
+        assert_eq!(tail("ab", 0), "");
+    }
+
+    #[test]
+    fn a_reply_mostly_repeats_when_over_half_its_three_word_runs_are_known() {
+        let handed = "one two three four five six";
+        assert!(mostly_repeats(handed, "One, two: three FOUR five"));
+        assert!(mostly_repeats(handed, "one two three four new"));
+        assert!(!mostly_repeats(handed, "one two three new"), "exactly half is not most");
+        assert!(!mostly_repeats(handed, "six five four three two one"), "the same words in a new order are new");
+        assert!(!mostly_repeats(handed, "one two"), "too short to hold a run");
+        assert!(!mostly_repeats("", "one two three"));
+    }
+
+    #[test]
+    fn a_reply_with_half_its_distinct_words_new_does_not_mostly_repeat() {
+        let handed = "one two three four one two three four";
+        assert!(mostly_repeats(handed, "one two three four one two three four x y z"));
+        assert!(!mostly_repeats(handed, "one two three four one two three four w x y z"));
+    }
+
+    #[test]
+    fn a_reply_that_reasons_in_both_channels_counts_the_same_text_once() {
+        assert_eq!(join_reasoning("same \n", "same"), "same");
+        assert_eq!(join_reasoning("one ", "two"), "one two");
+        assert_eq!(join_reasoning("one", ""), "one");
     }
 }

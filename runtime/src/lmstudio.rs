@@ -1,6 +1,6 @@
 
 use anyhow::{anyhow, Context, Result};
-use darkmux_trajectory::UsageCounts;
+use darkmux_trajectory::{AuthKey, UsageCounts};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::time::Duration;
@@ -273,7 +273,9 @@ impl LmStudioClient {
         read_timeout: Duration,
     ) -> Self {
         // Not `.timeout()`, the overall bound that would override this one: #2836.
+        // Why `.redirects(0)`: #3790.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_read(read_timeout)
             .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .build();
@@ -359,6 +361,10 @@ impl LmStudioClient {
         }
     }
 
+    fn auth_key(&self) -> AuthKey {
+        AuthKey::of_header(self.auth_header.as_ref().map(|(_, value)| value.as_str()))
+    }
+
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
         let url = self.effective_chat_url();
         let body = self.request_body(req)?;
@@ -367,8 +373,12 @@ impl LmStudioClient {
             self.agent.post(&url).set("content-type", "application/json"),
         );
         // (#3112) The key order the standalone build sends, in every build.
-        let resp = send_capturing_error(request.send_json(crate::key_order::sorted(body)), "chat")?;
+        send_capturing_error(request.send_json(crate::key_order::sorted(body)), "chat")
+            .and_then(|resp| self.read_chat(resp))
+            .map_err(|e| without_key(e, &self.auth_key()))
+    }
 
+    fn read_chat(&self, resp: ureq::Response) -> Result<ChatResponse> {
         if self.speaks_messages() {
             let reply: serde_json::Value = resp.into_json().context("parsing the messages reply as JSON")?;
             return crate::messages_dialect::response(&reply);
@@ -402,6 +412,7 @@ impl LmStudioClient {
         );
         // (#3112) The key order the standalone build sends, in every build.
         send_capturing_error(request.send_json(crate::key_order::sorted(body)), "streaming")
+            .map_err(|e| without_key(e, &self.auth_key()))
     }
 
     /// Why a second handle on the connection: #2889.
@@ -409,6 +420,8 @@ impl LmStudioClient {
         let resp = self.send_streaming(req)?;
         let closer = connection_handle(resp.local_addr(), resp.remote_addr());
         let inner = self.chunk_stream(BufReader::new(resp.into_reader()));
+        let key = self.auth_key();
+        let inner = inner.map(move |item| item.map_err(|e| without_key(e, &key)));
         Ok(TickingStream::spawn(inner, tick).with_closer(closer))
     }
 
@@ -428,12 +441,18 @@ impl Default for LmStudioClient {
     }
 }
 
-/// Keeps the error-response body that ureq's `Display` drops: #1214.
+/// Keeps the error-response body that ureq's `Display` drops: #1214. Refuses 3xx: #3790.
 fn send_capturing_error(
     result: std::result::Result<ureq::Response, ureq::Error>,
     phase: &str,
 ) -> Result<ureq::Response> {
     match result {
+        Ok(resp) if (300..400).contains(&resp.status()) => {
+            let code = resp.status();
+            Err(anyhow!(
+                "endpoint returned HTTP {code} redirect on {phase} request; darkmux does not follow redirects; check the base URL"
+            ))
+        }
         Ok(resp) => Ok(resp),
         Err(ureq::Error::Status(code, resp)) => {
             let body = resp.into_string().unwrap_or_default();
@@ -442,6 +461,18 @@ fn send_capturing_error(
             ))
         }
         Err(e) => Err(anyhow!("{phase} request transport failure: {e}")),
+    }
+}
+
+/// An endpoint can echo the request it refused: #3791. The typed refusal the loop recovers from keeps its type.
+fn without_key(e: anyhow::Error, key: &AuthKey) -> anyhow::Error {
+    let Some(text) = key.redact(&format!("{e:#}")) else { return e };
+    match e.downcast::<EndpointRefusedToolCall>() {
+        Ok(refusal) => {
+            let message = key.redact(&refusal.message).unwrap_or(refusal.message);
+            anyhow!(EndpointRefusedToolCall { message })
+        }
+        Err(_) => anyhow!(text),
     }
 }
 
@@ -2594,5 +2625,144 @@ mod tests {
                 .unwrap_or_else(|e| panic!("model={model}: chunk must still parse: {e}"));
             assert_eq!(c.model, None, "model={model}");
         }
+    }
+
+    /// Why: #3790.
+    #[test]
+    fn runtime_client_refuses_redirects_and_never_forwards_api_key() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_bg = Arc::clone(&target_hit);
+        let target_stop = Arc::new(AtomicBool::new(false));
+        let target_stop_bg = Arc::clone(&target_stop);
+        let target_thread = std::thread::spawn(move || {
+            while !target_stop_bg.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = target_listener.accept() {
+                    target_hit_bg.store(true, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let redir_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = redir_listener.accept().unwrap();
+                read_request(&mut s);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = LmStudioClient::with_base_url(format!("http://{redir_addr}/v1"))
+            .with_auth_header("api-key", "secret-azure-key");
+        let req = ChatRequest {
+            model: "m".into(),
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            tool_choice: None,
+            temperature: 0.0,
+            max_tokens: None,
+            response_format: None,
+        };
+
+        let err_chat = client.chat(&req).unwrap_err().to_string();
+        assert!(err_chat.contains("302") && err_chat.to_lowercase().contains("redirect"), "{err_chat}");
+
+        let err_stream = client.chat_streaming(&req).err().expect("streaming must fail on 302").to_string();
+        assert!(err_stream.contains("302") && err_stream.to_lowercase().contains("redirect"), "{err_stream}");
+
+        let _ = redir_thread.join();
+        target_stop.store(true, Ordering::Relaxed);
+        let _ = target_thread.join();
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target must never be contacted or receive api-key"
+        );
+    }
+
+    const ECHOED_KEY: &str = "made-up-key-1234567890";
+
+    /// The whole request: closing on unread bytes would reset the connection under the reply.
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n @ 1..) = std::io::Read::read(stream, &mut buf) {
+            got.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&got).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+            let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+            if body.len() >= length.unwrap_or(0usize) {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    /// Answers one request with `reply` made from the request it read.
+    fn echo_server(reply: impl Fn(&str) -> String + Send + 'static) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let request = read_request(&mut s);
+            assert!(request.contains(ECHOED_KEY), "the request carries the key");
+            let _ = s.write_all(reply(&request).as_bytes());
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn keyed_client(base: String) -> LmStudioClient {
+        LmStudioClient::with_base_url(base).with_auth_header("Authorization", format!("Bearer {ECHOED_KEY}"))
+    }
+
+    /// Why: #3791.
+    #[test]
+    fn an_endpoint_that_echoes_the_key_never_puts_it_in_an_error() {
+        let refuse = |r: &str| format!("HTTP/1.1 401 No\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r}", r.len());
+        let chat = keyed_client(echo_server(refuse)).chat(&one_line_req()).unwrap_err();
+        let stream = keyed_client(echo_server(refuse)).chat_streaming(&one_line_req()).err().expect("a 401 fails");
+        for err in [chat, stream] {
+            let text = format!("{err:#}");
+            assert!(!text.contains(ECHOED_KEY), "{text}");
+            assert!(text.contains("HTTP 401") && text.contains("[redacted key]"), "{text}");
+        }
+    }
+
+    /// Why: #3791.
+    #[test]
+    fn a_stream_that_errors_with_the_key_in_it_is_redacted_and_keeps_its_type() {
+        let event = |message: String| {
+            move |_: &str| {
+                let data = serde_json::json!({"error": {"message": message}});
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {data}\n\n")
+            }
+        };
+        let first_error = |message: String| {
+            keyed_client(echo_server(event(message)))
+                .chat_streaming_ticking(&one_line_req(), Duration::from_secs(5))
+                .unwrap()
+                .find_map(|item| item.err())
+                .expect("the stream fails")
+        };
+        let plain = first_error(format!("bad key {ECHOED_KEY}"));
+        assert_eq!(plain.to_string(), "endpoint sent an error event mid-stream: bad key [redacted key]");
+        let refused = first_error(format!("The model produced a malformed tool call: {ECHOED_KEY}"));
+        let refused = refused.downcast::<EndpointRefusedToolCall>().expect("still the typed refusal");
+        assert_eq!(refused.message, "The model produced a malformed tool call: [redacted key]");
     }
 }

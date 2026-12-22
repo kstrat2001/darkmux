@@ -346,3 +346,133 @@ fn a_sandbox_cannot_read_another_processs_arguments_and_environment() {
     let out = sandboxed(&python, &args, &[]);
     assert_eq!(text(&out.stdout), "read refused read refused refused\n", "{}", text(&out.stderr));
 }
+
+/// Why: #3870.
+#[test]
+fn launchctl_is_denied_exec_in_the_profile() {
+    let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/launchctl", &[], &[]), Path::new("/nonexistent-state/s"));
+    assert!(p.contains("(deny process-exec (literal \"/bin/launchctl\"))"), "{p}");
+    let read_deny = "(deny file-read-data (literal \"/bin/launchctl\"))";
+    let deny_pos = p.find(read_deny).unwrap_or_else(|| panic!("missing {read_deny}:\n{p}"));
+    let last_allow_read = p.rfind("(allow file-read*").unwrap();
+    assert!(deny_pos > last_allow_read, "launchctl file-read-data deny must come after all file-read* allows:\n{p}");
+}
+
+/// Why: #3870.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_cannot_exec_launchctl() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let outside = control("/bin/launchctl", &["help"]);
+    assert!(outside.status.success(), "the control runs launchctl: {}", text(&outside.stderr));
+    let script = r#"cp /bin/echo "$TMPDIR/echo-copy" || { echo control-cp-failed; exit 1; }
+/bin/launchctl help >/dev/null 2>&1 && echo direct
+/BIN/LAUNCHCTL help >/dev/null 2>&1 && echo case-direct
+ln -s /bin/launchctl "$TMPDIR/lc" || { echo symlink-setup-failed; exit 1; }
+"$TMPDIR/lc" help >/dev/null 2>&1 && echo symlink
+cp /bin/launchctl "$TMPDIR/lc-copy" >/dev/null 2>&1 && echo copy-read
+cp /BIN/LAUNCHCTL "$TMPDIR/lc-case" >/dev/null 2>&1 && echo case-copy-read
+if [ -f "$TMPDIR/lc-copy" ]; then chmod 755 "$TMPDIR/lc-copy" && "$TMPDIR/lc-copy" help >/dev/null 2>&1 && echo copy-exec; fi
+true"#;
+    let out = sandboxed(SH, &["-c", script], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "", "a sandbox read or executed launchctl: {}", text(&out.stderr));
+}
+
+/// Why: #3864, #3870 (keeps live coverage of `process-info*` now that `launchctl` cannot exec).
+#[test]
+#[serial_test::serial]
+fn a_sandbox_cannot_query_another_process_via_proc_pidinfo() {
+    let Some(python) = a_python().filter(|_| SeatbeltBackend::available()) else {
+        return;
+    };
+    let probe = r#"import ctypes, os, sys
+lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+buf = ctypes.create_string_buffer(256)
+def query(pid):
+    return "ok" if lib.proc_pidinfo(int(pid), 3, 0, buf, 256) > 0 else "refused"
+print(query(os.getpid()), query(sys.argv[1]))
+"#;
+    let other = std::process::id().to_string();
+    assert_eq!(text(&control(&python, &["-c", probe, &other]).stdout), "ok ok\n", "the control reads both");
+    let out = sandboxed(&python, &["-c", probe, &other], &[]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "ok refused\n", "{}", text(&out.stderr));
+}
+
+/// Why: #3867.
+#[test]
+fn ungranted_profile_denies_system_v_ipc_creation() {
+    let mut p = policy("darkmux-dispatch-1", "/bin/echo", &[], &[]);
+    let plain = SeatbeltBackend::profile(&p, Path::new("/nonexistent-state/s"));
+    assert!(plain.contains("(deny syscall-unix (syscall-number SYS_msgget SYS_msgsys))"), "{plain}");
+    assert!(
+        plain.contains("(deny syscall-unix (syscall-number SYS_shmget SYS_semget SYS_shmsys SYS_semsys))"),
+        "{plain}"
+    );
+    p.local_server = true;
+    let granted = SeatbeltBackend::profile(&p, Path::new("/nonexistent-state/s"));
+    assert!(granted.contains("(deny syscall-unix (syscall-number SYS_msgget SYS_msgsys))"), "{granted}");
+    assert!(!granted.contains("SYS_shmget"), "a local server needs System V shm/sem: {granted}");
+}
+
+/// Why: #3867.
+#[test]
+#[serial_test::serial]
+fn an_ungranted_sandbox_cannot_create_system_v_ipc() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _ipc_lock = super::server_tests::SystemVLock::take();
+    let probe = r#"use IPC::SysV qw(IPC_PRIVATE IPC_CREAT IPC_RMID);
+my $m = shmget(IPC_PRIVATE, 56, IPC_CREAT | 0600);
+my $s = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+my $q = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+print "shm=", (defined $m ? $m : -1), " sem=", (defined $s ? $s : -1), " msg=", (defined $q ? $q : -1), "\n";
+if ($ENV{CLEANUP}) {
+  shmctl($m, IPC_RMID, 0) if defined $m;
+  semctl($s, 0, IPC_RMID, 0) if defined $s;
+  msgctl($q, IPC_RMID, 0) if defined $q;
+}
+"#;
+    let outside = Command::new("/usr/bin/perl")
+        .args(["-e", probe])
+        .env("CLEANUP", "1")
+        .output()
+        .unwrap();
+    let out_str = text(&outside.stdout);
+    assert!(outside.status.success(), "the control failed: {}", text(&outside.stderr));
+    assert!(
+        out_str.contains("shm=")
+            && out_str.contains("sem=")
+            && out_str.contains("msg=")
+            && !out_str.contains("shm=-1")
+            && !out_str.contains("sem=-1")
+            && !out_str.contains("msg=-1"),
+        "the control created System V IPC: {out_str}"
+    );
+    let inside = sandboxed("/usr/bin/perl", &["-e", probe], &[]);
+    let in_str = text(&inside.stdout);
+    // Why: #3867.
+    for tok in in_str.split_whitespace() {
+        if let Some(id) = tok.strip_prefix("shm=").filter(|v| *v != "-1") {
+            let _ = Command::new("/usr/bin/perl")
+                .args(["-e", "use IPC::SysV qw(IPC_RMID); shmctl($ARGV[0], IPC_RMID, 0)", id])
+                .status();
+        }
+        if let Some(id) = tok.strip_prefix("sem=").filter(|v| *v != "-1") {
+            let _ = Command::new("/usr/bin/perl")
+                .args(["-e", "use IPC::SysV qw(IPC_RMID); semctl($ARGV[0], 0, IPC_RMID, 0)", id])
+                .status();
+        }
+        if let Some(id) = tok.strip_prefix("msg=").filter(|v| *v != "-1") {
+            let _ = Command::new("/usr/bin/perl")
+                .args(["-e", "use IPC::SysV qw(IPC_RMID); msgctl($ARGV[0], IPC_RMID, 0)", id])
+                .status();
+        }
+    }
+    assert!(inside.status.success(), "{}", text(&inside.stderr));
+    assert_eq!(in_str.trim(), "shm=-1 sem=-1 msg=-1", "ungranted sandbox created System V IPC");
+}

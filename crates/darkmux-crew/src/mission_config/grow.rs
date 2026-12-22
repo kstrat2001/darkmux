@@ -96,6 +96,8 @@ pub fn grow_task(
                 spec.id
             );
         }
+        // Why: #3741.
+        super::validate_id(&format!("grow: task `{}` item {index} id suffix", template.id), &suffix)?;
         let from = GrownFrom {
             task: spec.from.clone(),
             item: item
@@ -109,8 +111,10 @@ pub fn grow_task(
         let mut copy = template.clone();
         copy.grow = None;
         copy.id = format!("{}-{suffix}", template.id);
+        super::validate_id(&format!("grow: task `{}` grown task id", template.id), &copy.id)?;
         for step in &mut copy.steps {
             step.id = format!("{}-{suffix}", step.id);
+            super::validate_id(&format!("grow: task `{}` grown step id", template.id), &step.id)?;
             merge_grown_config(&mut step.config, &spec.config, item, from_output, template, &from)?;
         }
         tasks.push(copy);
@@ -425,5 +429,34 @@ mod tests {
         let cfg = &grown.tasks[0].steps[0].config;
         assert_eq!(cfg["plan"], json!("{{from.path}}"), "left verbatim, not resolved or refused");
         assert_eq!(cfg["note"], json!("x={{from.path}} y"));
+    }
+
+    /// Why: #3741.
+    #[test]
+    fn grow_refuses_path_traversal_and_invalid_identifier_suffixes() {
+        for bad in ["../escape", "a/b", "..", "a\\b", "has space", "Upper", "a.b"] {
+            let items = vec![json!({"id": bad, "rule": "r-a"})];
+            let err = grow_task(&template(), &spec(), &items, PLAN_PATH)
+                .expect_err(&format!("suffix {bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("id suffix contains invalid char"), "bad={bad:?}: {err}");
+        }
+    }
+
+    /// A suffix within the limit can still make an id over it. Why: #3741.
+    #[test]
+    fn grow_refuses_a_grown_task_or_step_id_over_the_length_limit() {
+        let over = |template_id: &str, step_id: &str| {
+            let mut t = template();
+            t.id = template_id.to_string();
+            t.steps[0].id = step_id.to_string();
+            let items = vec![json!({"id": "s".repeat(100), "rule": "r-a"})];
+            grow_task(&t, &spec(), &items, PLAN_PATH).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(over("t", "s"), Ok(()));
+        let task = over(&"t".repeat(100), "s").unwrap_err();
+        assert!(task.contains("grown task id exceeds 128-char limit"), "{task}");
+        let step = over("t", &"s".repeat(100)).unwrap_err();
+        assert!(step.contains("grown step id exceeds 128-char limit"), "{step}");
     }
 }

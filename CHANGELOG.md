@@ -93,6 +93,9 @@ darkmux release.
   to a question that names everything it writes; `--engine-url` still records without one. With
   several engines answering, Enter at the menu now records none instead of the first. A first `init` still writes the full file, and
   skills refresh whatever the answer.
+  An existing `profiles.json` is asked about too: on a re-run, `init` names the worker and utility
+  model changes it would make and writes them only after a yes. With no terminal it leaves the file
+  and lists them. A registry `init` creates in the same run is still filled without a question.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
   event and ends the stream ("The model called 'read_file' which is not among the offered
@@ -128,6 +131,21 @@ darkmux release.
   in a mission step's `config.endpoint` (with an unregistered `hardware` there, which nothing
   checked before). `profile list --json`'s `ModelEndpoint` gains an optional `assistant_prefill`
   (`tests/cli-json.golden` regenerated, additive).
+- **A cut-off thought no longer rereads itself until the budget runs out (#3866).** Where the
+  endpoint restarts a cut-off turn, the note grew with every call, and a live run spent 64 calls
+  rereading it. The note now carries at most one call's worth of reasoning
+  (`runtime.max_tokens_per_call`) and says when the beginning was left out; the answer so far is
+  always whole. Replies that mostly repeat the reasoning they were handed, as many in a row as
+  `runtime.max_stall_recoveries`, close the thought and ask for the final answer; as many again end
+  the dispatch. The recorded run, replayed, stops at its tenth call. A healthy thought that repeats
+  itself, such as one rewriting similar code, can be closed too: 1 of 168 local thoughts cut every
+  16,000 characters, more at smaller caps (#3866 has the figures). The
+  context-window check now counts what is sent, so a long banked thought no longer trims tool
+  results that fit, and a stall that ends a dispatch hands over the answer text of its last call.
+- **A cut-off reply's reasoning is kept once, and its answer whole (#3856).** Reasoning that arrived
+  inside the reply's own think block was banked twice and sent back twice, on LM Studio too. On an
+  endpoint that restarts a turn, a thought from a separate reasoning field no longer appears in the
+  final answer, and text with no think markup after such a thought is the answer.
 - **An LM Studio reached by `url` now gets the note, not the prefill (#3833).** Only a managed LM
   Studio defaults to `continues`; an endpoint darkmux reaches by `url` defaults to `restarts`,
   whatever serves it, so an LM Studio on another machine declared that way gets the note. That
@@ -148,9 +166,33 @@ darkmux release.
 
 - **A runtime's install cleanup removes only its own unpinned builds (#3831).** With a second
   managed runtime, a Node install would have removed an unused Python install as unpinned.
+- **`darkmux init` leaves a registry it did not create alone (#3725).** With the profile registry at
+  `~/.config/darkmux/profiles.json`, `init` wrote its example to `~/.darkmux/profiles.json`, which
+  then won the search and hid yours. It now writes the example only when the search finds no
+  registry, with `DARKMUX_HOME` set too. A registry outside darkmux's own root is never written by
+  `init`'s automatic steps (the worker model, the utility binding, a detected server's endpoint): it
+  says what it would change instead. `--engine-url` and `--add-engine` still write to it.
+- **`darkmux config set` works before the first `darkmux init` (#3837).** It creates the missing
+  directory, readable only by you.
 
 ### Security
 
+- **Behavior change: mission ids are held to `[a-z0-9_-]`, at most 128 characters (#3741).** A grown
+  task's id comes from a step's output, and one holding `/` and `..` wrote its records outside the
+  mission directory. A mission config's own id and its phase, task and step ids, the ids a `grow`
+  renders and a crawl plan's unit ids are now refused outside that set. A config that names a task
+  `Build.v2`, or grows tasks from file names such as `src.Foo`, ran before and is refused now: a
+  static id at launch and by `darkmux doctor`, a grown one when the phase that grows it starts, each
+  naming the id. Rename the id, or have the producing step emit a safe one. Runs already recorded
+  still load.
+- **A hosted call no longer reads your curlrc, and its errors never hold the API key (#3791).** A
+  `verbose` in `~/.curlrc` put the `Authorization` header in the error of a failed call, and so in
+  its `dispatch.error` record. curl now runs with `-q`, and the key's value is taken out of any error
+  a call returns, an endpoint that echoes the request included, on the host and in the runtime. A key
+  under 8 characters is not searched for.
+- **The runtime no longer follows redirects (#3790).** An endpoint using `api-key` auth that answered
+  with a redirect had its key sent on to the new address. A redirect is now an error naming the
+  status and the base URL to check. No redirected model call worked before.
 - **A Seatbelt sandbox no longer reaches the user's session services, launchd's listings or
   `/Library`'s data (#3845).** It looks up only two Mach services, user and group lookups and the
   user's certificate trust agent, where before it could look up any but four: Launch Services,

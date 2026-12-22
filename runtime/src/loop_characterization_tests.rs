@@ -734,6 +734,59 @@ fn a_restarted_reply_that_opens_a_new_think_block_keeps_it_out_of_the_answer() {
     assert_eq!(delivered(ran), "The answer begins and then it ends.");
 }
 
+/// Why: #3856.
+#[test]
+#[serial_test::serial]
+fn an_inline_think_reply_banks_its_reasoning_once_at_a_checkpoint() {
+    let replies = || {
+        vec![
+            reply(Some("<think>\nfirst reasoning\n</think>\n\nThe answer begins "), None, "length", 100, 500),
+            reply(Some("and finishes here."), None, "stop", 120, 5),
+        ]
+    };
+    let mut s = Scenario::new("inline_think_continues", replies());
+    s.max_tokens_per_call = Some(500);
+    let ran = run_scenario(s);
+    let prefill = &last_texts(&ran.requests[1], 1)[0];
+    assert_eq!(prefill, "<think>\nfirst reasoning\n</think>\nThe answer begins ", "{prefill}");
+    assert_eq!(prefill.matches("first reasoning").count(), 1, "{prefill}");
+    assert_eq!(delivered(ran), "The answer begins and finishes here.");
+
+    let ran = run_scenario(restarting("inline_think_restarts", replies()));
+    let expected = "<think>\nfirst reasoning\n</think>\nThe answer begins ";
+    assert_eq!(
+        last_texts(&ran.requests[1], 1)[0],
+        format!("do the task\n\n{}", crate::cut_turn::note(expected, true))
+    );
+    assert_eq!(delivered(ran), "The answer begins and finishes here.");
+}
+
+/// Why: #3866.
+#[test]
+#[serial_test::serial]
+fn a_restarted_inline_think_that_repeats_then_closes_routes_the_answer_out_of_thought() {
+    let thought = "we should inspect the config file carefully before answering ";
+    let mut s = restarting(
+        "restart_inline_repeat_close",
+        vec![
+            reply(Some(&format!("<think>\n{thought}")), None, "length", 100, 500),
+            reply(
+                Some(&format!("<think>\n{thought}\n</think>\nThe answer starts ")),
+                None,
+                "length",
+                120,
+                500,
+            ),
+            reply(Some("and ends here."), None, "stop", 140, 5),
+        ],
+    );
+    s.reasoning_interval = Some(500);
+    let ran = run_scenario(s);
+    let sent = &last_texts(&ran.requests[2], 1)[0];
+    assert!(sent.contains(crate::cut_turn::CUT_TURN_NOTE_CONCLUDE), "{sent}");
+    assert_eq!(delivered(ran), "The answer starts and ends here.");
+}
+
 /// Why: #3833, #3824.
 #[test]
 #[serial_test::serial]
@@ -1495,3 +1548,6 @@ fn a_wrong_shape_structured_reply_is_skipped_not_installed() {
 fn a_structured_reply_cut_after_its_first_key_is_skipped_not_installed() {
     assert_an_empty_structured_reply_is_skipped("structured_cut_at_first_key", r#"{"objective":""#);
 }
+
+#[path = "cut_turn_loop_tests.rs"]
+mod cut_turn_loop;

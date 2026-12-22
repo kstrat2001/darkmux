@@ -387,6 +387,40 @@ impl KindCatalog {
     }
 }
 
+/// Allowlist `[a-z0-9_-]` matching `fleet::validate_identifier`, keeping ids safe as path segments: #3741.
+pub fn validate_id(label: &str, value: &str) -> anyhow::Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{label} must be non-empty");
+    }
+    if value.len() > 128 {
+        anyhow::bail!("{label} exceeds 128-char limit (was {} chars): {value:?}", value.len());
+    }
+    if let Some(c) = value
+        .chars()
+        .find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_'))
+    {
+        anyhow::bail!(
+            "{label} contains invalid char {c:?} (identifier allowlist [a-z0-9_-]): {value:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Empty, unsafe as a path segment, or already seen. Why: #3741.
+fn id_findings<'a>(label: &str, path: String, id: &'a str, seen: &mut BTreeSet<&'a str>) -> Vec<ValidationFinding> {
+    let mut messages = Vec::new();
+    if id.trim().is_empty() {
+        messages.push(format!("{label} is empty"));
+    } else {
+        messages.extend(validate_id(label, id).err().map(|e| e.to_string()));
+        if !seen.insert(id) {
+            messages.push(format!("duplicate {label} \"{id}\""));
+        }
+    }
+    let finding = |message| ValidationFinding { severity: FindingSeverity::Error, path: path.clone(), message };
+    messages.into_iter().map(finding).collect()
+}
+
 impl MissionConfig {
     /// (#2430, #2312) A retired kind id is an Error naming its replacement. Each task's first step's `requires` must
     /// be `provides`d by the last step of a `depends_on`/`reads`/`grow.from` producer.
@@ -503,13 +537,7 @@ impl MissionConfig {
     pub fn validate(&self, known_step_kinds: &[&str]) -> Vec<ValidationFinding> {
         let mut findings = Vec::new();
 
-        if self.id.trim().is_empty() {
-            findings.push(ValidationFinding {
-                severity: FindingSeverity::Error,
-                path: "id".to_string(),
-                message: "mission config id is empty".to_string(),
-            });
-        }
+        findings.extend(id_findings("mission config id", "id".to_string(), &self.id, &mut BTreeSet::new()));
 
         // (#2004) The `gh_verb` gate fails open, so a config left on the old name would run ungated.
         findings.extend(self.retired_key_findings());
@@ -583,35 +611,11 @@ impl MissionConfig {
 
         for (pi, phase) in self.phases.iter().enumerate() {
             let phase_path = format!("phases[{pi}]");
-            if phase.id.trim().is_empty() {
-                findings.push(ValidationFinding {
-                    severity: FindingSeverity::Error,
-                    path: format!("{phase_path}.id"),
-                    message: "phase id is empty".to_string(),
-                });
-            } else if !seen_phase_ids.insert(phase.id.as_str()) {
-                findings.push(ValidationFinding {
-                    severity: FindingSeverity::Error,
-                    path: format!("{phase_path}.id"),
-                    message: format!("duplicate phase id \"{}\"", phase.id),
-                });
-            }
+            findings.extend(id_findings("phase id", format!("{phase_path}.id"), &phase.id, &mut seen_phase_ids));
 
             for (ti, task) in phase.tasks.iter().enumerate() {
                 let task_path = format!("{phase_path}.tasks[{ti}]");
-                if task.id.trim().is_empty() {
-                    findings.push(ValidationFinding {
-                        severity: FindingSeverity::Error,
-                        path: format!("{task_path}.id"),
-                        message: "task id is empty".to_string(),
-                    });
-                } else if !seen_task_ids.insert(task.id.as_str()) {
-                    findings.push(ValidationFinding {
-                        severity: FindingSeverity::Error,
-                        path: format!("{task_path}.id"),
-                        message: format!("duplicate task id \"{}\"", task.id),
-                    });
-                }
+                findings.extend(id_findings("task id", format!("{task_path}.id"), &task.id, &mut seen_task_ids));
 
                 // (#2310) Only `complete` and `error` are recognized; an unknown value or `[]` would wedge the task Planned, so
                 // both are Errors.
@@ -811,19 +815,7 @@ impl MissionConfig {
 
                 for (si, step) in task.steps.iter().enumerate() {
                     let step_path = format!("{task_path}.steps[{si}]");
-                    if step.id.trim().is_empty() {
-                        findings.push(ValidationFinding {
-                            severity: FindingSeverity::Error,
-                            path: format!("{step_path}.id"),
-                            message: "step id is empty".to_string(),
-                        });
-                    } else if !seen_step_ids.insert(step.id.as_str()) {
-                        findings.push(ValidationFinding {
-                            severity: FindingSeverity::Error,
-                            path: format!("{step_path}.id"),
-                            message: format!("duplicate step id \"{}\"", step.id),
-                        });
-                    }
+                    findings.extend(id_findings("step id", format!("{step_path}.id"), &step.id, &mut seen_step_ids));
                     if step.kind.trim().is_empty() {
                         findings.push(ValidationFinding {
                             severity: FindingSeverity::Error,
@@ -2821,5 +2813,38 @@ mod tests {
             findings.iter().all(|f| f.severity != FindingSeverity::Error),
             "a depends_on entry naming the reserved panel-args id must never be treated as dangling: {findings:?}"
         );
+    }
+
+    /// Why: #3741.
+    #[test]
+    fn validate_refuses_path_traversal_and_invalid_phase_task_and_step_ids() {
+        let mut cfg = doc(vec![phase(
+            "../bad-phase",
+            vec![task("bad/task", &[], vec![step("../bad-step", "procedural.shell")])],
+        )]);
+        cfg.id = "../bad-config".to_string();
+        let findings = cfg.validate(&["procedural.shell"]);
+        let errors: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.severity == FindingSeverity::Error)
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(errors.contains(&"id"), "{findings:?}");
+        assert!(errors.contains(&"phases[0].id"), "{findings:?}");
+        assert!(errors.contains(&"phases[0].tasks[0].id"), "{findings:?}");
+        assert!(errors.contains(&"phases[0].tasks[0].steps[0].id"), "{findings:?}");
+    }
+
+    /// Why: #3741.
+    #[test]
+    fn an_id_is_held_to_one_length_and_one_charset() {
+        assert!(validate_id("task id", &"a".repeat(128)).is_ok());
+        let err = validate_id("task id", &"a".repeat(129)).unwrap_err().to_string();
+        assert!(err.contains("128-char limit (was 129 chars)"), "{err}");
+        assert!(validate_id("task id", "").unwrap_err().to_string().contains("must be non-empty"));
+        assert!(validate_id("task id", "exec-1f-a_0").is_ok());
+        for bad in ["a.b", "A", "a/b", "a\\b", "a b", "\u{e9}"] {
+            assert!(validate_id("task id", bad).is_err(), "{bad:?}");
+        }
     }
 }

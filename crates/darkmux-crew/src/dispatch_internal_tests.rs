@@ -21387,3 +21387,6 @@ mod workspace_changes_wiring {
         assert_eq!(held(worktree.path(), false, false), None, "a pointer file names whatever the run left");
     }
 }
+
+#[path = "hosted_key_tests.rs"]
+mod hosted_key_tests;

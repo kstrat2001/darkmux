@@ -361,7 +361,11 @@ fn a_host_sandboxs_first_request_is_the_golden_bytes() {
 }
 
 fn cut_off_then_answer() -> Mock {
-    let mut cut = chat(json!({ "role": "assistant", "content": "<think>\nThe file holds a greeting, so I" }), "length");
+    cut_off_at_then_answer("<think>\nThe file holds a greeting, so I")
+}
+
+fn cut_off_at_then_answer(written: &str) -> Mock {
+    let mut cut = chat(json!({ "role": "assistant", "content": written }), "length");
     cut["usage"] = json!({ "prompt_tokens": 50, "completion_tokens": 4000, "total_tokens": 4050 });
     Mock::start(vec![cut, answer()])
 }
@@ -419,4 +423,21 @@ fn a_cut_off_turn_goes_forward_as_a_note_where_the_endpoint_restarts() {
     let lms_messages = lms["messages"].as_array().unwrap();
     assert_eq!(messages[..messages.len() - 1], lms_messages[..lms_messages.len() - 2]);
     assert_request_golden("cut_turn_note.json", &bodies[1]);
+}
+
+/// Why one call's worth, here 10 tokens at 4 bytes: #3866.
+#[test]
+fn a_note_for_a_thought_longer_than_one_call_says_its_beginning_was_left_out() {
+    let mock = cut_off_at_then_answer("<think>\nThis opening goes. The file holds a greeting, so what I should say is");
+    let said = run_with(&mock, &[], &["--assistant-prefill", "restarts", "--max-tokens-per-call", "10"]);
+    let bodies = mock.bodies();
+    assert_eq!(bodies.len(), 2, "{said}");
+    let sent: Value = serde_json::from_slice(&bodies[1]).unwrap();
+    let text = sent["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(text.contains("the beginning of its reasoning was left out:"), "{text}");
+    let handed = "The file holds a greeting, so what I should say is";
+    let tail = &handed[handed.len() - 40..];
+    assert!(text.contains(&format!("<previous_turn>\n<think>\n{tail}\n</previous_turn>")), "{text}");
+    assert!(!text.contains("This opening goes"), "{text}");
+    assert_request_golden("cut_turn_tail_note.json", &bodies[1]);
 }

@@ -12762,9 +12762,9 @@ fn init_without_a_usable_model_says_why_and_tells_the_operator_to_edit_the_regis
     fs::write(dm.join("profiles.json"), example.replace("<your-worker-model-id>", "mine")).unwrap();
     let lms = init_lms_stub(&home.join("stub"), r#"[{"modelKey":"toy","sizeBytes":500000000,"type":"llm"}]"#);
     let out = stdout_of(&init_in(&home, &dm, &lms, &[]));
-    // Removed, not left pointing at a model that is not there. Why: #3020.
-    assert!(out.contains("utility model: not registered. the registry's utility model `"), "{out}");
-    assert!(out.contains("is not downloaded and no LLM of at least 1 GB is"), "{out}");
+    // Named, not removed: a registry that already existed changes only after a yes. Why: #3020, #3962.
+    assert!(out.contains("it already existed, and there is no terminal to ask on\n  init would remove the utility model binding (`"), "{out}");
+    assert!(fs::read_to_string(dm.join("profiles.json")).unwrap().contains("\"utility\""));
     assert!(!out.contains("worker model:"), "{out}");
     assert!(!out.contains("Next steps:\n  1. Edit "), "the worker is set, so there is nothing to edit: {out}");
 }
