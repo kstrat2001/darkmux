@@ -167,8 +167,8 @@ fn engine_url_adds_v1_only_to_a_bare_host() {
 }
 
 #[test]
-fn parse_choice_reads_a_number_in_range_or_the_default() {
-    assert_eq!(parse_choice("\n", 2), Some(0));
+fn parse_choice_reads_a_number_in_range_and_nothing_else() {
+    assert_eq!(parse_choice("\n", 2), None);
     assert_eq!(parse_choice(" 2 \n", 2), Some(1));
     assert_eq!(parse_choice("3", 2), None);
     assert_eq!(parse_choice("0", 2), None);
@@ -182,22 +182,24 @@ fn prompt_choice_lists_the_options_and_reads_one_answer() {
         Found::Lmstudio,
         Found::Server { id: Some("mlx".into()), url: "http://127.0.0.1:8080/v1".into(), models: vec!["m".into()] },
     ];
+    let writes = |f: &Found| f.url().map(|u| format!("record {u} \u{200f}"));
     let mut out = Vec::new();
     let mut input = std::io::Cursor::new("2\nleft over\n");
-    assert_eq!(prompt_choice(true, &options, &mut input, &mut out), Some(1));
+    assert_eq!(prompt_choice(true, &options, &writes, &mut input, &mut out), Some(1));
     let shown = String::from_utf8(out).unwrap();
     assert!(shown.starts_with("darkmux init: more than one engine answers on this machine:\n"), "{shown}");
-    assert!(shown.contains("  1) LM Studio"), "{shown}");
+    assert!(shown.contains("  1) LM Studio (`lms ps` answers)\n"), "{shown}");
+    assert!(shown.contains("; picking it will record http://127.0.0.1:8080/v1 \\u{200f}\n"), "{shown}");
     assert!(shown.contains("  2) endpoint `mlx`, http://127.0.0.1:8080/v1"), "{shown}");
-    assert!(shown.ends_with("Which is this machine's engine? [1]: "), "{shown}");
+    assert!(shown.ends_with("Which is this machine's engine? (a number; Enter records none): "), "{shown}");
 
     let mut out = Vec::new();
-    assert_eq!(prompt_choice(true, &options, &mut std::io::Cursor::new("\n"), &mut out), Some(0), "empty is the first");
+    assert_eq!(prompt_choice(true, &options, &writes, &mut std::io::Cursor::new("\n"), &mut out), None, "empty is no choice");
     let mut out = Vec::new();
-    assert_eq!(prompt_choice(false, &options, &mut std::io::Cursor::new("2\n"), &mut out), None);
+    assert_eq!(prompt_choice(false, &options, &writes, &mut std::io::Cursor::new("2\n"), &mut out), None);
     assert!(out.is_empty(), "nobody to ask is asked nothing");
     let mut out = Vec::new();
-    assert_eq!(prompt_choice(true, &options, &mut std::io::Cursor::new(""), &mut out), Some(0), "end of input");
+    assert_eq!(prompt_choice(true, &options, &writes, &mut std::io::Cursor::new(""), &mut out), None, "end of input");
     struct Broken;
     impl std::io::Read for Broken {
         fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
@@ -205,7 +207,7 @@ fn prompt_choice_lists_the_options_and_reads_one_answer() {
         }
     }
     let mut out = Vec::new();
-    assert_eq!(prompt_choice(true, &options, &mut std::io::BufReader::new(Broken), &mut out), None);
+    assert_eq!(prompt_choice(true, &options, &writes, &mut std::io::BufReader::new(Broken), &mut out), None);
 }
 
 /// Why: #3287.
