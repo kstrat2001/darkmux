@@ -1609,10 +1609,10 @@ fn print_init_detected(report: &init::InitReport) -> bool {
     matches!(outcome, init_detect::AddOutcome::Refused(_))
 }
 
-fn print_init_config(report: &init::InitReport, dry_run: bool) {
+fn print_init_config(report: &init::InitReport) {
     let Some(p) = report.config_path.as_ref() else { return };
-    if !report.config_completed.is_empty() {
-        println!("{}", init::config_completed_line(p, &report.config_completed, dry_run));
+    if let Some(gap) = report.config_gap.as_ref() {
+        println!("{}", init::config_gap_line(p, gap));
     } else if report.config_already_present {
         println!("config: already present at {}", p.display());
     } else if report.config_created {
@@ -1722,7 +1722,7 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
         }
         print_init_utility_model(&report, p);
     }
-    print_init_config(&report, dry_run);
+    print_init_config(&report);
     print_init_skills(&report);
     if let Some(p) = report.hook_added {
         if report.hook_already_present {

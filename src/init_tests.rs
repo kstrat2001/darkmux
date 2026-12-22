@@ -32,6 +32,35 @@ fn cmd_init_with(
     crate::cmd_init(InitOptions { with_hook, with_claude_md, with_agents_md, force, dry_run, ..Default::default() })
 }
 
+/// No test in this file reads a real terminal. Why: #3962.
+fn init(opts: &InitOptions) -> Result<InitReport> {
+    init_asking(opts, &mut Says::new(None))
+}
+
+struct Says<'a> {
+    answer: Option<bool>,
+    asked: Vec<String>,
+    meanwhile: Box<dyn FnMut() + 'a>,
+}
+
+impl Says<'_> {
+    fn new(answer: Option<bool>) -> Self {
+        Self { answer, asked: Vec::new(), meanwhile: Box::new(|| {}) }
+    }
+}
+
+impl Confirm for Says<'_> {
+    fn confirm(&mut self, question: &str) -> Option<bool> {
+        self.asked.push(question.to_string());
+        (self.meanwhile)();
+        self.answer
+    }
+}
+
+fn gap(r: &InitReport) -> &ConfigGap {
+    r.config_gap.as_ref().expect("the config lacks settings")
+}
+
 struct InitEnv {
     state: IsolatedState,
     home: TempDir,
@@ -325,16 +354,22 @@ fn a_dry_run_over_an_existing_install_reports_it_present_and_touches_nothing() {
     assert_eq!(env.lms_calls(), "ps --json\n");
 }
 
+/// Why: #3962.
 #[test]
 #[serial_test::serial]
 fn an_existing_configs_values_are_never_overwritten_even_with_force() {
     darkmux_types::run_in_own_process!();
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
-    fs::write(env.config(), "{ \"machine_id\": \"operator-named\", \"redis\": { \"port\": 7000 } }\n").unwrap();
+    let mine = "{ \"machine_id\": \"operator-named\", \"redis\": { \"port\": 7000 } }\n";
+    fs::write(env.config(), mine).unwrap();
+    let forced = InitOptions { force: true, ..opts() };
 
-    let r = init(&InitOptions { force: true, ..opts() }).unwrap();
+    let r = init(&forced).unwrap();
+    assert_eq!(gap(&r).outcome, GapOutcome::NoTerminal, "--force is not a yes");
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), mine);
 
+    let r = init_asking(&forced, &mut Says::new(Some(true))).unwrap();
     assert!(r.config_already_present && !r.config_created);
     let cfg: Value = serde_json::from_str(&fs::read_to_string(env.config()).unwrap()).unwrap();
     assert_eq!(cfg["machine_id"], "operator-named");
@@ -342,37 +377,79 @@ fn an_existing_configs_values_are_never_overwritten_even_with_force() {
     assert_eq!(cfg["redis"]["enabled"], false, "the block's missing default is added beside it");
 }
 
-/// Why: #3656.
+/// Why: #3656, #3962.
 #[test]
 #[serial_test::serial]
-fn a_partial_config_is_completed_with_the_defaults_it_lacks() {
+fn a_partial_config_is_completed_with_the_defaults_it_lacks_after_a_yes() {
     darkmux_types::run_in_own_process!();
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
-    fs::write(env.config(), "{\n  \"lms_bin\": \"/opt/lms\"\n}\n").unwrap();
+    fs::write(env.config(), "{\n  \"serve\": { \"port\": 9000 },\n  \"lms_bin\": \"/opt/lms\"\n}\n").unwrap();
 
-    let r = init(&opts()).unwrap();
+    let mut yes = Says::new(Some(true));
+    let r = init_asking(&opts(), &mut yes).unwrap();
 
     assert!(r.config_already_present && !r.config_created);
-    assert!(r.config_completed.iter().any(|k| k.starts_with("redis")), "{:?}", r.config_completed);
-    assert!(!r.config_completed.contains(&"lms_bin".to_string()), "the operator's own key is not added");
-    let cfg: darkmux_types::config::DarkmuxConfig =
-        serde_json::from_str(&fs::read_to_string(env.config()).unwrap()).unwrap();
+    let missing = &gap(&r).missing;
+    assert_eq!(gap(&r).outcome, GapOutcome::Added);
+    assert_eq!(yes.asked, [missing_settings_question(&env.config(), missing)]);
+    assert!(missing.contains(&"redis.*".to_string()) && missing.contains(&"serve.bind".to_string()), "{missing:?}");
+    assert!(!missing.contains(&"lms_bin".to_string()), "the operator's own key is not added");
+    let text = fs::read_to_string(env.config()).unwrap();
+    assert!(text.find("\"serve\"") < text.find("\"lms_bin\""), "the operator's key order is kept: {text}");
+    assert!(text.find("\"lms_bin\"") < text.find("\"redis\""), "{text}");
+    let cfg: darkmux_types::config::DarkmuxConfig = serde_json::from_str(&text).unwrap();
     assert_eq!(cfg.lms_bin.as_deref(), Some("/opt/lms"));
-    assert_eq!(cfg.machine_id, None, "the machine keeps its hostname name: {:?}", r.config_completed);
+    assert_eq!(cfg.machine_id, None, "the machine keeps its hostname name: {missing:?}");
     assert_eq!(cfg.redis.as_ref().and_then(|x| x.enabled), Some(false));
     assert_eq!(cfg.redis.as_ref().and_then(|x| x.host.clone()), None, "absent host assembles no Redis URL");
     assert_eq!(cfg.audit.as_ref().and_then(|x| x.dir.clone()), None, "the audit dir stays derived from the root");
     assert_eq!(cfg.hooks.as_ref().and_then(|x| x.outbox_dir.clone()), None, "the outbox stays derived from the root");
     for kept_absent in ["machine_id", "redis.host", "audit.dir", "hooks.outbox_dir"] {
-        assert!(!r.config_completed.iter().any(|k| k == kept_absent), "{kept_absent}: {:?}", r.config_completed);
+        assert!(!missing.iter().any(|k| k == kept_absent), "{kept_absent}: {missing:?}");
     }
     assert!(cfg.schema_version.is_some());
 
-    let before = fs::read_to_string(env.config()).unwrap();
-    let again = init(&opts()).unwrap();
-    assert!(again.config_completed.is_empty(), "{:?}", again.config_completed);
-    assert_eq!(fs::read_to_string(env.config()).unwrap(), before);
+    let mut again = Says::new(Some(true));
+    let r = init_asking(&opts(), &mut again).unwrap();
+    assert_eq!((r.config_gap, again.asked.len()), (None, 0), "nothing left to ask about");
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), text);
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_partial_config_is_left_byte_identical_without_a_yes_and_the_skills_still_refresh() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    let mine = "{\"lms_bin\":   \"/opt/lms\"}";
+    fs::write(env.config(), mine).unwrap();
+    init(&opts()).unwrap();
+    for (answer, outcome) in [(Some(false), GapOutcome::Declined), (None, GapOutcome::NoTerminal)] {
+        let r = init_asking(&opts(), &mut Says::new(answer)).unwrap();
+        assert_eq!(gap(&r).outcome, outcome);
+        assert_eq!(fs::read_to_string(env.config()).unwrap(), mine, "{outcome:?}");
+        assert!(!r.skills_overwritten.is_empty(), "{outcome:?}: the skills are refreshed");
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_config_edited_while_the_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    fs::write(env.config(), "{}\n").unwrap();
+    let theirs = "{\"lms_bin\": \"/set/meanwhile\"}\n";
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| fs::write(env.config(), theirs).unwrap());
+
+    let r = init_asking(&opts(), &mut yes).unwrap();
+
+    assert_eq!(gap(&r).outcome, GapOutcome::ChangedMeanwhile);
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), theirs);
 }
 
 #[test]
@@ -382,14 +459,17 @@ fn a_dry_run_or_an_unreadable_config_is_not_completed() {
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
     fs::write(env.config(), "{\"lms_bin\": \"/opt/lms\"}\n").unwrap();
-    let r = init(&InitOptions { dry_run: true, ..opts() }).unwrap();
-    assert!(r.config_completed.contains(&"default_engine".to_string()), "{:?}", r.config_completed);
+    let mut yes = Says::new(Some(true));
+    let r = init_asking(&InitOptions { dry_run: true, ..opts() }, &mut yes).unwrap();
+    assert_eq!(gap(&r).outcome, GapOutcome::DryRun);
+    assert!(gap(&r).missing.contains(&"default_engine".to_string()), "{:?}", r.config_gap);
     assert_eq!(fs::read_to_string(env.config()).unwrap(), "{\"lms_bin\": \"/opt/lms\"}\n");
 
     fs::write(env.config(), "not json\n").unwrap();
-    let r = init(&opts()).unwrap();
-    assert!(r.config_completed.is_empty());
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    assert_eq!(r.config_gap, None);
     assert_eq!(fs::read_to_string(env.config()).unwrap(), "not json\n");
+    assert!(yes.asked.is_empty(), "neither asks: {:?}", yes.asked);
 }
 
 // ── fill_worker_model, through init ───────────────────────────────────────
@@ -1375,7 +1455,7 @@ fn a_config_that_refuses_the_engine_puts_the_registry_back() {
     fs::write(env.config(), "{ not json").unwrap();
     let (_base, server) = serve_models(&["m/one"], 1);
 
-    let r = init(&opts()).unwrap();
+    let r = init_asking(&opts(), &mut Says::new(Some(true))).unwrap();
     server.join().unwrap();
 
     let why = r.engine_unrecorded.clone().unwrap_or_default();
@@ -1383,6 +1463,38 @@ fn a_config_that_refuses_the_engine_puts_the_registry_back() {
     assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "the endpoint was taken back out");
     assert_eq!(fs::read_to_string(env.config()).unwrap(), "{ not json", "the config is not rewritten");
     assert_eq!(r.models_engine, None, "an engine not recorded is not planned on");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_answering_server_is_recorded_in_an_existing_config_only_after_a_yes() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let full = serde_json::to_string(&default_config().unwrap()).unwrap();
+    let (base, server) = serve_models(&["m/one"], 4);
+    let id = format!("local-{}", port_of(&base));
+    for (answer, dry_run, why) in [
+        (Some(true), true, "would ask before setting `default_engine`"),
+        (None, false, "no terminal to ask on. `darkmux init --engine-url <url>` records it"),
+        (Some(false), false, "not confirmed. `darkmux init --engine-url <url>` records it"),
+    ] {
+        env.write_registry(EXAMPLE_PROFILES_JSON);
+        fs::write(env.config(), &full).unwrap();
+        let mut says = Says::new(answer);
+        let r = init_asking(&InitOptions { dry_run, ..opts() }, &mut says).unwrap();
+        let unrecorded = r.engine_unrecorded.unwrap_or_default();
+        assert!(unrecorded.contains(why), "{unrecorded}");
+        assert_eq!(fs::read_to_string(env.config()).unwrap(), full, "{why}");
+        assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "{why}: no half record");
+        assert_eq!(says.asked.is_empty(), dry_run, "a dry run asks nobody");
+    }
+    let mut yes = Says::new(Some(true));
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    server.join().unwrap();
+    assert_eq!(yes.asked, [format!("darkmux init: set `default_engine` to `{id}` in {}?", env.config().display())]);
+    assert_eq!((r.engine_unrecorded, config_engine(&env)), (None, Some(id)));
 }
 
 /// Why: #3287.

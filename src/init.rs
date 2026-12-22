@@ -1,6 +1,7 @@
 //! `darkmux init`: skills, the optional SessionStart hook and doc merges. A re-run refreshes a `darkmux-*` skill
 //! only when its installed copy is unmodified; `--force` overwrites an edit. Why: #1426, #1927.
 
+use crate::init_detect::{Confirm, TerminalConfirm};
 use crate::init_engine::{self, Outcome};
 use crate::skills;
 use anyhow::{Context, Result, anyhow};
@@ -46,8 +47,7 @@ pub struct InitReport {
     pub config_path: Option<PathBuf>,
     pub config_created: bool,
     pub config_already_present: bool,
-    /// Keys added to an existing config that lacked them; the operator's own keys are kept.
-    pub config_completed: Vec<String>,
+    pub config_gap: Option<ConfigGap>,
     pub skills_targets: Vec<PathBuf>,
     pub skills_installed: Vec<String>,
     pub skills_overwritten: Vec<String>,
@@ -68,6 +68,21 @@ pub struct InitReport {
     pub agents_md_already_present: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigGap {
+    pub missing: Vec<String>,
+    pub outcome: GapOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapOutcome {
+    Added,
+    Declined,
+    NoTerminal,
+    DryRun,
+    ChangedMeanwhile,
+}
+
 const EXAMPLE_PROFILES_JSON: &str = include_str!("../profiles.example.json");
 
 /// Test only: drift-guards the committed `config.example.json` against `with_defaults()`. Why: #661.
@@ -75,6 +90,10 @@ const EXAMPLE_PROFILES_JSON: &str = include_str!("../profiles.example.json");
 const EXAMPLE_CONFIG: &str = include_str!("../config.example.json");
 
 pub fn init(opts: &InitOptions) -> Result<InitReport> {
+    init_asking(opts, &mut TerminalConfirm)
+}
+
+fn init_asking(opts: &InitOptions, confirm: &mut dyn Confirm) -> Result<InitReport> {
     let mut report = InitReport::default();
 
     // Refuse a bad input before the first write. Why: #3143.
@@ -82,15 +101,15 @@ pub fn init(opts: &InitOptions) -> Result<InitReport> {
 
     let registry_path = bootstrap_registry(opts.dry_run, &mut report)?;
 
-    // Never overwrites: the operator's config edits outrank a re-run. Why: #661.
-    let (config_path, config_created, config_completed) = bootstrap_config(opts.dry_run)?;
+    // An existing config changes only after a yes. Why: #661, #3962.
+    let (config_path, config_created, config_gap) = bootstrap_config(opts.dry_run, confirm)?;
     report.config_already_present = !config_created;
     report.config_path = Some(config_path.clone());
     report.config_created = config_created;
-    report.config_completed = config_completed;
+    report.config_gap = config_gap;
 
     // Recorded only while none was chosen, or with `--engine-url`. Why: #316.
-    settle_engine(opts, &registry_path, &config_path, &mut report)?;
+    settle_engine(opts, &registry_path, &config_path, &mut report, confirm)?;
 
     // Also on a re-run that still holds the placeholder; a registry without it is never touched. Why: #2038.
     if !opts.dry_run && registry_path.exists() {
@@ -98,7 +117,7 @@ pub fn init(opts: &InitOptions) -> Result<InitReport> {
         fill_models(&registry_path, &engine, &mut report);
     }
 
-    detect_and_add(opts, &registry_path, &mut report);
+    detect_and_add(opts, &registry_path, &mut report, confirm);
 
     install_integrations(opts, &mut report)?;
 
@@ -200,7 +219,13 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
 }
 
 /// An engine already chosen is kept unless the operator passed `--engine-url`. Why: #316.
-fn settle_engine(opts: &InitOptions, registry_path: &Path, config_path: &Path, report: &mut InitReport) -> Result<()> {
+fn settle_engine(
+    opts: &InitOptions,
+    registry_path: &Path,
+    config_path: &Path,
+    report: &mut InitReport,
+    confirm: &mut dyn Confirm,
+) -> Result<()> {
     let explicit = opts
         .engine_url
         .as_deref()
@@ -217,11 +242,27 @@ fn settle_engine(opts: &InitOptions, registry_path: &Path, config_path: &Path, r
     let mut terminal = init_engine::TerminalAsk;
     let ask: Option<&mut dyn init_engine::Ask> = if opts.dry_run { None } else { Some(&mut terminal) };
     let mut outcome = init_engine::decide(answering, probed, explicit.as_deref(), error, ask);
-    if let Err(reason) = record_engine(&mut outcome, &text, registry_path, config_path, opts.dry_run) {
+    let unasked = report.config_already_present && explicit.is_none();
+    let mut consent = |id: &str| if unasked { ask_to_record(id, config_path, opts.dry_run, confirm) } else { Ok(()) };
+    if let Err(reason) = record_engine(&mut outcome, &text, registry_path, config_path, opts.dry_run, &mut consent) {
         report.engine_unrecorded = Some(reason);
     }
     report.engine = Some(outcome);
     Ok(())
+}
+
+fn ask_to_record(id: &str, config_path: &Path, dry_run: bool, confirm: &mut dyn Confirm) -> std::result::Result<(), String> {
+    let path = config_path.display();
+    if dry_run {
+        return Err(format!("a run on a terminal would ask before setting `default_engine` in {path}."));
+    }
+    let question = format!("darkmux init: set `default_engine` to `{id}` in {path}?");
+    let why = match confirm.confirm(&darkmux_types::user_files::escape_text_strict(&question)) {
+        Some(true) => return Ok(()),
+        Some(false) => "not confirmed",
+        None => "it changes an existing config.json, and there is no terminal to ask on",
+    };
+    Err(format!("{why}. `darkmux init --engine-url <url>` records it without asking."))
 }
 
 /// Everything that could refuse is checked first, and a failed config write puts the registry back,
@@ -232,6 +273,7 @@ fn record_engine(
     registry_path: &Path,
     config_path: &Path,
     dry_run: bool,
+    consent: &mut dyn FnMut(&str) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     let new_text = init_engine::plan_record(outcome, text)?;
     let Outcome::Chosen { endpoint: Some(id), .. } = &*outcome else {
@@ -240,6 +282,7 @@ fn record_engine(
     if let Some(blocker) = init_engine::record_blocker(new_text.as_deref().unwrap_or(text), id, registry_path) {
         return Err(blocker);
     }
+    consent(id)?;
     if dry_run {
         return Ok(());
     }
@@ -255,7 +298,7 @@ fn record_engine(
 }
 
 /// Plans against the registry dispatch reads (`DARKMUX_PROFILES`, else `init`'s own). Why: #3569.
-fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitReport) {
+fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitReport, confirm: &mut dyn Confirm) {
     let target = darkmux_profiles::profiles::registry_path(None).unwrap_or_else(|| registry_path.to_path_buf());
     let text = fs::read_to_string(&target).ok().or_else(|| opts.dry_run.then(|| EXAMPLE_PROFILES_JSON.to_string()));
     let registry = text.as_deref().and_then(|t| darkmux_profiles::profiles::parse_registry_lenient(t).ok());
@@ -269,7 +312,7 @@ fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitRep
             )),
             (Ok(kind), Some(text)) => {
                 let req = engine::add::AddRequest { engine: kind, model: opts.engine_model.clone(), n_ctx: opts.n_ctx };
-                crate::init_detect::add_engine(&req, &found, &target, &text, opts.dry_run, &mut crate::init_detect::TerminalConfirm)
+                crate::init_detect::add_engine(&req, &found, &target, &text, opts.dry_run, confirm)
             }
         };
         report.engine_add = Some((outcome, target));
@@ -842,24 +885,24 @@ fn user_profile_registry_path() -> Result<PathBuf> {
     Ok(resolve(ResolveScope::ForceUser).profiles)
 }
 
-/// The full self-documenting default, `machine_id` personalized. An existing file is completed, never
-/// overwritten; [`NEVER_COMPLETED`] keys stay absent. Why: #661.
-fn bootstrap_config(dry_run: bool) -> Result<(PathBuf, bool, Vec<String>)> {
+/// The full self-documenting default, `machine_id` personalized; an existing file is only offered what it lacks.
+/// Why: #661, #3962.
+fn bootstrap_config(dry_run: bool, confirm: &mut dyn Confirm) -> Result<(PathBuf, bool, Option<ConfigGap>)> {
     use darkmux_types::paths::{ResolveScope, resolve};
 
     let config_path = resolve(ResolveScope::ForceUser).config;
     if config_path.exists() {
-        let completed = complete_config(&config_path, dry_run)?;
-        return Ok((config_path, false, completed));
+        let gap = offer_missing_settings(&config_path, dry_run, confirm)?;
+        return Ok((config_path, false, gap));
     }
     if dry_run {
-        return Ok((config_path, true, Vec::new()));
+        return Ok((config_path, true, None));
     }
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     write_config(&config_path, &default_config()?)?;
-    Ok((config_path, true, Vec::new()))
+    Ok((config_path, true, None))
 }
 
 /// The defaults, a seeded `machine_id`, and the hooks and audit directories under a non-default `DARKMUX_HOME`.
@@ -890,30 +933,76 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
     fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
-pub fn config_completed_line(path: &Path, added: &[String], dry_run: bool) -> String {
-    let verb = if dry_run { "would add" } else { "added" };
-    format!(
-        "config: completed at {}: {verb} {} default setting(s) it was missing; your own values were kept",
-        path.display(),
-        added.len()
-    )
+pub fn config_gap_line(path: &Path, gap: &ConfigGap) -> String {
+    let path = path.display();
+    let count = count_settings(gap.missing.len());
+    match gap.outcome {
+        GapOutcome::Added => {
+            format!("config: completed at {path}: added {count} it was missing; your own values were kept")
+        }
+        GapOutcome::Declined => format!("config: left as it is at {path}; {count} not added"),
+        GapOutcome::NoTerminal => format!(
+            "config: left as it is at {path}. It lacks {count}, and there is no terminal to ask on. \
+             Run `darkmux init` on a terminal to add them, or `darkmux config set <key> <value>` for one"
+        ),
+        GapOutcome::DryRun => format!(
+            "config: already present at {path}. It lacks {count}; a run on a terminal would ask before adding them: {}",
+            name_settings(&gap.missing)
+        ),
+        GapOutcome::ChangedMeanwhile => format!(
+            "config: left as it is at {path}: it changed while the question was open, so {count} not added. \
+             Run `darkmux init` again"
+        ),
+    }
 }
 
-/// A key already present is never replaced, at any depth. A file `config set` would refuse to rewrite is
-/// left as it is: doctor names its problem.
-fn complete_config(path: &Path, dry_run: bool) -> Result<Vec<String>> {
+fn count_settings(n: usize) -> String {
+    if n == 1 { "1 default setting".to_string() } else { format!("{n} default settings") }
+}
+
+fn name_settings(keys: &[String]) -> String {
+    keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
+}
+
+fn missing_settings_question(path: &Path, missing: &[String]) -> String {
+    darkmux_types::user_files::escape_text_strict(&format!(
+        "darkmux init: {} lacks {}: {}. Add them, keeping your own values?",
+        path.display(),
+        count_settings(missing.len()),
+        name_settings(missing)
+    ))
+}
+
+fn offer_missing_settings(path: &Path, dry_run: bool, confirm: &mut dyn Confirm) -> Result<Option<ConfigGap>> {
+    let before = fs::read(path).ok();
+    let Some((completed, missing)) = plan_completion(path)? else { return Ok(None) };
+    let outcome = if dry_run {
+        GapOutcome::DryRun
+    } else {
+        match confirm.confirm(&missing_settings_question(path, &missing)) {
+            None => GapOutcome::NoTerminal,
+            Some(false) => GapOutcome::Declined,
+            Some(true) if fs::read(path).ok() != before => GapOutcome::ChangedMeanwhile,
+            Some(true) => {
+                write_config(path, &completed)?;
+                GapOutcome::Added
+            }
+        }
+    };
+    Ok(Some(ConfigGap { missing, outcome }))
+}
+
+/// `None` when nothing is missing, or when `config set` would refuse to rewrite the file: doctor names that problem.
+fn plan_completion(path: &Path) -> Result<Option<(Value, Vec<String>)>> {
     let Ok(mut existing) = crate::config_cmd::load_object_for_write(path) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut defaults = default_config()?;
     for key in NEVER_COMPLETED {
         remove_dotted(&mut defaults, key);
     }
-    let added = add_missing_keys(&mut existing, &defaults, "");
-    if !added.is_empty() && !dry_run {
-        write_config(path, &existing)?;
-    }
-    Ok(added)
+    let missing = add_missing_keys(&mut existing, &defaults, "");
+    Ok((!missing.is_empty()).then_some((existing, missing)))
 }
 
 /// Keys whose absence darkmux reads differently: `machine_id` falls back to `hostname(1)`, `redis.host`
@@ -941,7 +1030,8 @@ fn add_missing_keys(target: &mut Value, defaults: &Value, prefix: &str) -> Vec<S
         match target.get_mut(key) {
             None => {
                 target.insert(key.clone(), default.clone());
-                added.push(path);
+                let block = default.as_object().is_some_and(|o| !o.is_empty());
+                added.push(if block { format!("{path}.*") } else { path });
             }
             Some(own) => added.extend(add_missing_keys(own, default, &path)),
         }
@@ -1286,14 +1376,50 @@ mod tests {
     #[test]
     fn add_missing_keys_adds_only_what_is_absent_and_names_each() {
         let mut own = serde_json::json!({ "a": 1, "b": { "x": "mine" }, "c": "not-an-object" });
-        let defaults = serde_json::json!({ "a": 9, "b": { "x": "d", "y": 2 }, "c": { "z": 3 }, "d": false });
+        let defaults = serde_json::json!({ "a": 9, "b": { "x": "d", "y": 2 }, "c": { "z": 3 }, "d": false, "e": { "f": 1 }, "g": {} });
         let added = add_missing_keys(&mut own, &defaults, "");
-        assert_eq!(added, ["b.y", "d"]);
-        assert_eq!(own, serde_json::json!({ "a": 1, "b": { "x": "mine", "y": 2 }, "c": "not-an-object", "d": false }));
-        let line = config_completed_line(Path::new("/c.json"), &["redis".to_string(), "d".to_string()], true);
+        assert_eq!(added, ["b.y", "d", "e.*", "g"]);
         assert_eq!(
-            line,
-            "config: completed at /c.json: would add 2 default setting(s) it was missing; your own values were kept"
+            own,
+            serde_json::json!({ "a": 1, "b": { "x": "mine", "y": 2 }, "c": "not-an-object", "d": false, "e": { "f": 1 }, "g": {} })
+        );
+    }
+
+    #[test]
+    fn the_config_gap_line_says_what_happened_and_what_to_do() {
+        let line = |outcome, missing: &[&str]| {
+            let missing = missing.iter().map(|k| k.to_string()).collect();
+            config_gap_line(Path::new("/c.json"), &ConfigGap { missing, outcome })
+        };
+        let two = ["redis.*", "d"];
+        assert_eq!(
+            line(GapOutcome::Added, &two),
+            "config: completed at /c.json: added 2 default settings it was missing; your own values were kept"
+        );
+        assert_eq!(line(GapOutcome::Declined, &["d"]), "config: left as it is at /c.json; 1 default setting not added");
+        assert_eq!(
+            line(GapOutcome::NoTerminal, &two),
+            "config: left as it is at /c.json. It lacks 2 default settings, and there is no terminal to ask on. \
+             Run `darkmux init` on a terminal to add them, or `darkmux config set <key> <value>` for one"
+        );
+        assert_eq!(
+            line(GapOutcome::DryRun, &two),
+            "config: already present at /c.json. It lacks 2 default settings; a run on a terminal would ask before \
+             adding them: `redis.*`, `d`"
+        );
+        assert_eq!(
+            line(GapOutcome::ChangedMeanwhile, &two),
+            "config: left as it is at /c.json: it changed while the question was open, so 2 default settings not \
+             added. Run `darkmux init` again"
+        );
+    }
+
+    #[test]
+    fn the_missing_settings_question_names_each_and_shows_a_mark_in_the_path_as_text() {
+        let missing = ["redis.*".to_string(), "d".to_string()];
+        assert_eq!(
+            missing_settings_question(Path::new("/p/\u{200f}c.json"), &missing),
+            "darkmux init: /p/\\u{200f}c.json lacks 2 default settings: `redis.*`, `d`. Add them, keeping your own values?"
         );
     }
 
@@ -1305,7 +1431,7 @@ mod tests {
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()); }
 
-        let (path, created, _) = bootstrap_config(false).unwrap();
+        let (path, created, _) = bootstrap_config(false, &mut TerminalConfirm).unwrap();
         assert!(created, "fresh config is created");
         assert_eq!(path, tmp.path().join("config.json"));
         let cfg: DarkmuxConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1346,10 +1472,10 @@ mod tests {
         assert_ne!(cfg.machine_id.as_deref(), Some("my-machine"));
         assert!(cfg.dirs.is_none(), "derived dirs are surfaced by doctor, not frozen");
 
-        let (path2, created2, completed2) = bootstrap_config(false).unwrap();
+        let (path2, created2, gap2) = bootstrap_config(false, &mut TerminalConfirm).unwrap();
         assert_eq!(path2, path);
         assert!(!created2, "existing config is left untouched");
-        assert!(completed2.is_empty(), "a full config has nothing to complete: {completed2:?}");
+        assert_eq!(gap2, None, "a full config lacks nothing");
 
         unsafe {
             match prev {
@@ -1366,7 +1492,7 @@ mod tests {
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()); }
 
-        let (path, created, _) = bootstrap_config(true).unwrap();
+        let (path, created, _) = bootstrap_config(true, &mut TerminalConfirm).unwrap();
         assert!(created, "dry-run reports the intent to create");
         assert!(!path.exists(), "dry-run writes nothing");
 

@@ -114,7 +114,7 @@ docker build --build-arg DARKMUX_VERSION="$(darkmux --version | awk '{print $2}'
 darkmux init                # writes ~/.darkmux/config.json + ~/.darkmux/profiles.json,
                             # installs agent skills (incl. /darkmux-bootstrap, a guided
                             # first-time setup workflow you run in your Claude Code
-                            # session after install). Never overwrites existing files.
+                            # session after install). Never overwrites a value you set.
 ```
 
 If `cargo` is already on your PATH, skip Step 1. The `source "$HOME/.cargo/env"` line is the one most often missed by first-time-Rust users. Without it, a fresh `cargo install` fails with `command not found: cargo` in the same shell that just ran the rustup installer.
@@ -138,7 +138,7 @@ Or edit `~/.darkmux/profiles.json` directly and replace each `<your-worker-model
 
 ### Configuration
 
-`darkmux init` also writes **`~/.darkmux/config.json`**, your one place to configure darkmux. It's self-documenting: every common setting is written with its default visible, so you tune the file instead of hunting through docs.
+`darkmux init` also writes **`~/.darkmux/config.json`**, your one place to configure darkmux. It's self-documenting: every common setting is written with its default visible, so you tune the file instead of hunting through docs. `init` never changes an existing `config.json` without asking: when the file lacks default settings (a newer release added some, or `darkmux config set` wrote it first), it names them and asks on the terminal before adding them. With no terminal to ask on (a script, an agent, a pipe), the file stays as it is, and `init` says how many settings are missing and how to add them. `--force` is not a yes. Refreshing the skills works the same whatever you answer.
 
 ```json
 {

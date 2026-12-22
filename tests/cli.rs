@@ -4999,8 +4999,7 @@ fn spawn_answering_yes_on_a_pty(cmd: &mut std::process::Command) -> (std::proces
 }
 
 #[cfg(unix)]
-fn spawn_on_a_pty(cmd: &mut std::process::Command, typed: &[u8]) -> (std::process::Child, PtyMaster) {
-    use std::io::{Read, Write};
+fn open_pty() -> (fs::File, fs::File) {
     use std::os::fd::FromRawFd;
     let (mut master_fd, mut slave_fd) = (0, 0);
     // SAFETY: both out-pointers are valid; the null pointers are the
@@ -5010,7 +5009,13 @@ fn spawn_on_a_pty(cmd: &mut std::process::Command, typed: &[u8]) -> (std::proces
     };
     assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
     // SAFETY: openpty returned two fresh descriptors this function owns.
-    let (master, slave) = unsafe { (fs::File::from_raw_fd(master_fd), fs::File::from_raw_fd(slave_fd)) };
+    unsafe { (fs::File::from_raw_fd(master_fd), fs::File::from_raw_fd(slave_fd)) }
+}
+
+#[cfg(unix)]
+fn spawn_on_a_pty(cmd: &mut std::process::Command, typed: &[u8]) -> (std::process::Child, PtyMaster) {
+    use std::io::{Read, Write};
+    let (master, slave) = open_pty();
     cmd.stdin(std::process::Stdio::from(slave.try_clone().unwrap()))
         .stdout(std::process::Stdio::from(slave))
         .stderr(std::process::Stdio::null());
@@ -12249,14 +12254,26 @@ fn init_with(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::process::Output {
+    init_std_cmd(home, darkmux_home, lms, args, env).output().unwrap()
+}
+
+#[cfg(unix)]
+fn init_std_cmd(
+    home: &std::path::Path,
+    darkmux_home: &std::path::Path,
+    lms: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Command {
     // Headroom is pinned at 62 GiB, so `init` sizes the utility window alike on every host. Why: #3020.
-    let mut cmd = darkmux_cmd();
+    let mut cmd = darkmux_std_cmd();
     cmd.env("HOME", home).env("DARKMUX_HOME", darkmux_home).env("DARKMUX_LMS_BIN", lms);
     cmd.env("DARKMUX_TEST_AI_HEADROOM_BYTES", (62u64 << 30).to_string());
     // No server answers, so one the host runs on 8080 cannot change a result. Why: #316.
     cmd.env("DARKMUX_TEST_INIT_SERVERS", "").env_remove("DARKMUX_DEFAULT_ENGINE").env_remove("DARKMUX_PROFILES");
     cmd.envs(env.iter().copied());
-    cmd.arg("init").args(args).output().unwrap()
+    cmd.arg("init").args(args);
+    cmd
 }
 
 #[cfg(unix)]
@@ -12383,6 +12400,127 @@ fn init_re_run_reports_every_piece_already_present() {
         assert!(!out.contains(absent), "unexpected {absent:?} in:\n{out}");
     }
     assert_eq!(fs::read_to_string(dm.join("profiles.json")).unwrap(), reg_before);
+}
+
+/// Everything `init` prints with `typed` waiting at its terminal. Why: #3962.
+#[cfg(unix)]
+fn init_on_a_terminal(
+    home: &std::path::Path,
+    darkmux_home: &std::path::Path,
+    lms: &std::path::Path,
+    args: &[&str],
+    typed: &[u8],
+) -> String {
+    use std::io::{Read, Write};
+    let (mut master, slave) = open_pty();
+    let mut cmd = init_std_cmd(home, darkmux_home, lms, args, &[]);
+    cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    master.write_all(typed).unwrap();
+    let mut shown = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while let Ok(n @ 1..) = master.read(&mut chunk) {
+        shown.extend_from_slice(&chunk[..n]);
+    }
+    let shown = String::from_utf8_lossy(&shown).replace("\r\n", "\n");
+    let status = child.wait().unwrap();
+    assert!(status.success(), "init exited {status}:\n{shown}");
+    shown
+}
+
+#[cfg(unix)]
+const PARTIAL_CONFIG: &str = "{\"lms_bin\":   \"/opt/lms\", \"redis\": {\"port\": 7000}}";
+
+#[cfg(unix)]
+struct PartialInstall {
+    home: std::path::PathBuf,
+    dm: std::path::PathBuf,
+    lms: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl PartialInstall {
+    fn new() -> Self {
+        let (home, dm) = isolated_roots();
+        let lms = init_lms_stub(&home.join("stub"), r#"[{"modelKey":"only-llm","sizeBytes":2000000000,"type":"llm"}]"#);
+        fs::write(dm.join("config.json"), PARTIAL_CONFIG).unwrap();
+        Self { home, dm, lms }
+    }
+
+    fn config(&self) -> String {
+        fs::read_to_string(self.dm.join("config.json")).unwrap()
+    }
+
+    fn assert_skills_installed(&self, out: &str) {
+        assert!(out.contains("  installed ("), "{out}");
+        assert!(self.home.join(".claude/skills/darkmux-status/SKILL.md").is_file(), "{out}");
+    }
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_without_a_terminal_leaves_an_existing_config_alone_and_says_how_to_complete_it() {
+    for args in [&[][..], &["--force"]] {
+        let at = PartialInstall::new();
+        let out = stdout_of(&init_in(&at.home, &at.dm, &at.lms, args));
+        assert_eq!(at.config(), PARTIAL_CONFIG, "{args:?}: {out}");
+        let line = out.lines().find(|l| l.starts_with("config: ")).unwrap_or_else(|| panic!("{out}"));
+        assert!(line.contains("lacks ") && line.contains(" default settings"), "{line}");
+        assert!(line.contains("no terminal to ask on") && line.contains("Run `darkmux init` on a terminal"), "{line}");
+        assert!(!out.contains("[y/N]"), "{out}");
+        at.assert_skills_installed(&out);
+    }
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_on_a_terminal_adds_missing_settings_only_after_a_yes() {
+    for (typed, added) in [("y\n", true), ("n\n", false), ("\n", false)] {
+        let at = PartialInstall::new();
+        let out = init_on_a_terminal(&at.home, &at.dm, &at.lms, &[], typed.as_bytes());
+        let question = out.lines().find(|l| l.contains("[y/N]")).unwrap_or_else(|| panic!("{typed:?} asked nothing:\n{out}"));
+        for named in ["config.json", "`default_engine`", "`redis.enabled`", "`runtime.*`"] {
+            assert!(question.contains(named), "{named} not in {question}");
+        }
+        assert!(!question.contains("`lms_bin`") && !question.contains("`redis.port`"), "{question}");
+        if added {
+            let cfg: serde_json::Value = serde_json::from_str(&at.config()).unwrap();
+            assert_eq!((&cfg["lms_bin"], &cfg["redis"]["port"]), (&"/opt/lms".into(), &7000.into()));
+            assert_eq!(cfg["redis"]["enabled"], false, "{out}");
+        } else {
+            assert_eq!(at.config(), PARTIAL_CONFIG, "{typed:?}: {out}");
+        }
+        at.assert_skills_installed(&out);
+    }
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_dry_run_over_a_partial_config_says_what_it_would_ask_and_asks_nothing() {
+    let at = PartialInstall::new();
+    let out = init_on_a_terminal(&at.home, &at.dm, &at.lms, &["--dry-run"], b"y\n");
+    assert!(!out.contains("[y/N]"), "{out}");
+    let line = out.lines().find(|l| l.starts_with("config: ")).unwrap_or_else(|| panic!("{out}"));
+    assert!(line.contains("would ask") && line.contains("`redis.enabled`"), "{line}");
+    assert_eq!(at.config(), PARTIAL_CONFIG);
+    assert!(out.contains("  installed ("), "the skills it would install are listed: {out}");
+}
+
+/// Why: #3962.
+#[cfg(unix)]
+#[test]
+fn init_on_a_terminal_writes_a_new_config_without_a_question() {
+    let at = PartialInstall::new();
+    fs::remove_file(at.dm.join("config.json")).unwrap();
+    let out = init_on_a_terminal(&at.home, &at.dm, &at.lms, &[], b"n\n");
+    assert!(!out.contains("[y/N]"), "{out}");
+    let cfg: serde_json::Value = serde_json::from_str(&at.config()).unwrap();
+    assert_eq!(cfg["redis"]["enabled"], false);
+    at.assert_skills_installed(&out);
 }
 
 #[cfg(unix)]
