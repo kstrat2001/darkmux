@@ -1,7 +1,12 @@
 //! `darkmux init`: skills, the optional SessionStart hook and doc merges. A re-run refreshes a `darkmux-*` skill
 //! only when its installed copy is unmodified; `--force` overwrites an edit. Why: #1426, #1927.
 
+use crate::init_detect::{Confirm, TerminalConfirm};
 use crate::init_engine::{self, Outcome};
+use crate::init_registry_text::{
+    Fill, fill_placeholder_models, placeholder_profiles, remove_utility_binding, set_utility_binding, utility_n_ctx_span,
+    utility_value_span,
+};
 use crate::skills;
 use anyhow::{Context, Result, anyhow};
 use darkmux_profiles::engine;
@@ -27,10 +32,12 @@ pub struct InitReport {
     pub profile_registry_path: Option<PathBuf>,
     pub profile_registry_created: bool,
     pub profile_registry_already_present: bool,
-    /// What `init` would have changed in a registry it does not own; `None` when it owns the one in use.
-    pub registry_left: Option<Vec<String>>,
+    /// Set when `init` left a registry it would have changed, or one it does not own.
+    pub registry_left: Option<RegistryLeft>,
     /// Chosen from what LM Studio has, in place of `<your-worker-model-id>`. Why: #2038.
     pub worker_model_filled: Option<String>,
+    /// The profiles that model was put in. Why: #3962.
+    pub worker_profiles_filled: Vec<String>,
     pub worker_model_unfilled_reason: Option<String>,
     /// In place of a utility id LM Studio does not have. Why: #2053.
     pub utility_model_filled: Option<String>,
@@ -42,14 +49,15 @@ pub struct InitReport {
     pub models_engine: Option<String>,
     pub engine: Option<Outcome>,
     pub engine_unrecorded: Option<String>,
+    pub engine_set: Option<String>,
+    pub engine_offer: Vec<String>,
     /// The engines darkmux starts servers for that are installed here. Why: #3569.
     pub detected: Option<darkmux_profiles::engine::detect::Detected>,
     pub engine_add: Option<(crate::init_detect::AddOutcome, PathBuf)>,
     pub config_path: Option<PathBuf>,
     pub config_created: bool,
     pub config_already_present: bool,
-    /// Keys added to an existing config that lacked them; the operator's own keys are kept.
-    pub config_completed: Vec<String>,
+    pub config_gap: Option<ConfigGap>,
     pub skills_targets: Vec<PathBuf>,
     pub skills_installed: Vec<String>,
     pub skills_overwritten: Vec<String>,
@@ -70,6 +78,28 @@ pub struct InitReport {
     pub agents_md_already_present: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigGap {
+    pub missing: Vec<String>,
+    pub outcome: GapOutcome,
+}
+
+impl ConfigGap {
+    fn without_the_engine(mut self) -> Option<Self> {
+        self.missing.retain(|k| k != darkmux_types::default_engine::KEY);
+        (!self.missing.is_empty()).then_some(self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapOutcome {
+    Added,
+    Declined,
+    NoTerminal,
+    DryRun,
+    ChangedMeanwhile,
+}
+
 const EXAMPLE_PROFILES_JSON: &str = include_str!("../profiles.example.json");
 
 /// Test only: drift-guards the committed `config.example.json` against `with_defaults()`. Why: #661.
@@ -77,6 +107,10 @@ const EXAMPLE_PROFILES_JSON: &str = include_str!("../profiles.example.json");
 const EXAMPLE_CONFIG: &str = include_str!("../config.example.json");
 
 pub fn init(opts: &InitOptions) -> Result<InitReport> {
+    init_asking(opts, &mut TerminalConfirm)
+}
+
+fn init_asking(opts: &InitOptions, confirm: &mut dyn Confirm) -> Result<InitReport> {
     let mut report = InitReport::default();
 
     // Refuse a bad input before the first write. Why: #3143.
@@ -84,31 +118,25 @@ pub fn init(opts: &InitOptions) -> Result<InitReport> {
 
     let registry_path = bootstrap_registry(opts.dry_run, &mut report)?;
 
-    // Never overwrites: the operator's config edits outrank a re-run. Why: #661.
-    let (config_path, config_created, config_completed) = bootstrap_config(opts.dry_run)?;
+    // Before any question, so a Ctrl-C there leaves them refreshed. Why: #3962.
+    install_integrations(opts, &mut report)?;
+
+    // An existing config changes only after a yes. Why: #661, #3962.
+    let (config_path, config_created, config_gap) = bootstrap_config(opts.dry_run, confirm)?;
     report.config_already_present = !config_created;
     report.config_path = Some(config_path.clone());
     report.config_created = config_created;
-    report.config_completed = config_completed;
+    report.config_gap = config_gap;
 
     let owned = registry_path == user_profile_registry_path()?;
 
     // Recorded only while none was chosen, or with `--engine-url`. Why: #316.
-    settle_engine(opts, &registry_path, owned, &config_path, &mut report)?;
+    settle_engine(opts, &registry_path, owned, &config_path, &mut report, confirm)?;
 
     // Also on a re-run that still holds the placeholder; a registry without it is never touched. Why: #2038.
-    if !opts.dry_run && registry_path.exists() {
-        let engine = models_engine(&report, &registry_path, &config_path);
-        if owned {
-            fill_models(&mut RegistryEdit::in_place(&registry_path), &engine, &mut report);
-        } else {
-            report.registry_left = Some(changes_left(&registry_path, &engine, &mut report));
-        }
-    }
+    settle_models(opts.dry_run, owned, &registry_path, &config_path, &mut report, confirm);
 
-    detect_and_add(opts, &registry_path, &mut report);
-
-    install_integrations(opts, &mut report)?;
+    detect_and_add(opts, &registry_path, &mut report, confirm);
 
     Ok(report)
 }
@@ -133,9 +161,7 @@ fn preflight(opts: &InitOptions) -> Result<()> {
 }
 
 fn preflight_engine_flags(opts: &InitOptions) -> Result<()> {
-    if let Some(url) = opts.engine_url.as_deref() {
-        init_engine::engine_url(url).map_err(|e| anyhow!("--engine-url: {e}"))?;
-    }
+    named_engine_url(opts)?;
     if let Some(word) = opts.add_engine.as_deref() {
         crate::init_detect::parse_engine(word)?;
     }
@@ -211,6 +237,10 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
     Ok(())
 }
 
+fn named_engine_url(opts: &InitOptions) -> Result<Option<String>> {
+    opts.engine_url.as_deref().map(init_engine::engine_url).transpose().map_err(|e| anyhow!("--engine-url: {e}"))
+}
+
 /// An engine already chosen is kept unless the operator passed `--engine-url`. Why: #316.
 fn settle_engine(
     opts: &InitOptions,
@@ -218,63 +248,252 @@ fn settle_engine(
     owned: bool,
     config_path: &Path,
     report: &mut InitReport,
+    confirm: &mut dyn Confirm,
 ) -> Result<()> {
-    let explicit = opts
-        .engine_url
-        .as_deref()
-        .map(init_engine::engine_url)
-        .transpose()
-        .map_err(|e| anyhow!("--engine-url: {e}"))?;
-    let text = fs::read_to_string(registry_path).unwrap_or_else(|_| EXAMPLE_PROFILES_JSON.to_string());
+    let explicit = named_engine_url(opts)?;
+    let files = EngineFiles::read(registry_path, config_path, owned, explicit.is_some());
     let (engine, from) = init_engine::configured(config_path);
-    if explicit.is_none() && !init_engine::may_detect(&text, &engine, from) {
+    if explicit.is_none() && !init_engine::may_detect(files.registry_text(), &engine, from) {
         report.engine = Some(Outcome::Kept { engine, from });
         return Ok(());
     }
-    let (answering, probed, error) = init_engine::detect(&init_engine::LiveProbe, &text, explicit.as_deref());
-    let mut terminal = init_engine::TerminalAsk;
+    let (answering, probed, error) = init_engine::detect(&init_engine::LiveProbe, files.registry_text(), explicit.as_deref());
+    let mut terminal = init_engine::TerminalAsk { writes: &|found| writes_if_picked(found, &files) };
     let ask: Option<&mut dyn init_engine::Ask> = if opts.dry_run { None } else { Some(&mut terminal) };
     let mut outcome = init_engine::decide(answering, probed, explicit.as_deref(), error, ask);
-    let may_add = owned || explicit.is_some();
-    if let Err(reason) = record_engine(&mut outcome, &text, registry_path, may_add, config_path, opts.dry_run) {
-        report.engine_unrecorded = Some(reason);
-    }
-    report.engine = Some(outcome);
+    let given = explicit.is_some() || outcome.was_picked();
+    let mut consent = |outcome: &Outcome, planned: &str| match existing_file_changed(outcome, planned, &files, report) {
+        Some(existing) if !given => ask_to_record(outcome, planned, &files, existing, opts.dry_run, confirm),
+        _ => Ok(()),
+    };
+    let recorded = record_engine(&mut outcome, &files, opts.dry_run, &mut consent);
+    report_engine(report, outcome, recorded);
     Ok(())
+}
+
+/// Each file has its own consent: one `init` creates in this run needs none. Why: #3962.
+fn existing_file_changed(outcome: &Outcome, planned: &str, files: &EngineFiles, report: &InitReport) -> Option<&'static str> {
+    if report.config_already_present {
+        return Some("config.json");
+    }
+    let changed = report.profile_registry_already_present && !registry_writes(outcome, planned, files).is_empty();
+    changed.then_some("profiles.json")
+}
+
+fn report_engine(report: &mut InitReport, outcome: Outcome, recorded: std::result::Result<Option<String>, NotRecorded>) {
+    let offered = recorded.as_ref().is_err_and(|e| e.url_records_it);
+    report.engine_offer = outcome.unrecorded_urls(offered);
+    report.engine = Some(outcome);
+    match recorded {
+        Ok(None) => {}
+        Ok(Some(id)) => {
+            report.engine_set = Some(id);
+            report.config_gap = report.config_gap.take().and_then(ConfigGap::without_the_engine);
+        }
+        Err(e) => report.engine_unrecorded = Some(e.why),
+    }
+}
+
+#[derive(Debug)]
+struct NotRecorded {
+    why: String,
+    url_records_it: bool,
+}
+
+impl From<String> for NotRecorded {
+    fn from(why: String) -> Self {
+        Self { why, url_records_it: false }
+    }
+}
+
+/// Both files as they were before any engine question. Why: #3962.
+struct EngineFiles<'a> {
+    registry: &'a Path,
+    config: &'a Path,
+    registry_read: Option<String>,
+    config_read: Option<Vec<u8>>,
+    /// False for a registry `init` did not create. Why: #3725.
+    owned: bool,
+    /// `--engine-url` named the endpoint.
+    named: bool,
+}
+
+impl<'a> EngineFiles<'a> {
+    fn read(registry: &'a Path, config: &'a Path, owned: bool, named: bool) -> Self {
+        let (registry_read, config_read) = (fs::read_to_string(registry).ok(), fs::read(config).ok());
+        Self { registry, config, registry_read, config_read, owned, named }
+    }
+
+    fn may_add_an_endpoint(&self) -> bool {
+        self.owned || self.named
+    }
+
+    fn registry_text(&self) -> &str {
+        self.registry_read.as_deref().unwrap_or(EXAMPLE_PROFILES_JSON)
+    }
+
+    fn refuse_a_change(&self) -> std::result::Result<(), NotRecorded> {
+        let config_changed = fs::read(self.config).ok() != self.config_read;
+        if !config_changed && fs::read_to_string(self.registry).ok() == self.registry_read {
+            return Ok(());
+        }
+        let changed = if config_changed { "config.json" } else { "profiles.json" };
+        let why = format!("{changed} changed while `init` ran, so nothing was written. Run `darkmux init` again.");
+        // A changed config.json may name the operator's own engine. Why: #3962.
+        Err(NotRecorded { why, url_records_it: !config_changed })
+    }
+}
+
+/// `None` when a pick would be refused, so the menu promises no write. Why: #3962.
+fn writes_if_picked(found: &init_engine::Found, files: &EngineFiles) -> Option<String> {
+    let mut picked = Outcome::picked(found.clone());
+    let planned = init_engine::plan_record(&mut picked, files.registry_text()).ok()?;
+    if planned.is_some() && !files.may_add_an_endpoint() {
+        return None;
+    }
+    let planned = planned.as_deref().unwrap_or(files.registry_text());
+    let Outcome::Chosen { endpoint: Some(id), .. } = &picked else { return None };
+    if init_engine::record_blocker(planned, id, files.registry).is_some() {
+        return None;
+    }
+    engine_writes(&picked, planned, files)
+}
+
+fn engine_writes(outcome: &Outcome, planned: &str, files: &EngineFiles) -> Option<String> {
+    let Outcome::Chosen { endpoint: Some(id), .. } = outcome else { return None };
+    let in_registry = registry_writes(outcome, planned, files);
+    let config = format!("set `default_engine` to `{id}` in {}", files.config.display());
+    Some(match in_registry.is_empty() {
+        true => config,
+        false => format!("{config}, and in profiles.json {}", listed(&in_registry)),
+    })
+}
+
+/// Planned by the same fills that then run, so the question cannot name less. Why: #3962.
+fn registry_writes(outcome: &Outcome, planned: &str, files: &EngineFiles) -> Vec<String> {
+    let Outcome::Chosen { endpoint: Some(id), added, .. } = outcome else { return Vec::new() };
+    let Some((_, models)) = outcome.server() else { return Vec::new() };
+    let mut plan = InitReport::default();
+    if files.owned {
+        let mut draft = RegistryEdit::draft_of(files.registry, planned);
+        fill_models_on_server(&mut draft, id, &Ok(models.to_vec()), &mut plan);
+    }
+    [
+        added.then(|| "add that endpoint".to_string()),
+        plan.worker_model_filled.map(|m| worker_change(&m, &plan.worker_profiles_filled)),
+        plan.utility_model_filled.map(|m| format!("set the utility model to `{m}`")),
+        plan.utility_model_unregistered_reason
+            .map(|_| "remove the utility model binding (it does not list that model; compaction is then off)".to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn worker_change(id: &str, profiles: &[String]) -> String {
+    format!("name `{id}` as the worker model in place of `{PLACEHOLDER_MODEL_ID}` in {}", named_profiles(profiles))
+}
+
+pub fn named_profiles(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    format!("{} {}", if names.len() == 1 { "profile" } else { "profiles" }, listed(&quoted))
+}
+
+fn listed(items: &[String]) -> String {
+    match items.split_last() {
+        None => String::new(),
+        Some((only, [])) => only.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn engine_question(url: &str, writes: &str) -> String {
+    darkmux_types::user_files::escape_text_strict(&format!("an engine answers at {url}. Should init {writes}?"))
+}
+
+fn ask_to_record(
+    outcome: &Outcome,
+    planned: &str,
+    files: &EngineFiles,
+    existing: &str,
+    dry_run: bool,
+    confirm: &mut dyn Confirm,
+) -> std::result::Result<(), NotRecorded> {
+    let (Some(url), Some(writes)) = (outcome.url(), engine_writes(outcome, planned, files)) else {
+        return Ok(());
+    };
+    let question = engine_question(url, &writes);
+    let refused = |why| Err(NotRecorded { why, url_records_it: true });
+    if dry_run {
+        return refused(format!("a run on a terminal would ask first: {question}"));
+    }
+    let why = match confirm.confirm(&format!("darkmux init: {question}")) {
+        Some(true) => return Ok(()),
+        Some(false) => "not confirmed".to_string(),
+        None => format!("it changes an existing {existing}, and there is no terminal to ask on"),
+    };
+    refused(format!("{why}. `darkmux init --engine-url {url}` records it without asking."))
 }
 
 /// Everything that could refuse is checked first, and a failed config write puts the registry back,
 /// so a refusal never leaves half a record.
 fn record_engine(
     outcome: &mut Outcome,
-    text: &str,
-    registry_path: &Path,
-    may_add: bool,
-    config_path: &Path,
+    files: &EngineFiles,
     dry_run: bool,
-) -> std::result::Result<(), String> {
-    let new_text = init_engine::plan_record(outcome, text)?;
-    if new_text.is_some() && !may_add {
-        return Err(endpoint_left_out(outcome, registry_path));
+    consent: &mut dyn FnMut(&Outcome, &str) -> std::result::Result<(), NotRecorded>,
+) -> std::result::Result<Option<String>, NotRecorded> {
+    let new_text = init_engine::plan_record(outcome, files.registry_text())?;
+    if new_text.is_some() && !files.may_add_an_endpoint() {
+        return Err(NotRecorded { why: endpoint_left_out(outcome, files.registry), url_records_it: true });
     }
+    let planned = new_text.as_deref().unwrap_or(files.registry_text());
     let Outcome::Chosen { endpoint: Some(id), .. } = &*outcome else {
-        return Ok(());
+        return Ok(None);
     };
-    if let Some(blocker) = init_engine::record_blocker(new_text.as_deref().unwrap_or(text), id, registry_path) {
-        return Err(blocker);
+    if let Some(blocker) = init_engine::record_blocker(planned, id, files.registry) {
+        return Err(blocker.into());
     }
+    consent(outcome, planned)?;
     if dry_run {
-        return Ok(());
+        return Ok(None);
     }
-    let previous = fs::read_to_string(registry_path).ok();
-    if let Some(t) = new_text.as_deref() {
-        write_registry(registry_path, previous.as_deref(), t)?;
+    files.refuse_a_change()?;
+    write_record(files, id, new_text.as_deref())?;
+    Ok(Some(id.clone()))
+}
+
+fn write_record(files: &EngineFiles, id: &str, new_text: Option<&str>) -> std::result::Result<(), String> {
+    let previous = files.registry_read.as_deref();
+    if let Some(t) = new_text {
+        write_registry(files.registry, previous, t)?;
     }
-    let set = crate::config_cmd::set_at(config_path, darkmux_types::default_engine::KEY, id);
-    if let (Err(e), Some(written)) = (&set, new_text.as_deref()) {
-        return Err(format!("{e:#} ({})", put_back(registry_path, previous.as_deref(), written)));
+    crate::config_cmd::set_at(files.config, darkmux_types::default_engine::KEY, id).map(|_| ()).map_err(|e| {
+        let undone = new_text.map(|written| format!(" ({})", put_back(files.registry, previous, written)));
+        format!("{e:#}{}", undone.unwrap_or_default())
+    })
+}
+
+/// LM Studio's reason would send a machine without it to install it. Why: #3962.
+fn prefer_the_engine_found(report: &mut InitReport) {
+    if !report.engine_offer.is_empty() && report.worker_model_unfilled_reason.is_some() {
+        report.worker_model_unfilled_reason =
+            Some("an engine answers but is not recorded, so no model was chosen from it.".to_string());
     }
-    set.map(|_| ()).map_err(|e| format!("{e:#}"))
+}
+
+pub fn first_fix(report: &InitReport) -> Option<String> {
+    if !report.engine_offer.is_empty() {
+        let commands: Vec<String> =
+            report.engine_offer.iter().map(|url| format!("`darkmux init --engine-url {url}`")).collect();
+        return Some(format!("Record this machine's engine: {}", commands.join(" or ")));
+    }
+    report.worker_model_unfilled_reason.as_ref()?;
+    let path = report.profile_registry_path.as_deref().map(|p| p.display().to_string());
+    Some(format!(
+        "Edit {} to point at a downloaded model (`lms ls` lists them)",
+        path.unwrap_or_else(|| "the profile registry".to_string())
+    ))
 }
 
 /// Why: #3725.
@@ -291,7 +510,7 @@ fn endpoint_left_out(outcome: &Outcome, registry_path: &Path) -> String {
 }
 
 /// Plans against the registry dispatch reads (`DARKMUX_PROFILES`, else `init`'s own). Why: #3569.
-fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitReport) {
+fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitReport, confirm: &mut dyn Confirm) {
     let target = darkmux_profiles::profiles::registry_path(None).unwrap_or_else(|| registry_path.to_path_buf());
     let text = fs::read_to_string(&target).ok().or_else(|| opts.dry_run.then(|| EXAMPLE_PROFILES_JSON.to_string()));
     let registry = text.as_deref().and_then(|t| darkmux_profiles::profiles::parse_registry_lenient(t).ok());
@@ -305,7 +524,7 @@ fn detect_and_add(opts: &InitOptions, registry_path: &Path, report: &mut InitRep
             )),
             (Ok(kind), Some(text)) => {
                 let req = engine::add::AddRequest { engine: kind, model: opts.engine_model.clone(), n_ctx: opts.n_ctx };
-                crate::init_detect::add_engine(&req, &found, &target, &text, opts.dry_run, &mut crate::init_detect::TerminalConfirm)
+                crate::init_detect::add_engine(&req, &found, &target, &text, opts.dry_run, confirm)
             }
         };
         report.engine_add = Some((outcome, target));
@@ -341,7 +560,9 @@ impl<'a> RegistryEdit<'a> {
         }
     }
 
-    fn write(&mut self, expected: &str, text: &str) -> std::result::Result<(), String> {
+    /// Every fill is written here, and only when it changed what `fill` names and nothing else. Why: #3962.
+    fn write(&mut self, expected: &str, text: &str, fill: Fill<'_>) -> std::result::Result<(), String> {
+        fill.check(expected, text)?;
         match &mut self.draft {
             Some(draft) => *draft = text.to_string(),
             None => write_registry(self.path, Some(expected), text)?,
@@ -350,29 +571,154 @@ impl<'a> RegistryEdit<'a> {
     }
 }
 
-/// Runs the fill on a draft, so a file `init` does not own is only read. Why: #3725.
-fn changes_left(registry_path: &Path, engine: &ModelsEngine, report: &mut InitReport) -> Vec<String> {
-    let before = match RegistryEdit::in_place(registry_path).read() {
-        Ok(text) => text,
-        Err(reason) => {
-            report.worker_model_unfilled_reason = Some(reason);
-            return Vec::new();
+/// What the models step would write, planned on a draft. Why: #3725, #3962.
+struct FillPlan {
+    before: String,
+    after: String,
+    changes: Vec<String>,
+    outcome: InitReport,
+}
+
+impl FillPlan {
+    fn of(registry_path: &Path, engine: &ModelsEngine) -> std::result::Result<Self, String> {
+        let before = RegistryEdit::in_place(registry_path).read()?;
+        let mut edit = RegistryEdit::draft_of(registry_path, &before);
+        let mut outcome = InitReport::default();
+        fill_models(&mut edit, engine, &mut outcome);
+        let after = edit.draft.unwrap_or_default();
+        let changes = registry_changes(&before, outcome.worker_model_filled.as_deref(), &after);
+        Ok(Self { before, after, changes, outcome })
+    }
+
+    fn report_unfilled(&self, report: &mut InitReport) {
+        report.models_engine = self.outcome.models_engine.clone();
+        report.worker_model_unfilled_reason = self.outcome.worker_model_unfilled_reason.clone();
+        report.utility_model_unfilled_reason = self.outcome.utility_model_unfilled_reason.clone();
+    }
+
+    fn write(self, registry_path: &Path, report: &mut InitReport) {
+        self.report_unfilled(report);
+        let utility = utility_filled(&self.outcome);
+        let fill = Fill { worker: self.outcome.worker_model_filled.as_deref(), utility: Some(&utility) };
+        if let Err(reason) = RegistryEdit::in_place(registry_path).write(&self.before, &self.after, fill) {
+            match self.outcome.worker_model_filled {
+                Some(_) => report.worker_model_unfilled_reason = Some(reason),
+                None => report.utility_model_unfilled_reason = Some(reason),
+            }
+            return;
         }
+        report.worker_model_filled = self.outcome.worker_model_filled;
+        report.worker_profiles_filled = self.outcome.worker_profiles_filled;
+        report.utility_model_filled = self.outcome.utility_model_filled;
+        report.utility_model_n_ctx = self.outcome.utility_model_n_ctx;
+        report.utility_model_unregistered_reason = self.outcome.utility_model_unregistered_reason;
+    }
+}
+
+/// The utility change `report` tells the operator about.
+fn utility_filled(report: &InitReport) -> UtilityPlan {
+    match (&report.utility_model_unregistered_reason, &report.utility_model_filled, report.utility_model_n_ctx) {
+        (Some(reason), _, _) => UtilityPlan::Unbind(reason.clone()),
+        (None, None, None) => UtilityPlan::Keep,
+        (None, id, n_ctx) => UtilityPlan::Bind { id: id.clone(), n_ctx },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryLeft {
+    pub why: LeftWhy,
+    pub changes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftWhy {
+    NotCreatedByInit,
+    Declined,
+    NoTerminal,
+    WouldAsk,
+    /// `--engine-url` is the yes.
+    WouldFill,
+}
+
+/// A registry `init` made in this run, or whose fills the engine question already named, is filled. Why: #3962.
+fn settle_models(
+    dry_run: bool,
+    owned: bool,
+    registry_path: &Path,
+    config_path: &Path,
+    report: &mut InitReport,
+    confirm: &mut dyn Confirm,
+) {
+    if dry_run {
+        report.registry_left = left_by_a_dry_run(owned, registry_path, report);
+        return;
+    }
+    let engine = models_engine(report, registry_path, config_path);
+    if owned && (report.profile_registry_created || report.engine_set.is_some()) {
+        fill_models(&mut RegistryEdit::in_place(registry_path), &engine, report);
+    } else {
+        match FillPlan::of(registry_path, &engine) {
+            Ok(plan) => settle_plan(plan, owned, registry_path, report, confirm),
+            Err(reason) => report_unread(reason, &engine, report),
+        }
+    }
+    prefer_the_engine_found(report);
+}
+
+fn report_unread(reason: String, engine: &ModelsEngine, report: &mut InitReport) {
+    if !matches!(engine, ModelsEngine::Server { .. }) {
+        report.utility_model_unfilled_reason = Some(reason.clone());
+    }
+    report.worker_model_unfilled_reason = Some(reason);
+}
+
+fn settle_plan(plan: FillPlan, owned: bool, registry_path: &Path, report: &mut InitReport, confirm: &mut dyn Confirm) {
+    if owned && plan.changes.is_empty() {
+        plan.report_unfilled(report);
+        return;
+    }
+    let why = match owned.then(|| confirm.confirm(&fill_question(registry_path, &plan.changes))) {
+        None => LeftWhy::NotCreatedByInit,
+        Some(Some(true)) => return plan.write(registry_path, report),
+        Some(Some(false)) => LeftWhy::Declined,
+        Some(None) => LeftWhy::NoTerminal,
     };
-    let mut edit = RegistryEdit::draft_of(registry_path, &before);
-    let mut planned = InitReport::default();
-    fill_models(&mut edit, engine, &mut planned);
-    report.models_engine = planned.models_engine;
-    report.worker_model_unfilled_reason = planned.worker_model_unfilled_reason;
-    report.utility_model_unfilled_reason = planned.utility_model_unfilled_reason;
-    registry_changes(&before, planned.worker_model_filled.as_deref(), &edit.draft.unwrap_or_default())
+    plan.report_unfilled(report);
+    if let Some(id) = &plan.outcome.worker_model_filled {
+        report.worker_model_unfilled_reason = Some(format!("`{id}` fits, but the registry was left as it is."));
+    }
+    report.registry_left = Some(RegistryLeft { why, changes: plan.changes });
+}
+
+fn fill_question(registry_path: &Path, changes: &[String]) -> String {
+    let asked = format!("{} already exists. Should init {}?", registry_path.display(), listed(changes));
+    format!("darkmux init: {}", darkmux_types::user_files::escape_text_strict(&asked))
+}
+
+/// Names the models only of a server a run would record, already asked for its list: no catalog is read here.
+/// Why: #316, #3962.
+fn left_by_a_dry_run(owned: bool, registry_path: &Path, report: &InitReport) -> Option<RegistryLeft> {
+    let text = fs::read_to_string(registry_path).ok()?;
+    if let Some(server) = recorded_server(report).filter(|_| owned) {
+        let changes = FillPlan::of(registry_path, &server).ok()?.changes;
+        return (!changes.is_empty()).then_some(RegistryLeft { why: LeftWhy::WouldFill, changes });
+    }
+    let why = match owned {
+        false => LeftWhy::NotCreatedByInit,
+        true if has_placeholder_slot(&text) || has_utility_slot(&text) => LeftWhy::WouldAsk,
+        true => return None,
+    };
+    Some(RegistryLeft { why, changes: Vec::new() })
 }
 
 pub fn registry_lines(path: &Path, report: &InitReport) -> Vec<String> {
     let path = path.display();
-    if let Some(changes) = &report.registry_left {
-        let found = format!("profile registry: in use at {path}, which init did not create; left as it is");
-        return std::iter::once(found).chain(changes.iter().map(|c| format!("  init would {c}; edit the file to do it"))).collect();
+    if let Some(left) = &report.registry_left {
+        let changes = left.changes.iter().map(|c| match left.why {
+            LeftWhy::WouldFill => format!("  it would {c}"),
+            _ => format!("  init would {c}; edit the file to do it"),
+        });
+        return std::iter::once(left_line(path, left.why, endpoint_added(report))).chain(changes).collect();
     }
     if report.profile_registry_already_present {
         vec![format!("profile registry: already present at {path}")]
@@ -383,8 +729,33 @@ pub fn registry_lines(path: &Path, report: &InitReport) -> Vec<String> {
     }
 }
 
+fn endpoint_added(report: &InitReport) -> bool {
+    matches!(report.engine, Some(Outcome::Chosen { added: true, .. })) && report.engine_unrecorded.is_none()
+}
+
+fn left_line(path: std::path::Display, why: LeftWhy, endpoint_added: bool) -> String {
+    match why {
+        LeftWhy::NotCreatedByInit if endpoint_added => format!(
+            "profile registry: in use at {path}, which init did not create; only the `--engine-url` endpoint is added to it"
+        ),
+        LeftWhy::NotCreatedByInit => {
+            format!("profile registry: in use at {path}, which init did not create; left as it is")
+        }
+        LeftWhy::Declined => format!("profile registry: left as it is at {path}: not confirmed"),
+        LeftWhy::NoTerminal => {
+            format!("profile registry: left as it is at {path}: it already existed, and there is no terminal to ask on")
+        }
+        LeftWhy::WouldAsk => {
+            format!("profile registry: already present at {path}; a run on a terminal would ask before any change to its models")
+        }
+        LeftWhy::WouldFill => {
+            format!("profile registry: already present at {path}; `--engine-url` is the yes, so a run would change its models without asking")
+        }
+    }
+}
+
 fn registry_changes(before: &str, worker: Option<&str>, after: &str) -> Vec<String> {
-    let worker = worker.map(|id| format!("name `{id}` as the worker model in place of `{PLACEHOLDER_MODEL_ID}`"));
+    let worker = worker.map(|id| worker_change(id, &placeholder_profiles(before)));
     worker.into_iter().chain(utility_changes(before, after)).collect()
 }
 
@@ -418,16 +789,19 @@ enum ModelsEngine {
     Server { name: String, models: std::result::Result<Vec<String>, String> },
 }
 
+/// The server this run recorded, or on a dry run the one a run would record.
+fn recorded_server(report: &InitReport) -> Option<ModelsEngine> {
+    let (name, models) = report.engine.as_ref().filter(|_| report.engine_unrecorded.is_none())?.server()?;
+    Some(ModelsEngine::Server { name, models: Ok(models.to_vec()) })
+}
+
 fn models_engine(report: &InitReport, registry_path: &Path, config_path: &Path) -> ModelsEngine {
+    if let Some(server) = recorded_server(report) {
+        return server;
+    }
     // An engine found but not recorded is not the one dispatch will use.
-    let recorded = report.engine.as_ref().filter(|_| report.engine_unrecorded.is_none());
-    match recorded {
-        Some(o) if o.server().is_some() => {
-            let (name, models) = o.server().expect("checked");
-            return ModelsEngine::Server { name, models: Ok(models.to_vec()) };
-        }
-        Some(Outcome::Chosen { .. }) => return ModelsEngine::Lmstudio,
-        _ => {}
+    if report.engine_unrecorded.is_none() && matches!(report.engine, Some(Outcome::Chosen { .. })) {
+        return ModelsEngine::Lmstudio;
     }
     let (name, _) = init_engine::configured(config_path);
     if name.trim().eq_ignore_ascii_case(darkmux_types::default_engine::LMSTUDIO) {
@@ -450,7 +824,10 @@ fn fill_models(registry: &mut RegistryEdit<'_>, engine: &ModelsEngine, report: &
         return;
     }
     match fill_worker_model(registry) {
-        Ok(Some(id)) => report.worker_model_filled = Some(id),
+        Ok(Some((id, profiles))) => {
+            report.worker_model_filled = Some(id);
+            report.worker_profiles_filled = profiles;
+        }
         Ok(None) => {}
         Err(reason) => report.worker_model_unfilled_reason = Some(reason),
     }
@@ -475,14 +852,6 @@ pub const PLACEHOLDER_MODEL_ID: &str = "<your-worker-model-id>";
 pub fn has_placeholder_slot(registry_json: &str) -> bool {
     darkmux_profiles::profiles::parse_registry_lenient(registry_json)
         .is_ok_and(|r| r.profiles.values().flat_map(|p| p.models.iter()).any(|m| m.id == PLACEHOLDER_MODEL_ID))
-}
-
-/// Text-level: a parse-and-reserialize would reorder the operator's keys and drop their formatting. Why: #2038.
-pub fn fill_placeholder_models(registry_json: &str, model_id: &str) -> Option<String> {
-    if !registry_json.contains(PLACEHOLDER_MODEL_ID) {
-        return None;
-    }
-    Some(registry_json.replace(PLACEHOLDER_MODEL_ID, model_id))
 }
 
 /// The OS, the KV cache and a utility model all need room beside the worker.
@@ -510,7 +879,8 @@ pub fn choose_worker_model(
         .map(|m| m.model_key.clone())
 }
 
-fn fill_worker_model(registry: &mut RegistryEdit<'_>) -> std::result::Result<Option<String>, String> {
+/// The model chosen, and the profiles it was put in.
+fn fill_worker_model(registry: &mut RegistryEdit<'_>) -> std::result::Result<Option<(String, Vec<String>)>, String> {
     let text = registry.read()?;
     if !has_placeholder_slot(&text) {
         return Ok(None);
@@ -527,8 +897,8 @@ fn fill_worker_model(registry: &mut RegistryEdit<'_>) -> std::result::Result<Opt
         return Err(no_worker_model_reason(ram_gb));
     };
     let filled = fill_placeholder_models(&text, &id).expect("placeholder was present");
-    registry.write(&text, &filled)?;
-    Ok(Some(id))
+    registry.write(&text, &filled, Fill { worker: Some(&id), utility: None })?;
+    Ok(Some((id, placeholder_profiles(&text))))
 }
 
 /// A missing-`lms` spawn error already names the fix, so the install line is said once, never twice.
@@ -602,9 +972,12 @@ fn fill_models_on_server(
     if text == read {
         return;
     }
-    if let Err(e) = registry.write(&read, &text) {
+    let utility = utility_filled(report);
+    let fill = Fill { worker: report.worker_model_filled.as_deref(), utility: Some(&utility) };
+    if let Err(e) = registry.write(&read, &text, fill) {
         report.worker_model_unfilled_reason = Some(e);
         report.worker_model_filled = None;
+        report.worker_profiles_filled = Vec::new();
         report.utility_model_filled = None;
         report.utility_model_unregistered_reason = None;
     }
@@ -618,6 +991,7 @@ fn fill_server_worker(text: String, name: &str, models: &[String], report: &mut 
         Ok(id) => {
             let filled = fill_placeholder_models(&text, &id).expect("placeholder was present");
             report.worker_model_filled = Some(id);
+            report.worker_profiles_filled = placeholder_profiles(&text);
             filled
         }
         Err(reason) => {
@@ -701,44 +1075,6 @@ pub fn choose_utility_model(current: &str, available: &[engine::ModelMeta]) -> O
         .map(|m| m.model_key.clone())
 }
 
-/// A hand-rolled scan, not a regex dependency; a bare string is not a valid binding.
-fn utility_value_span(registry_json: &str) -> Option<(usize, usize)> {
-    let ValueAt::Object(open) = string_value_after_key(registry_json, 0, "\"utility\"")? else {
-        return None;
-    };
-    let close = open + registry_json[open..].find('}')?;
-    match string_value_after_key(&registry_json[..close], open, "\"id\"")? {
-        ValueAt::Str(start, end) => Some((start, end)),
-        ValueAt::Object(_) => None,
-    }
-}
-
-enum ValueAt {
-    Str(usize, usize),
-    Object(usize),
-}
-
-fn string_value_after_key(text: &str, from: usize, key: &str) -> Option<ValueAt> {
-    let k = from + text[from..].find(key)?;
-    let rest = &text[k + key.len()..];
-    let colon = rest.find(':')?;
-    if !rest[..colon].trim().is_empty() {
-        return None;
-    }
-    let after = &rest[colon + 1..];
-    let ws = after.len() - after.trim_start().len();
-    let value = k + key.len() + colon + 1 + ws;
-    if text[value..].starts_with('{') {
-        return Some(ValueAt::Object(value));
-    }
-    if !text[value..].starts_with('"') {
-        return None;
-    }
-    let start = value + 1;
-    let end = start + text[start..].find('"')?;
-    Some(ValueAt::Str(start, end))
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum UtilityPlan {
     Keep,
@@ -807,58 +1143,6 @@ pub fn plan_utility_binding(
     UtilityPlan::Bind { id, n_ctx }
 }
 
-fn utility_n_ctx_span(registry_json: &str) -> Option<(usize, usize)> {
-    let ValueAt::Object(open) = string_value_after_key(registry_json, 0, "\"utility\"")? else {
-        return None;
-    };
-    let close = open + registry_json[open..].find('}')?;
-    let k = open + registry_json[open..close].find("\"n_ctx\"")?;
-    let rest = &registry_json[k + "\"n_ctx\"".len()..close];
-    let colon = rest.find(':')?;
-    let after = &rest[colon + 1..];
-    let start = k + "\"n_ctx\"".len() + colon + 1 + (after.len() - after.trim_start().len());
-    let len = registry_json[start..close].find(|c: char| !c.is_ascii_digit())?;
-    (len > 0).then_some((start, start + len))
-}
-
-pub fn set_utility_binding(registry_json: &str, id: &str, n_ctx: Option<u32>) -> Option<String> {
-    let (vs, ve) = utility_value_span(registry_json)?;
-    let mut out = registry_json.to_string();
-    // Rewrite the window first: it sits after the id, so the id's byte range stays valid.
-    if let Some(n) = n_ctx {
-        let (ns, ne) = utility_n_ctx_span(registry_json)?;
-        if ns < ve {
-            return None;
-        }
-        out.replace_range(ns..ne, &n.to_string());
-    }
-    out.replace_range(vs..ve, id);
-    Some(out)
-}
-
-/// With the joining comma, so the file stays valid JSON and keeps its shape. Why: #3020.
-pub fn remove_utility_binding(registry_json: &str) -> Option<String> {
-    let key = "\"utility\"";
-    let ValueAt::Object(open) = string_value_after_key(registry_json, 0, key)? else {
-        return None;
-    };
-    let key_start = registry_json.find(key)?;
-    let end = open + registry_json[open..].find('}')? + 1;
-    let before = registry_json[..key_start].trim_end();
-    let after = &registry_json[end..];
-    let after_trimmed = after.trim_start();
-    Some(if let Some(b) = before.strip_suffix(',') {
-        // A sibling before: drop `, "utility": {..}`.
-        format!("{b}{after}")
-    } else if let Some(a) = after_trimmed.strip_prefix(',') {
-        // A sibling after: drop `"utility": {..}, `.
-        format!("{}{}", &registry_json[..key_start], a.trim_start())
-    } else {
-        // The only member: keep the closing whitespace, drop the member's line.
-        format!("{before}{after}")
-    })
-}
-
 fn ai_headroom_bytes() -> Option<u64> {
     #[cfg(test)]
     if let Some(v) = *AI_HEADROOM_OVERRIDE.lock().unwrap() {
@@ -914,6 +1198,11 @@ fn shipped_utility_binding(text: &str) -> Option<(String, Option<u32>)> {
     Some((current.to_string(), window_of(text).filter(|w| Some(*w) == shipped_window)))
 }
 
+/// A utility binding the fills may change. Why: #3207, #3962.
+fn has_utility_slot(text: &str) -> bool {
+    shipped_utility_binding(text).is_some() && !utility_on_unmanaged_endpoint(text)
+}
+
 fn apply_utility_plan(text: &str, current: &str, plan: &UtilityPlan) -> Option<String> {
     match plan {
         UtilityPlan::Keep | UtilityPlan::Missing(_) => None,
@@ -947,7 +1236,7 @@ fn fill_utility_model(registry: &mut RegistryEdit<'_>) -> std::result::Result<Op
     let headroom = if window.is_some() { ai_headroom_bytes() } else { None };
     let plan = plan_utility_binding(&current, window, &available, headroom, worker_bytes, floor);
     if let Some(filled) = apply_utility_plan(&text, &current, &plan) {
-        registry.write(&text, &filled)?;
+        registry.write(&text, &filled, Fill { worker: None, utility: Some(&plan) })?;
     } else if !matches!(plan, UtilityPlan::Missing(_)) {
         return Ok(None);
     }
@@ -961,24 +1250,24 @@ fn user_profile_registry_path() -> Result<PathBuf> {
     Ok(resolve(ResolveScope::ForceUser).profiles)
 }
 
-/// The full self-documenting default, `machine_id` personalized. An existing file is completed, never
-/// overwritten; [`NEVER_COMPLETED`] keys stay absent. Why: #661.
-fn bootstrap_config(dry_run: bool) -> Result<(PathBuf, bool, Vec<String>)> {
+/// The full self-documenting default, `machine_id` personalized; an existing file is only offered what it lacks.
+/// Why: #661, #3962.
+fn bootstrap_config(dry_run: bool, confirm: &mut dyn Confirm) -> Result<(PathBuf, bool, Option<ConfigGap>)> {
     use darkmux_types::paths::{ResolveScope, resolve};
 
     let config_path = resolve(ResolveScope::ForceUser).config;
     if config_path.exists() {
-        let completed = complete_config(&config_path, dry_run)?;
-        return Ok((config_path, false, completed));
+        let gap = offer_missing_settings(&config_path, dry_run, confirm)?;
+        return Ok((config_path, false, gap));
     }
     if dry_run {
-        return Ok((config_path, true, Vec::new()));
+        return Ok((config_path, true, None));
     }
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     write_config(&config_path, &default_config()?)?;
-    Ok((config_path, true, Vec::new()))
+    Ok((config_path, true, None))
 }
 
 /// The defaults, a seeded `machine_id`, and the hooks and audit directories under a non-default `DARKMUX_HOME`.
@@ -1009,30 +1298,93 @@ fn write_config(path: &Path, value: &Value) -> Result<()> {
     fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
-pub fn config_completed_line(path: &Path, added: &[String], dry_run: bool) -> String {
-    let verb = if dry_run { "would add" } else { "added" };
-    format!(
-        "config: completed at {}: {verb} {} default setting(s) it was missing; your own values were kept",
-        path.display(),
-        added.len()
-    )
+pub fn config_line(report: &InitReport) -> Option<String> {
+    let path = report.config_path.as_deref()?;
+    let set = report.engine_set.is_some();
+    let shown = path.display();
+    Some(match &report.config_gap {
+        Some(gap) => config_gap_line(path, gap, set),
+        None if report.config_created => {
+            format!("config: created at {shown} (machine_id seeded — edit to set Redis, dirs, runtime knobs)")
+        }
+        None if set => format!("config: set `default_engine` at {shown}; your other values were kept"),
+        None => format!("config: already present at {shown}"),
+    })
 }
 
-/// A key already present is never replaced, at any depth. A file `config set` would refuse to rewrite is
-/// left as it is: doctor names its problem.
-fn complete_config(path: &Path, dry_run: bool) -> Result<Vec<String>> {
+fn config_gap_line(path: &Path, gap: &ConfigGap, engine_set: bool) -> String {
+    let path = path.display();
+    let count = count_settings(gap.missing.len());
+    let kept = if engine_set { format!("set only `default_engine` at {path}") } else { format!("left as it is at {path}") };
+    match gap.outcome {
+        GapOutcome::Added if engine_set => format!(
+            "config: completed at {path}: added {count} it was missing and set `default_engine`; your other values were kept"
+        ),
+        GapOutcome::Added => {
+            format!("config: completed at {path}: added {count} it was missing; your own values were kept")
+        }
+        GapOutcome::Declined => format!("config: {kept}; {count} not added"),
+        GapOutcome::NoTerminal => format!(
+            "config: {kept}. It lacks {count}, and there is no terminal to ask on; `darkmux init --dry-run` lists them. \
+             Run `darkmux init` on a terminal to add them, or `darkmux config set <key> <value>` for one"
+        ),
+        GapOutcome::DryRun => format!(
+            "config: already present at {path}. It lacks {count}; a run on a terminal would ask before adding them: {}",
+            name_settings(&gap.missing)
+        ),
+        GapOutcome::ChangedMeanwhile => format!(
+            "config: {kept}: the file changed while the question was open, so {count} not added. Run `darkmux init` again"
+        ),
+    }
+}
+
+fn count_settings(n: usize) -> String {
+    if n == 1 { "1 default setting".to_string() } else { format!("{n} default settings") }
+}
+
+fn name_settings(keys: &[String]) -> String {
+    keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
+}
+
+fn missing_settings_question(path: &Path, missing: &[String]) -> String {
+    darkmux_types::user_files::escape_text_strict(&format!(
+        "darkmux init: {} lacks {}: {}. Add them, keeping your own values?",
+        path.display(),
+        count_settings(missing.len()),
+        name_settings(missing)
+    ))
+}
+
+fn offer_missing_settings(path: &Path, dry_run: bool, confirm: &mut dyn Confirm) -> Result<Option<ConfigGap>> {
+    let before = fs::read(path).ok();
+    let Some((completed, missing)) = plan_completion(path)? else { return Ok(None) };
+    let outcome = if dry_run {
+        GapOutcome::DryRun
+    } else {
+        match confirm.confirm(&missing_settings_question(path, &missing)) {
+            None => GapOutcome::NoTerminal,
+            Some(false) => GapOutcome::Declined,
+            Some(true) if fs::read(path).ok() != before => GapOutcome::ChangedMeanwhile,
+            Some(true) => {
+                write_config(path, &completed)?;
+                GapOutcome::Added
+            }
+        }
+    };
+    Ok(Some(ConfigGap { missing, outcome }))
+}
+
+/// `None` when nothing is missing, or when `config set` would refuse to rewrite the file: doctor names that problem.
+fn plan_completion(path: &Path) -> Result<Option<(Value, Vec<String>)>> {
     let Ok(mut existing) = crate::config_cmd::load_object_for_write(path) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let mut defaults = default_config()?;
     for key in NEVER_COMPLETED {
         remove_dotted(&mut defaults, key);
     }
-    let added = add_missing_keys(&mut existing, &defaults, "");
-    if !added.is_empty() && !dry_run {
-        write_config(path, &existing)?;
-    }
-    Ok(added)
+    let missing = add_missing_keys(&mut existing, &defaults, "");
+    Ok((!missing.is_empty()).then_some((existing, missing)))
 }
 
 /// Keys whose absence darkmux reads differently: `machine_id` falls back to `hostname(1)`, `redis.host`
@@ -1060,7 +1412,8 @@ fn add_missing_keys(target: &mut Value, defaults: &Value, prefix: &str) -> Vec<S
         match target.get_mut(key) {
             None => {
                 target.insert(key.clone(), default.clone());
-                added.push(path);
+                let block = default.as_object().is_some_and(|o| !o.is_empty());
+                added.push(if block { format!("{path}.*") } else { path });
             }
             Some(own) => added.extend(add_missing_keys(own, default, &path)),
         }
@@ -1405,14 +1758,77 @@ mod tests {
     #[test]
     fn add_missing_keys_adds_only_what_is_absent_and_names_each() {
         let mut own = serde_json::json!({ "a": 1, "b": { "x": "mine" }, "c": "not-an-object" });
-        let defaults = serde_json::json!({ "a": 9, "b": { "x": "d", "y": 2 }, "c": { "z": 3 }, "d": false });
+        let defaults = serde_json::json!({ "a": 9, "b": { "x": "d", "y": 2 }, "c": { "z": 3 }, "d": false, "e": { "f": 1 }, "g": {} });
         let added = add_missing_keys(&mut own, &defaults, "");
-        assert_eq!(added, ["b.y", "d"]);
-        assert_eq!(own, serde_json::json!({ "a": 1, "b": { "x": "mine", "y": 2 }, "c": "not-an-object", "d": false }));
-        let line = config_completed_line(Path::new("/c.json"), &["redis".to_string(), "d".to_string()], true);
+        assert_eq!(added, ["b.y", "d", "e.*", "g"]);
         assert_eq!(
-            line,
-            "config: completed at /c.json: would add 2 default setting(s) it was missing; your own values were kept"
+            own,
+            serde_json::json!({ "a": 1, "b": { "x": "mine", "y": 2 }, "c": "not-an-object", "d": false, "e": { "f": 1 }, "g": {} })
+        );
+    }
+
+    #[test]
+    fn the_config_gap_line_says_what_happened_and_what_to_do() {
+        let line = |outcome, missing: &[&str]| {
+            let missing = missing.iter().map(|k| k.to_string()).collect();
+            config_gap_line(Path::new("/c.json"), &ConfigGap { missing, outcome }, false)
+        };
+        let two = ["redis.*", "d"];
+        assert_eq!(
+            line(GapOutcome::Added, &two),
+            "config: completed at /c.json: added 2 default settings it was missing; your own values were kept"
+        );
+        assert_eq!(line(GapOutcome::Declined, &["d"]), "config: left as it is at /c.json; 1 default setting not added");
+        assert_eq!(
+            line(GapOutcome::NoTerminal, &two),
+            "config: left as it is at /c.json. It lacks 2 default settings, and there is no terminal to ask on; \
+             `darkmux init --dry-run` lists them. Run `darkmux init` on a terminal to add them, or `darkmux config set \
+             <key> <value>` for one"
+        );
+        assert_eq!(
+            line(GapOutcome::DryRun, &two),
+            "config: already present at /c.json. It lacks 2 default settings; a run on a terminal would ask before \
+             adding them: `redis.*`, `d`"
+        );
+        assert_eq!(
+            line(GapOutcome::ChangedMeanwhile, &two),
+            "config: left as it is at /c.json: the file changed while the question was open, so 2 default settings not \
+             added. Run `darkmux init` again"
+        );
+        let report = |gap: Option<ConfigGap>| InitReport {
+            config_path: Some("/c.json".into()),
+            config_already_present: true,
+            engine_set: Some("local-8080".into()),
+            config_gap: gap.and_then(ConfigGap::without_the_engine),
+            ..Default::default()
+        };
+        let only_the_engine = ConfigGap { missing: vec!["default_engine".into()], outcome: GapOutcome::Declined };
+        for gap in [None, Some(only_the_engine)] {
+            assert_eq!(
+                config_line(&report(gap)).unwrap(),
+                "config: set `default_engine` at /c.json; your other values were kept"
+            );
+        }
+        let changed = ConfigGap { missing: vec!["default_engine".into(), "d".into()], outcome: GapOutcome::ChangedMeanwhile };
+        let line = config_line(&report(Some(changed))).unwrap();
+        assert!(line.starts_with("config: set only `default_engine` at /c.json: the file changed"), "{line}");
+        assert!(line.contains("so 1 default setting not added"), "{line}");
+    }
+
+    #[test]
+    fn the_missing_settings_question_names_each_and_shows_a_mark_in_the_path_as_text() {
+        let missing = ["redis.*".to_string(), "d".to_string()];
+        assert_eq!(
+            missing_settings_question(Path::new("/p/\u{200f}c.json"), &missing),
+            "darkmux init: /p/\\u{200f}c.json lacks 2 default settings: `redis.*`, `d`. Add them, keeping your own values?"
+        );
+    }
+
+    #[test]
+    fn the_engine_question_shows_a_mark_in_what_it_names_as_text() {
+        assert_eq!(
+            engine_question("http://h/\u{200f}v1", "set `m\u{200f}`"),
+            "an engine answers at http://h/\\u{200f}v1. Should init set `m\\u{200f}`?"
         );
     }
 
@@ -1424,7 +1840,7 @@ mod tests {
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()); }
 
-        let (path, created, _) = bootstrap_config(false).unwrap();
+        let (path, created, _) = bootstrap_config(false, &mut TerminalConfirm).unwrap();
         assert!(created, "fresh config is created");
         assert_eq!(path, tmp.path().join("config.json"));
         let cfg: DarkmuxConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1465,10 +1881,10 @@ mod tests {
         assert_ne!(cfg.machine_id.as_deref(), Some("my-machine"));
         assert!(cfg.dirs.is_none(), "derived dirs are surfaced by doctor, not frozen");
 
-        let (path2, created2, completed2) = bootstrap_config(false).unwrap();
+        let (path2, created2, gap2) = bootstrap_config(false, &mut TerminalConfirm).unwrap();
         assert_eq!(path2, path);
         assert!(!created2, "existing config is left untouched");
-        assert!(completed2.is_empty(), "a full config has nothing to complete: {completed2:?}");
+        assert_eq!(gap2, None, "a full config lacks nothing");
 
         unsafe {
             match prev {
@@ -1485,7 +1901,7 @@ mod tests {
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()); }
 
-        let (path, created, _) = bootstrap_config(true).unwrap();
+        let (path, created, _) = bootstrap_config(true, &mut TerminalConfirm).unwrap();
         assert!(created, "dry-run reports the intent to create");
         assert!(!path.exists(), "dry-run writes nothing");
 

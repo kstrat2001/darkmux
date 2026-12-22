@@ -84,6 +84,28 @@ darkmux release.
 
 ### Fixed
 
+- **`darkmux init` asks before it changes an existing `config.json` (#3962).** Since 5.12 a re-run
+  added every default setting the file lacked and said so afterwards. It now names them and asks on
+  the terminal; a no, or an empty answer, leaves the file byte-identical. With no terminal to ask on
+  (a script, an agent, a pipe) the file is left alone, and the output says how many settings are
+  missing and how to add them. `--dry-run` says what it would ask, and `--force` is not a yes. The
+  engine `init` finds answering is likewise recorded in an existing `config.json` only after a yes,
+  to a question that names everything it writes; `--engine-url` still records without one. With
+  several engines answering, Enter at the menu now records none instead of the first. A first `init` still writes the full file, and
+  skills refresh whatever the answer.
+  An existing `profiles.json` is asked about too: on a re-run, `init` names the worker and utility
+  model changes it would make and writes them only after a yes. With no terminal it leaves the file
+  and lists them. A registry `init` creates in the same run is still filled without a question.
+  Each file has its own consent: when `config.json` is missing but `profiles.json` exists, `init`
+  creates the config and still asks before it adds an engine or models to `profiles.json`.
+  `--dry-run` also says a real run would ask before any change to the models when only the shipped
+  utility model binding is left for `init` to change.
+- **`darkmux init` says exactly what it writes to `profiles.json` (#3962).** `--dry-run --engine-url`
+  names the model changes the run makes without a question, instead of saying it would ask. A question
+  names the profiles that still hold `<your-worker-model-id>`, and only those are filled; the file's
+  `_comment` stays as it is. A profile named `utility` is no longer taken for the utility model binding,
+  which could leave the file invalid. An edit that would not parse, or would change anything else, is
+  refused. The engine menu promises no write that `init` would then refuse.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
   event and ends the stream ("The model called 'read_file' which is not among the offered

@@ -32,6 +32,39 @@ fn cmd_init_with(
     crate::cmd_init(InitOptions { with_hook, with_claude_md, with_agents_md, force, dry_run, ..Default::default() })
 }
 
+/// No test in this file reads a real terminal. Why: #3962.
+fn init(opts: &InitOptions) -> Result<InitReport> {
+    init_asking(opts, &mut Says::new(None))
+}
+
+struct Says<'a> {
+    answer: Option<bool>,
+    asked: Vec<String>,
+    meanwhile: Box<dyn FnMut() + 'a>,
+}
+
+impl Says<'_> {
+    fn new(answer: Option<bool>) -> Self {
+        Self { answer, asked: Vec::new(), meanwhile: Box::new(|| {}) }
+    }
+}
+
+impl Confirm for Says<'_> {
+    fn confirm(&mut self, question: &str) -> Option<bool> {
+        self.asked.push(question.to_string());
+        (self.meanwhile)();
+        self.answer
+    }
+}
+
+fn init_saying_yes() -> Result<InitReport> {
+    init_asking(&opts(), &mut Says::new(Some(true)))
+}
+
+fn gap(r: &InitReport) -> &ConfigGap {
+    r.config_gap.as_ref().expect("the config lacks settings")
+}
+
 struct InitEnv {
     state: IsolatedState,
     home: TempDir,
@@ -215,8 +248,9 @@ fn a_first_run_writes_the_registry_config_and_skills_and_fills_the_worker() {
     assert_eq!(r.profile_registry_path.as_deref(), Some(env.registry().as_path()));
     assert!(r.profile_registry_created && !r.profile_registry_already_present);
     let reg = env.read_registry();
-    assert!(!reg.contains(PLACEHOLDER_MODEL_ID), "every placeholder filled: {reg}");
-    assert_eq!(reg.matches("tiny-llm").count(), EXAMPLE_PROFILES_JSON.matches(PLACEHOLDER_MODEL_ID).count());
+    assert!(!has_placeholder_slot(&reg), "every placeholder filled: {reg}");
+    assert_eq!(reg.matches("tiny-llm").count(), 3, "the three worker profiles, not the comment");
+    assert_eq!(r.worker_profiles_filled, ["fast", "balanced", "deep"]);
     assert_eq!(r.worker_model_filled.as_deref(), Some("tiny-llm"));
     assert_eq!(r.worker_model_unfilled_reason, None);
     assert_eq!(r.utility_model_filled, None);
@@ -325,16 +359,22 @@ fn a_dry_run_over_an_existing_install_reports_it_present_and_touches_nothing() {
     assert_eq!(env.lms_calls(), "ps --json\n");
 }
 
+/// Why: #3962.
 #[test]
 #[serial_test::serial]
 fn an_existing_configs_values_are_never_overwritten_even_with_force() {
     darkmux_types::run_in_own_process!();
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
-    fs::write(env.config(), "{ \"machine_id\": \"operator-named\", \"redis\": { \"port\": 7000 } }\n").unwrap();
+    let mine = "{ \"machine_id\": \"operator-named\", \"redis\": { \"port\": 7000 } }\n";
+    fs::write(env.config(), mine).unwrap();
+    let forced = InitOptions { force: true, ..opts() };
 
-    let r = init(&InitOptions { force: true, ..opts() }).unwrap();
+    let r = init(&forced).unwrap();
+    assert_eq!(gap(&r).outcome, GapOutcome::NoTerminal, "--force is not a yes");
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), mine);
 
+    let r = init_asking(&forced, &mut Says::new(Some(true))).unwrap();
     assert!(r.config_already_present && !r.config_created);
     let cfg: Value = serde_json::from_str(&fs::read_to_string(env.config()).unwrap()).unwrap();
     assert_eq!(cfg["machine_id"], "operator-named");
@@ -342,37 +382,79 @@ fn an_existing_configs_values_are_never_overwritten_even_with_force() {
     assert_eq!(cfg["redis"]["enabled"], false, "the block's missing default is added beside it");
 }
 
-/// Why: #3656.
+/// Why: #3656, #3962.
 #[test]
 #[serial_test::serial]
-fn a_partial_config_is_completed_with_the_defaults_it_lacks() {
+fn a_partial_config_is_completed_with_the_defaults_it_lacks_after_a_yes() {
     darkmux_types::run_in_own_process!();
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
-    fs::write(env.config(), "{\n  \"lms_bin\": \"/opt/lms\"\n}\n").unwrap();
+    fs::write(env.config(), "{\n  \"serve\": { \"port\": 9000 },\n  \"lms_bin\": \"/opt/lms\"\n}\n").unwrap();
 
-    let r = init(&opts()).unwrap();
+    let mut yes = Says::new(Some(true));
+    let r = init_asking(&opts(), &mut yes).unwrap();
 
     assert!(r.config_already_present && !r.config_created);
-    assert!(r.config_completed.iter().any(|k| k.starts_with("redis")), "{:?}", r.config_completed);
-    assert!(!r.config_completed.contains(&"lms_bin".to_string()), "the operator's own key is not added");
-    let cfg: darkmux_types::config::DarkmuxConfig =
-        serde_json::from_str(&fs::read_to_string(env.config()).unwrap()).unwrap();
+    let missing = &gap(&r).missing;
+    assert_eq!(gap(&r).outcome, GapOutcome::Added);
+    assert_eq!(yes.asked, [missing_settings_question(&env.config(), missing)]);
+    assert!(missing.contains(&"redis.*".to_string()) && missing.contains(&"serve.bind".to_string()), "{missing:?}");
+    assert!(!missing.contains(&"lms_bin".to_string()), "the operator's own key is not added");
+    let text = fs::read_to_string(env.config()).unwrap();
+    assert!(text.find("\"serve\"") < text.find("\"lms_bin\""), "the operator's key order is kept: {text}");
+    assert!(text.find("\"lms_bin\"") < text.find("\"redis\""), "{text}");
+    let cfg: darkmux_types::config::DarkmuxConfig = serde_json::from_str(&text).unwrap();
     assert_eq!(cfg.lms_bin.as_deref(), Some("/opt/lms"));
-    assert_eq!(cfg.machine_id, None, "the machine keeps its hostname name: {:?}", r.config_completed);
+    assert_eq!(cfg.machine_id, None, "the machine keeps its hostname name: {missing:?}");
     assert_eq!(cfg.redis.as_ref().and_then(|x| x.enabled), Some(false));
     assert_eq!(cfg.redis.as_ref().and_then(|x| x.host.clone()), None, "absent host assembles no Redis URL");
     assert_eq!(cfg.audit.as_ref().and_then(|x| x.dir.clone()), None, "the audit dir stays derived from the root");
     assert_eq!(cfg.hooks.as_ref().and_then(|x| x.outbox_dir.clone()), None, "the outbox stays derived from the root");
     for kept_absent in ["machine_id", "redis.host", "audit.dir", "hooks.outbox_dir"] {
-        assert!(!r.config_completed.iter().any(|k| k == kept_absent), "{kept_absent}: {:?}", r.config_completed);
+        assert!(!missing.iter().any(|k| k == kept_absent), "{kept_absent}: {missing:?}");
     }
     assert!(cfg.schema_version.is_some());
 
-    let before = fs::read_to_string(env.config()).unwrap();
-    let again = init(&opts()).unwrap();
-    assert!(again.config_completed.is_empty(), "{:?}", again.config_completed);
-    assert_eq!(fs::read_to_string(env.config()).unwrap(), before);
+    let mut again = Says::new(Some(true));
+    let r = init_asking(&opts(), &mut again).unwrap();
+    assert_eq!((r.config_gap, again.asked.len()), (None, 0), "nothing left to ask about");
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), text);
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_partial_config_is_left_byte_identical_without_a_yes_and_the_skills_still_refresh() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    let mine = "{\"lms_bin\":   \"/opt/lms\"}";
+    fs::write(env.config(), mine).unwrap();
+    init(&opts()).unwrap();
+    for (answer, outcome) in [(Some(false), GapOutcome::Declined), (None, GapOutcome::NoTerminal)] {
+        let r = init_asking(&opts(), &mut Says::new(answer)).unwrap();
+        assert_eq!(gap(&r).outcome, outcome);
+        assert_eq!(fs::read_to_string(env.config()).unwrap(), mine, "{outcome:?}");
+        assert!(!r.skills_overwritten.is_empty(), "{outcome:?}: the skills are refreshed");
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_config_edited_while_the_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    fs::write(env.config(), "{}\n").unwrap();
+    let theirs = "{\"lms_bin\": \"/set/meanwhile\"}\n";
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| fs::write(env.config(), theirs).unwrap());
+
+    let r = init_asking(&opts(), &mut yes).unwrap();
+
+    assert_eq!(gap(&r).outcome, GapOutcome::ChangedMeanwhile);
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), theirs);
 }
 
 #[test]
@@ -382,14 +464,17 @@ fn a_dry_run_or_an_unreadable_config_is_not_completed() {
     let env = InitEnv::new();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
     fs::write(env.config(), "{\"lms_bin\": \"/opt/lms\"}\n").unwrap();
-    let r = init(&InitOptions { dry_run: true, ..opts() }).unwrap();
-    assert!(r.config_completed.contains(&"default_engine".to_string()), "{:?}", r.config_completed);
+    let mut yes = Says::new(Some(true));
+    let r = init_asking(&InitOptions { dry_run: true, ..opts() }, &mut yes).unwrap();
+    assert_eq!(gap(&r).outcome, GapOutcome::DryRun);
+    assert!(gap(&r).missing.contains(&"default_engine".to_string()), "{:?}", r.config_gap);
     assert_eq!(fs::read_to_string(env.config()).unwrap(), "{\"lms_bin\": \"/opt/lms\"}\n");
 
     fs::write(env.config(), "not json\n").unwrap();
-    let r = init(&opts()).unwrap();
-    assert!(r.config_completed.is_empty());
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    assert_eq!(r.config_gap, None);
     assert_eq!(fs::read_to_string(env.config()).unwrap(), "not json\n");
+    assert!(yes.asked.is_empty(), "neither asks: {:?}", yes.asked);
 }
 
 // ── fill_worker_model, through init ───────────────────────────────────────
@@ -448,7 +533,7 @@ fn the_worker_fill_picks_by_loaded_then_largest_that_fits_and_says_why_when_it_c
             Ok(id) => {
                 assert_eq!(r.worker_model_filled.as_deref(), Some(id), "{}", case.name);
                 assert_eq!(r.worker_model_unfilled_reason, None, "{}", case.name);
-                assert!(!reg.contains(PLACEHOLDER_MODEL_ID), "{}", case.name);
+                assert!(!has_placeholder_slot(&reg), "{}", case.name);
                 assert!(reg.contains(&format!("\"id\": \"{id}\"")), "{}: {reg}", case.name);
             }
             Err(fragment) => {
@@ -558,7 +643,7 @@ fn a_registry_that_cannot_be_written_is_reported_by_both_halves() {
     if !make_read_only(&env.registry()) {
         return;
     }
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
     let reason = r.worker_model_unfilled_reason.expect("a reason");
     assert!(reason.starts_with("writing ") && reason.contains("profiles.json"), "{reason}");
     assert_eq!(r.worker_model_filled, None);
@@ -568,7 +653,7 @@ fn a_registry_that_cannot_be_written_is_reported_by_both_halves() {
     env.write_registry(&example_without_placeholder());
     env.lms(&[model("other-4b", 2 * GB, "llm")], &[]);
     assert!(make_read_only(&env.registry()));
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
     let reason = r.utility_model_unfilled_reason.expect("a reason");
     assert!(reason.starts_with("writing ") && reason.contains("profiles.json"), "{reason}");
     assert_eq!(r.utility_model_filled, None);
@@ -638,7 +723,7 @@ fn the_utility_fill_rewrites_only_the_shipped_binding_and_only_when_it_is_missin
         let env = InitEnv::new();
         env.write_registry(&case.registry);
         env.lms(&case.catalog, &[]);
-        let r = init(&opts()).unwrap();
+        let r = init_saying_yes().unwrap();
         let after = env.read_registry();
         assert_eq!(r.worker_model_unfilled_reason, None, "{}", case.name);
         match case.want {
@@ -685,7 +770,7 @@ fn an_8gb_machine_with_no_ai_headroom_registers_no_utility_model() {
         env.lms(&catalog, &[]);
         env.headroom(Some(0));
 
-        let r = init(&opts()).unwrap();
+        let r = init_saying_yes().unwrap();
 
         let reg = load(&env);
         assert_eq!(reg.utility_model_id(), None, "{name}: no utility registered: {}", env.read_registry());
@@ -713,7 +798,7 @@ fn a_tight_machine_gets_the_utility_window_its_headroom_can_hold() {
     let rate = darkmux_profiles::model_ledger::fallback_kv_rate_for_size(utility);
     env.headroom(Some(worker + utility + 2 * 64_000 * rate));
 
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
 
     assert_eq!(r.utility_model_n_ctx, Some(64_000));
     assert_eq!(r.utility_model_unregistered_reason, None);
@@ -733,7 +818,7 @@ fn a_utility_window_below_the_smallest_worker_window_is_not_registered() {
     let rate = darkmux_profiles::model_ledger::fallback_kv_rate_for_size(utility);
     env.headroom(Some(utility + 2 * 20_000 * rate));
 
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
 
     let reason = r.utility_model_unregistered_reason.unwrap_or_default();
     assert!(reason.contains("20000-token") && reason.contains("32000 tokens"), "{reason}");
@@ -788,7 +873,7 @@ fn a_fresh_install_fills_the_worker_and_the_utility_in_one_run() {
     assert_eq!(r.worker_model_filled.as_deref(), Some("only-llm"));
     assert_eq!(r.utility_model_filled.as_deref(), Some("only-llm"));
     let reg = env.read_registry();
-    assert!(!reg.contains(PLACEHOLDER_MODEL_ID));
+    assert!(!has_placeholder_slot(&reg));
     assert_eq!(utility_in(&reg), "only-llm");
 }
 
@@ -1194,7 +1279,7 @@ fn a_fresh_init_records_the_only_answering_server_and_plans_its_one_model() {
     let resolved = darkmux_types::default_engine::resolve(&id, darkmux_types::config_access::Source::Config, &reg);
     assert!(resolved.is_ok(), "{resolved:?}");
     assert_eq!(r.worker_model_filled.as_deref(), Some("mlx-community/Qwen3-4B-4bit"));
-    assert!(!env.read_registry().contains(PLACEHOLDER_MODEL_ID));
+    assert!(!has_placeholder_slot(&env.read_registry()));
     assert_eq!(r.models_engine.as_deref(), Some(id.as_str()));
     let utility = r.utility_model_unregistered_reason.unwrap_or_default();
     assert!(utility.contains("does not list") && utility.contains(shipped_utility()), "{utility}");
@@ -1375,7 +1460,7 @@ fn a_config_that_refuses_the_engine_puts_the_registry_back() {
     fs::write(env.config(), "{ not json").unwrap();
     let (_base, server) = serve_models(&["m/one"], 1);
 
-    let r = init(&opts()).unwrap();
+    let r = init_asking(&opts(), &mut Says::new(Some(true))).unwrap();
     server.join().unwrap();
 
     let why = r.engine_unrecorded.clone().unwrap_or_default();
@@ -1383,6 +1468,206 @@ fn a_config_that_refuses_the_engine_puts_the_registry_back() {
     assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "the endpoint was taken back out");
     assert_eq!(fs::read_to_string(env.config()).unwrap(), "{ not json", "the config is not rewritten");
     assert_eq!(r.models_engine, None, "an engine not recorded is not planned on");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_answering_server_is_recorded_in_an_existing_config_only_after_a_yes() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let full = serde_json::to_string(&default_config().unwrap()).unwrap();
+    let (base, server) = serve_models(&["m/one"], 4);
+    let id = format!("local-{}", port_of(&base));
+    for (answer, dry_run, why) in [
+        (Some(true), true, "would ask first: an engine answers at "),
+        (None, false, "no terminal to ask on. `darkmux init --engine-url http://127.0.0.1:"),
+        (Some(false), false, "not confirmed. `darkmux init --engine-url http://127.0.0.1:"),
+    ] {
+        env.write_registry(EXAMPLE_PROFILES_JSON);
+        fs::write(env.config(), &full).unwrap();
+        let mut says = Says::new(answer);
+        let r = init_asking(&InitOptions { dry_run, ..opts() }, &mut says).unwrap();
+        let unrecorded = r.engine_unrecorded.unwrap_or_default();
+        assert!(unrecorded.contains(why), "{unrecorded}");
+        assert_eq!(fs::read_to_string(env.config()).unwrap(), full, "{why}");
+        assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "{why}: no half record");
+        assert_eq!(says.asked.is_empty(), dry_run, "a dry run asks nobody");
+    }
+    let mut yes = Says::new(Some(true));
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    server.join().unwrap();
+    assert_eq!(yes.asked.len(), 1, "{:?}", yes.asked);
+    assert_eq!((r.engine_unrecorded, config_engine(&env)), (None, Some(id)));
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_existing_registry_beside_a_new_config_takes_the_engine_only_after_a_yes() {
+    darkmux_types::run_in_own_process!();
+    for (answer, dry_run, why) in [
+        (Some(true), true, "would ask first: an engine answers at "),
+        (None, false, "it changes an existing profiles.json, and there is no terminal to ask on. `darkmux init --engine-url "),
+        (Some(false), false, "not confirmed. `darkmux init --engine-url "),
+        (Some(true), false, ""),
+    ] {
+        let mut env = InitEnv::new();
+        env.lms_missing();
+        env.write_registry(EXAMPLE_PROFILES_JSON);
+        let (base, server) = serve_models(&["m/one"], 1);
+        let mut says = Says::new(answer);
+
+        let r = init_asking(&InitOptions { dry_run, ..opts() }, &mut says).unwrap();
+        server.join().unwrap();
+
+        let unrecorded = r.engine_unrecorded.unwrap_or_default();
+        assert!(unrecorded.contains(why), "{why}: {unrecorded}");
+        assert!(r.config_created, "{why}: a missing config needs no question");
+        assert_eq!(says.asked.len(), usize::from(!dry_run), "{why}: {:?}", says.asked);
+        assert_eq!(env.config().exists(), !dry_run, "{why}");
+        if why.is_empty() {
+            for named in ["add that endpoint", "`m/one`", "remove the utility model binding"] {
+                assert!(says.asked[0].contains(named), "{named} not in {:?}", says.asked);
+            }
+            assert_eq!(config_engine(&env), Some(format!("local-{}", port_of(&base))));
+            assert_eq!(r.worker_model_filled.as_deref(), Some("m/one"));
+            continue;
+        }
+        assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "{why}: byte-identical");
+        assert!(dry_run || config_engine(&env).as_deref() == Some("lmstudio"), "{why}: no half record");
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_engine_that_changes_only_a_new_config_is_recorded_without_a_question() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let (base, server) = serve_models(&["a/one", shipped_utility()], 1);
+    let known = format!("\"endpoints\": {{ \"mine\": {{ \"url\": \"{base}\" }},");
+    let registry = EXAMPLE_PROFILES_JSON.replacen("\"endpoints\": {", &known, 1);
+    env.write_registry(&registry);
+    let mut says = Says::new(Some(false));
+
+    let r = init_asking(&opts(), &mut says).unwrap();
+    server.join().unwrap();
+
+    assert!(says.asked.is_empty(), "{:?}", says.asked);
+    assert_eq!((r.engine_unrecorded, config_engine(&env).as_deref()), (None, Some("mine")));
+    assert_eq!(env.read_registry(), registry);
+}
+
+/// A yes to the engine question, with `edit` made while it is open.
+fn yes_to_the_engine_with(edit: impl Fn(&InitEnv, &str)) -> (InitEnv, InitReport, String) {
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let full = serde_json::to_string(&default_config().unwrap()).unwrap();
+    fs::write(env.config(), &full).unwrap();
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    let (_base, server) = serve_models(&["m/one"], 1);
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| edit(&env, &full));
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    server.join().unwrap();
+    assert_eq!(yes.asked.len(), 1, "{:?}", yes.asked);
+    drop(yes);
+    (env, r, full)
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_registry_edited_while_the_engine_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let mine = format!("{EXAMPLE_PROFILES_JSON}\n\n");
+    let (env, r, full) = yes_to_the_engine_with(|env, _| env.write_registry(&mine));
+    let why = r.engine_unrecorded.unwrap_or_default();
+    assert!(why.contains("profiles.json changed") && why.contains("nothing was written"), "{why}");
+    assert_eq!(env.read_registry(), mine);
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), full, "no half record");
+    let reason = r.worker_model_unfilled_reason.unwrap_or_default();
+    assert!(reason.contains("an engine answers but is not recorded"), "no LM Studio advice: {reason}");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_engine_set_while_the_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let theirs = |full: &str| full.replace("\"default_engine\":\"lmstudio\"", "\"default_engine\":\"theirs\"");
+    let (env, r, full) = yes_to_the_engine_with(|env, full| fs::write(env.config(), theirs(full)).unwrap());
+    let why = r.engine_unrecorded.unwrap_or_default();
+    assert!(why.contains("config.json changed") && why.contains("nothing was written"), "{why}");
+    assert_eq!(config_engine(&env).as_deref(), Some("theirs"));
+    assert!(r.engine_offer.is_empty(), "theirs is not offered a replacement: {:?}", r.engine_offer);
+    assert_eq!(fs::read_to_string(env.config()).unwrap(), theirs(&full));
+    assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "no half record");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_config_deleted_while_the_engine_question_is_open_is_not_recreated() {
+    darkmux_types::run_in_own_process!();
+    let (env, r, _) = yes_to_the_engine_with(|env, _| fs::remove_file(env.config()).unwrap());
+    assert!(r.engine_unrecorded.is_some_and(|why| why.contains("config.json changed")));
+    assert!(!env.config().exists());
+    assert_eq!(env.read_registry(), EXAMPLE_PROFILES_JSON, "no half record");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn the_engine_question_names_everything_a_yes_writes() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let full = serde_json::to_string(&default_config().unwrap()).unwrap();
+    fs::write(env.config(), &full).unwrap();
+    let (base, server) = serve_models(&["m/one"], 2);
+    let id = format!("local-{}", port_of(&base));
+    let mut no = Says::new(Some(false));
+    init_asking(&opts(), &mut no).unwrap();
+    let asked = no.asked.concat();
+    let config = env.config().display().to_string();
+    for named in [base.as_str(), &format!("`{id}`"), "`default_engine`", &config, "add that endpoint", "`m/one`", "remove the utility model binding"] {
+        assert!(asked.contains(named), "{named} not in {asked}");
+    }
+
+    let known = format!("\"endpoints\": {{ \"mine\": {{ \"url\": \"{base}\" }},");
+    env.write_registry(&EXAMPLE_PROFILES_JSON.replacen("\"endpoints\": {", &known, 1).replace(shipped_utility(), "m/one"));
+    let mut no = Says::new(Some(false));
+    init_asking(&opts(), &mut no).unwrap();
+    server.join().unwrap();
+    let asked = no.asked.concat();
+    assert!(asked.contains("`mine`") && asked.contains("`m/one`"), "{asked}");
+    assert!(!asked.contains("add that endpoint") && !asked.contains("utility"), "names only what it will write: {asked}");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn the_skills_are_installed_before_the_question_is_asked() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
+    fs::write(env.config(), "{}\n").unwrap();
+    let mut seen = false;
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| {
+        seen = env.skills_dir().join("darkmux-status/SKILL.md").is_file();
+        let mut p = fs::metadata(env.config()).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(env.config(), p).unwrap();
+    });
+    let failed = init_asking(&opts(), &mut yes);
+    drop(yes);
+    assert!(failed.is_err(), "the config could not be written: {failed:?}");
+    assert!(seen, "a Ctrl-C at the question leaves the skills refreshed");
 }
 
 /// Why: #3287.
@@ -1518,7 +1803,7 @@ fn a_symlinked_registry_stays_a_link_when_init_fills_it() {
     std::os::unix::fs::symlink(&real, env.registry()).unwrap();
     env.lms(&[model("tiny-llm", TINY, "llm")], &[]);
 
-    let r = init(&opts()).unwrap();
+    let r = init_saying_yes().unwrap();
 
     assert_eq!(r.worker_model_filled.as_deref(), Some("tiny-llm"));
     assert!(fs::symlink_metadata(env.registry()).unwrap().file_type().is_symlink(), "still a link");
@@ -1542,6 +1827,10 @@ impl InitEnv {
     }
 }
 
+fn left(why: LeftWhy, changes: &[String]) -> RegistryLeft {
+    RegistryLeft { why, changes: changes.to_vec() }
+}
+
 /// Why: #3725.
 #[test]
 #[serial_test::serial]
@@ -1551,7 +1840,7 @@ fn init_leaves_a_registry_it_did_not_create_byte_identical_and_names_what_it_wou
     let one_llm = vec![model("tiny-llm", TINY, "llm"), model("other-4b", 2 * GB, "llm")];
     let unbind = format!("remove the utility model binding (`{}`): this machine cannot serve it", shipped_utility());
     let rebind = format!("bind the utility model `other-4b` in place of `{}`", shipped_utility());
-    let fill = "name `other-4b` as the worker model in place of `<your-worker-model-id>`".to_string();
+    let fill = "name `other-4b` as the worker model in place of `<your-worker-model-id>` in profiles `fast`, `balanced` and `deep`".to_string();
     let cases = [
         (example_without_placeholder(), nothing, vec![unbind]),
         (EXAMPLE_PROFILES_JSON.to_string(), one_llm, vec![fill, rebind]),
@@ -1571,7 +1860,7 @@ fn init_leaves_a_registry_it_did_not_create_byte_identical_and_names_what_it_wou
             assert_eq!(&fs::read_to_string(&xdg).unwrap(), registry, "{label}: byte-identical");
             assert!(!root.join("profiles.json").exists(), "{label}: no second registry shadows it");
             assert!(root.join("config.json").is_file(), "{label}: the rest of init still ran");
-            assert_eq!(r.registry_left.as_ref(), Some(changes), "{label}");
+            assert_eq!(r.registry_left.as_ref(), Some(&left(LeftWhy::NotCreatedByInit, changes)), "{label}");
             assert_eq!(r.worker_model_filled, None, "{label}");
             assert_eq!(r.utility_model_filled, None, "{label}");
             assert_eq!(r.utility_model_n_ctx, None, "{label}");
@@ -1609,7 +1898,7 @@ fn init_adds_an_endpoint_to_a_registry_it_did_not_create_only_when_engine_url_na
     assert!(text.contains(&base), "the flag is consent to add the endpoint");
     assert!(has_placeholder_slot(&text), "but not to fill the models");
     assert_eq!(utility_in(&text), shipped_utility());
-    assert!(r.registry_left.is_some_and(|c| c.iter().any(|l| l.contains("`m/one`"))));
+    assert!(r.registry_left.is_some_and(|l| l.changes.iter().any(|l| l.contains("`m/one`"))));
     assert!(!env.registry().exists());
 }
 
@@ -1622,7 +1911,7 @@ fn a_registry_that_would_not_change_is_left_with_nothing_to_name() {
     env.xdg_registry(&example_without_placeholder());
     env.lms(&[model("tiny-llm", TINY, "llm"), model(shipped_utility(), 2 * GB, "llm")], &[]);
 
-    assert_eq!(init(&opts()).unwrap().registry_left, Some(Vec::new()));
+    assert_eq!(init(&opts()).unwrap().registry_left, Some(left(LeftWhy::NotCreatedByInit, &[])));
 
     let root = env.registry();
     fs::write(&root, example_without_placeholder()).unwrap();
@@ -1633,14 +1922,42 @@ fn a_registry_that_would_not_change_is_left_with_nothing_to_name() {
 fn the_registry_lines_say_which_file_is_in_use_and_what_was_left_out() {
     let path = Path::new("/h/.config/darkmux/profiles.json");
     let lines = |r: &InitReport| registry_lines(path, r);
-    let left = InitReport { registry_left: Some(vec!["do a thing".into()]), profile_registry_already_present: true, ..Default::default() };
+    let left_for = |why| InitReport {
+        registry_left: Some(left(why, &["do a thing".to_string()])),
+        profile_registry_already_present: true,
+        ..Default::default()
+    };
+    let not_ours = "profile registry: in use at /h/.config/darkmux/profiles.json, which init did not create; ";
+    let heads = [
+        (LeftWhy::NotCreatedByInit, format!("{not_ours}left as it is")),
+        (LeftWhy::Declined, "profile registry: left as it is at /h/.config/darkmux/profiles.json: not confirmed".to_string()),
+        (
+            LeftWhy::NoTerminal,
+            "profile registry: left as it is at /h/.config/darkmux/profiles.json: it already existed, and there is no terminal to ask on".to_string(),
+        ),
+        (
+            LeftWhy::WouldAsk,
+            "profile registry: already present at /h/.config/darkmux/profiles.json; a run on a terminal would ask before any change to its models".to_string(),
+        ),
+    ];
+    for (why, head) in heads {
+        assert_eq!(lines(&left_for(why)), [head, "  init would do a thing; edit the file to do it".to_string()]);
+    }
     assert_eq!(
-        lines(&left),
+        lines(&left_for(LeftWhy::WouldFill)),
         [
-            "profile registry: in use at /h/.config/darkmux/profiles.json, which init did not create; left as it is",
-            "  init would do a thing; edit the file to do it"
+            "profile registry: already present at /h/.config/darkmux/profiles.json; `--engine-url` is the yes, so a run would change its models without asking",
+            "  it would do a thing",
         ]
     );
+    let named = |added, unrecorded: Option<&str>| {
+        let found = crate::init_engine::Found::Server { id: None, url: "http://h/v1".into(), models: vec![] };
+        let engine = Outcome::Chosen { found, endpoint: Some("h".into()), added, others: vec![], how: crate::init_engine::How::Only };
+        lines(&InitReport { engine: Some(engine), engine_unrecorded: unrecorded.map(String::from), ..left_for(LeftWhy::NotCreatedByInit) }).remove(0)
+    };
+    assert_eq!(named(true, None), format!("{not_ours}only the `--engine-url` endpoint is added to it"));
+    assert_eq!(named(false, None), format!("{not_ours}left as it is"));
+    assert_eq!(named(true, Some("refused")), format!("{not_ours}left as it is"));
     let present = InitReport { profile_registry_already_present: true, ..Default::default() };
     assert_eq!(lines(&present), ["profile registry: already present at /h/.config/darkmux/profiles.json"]);
     let created = InitReport { profile_registry_created: true, ..Default::default() };
@@ -1654,4 +1971,291 @@ fn a_utility_change_names_the_window_and_the_binding_only_when_they_moved() {
     assert_eq!(utility_changes(EXAMPLE_PROFILES_JSON, &sized), ["size the utility model's window to 4096 tokens"]);
     assert!(utility_changes(EXAMPLE_PROFILES_JSON, EXAMPLE_PROFILES_JSON).is_empty());
     assert!(utility_changes("{}", "{}").is_empty());
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn an_existing_registry_is_filled_only_after_a_yes() {
+    darkmux_types::run_in_own_process!();
+    let changes = [
+        "name `other-4b` as the worker model in place of `<your-worker-model-id>` in profiles `fast`, `balanced` and `deep`".to_string(),
+        format!("bind the utility model `other-4b` in place of `{}`", shipped_utility()),
+    ];
+    for (answer, why) in [(Some(true), None), (Some(false), Some(LeftWhy::Declined)), (None, Some(LeftWhy::NoTerminal))] {
+        let env = InitEnv::new();
+        env.lms(&[], &[]);
+        init(&opts()).unwrap();
+        env.write_registry(EXAMPLE_PROFILES_JSON);
+        env.lms(&[model("tiny-llm", TINY, "llm"), model("other-4b", 2 * GB, "llm")], &["other-4b"]);
+        let mut says = Says::new(answer);
+
+        let r = init_asking(&opts(), &mut says).unwrap();
+
+        let question = format!(
+            "darkmux init: {} already exists. Should init {} and {}?", env.registry().display(), changes[0], changes[1]
+        );
+        assert_eq!(says.asked, [question], "{answer:?}");
+        assert_eq!(r.registry_left, why.map(|w| left(w, &changes)), "{answer:?}");
+        let filled = why.is_none().then_some("other-4b");
+        assert_eq!(r.worker_model_filled.as_deref(), filled, "{answer:?}");
+        assert_eq!(r.utility_model_filled.as_deref(), filled, "{answer:?}");
+        assert_eq!(env.read_registry() == EXAMPLE_PROFILES_JSON, why.is_some(), "{answer:?}");
+        assert_eq!(first_fix(&r).is_some(), why.is_some(), "an unfilled registry is said again at the end: {answer:?}");
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_registry_edited_while_the_fill_question_is_open_is_not_written_over() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    env.lms(&[], &[]);
+    init(&opts()).unwrap();
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    env.lms(&[model("other-4b", 2 * GB, "llm")], &["other-4b"]);
+    let mine = format!("{EXAMPLE_PROFILES_JSON}\n\n");
+    let mut yes = Says::new(Some(true));
+    yes.meanwhile = Box::new(|| env.write_registry(&mine));
+
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    drop(yes);
+
+    assert_eq!(env.read_registry(), mine);
+    assert_eq!((r.worker_model_filled, r.utility_model_filled), (None, None));
+    assert!(r.worker_model_unfilled_reason.is_some());
+}
+
+/// Why: #3725, #3962.
+#[test]
+#[serial_test::serial]
+fn a_dry_run_says_which_registry_it_would_leave_or_ask_about() {
+    darkmux_types::run_in_own_process!();
+    let left_by = |env: &InitEnv| {
+        env.lms(&[model("other-4b", 2 * GB, "llm")], &[]);
+        init(&InitOptions { dry_run: true, ..opts() }).unwrap().registry_left
+    };
+    let env = InitEnv::new();
+    assert_eq!(left_by(&env), None, "no registry yet");
+    let filled = example_without_placeholder();
+    env.write_registry(&filled);
+    assert_eq!(left_by(&env), Some(left(LeftWhy::WouldAsk, &[])), "the shipped utility binding is init's to change");
+    env.write_registry(&filled.replace(shipped_utility(), "operator/utility"));
+    assert_eq!(left_by(&env), None, "a hand-set utility");
+    let binding = format!("\"id\": \"{}\"", shipped_utility());
+    let served_elsewhere = filled.replace(&binding, &format!("{binding}, \"endpoint\": \"azure-openai\""));
+    assert_ne!(served_elsewhere, filled);
+    env.write_registry(&served_elsewhere);
+    assert_eq!(left_by(&env), None, "a utility on an endpoint darkmux does not manage");
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    assert_eq!(left_by(&env), Some(left(LeftWhy::WouldAsk, &[])));
+    let env = InitEnv::new();
+    env.xdg_registry(EXAMPLE_PROFILES_JSON);
+    assert_eq!(left_by(&env), Some(left(LeftWhy::NotCreatedByInit, &[])));
+}
+
+/// Why: #3725, #3962.
+#[test]
+#[serial_test::serial]
+fn the_engine_question_names_no_fill_for_a_registry_init_did_not_create() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    let xdg = env.xdg_registry(EXAMPLE_PROFILES_JSON);
+    let found = crate::init_engine::Found::Server { id: None, url: "http://127.0.0.1:9/v1".into(), models: vec!["m/one".into()] };
+    let says = |owned, named| {
+        let config = env.config();
+        writes_if_picked(&found, &EngineFiles::read(&xdg, &config, owned, named))
+    };
+    let fill = "name `m/one` as the worker model in place of `<your-worker-model-id>` in profiles `fast`, `balanced` and `deep`";
+    assert!(says(true, false).unwrap().contains(fill));
+    assert_eq!(says(false, false), None, "the endpoint would be refused");
+    let named = says(false, true).unwrap();
+    assert!(named.contains("add that endpoint") && !named.contains("model"), "{named}");
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_menu_line_promises_nothing_when_the_record_would_be_refused() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    let (registry, config) = (env.registry(), env.config());
+    let found = crate::init_engine::Found::Server { id: None, url: "http://127.0.0.1:9/v1".into(), models: vec!["m/one".into()] };
+    let says = || writes_if_picked(&found, &EngineFiles::read(&registry, &config, true, false));
+    assert!(says().is_some());
+    env.set("DARKMUX_PROFILES", env.home.path().join("other.json").into_os_string());
+    assert_eq!(says(), None);
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_dry_run_with_engine_url_names_the_changes_the_run_then_makes_without_asking() {
+    darkmux_types::run_in_own_process!();
+    let unbind = format!("remove the utility model binding (`{}`): this machine cannot serve it", shipped_utility());
+    let fill = "name `m/one` as the worker model in place of `<your-worker-model-id>` in profiles `fast`, `balanced` and `deep`";
+    for (registry, changes) in [
+        (EXAMPLE_PROFILES_JSON.replace(PLACEHOLDER_MODEL_ID, "m/one"), vec![unbind.clone()]),
+        (EXAMPLE_PROFILES_JSON.to_string(), vec![fill.to_string(), unbind.clone()]),
+        (EXAMPLE_PROFILES_JSON.replace(PLACEHOLDER_MODEL_ID, "m/one").replace(shipped_utility(), "my/utility"), vec![]),
+    ] {
+        let mut env = InitEnv::new();
+        env.lms_missing();
+        env.write_registry(&registry);
+        fs::write(env.config(), serde_json::to_string(&default_config().unwrap()).unwrap()).unwrap();
+        let (base, server) = serve_models(&["m/one"], 2);
+        let named = |dry_run| InitOptions { engine_url: Some(base.clone()), dry_run, ..opts() };
+
+        let dry = init(&named(true)).unwrap();
+        assert_eq!(dry.registry_left, (!changes.is_empty()).then(|| left(LeftWhy::WouldFill, &changes)));
+        assert_eq!(env.read_registry(), registry, "a dry run writes nothing");
+
+        let mut says = Says::new(Some(false));
+        let real = init_asking(&named(false), &mut says).unwrap();
+        server.join().unwrap();
+        assert!(says.asked.is_empty(), "{:?}", says.asked);
+        assert_eq!(real.registry_left, None);
+        assert_eq!(real.worker_model_filled.is_some(), changes.iter().any(|c| c == fill));
+        assert_eq!(real.utility_model_unregistered_reason.is_some(), changes.contains(&unbind));
+    }
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_dry_run_with_a_refused_engine_url_still_says_a_run_would_ask() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    env.write_registry(EXAMPLE_PROFILES_JSON);
+    env.set("DARKMUX_DEFAULT_ENGINE", "lmstudio".into());
+    let (base, server) = serve_models(&["m/one"], 1);
+    let r = init(&InitOptions { engine_url: Some(base), dry_run: true, ..opts() }).unwrap();
+    server.join().unwrap();
+    assert!(r.engine_unrecorded.is_some());
+    assert_eq!(r.registry_left, Some(left(LeftWhy::WouldAsk, &[])));
+}
+
+const UTILITY_NAMED_PROFILE: &str = r#"{ "profiles": {
+  "utility": { "models": [ { "id": "qwen/qwen3-4b-instruct-2507", "n_ctx": 32000 } ] },
+  "deep": { "models": [ { "id": "<your-worker-model-id>", "n_ctx": 200000 } ] } },
+  "default_profile": "deep" }
+"#;
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn a_profile_named_utility_is_not_the_utility_binding() {
+    darkmux_types::run_in_own_process!();
+    assert_eq!(utility_value_span(UTILITY_NAMED_PROFILE), None);
+    assert_eq!(utility_n_ctx_span(UTILITY_NAMED_PROFILE), None);
+    assert_eq!(remove_utility_binding(UTILITY_NAMED_PROFILE), None);
+    for served in ["m/one", "qwen3-4b-instruct-2507"] {
+        let mut env = InitEnv::new();
+        env.lms_missing();
+        env.write_registry(UTILITY_NAMED_PROFILE);
+        let (_base, server) = serve_models(&[served], 1);
+        let mut yes = Says::new(Some(true));
+
+        let r = init_asking(&opts(), &mut yes).unwrap();
+        server.join().unwrap();
+
+        let asked = yes.asked.concat();
+        assert!(asked.contains("in profile `deep`") && !asked.contains("utility"), "{asked}");
+        assert_eq!((r.utility_model_filled, r.utility_model_unregistered_reason), (None, None));
+        let after: Value = serde_json::from_str(&env.read_registry()).expect("still valid JSON");
+        assert_eq!(after["profiles"]["utility"]["models"][0]["id"], shipped_utility());
+        assert_eq!(after["profiles"]["deep"]["models"][0]["id"], served);
+    }
+}
+
+/// Why: #3962.
+#[test]
+fn the_utility_edits_find_the_binding_among_lookalikes_and_keep_every_other_byte() {
+    let head = r#"{ "note": "\"utility\": { \"id\": 1 }", "utility": {"id": "top"},
+  "profiles": { "utility": { "models": [ {"id": "u", "utility": {"id": "deep"}} ] } },
+  "internal" : { "#;
+    let with = |binding: &str, tail: &str| format!("{head}{binding}{tail}");
+    let text = with(r#""utility" : { "n_ctx": 9, "extra": "a } b", "id":"u" }"#, "}  }\n");
+    assert_eq!(utility_in(&text), "u");
+    assert_eq!(
+        set_utility_binding(&text, "a\"b", Some(12)).unwrap(),
+        with(r#""utility" : { "n_ctx": 12, "extra": "a } b", "id":"a\"b" }"#, "}  }\n")
+    );
+    let removed = remove_utility_binding(&text).unwrap();
+    assert_eq!(removed, format!("{}{}", head.trim_end(), "}  }\n"));
+    assert_eq!(serde_json::from_str::<Value>(&removed).unwrap()["internal"], serde_json::json!({}));
+}
+
+/// Why: #3962.
+#[test]
+fn the_worker_fill_changes_only_the_profiles_it_names() {
+    let slot = |id: &str| format!("\"id\": \"{id}\"");
+    let filled = fill_placeholder_models(EXAMPLE_PROFILES_JSON, "m/one").unwrap();
+    assert_eq!(filled, EXAMPLE_PROFILES_JSON.replace(&slot(PLACEHOLDER_MODEL_ID), &slot("m/one")));
+    let comment = |t: &str| serde_json::from_str::<Value>(t).unwrap()["_comment"].clone();
+    assert_eq!(comment(&filled), comment(EXAMPLE_PROFILES_JSON));
+
+    let partly = EXAMPLE_PROFILES_JSON.replacen(&slot(PLACEHOLDER_MODEL_ID), &slot("my/model"), 1);
+    assert_eq!(placeholder_profiles(&partly), ["balanced", "deep"]);
+    let filled = fill_placeholder_models(&partly, "m/one").unwrap();
+    assert_eq!(filled, partly.replace(&slot(PLACEHOLDER_MODEL_ID), &slot("m/one")));
+
+    let default_too = r#"{"profiles":{"p":{"description":"<your-worker-model-id>","models":[{"id":"<your-worker-model-id>"}],"default_model":"<your-worker-model-id>"}}}"#;
+    assert_eq!(
+        fill_placeholder_models(default_too, "m").unwrap(),
+        r#"{"profiles":{"p":{"description":"<your-worker-model-id>","models":[{"id":"m"}],"default_model":"m"}}}"#
+    );
+}
+
+/// Why: #3962.
+#[test]
+#[serial_test::serial]
+fn the_engine_question_names_only_the_profiles_still_holding_the_placeholder() {
+    darkmux_types::run_in_own_process!();
+    let mut env = InitEnv::new();
+    env.lms_missing();
+    let placeholder = format!("\"id\": \"{PLACEHOLDER_MODEL_ID}\"");
+    env.write_registry(&EXAMPLE_PROFILES_JSON.replacen(&placeholder, "\"id\": \"my/model\"", 1));
+    let (_base, server) = serve_models(&["m/one"], 1);
+    let mut yes = Says::new(Some(true));
+
+    let r = init_asking(&opts(), &mut yes).unwrap();
+    server.join().unwrap();
+
+    let asked = yes.asked.concat();
+    assert!(asked.contains("in profiles `balanced` and `deep`") && !asked.contains("`fast`"), "{asked}");
+    assert_eq!(r.worker_profiles_filled, ["balanced", "deep"]);
+    let after: Value = serde_json::from_str(&env.read_registry()).unwrap();
+    let ids = ["fast", "balanced", "deep"].map(|p| after["profiles"][p]["models"][0]["id"].clone());
+    assert_eq!(ids, ["my/model", "m/one", "m/one"]);
+}
+
+/// Why: #3962.
+#[test]
+fn a_registry_write_that_breaks_the_file_or_changes_more_than_its_fill_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("profiles.json");
+    let before = EXAMPLE_PROFILES_JSON;
+    fs::write(&path, before).unwrap();
+    let filled = fill_placeholder_models(before, "m/one").unwrap();
+    let unbind = UtilityPlan::Unbind(String::new());
+    let worker = Fill { worker: Some("m/one"), utility: None };
+    for (text, fill, why) in [
+        (filled.replacen('}', "", 1), worker, "no longer parse"),
+        (before.replace(PLACEHOLDER_MODEL_ID, "m/one"), worker, "exactly the values"),
+        (before.to_string(), worker, "exactly the values"),
+        (filled.clone(), Fill { worker: Some("m/two"), utility: None }, "exactly the values"),
+        (filled.clone(), Fill { worker: Some("m/one"), utility: Some(&unbind) }, "exactly the values"),
+    ] {
+        for mut edit in [RegistryEdit::in_place(&path), RegistryEdit::draft_of(&path, before)] {
+            let refused = edit.write(before, &text, fill).unwrap_err();
+            assert!(refused.contains("was not written") && refused.contains(why), "{refused}");
+            assert_eq!(edit.read().unwrap(), before);
+        }
+    }
+    RegistryEdit::in_place(&path).write(before, &filled, worker).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), filled);
 }

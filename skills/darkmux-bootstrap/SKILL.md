@@ -75,6 +75,8 @@ Outcomes:
 > darkmux init
 > ```
 
+Ask the operator to run it in their own terminal. When a `config.json` already exists and lacks default settings, `init` names them and asks there before adding any; run without a terminal (as an agent's shell is), it leaves the file alone and says how many are missing. The skills refresh either way.
+
 **C. Profiles file exists but doesn't cover the model the operator wants.** Propose `darkmux profile draft <profile-name> -m <model-id>` (pick a model id from `lms ls`) and ask the operator to add it to `~/.darkmux/profiles.json`.
 
 ## Step 4 — Validate the dispatch path
