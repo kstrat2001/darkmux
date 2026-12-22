@@ -121,8 +121,10 @@ impl<'a> AgentLoop<'a> {
                 superseded: false,
                 continues_by_note: false,
                 note_tail_bytes: None,
-                unmarked: String::new(),
+                unmarked: hb.unmarked.clone(),
                 rereads_in_a_row: 0,
+                marks: None,
+                last_reply: ReplyShape::NoField,
             },
             None => TurnAccum::default(),
         };
@@ -559,6 +561,7 @@ impl<'a> AgentLoop<'a> {
                     think_closed: self.turn.think_closed,
                     is_reasoning: self.turn.is_reasoning,
                     carries_own_opener: self.turn.carries_own_opener,
+                    unmarked: self.turn.unmarked.clone(),
                 };
                 self.write_checkpoint(Some(hand_back), None, 0);
             }
@@ -709,9 +712,11 @@ impl<'a> AgentLoop<'a> {
 
     fn read_response(&mut self, bound: CallBound, sent: Sent) -> Result<Call> {
         let Sent { mut response, runtime_cut, cut_estimate, request_message_chars, opened_a_new_turn } = sent;
+        // Read before the promotions below move the text: #3074.
+        let spent_estimate = cut_estimate.or_else(|| uncounted_cut_estimate(&response));
         self.promote_plain_text_calls(&mut response);
-        let separate_field_reasoning_before_strip = strip_reasoning(&mut response);
-        let completion_tokens = self.fold_usage(&response, cut_estimate, request_message_chars);
+        let separate_field_reasoning_before_strip = self.take_reasoning(&mut response);
+        let completion_tokens = self.fold_usage(&response, spent_estimate, request_message_chars);
         let plan = self.plan_calls(&response, runtime_cut, completion_tokens, &bound, cut_estimate);
         let choice = response
             .choices
@@ -745,6 +750,11 @@ impl<'a> AgentLoop<'a> {
             assistant_message,
             effective_finish_reason,
         })
+    }
+
+    fn take_reasoning(&mut self, response: &mut crate::lmstudio::ChatResponse) -> Option<String> {
+        self.turn.hear_reply(&response.choices.first()?.message);
+        strip_reasoning(response, self.turn.has_begun_answering())
     }
 
     fn promote_plain_text_calls(&mut self, response: &mut crate::lmstudio::ChatResponse) {
@@ -782,15 +792,15 @@ impl<'a> AgentLoop<'a> {
     fn fold_usage(
         &mut self,
         response: &crate::lmstudio::ChatResponse,
-        cut_estimate: Option<u32>,
+        spent_estimate: Option<u32>,
         request_message_chars: usize,
     ) -> Option<u32> {
         // An `Option`, so an absent count differs from zero: #414.
         let usage = response.usage.as_ref();
         let this_turn_completion_tokens: Option<u32> = usage.and_then(|u| u.completion).map(saturating_u32);
-        // A runtime-cut turn's tokens count at the runtime's estimate; the trajectory keeps
+        // An uncounted cut call's tokens count at the runtime's estimate; the trajectory keeps
         // the two apart: #3018.
-        self.state.fold_completion(this_turn_completion_tokens, cut_estimate);
+        self.state.fold_completion(this_turn_completion_tokens, spent_estimate);
         if let Some(prompt_tokens) = usage.and_then(|u| u.prompt).map(saturating_u32) {
             // Why a usage-less turn neither counts nor resets the staleness run: #854. Why
             // the reported count anchors the next estimate: #2792.
@@ -1557,8 +1567,8 @@ impl<'a> AgentLoop<'a> {
             self.limits.stall_recovery_budget,
             bound,
         );
-        // Why a note that concludes stands alone: #3858.
-        if !self.turn.concludes_by_note() {
+        // Why the note stands alone: #3858.
+        if !self.turn.replies_to_a_note() {
             self.turn.add_notes(&mut self.messages, vec![Message::system(STALL_NUDGE_MESSAGE)]);
         }
         // Only a turn with nothing banked starts fresh: #1221.
@@ -1728,10 +1738,13 @@ impl<'a> AgentLoop<'a> {
 }
 
 /// Strips `reasoning_content` (promoting it on a terminal turn with none) and returns
-/// what the field held before: #406, #1050, #2164.
-fn strip_reasoning(response: &mut crate::lmstudio::ChatResponse) -> Option<String> {
+/// what the field held before: #406, #1050, #2164. Why never once `answering`: #3966.
+fn strip_reasoning(response: &mut crate::lmstudio::ChatResponse, answering: bool) -> Option<String> {
     let choice = response.choices.first_mut()?;
     let finish = choice.finish_reason.clone();
+    if answering && finish != "length" {
+        return choice.message.reasoning_content.take();
+    }
     promote_terminal_reasoning(&mut choice.message, &finish)
 }
 

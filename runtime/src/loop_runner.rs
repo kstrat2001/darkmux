@@ -328,9 +328,12 @@ struct TurnAccum {
     continues_by_note: bool,
     /// Why one call's worth: #3866.
     note_tail_bytes: Option<usize>,
-    /// Unmarked text banked as thought because it requoted the thought: #3866.
+    /// Text banked as thought that nothing marked as thought: #3866, #3966.
     unmarked: String,
     rereads_in_a_row: u32,
+    /// The endpoint's, so it outlives the turn: #3965.
+    marks: Option<crate::cut_turn::ThinkMarks>,
+    last_reply: ReplyShape,
 }
 
 impl TurnAccum {
@@ -339,9 +342,44 @@ impl TurnAccum {
         self.abandon(messages);
     }
 
+    /// Read before the reasoning field is stripped: #3965, #3966.
+    fn hear_reply(&mut self, message: &Message) {
+        let reasoning = message.reasoning_content.as_deref().unwrap_or("");
+        let content = message.content.as_deref().unwrap_or("");
+        self.learn_marks(reasoning, content);
+        self.last_reply = match (reasoning.trim().is_empty(), content.trim().is_empty()) {
+            (true, _) => ReplyShape::NoField,
+            (false, true) => ReplyShape::OnlyReasoned,
+            (false, false) => ReplyShape::ReasonedAndWrote,
+        };
+    }
+
+    /// Why the first reply that shows it decides: #3965.
+    fn learn_marks(&mut self, reasoning: &str, content: &str) {
+        use crate::cut_turn::{closes_unopened_thought, leading_think, ThinkMarks};
+        if self.marks.is_some() {
+            return;
+        }
+        let nothing_opened = !self.is_reasoning && !self.think_closed;
+        self.marks = if !reasoning.trim().is_empty() {
+            Some(ThinkMarks::Field)
+        } else if leading_think(content).is_some() {
+            Some(ThinkMarks::Inline)
+        } else if nothing_opened && closes_unopened_thought(&self.answer, content) {
+            Some(ThinkMarks::Template)
+        } else {
+            None
+        };
+    }
+
     /// Why: #3833, #3866.
     fn absorb_reply(&mut self, reasoning: &str, content: &str) {
-        let stitched = self.stitch(reasoning, content);
+        self.absorb_ended(reasoning, content, ReplyEnd::Cut);
+    }
+
+    fn absorb_ended(&mut self, reasoning: &str, content: &str, end: ReplyEnd) {
+        self.learn_marks(reasoning, content);
+        let stitched = self.stitch(reasoning, content, end);
         if stitched.closes_thought {
             self.close_thought();
             self.bank_closing(&stitched.reasoning, &stitched.content);
@@ -364,10 +402,15 @@ impl TurnAccum {
         let too_short_to_tell = said.chars().count() < crate::cut_turn::MIN_OVERLAP_CHARS;
         match (self.unmarked.is_empty(), too_short_to_tell) {
             (true, true) => "",
-            (_, false) if self.thought.contains(said) => "",
+            (_, false) if self.already_thought(said, new.len() < content.len()) => "",
             (true, false) => content,
             (false, _) => new,
         }
+    }
+
+    /// Why only past a trimmed seam: #3859, #3960.
+    fn already_thought(&self, said: &str, past_a_seam: bool) -> bool {
+        self.thought.contains(said) || (past_a_seam && crate::cut_turn::repeats_whole(self.bare_thought(), said))
     }
 
     fn requotes_unmarked(&self, content: &str) -> bool {
@@ -387,11 +430,7 @@ impl TurnAccum {
         self.continues_by_note && self.prefill_at.is_some()
     }
 
-    fn concludes_by_note(&self) -> bool {
-        self.replies_to_a_note() && self.think_closed
-    }
-
-    fn stitch(&self, reasoning: &str, content: &str) -> Stitched {
+    fn stitch(&self, reasoning: &str, content: &str, end: ReplyEnd) -> Stitched {
         if !self.replies_to_a_note() {
             return Stitched {
                 reasoning: reasoning.to_string(),
@@ -403,14 +442,26 @@ impl TurnAccum {
         let (inline, closed, rest) = opened.map_or(("", false, content), |t| (t.reasoning, t.closed, t.rest));
         let joined = crate::cut_turn::join_reasoning(reasoning, inline);
         let new_reasoning = crate::cut_turn::trim_overlap(&self.thought, &joined);
-        let banked = if self.requotes_inline_thought(rest) { &self.thought } else { &self.answer };
-        let new_content = crate::cut_turn::trim_overlap(banked, rest);
+        let new_content = self.new_content(rest, end);
         Stitched {
             repeated: new_reasoning.len() < joined.len() || new_content.len() < rest.len(),
             closes_thought: closed || self.starts_answer(reasoning, rest),
             reasoning: new_reasoning.to_string(),
             content: new_content.to_string(),
         }
+    }
+
+    /// Why only a cut reply can be all re-quote: the next note shows what was dropped: #3857.
+    fn new_content<'a>(&self, rest: &'a str, end: ReplyEnd) -> &'a str {
+        if self.requotes_inline_thought(rest) {
+            return crate::cut_turn::trim_overlap(&self.thought, rest);
+        }
+        let new = crate::cut_turn::trim_overlap(&self.answer, rest);
+        let nothing_trimmed = new.len() == rest.len();
+        if end == ReplyEnd::Cut && nothing_trimmed && crate::cut_turn::requotes_earlier(&self.answer, rest) {
+            return "";
+        }
+        new
     }
 
     /// Why text outside a think block is the answer once the turn marked its thought: #3866.
@@ -422,13 +473,13 @@ impl TurnAccum {
     /// Why an inline thought can go on with no new opener: #3833.
     fn goes_on_inline(&self, rest: &str) -> bool {
         self.requotes_inline_thought(rest)
-            || (self.carries_own_opener && rest.contains(crate::budget_request::THINK_CLOSE.trim()))
+            || (self.carries_own_opener && self.closing_mark(rest).is_some())
     }
 
     fn requotes_inline_thought(&self, rest: &str) -> bool {
         self.writing_thought()
             && self.carries_own_opener
-            && crate::cut_turn::trim_overlap(&self.thought, rest).len() < rest.len()
+            && crate::cut_turn::requotes_tail(&self.thought, rest)
     }
 
     fn slice_kind(&self, reasoning: &str, content: &str, has_calls: bool) -> SliceKind {
@@ -471,7 +522,7 @@ impl TurnAccum {
 
     /// Why a repeat of the banked tail also adds nothing: #3833.
     fn adds_nothing(&self, reasoning: &str, content: &str) -> bool {
-        let s = self.stitch(reasoning, content);
+        let s = self.stitch(reasoning, content, ReplyEnd::Cut);
         let left = s.reasoning.trim().chars().count() + s.content.trim().chars().count();
         left == 0 || (s.repeated && left < crate::cut_turn::MIN_OVERLAP_CHARS)
     }
@@ -479,21 +530,30 @@ impl TurnAccum {
     /// The only place the regions grow: #3894.
     fn absorb(&mut self, reasoning: &str, content: &str) {
         if self.think_closed {
-            // Reasoning after the close stays in the thought, never the deliverable: #1221.
-            self.thought.push_str(reasoning);
-            self.answer.push_str(content);
+            self.absorb_after_close(reasoning, content);
         } else if let Some(opened) = crate::cut_turn::leading_think(content) {
             self.absorb_opened(reasoning, content, opened);
         } else if !reasoning.trim().is_empty() {
             self.is_reasoning = true;
             self.thought.push_str(reasoning);
             if !content.is_empty() {
-                self.think_closed = true;
+                self.close_as_answered();
                 self.answer.push_str(content);
             }
         } else {
             self.absorb_unmarked(content);
         }
+    }
+
+    /// Why reasoning after the close stays in the thought: #1221, #3965.
+    fn absorb_after_close(&mut self, reasoning: &str, content: &str) {
+        let reopened = crate::cut_turn::reopened_think(&self.answer, content).filter(|_| !self.continues_by_note);
+        let Some(block) = reopened else {
+            self.thought.push_str(reasoning);
+            self.answer.push_str(content);
+            return;
+        };
+        self.bank_closing(&crate::cut_turn::join_reasoning(reasoning, block.reasoning), block.rest);
     }
 
     fn absorb_opened(&mut self, reasoning: &str, content: &str, opened: crate::cut_turn::LeadingThink<'_>) {
@@ -514,13 +574,27 @@ impl TurnAccum {
 
     /// Why a bare close ends a thought whose opener the template or the prefill wrote: #1221.
     fn absorb_unmarked(&mut self, content: &str) {
-        if let Some((before, after)) = content.split_once(crate::budget_request::THINK_CLOSE.trim()) {
-            self.bank_closing(before, after);
+        if let Some(at) = self.end_of_thought(content) {
+            self.bank_closing(&content[..at], &content[at + crate::budget_request::THINK_CLOSE.trim().len()..]);
         } else if self.is_reasoning {
             self.thought.push_str(content);
+            // A noted turn banks its own in `absorb_reply`: #3866, #3966.
+            if !self.continues_by_note {
+                self.unmarked.push_str(content);
+            }
         } else {
             self.answer.push_str(content);
         }
+    }
+
+    /// Why a close ends only a thought that something opened: #3965.
+    fn end_of_thought(&self, content: &str) -> Option<usize> {
+        let opened = self.is_reasoning || self.marks == Some(crate::cut_turn::ThinkMarks::Template);
+        self.closing_mark(content).filter(|_| opened)
+    }
+
+    fn closing_mark(&self, content: &str) -> Option<usize> {
+        crate::cut_turn::closing_mark_outside_code(&format!("{}{}", self.thought, self.answer), content)
     }
 
     /// Why a superseded turn reads as a new one: #3614. Whether the dispatch
@@ -551,8 +625,17 @@ impl TurnAccum {
         }
     }
 
-    /// Why unmarked text is the answer when no close ever marked it as thought: #3866.
+    /// Why a continuing endpoint's unmarked text stays thought here: #3966.
     fn close_thought(&mut self) {
+        if self.continues_by_note {
+            self.close_as_answered();
+        }
+        self.think_closed = true;
+        self.unmarked.clear();
+    }
+
+    /// Why unmarked text is the answer when no close ever marked it as thought: #3866.
+    fn close_as_answered(&mut self) {
         self.think_closed = true;
         self.answer.push_str(&std::mem::take(&mut self.unmarked));
     }
@@ -649,21 +732,57 @@ impl TurnAccum {
             return;
         }
         let tail = message.content.clone().unwrap_or_default();
-        if self.is_final_answer(&tail) {
-            self.close_thought();
+        if self.is_final_answer(&tail) || self.ends_on_unmarked_text(&tail) {
+            self.close_as_answered();
         }
-        self.absorb_reply("", &tail);
+        self.absorb_ended("", &tail, ReplyEnd::Finished);
+        if !message.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
+            self.say_if_unanswered();
+        }
         message.content = Some(self.deliverable(""));
         self.remove_prefill(messages);
         self.clear();
     }
 
-    /// Why a finished reply's unmarked text is the answer, not more thought: #3866.
+    /// Why a finished reply's unmarked text is the answer, not more thought: #3866, #3966.
     fn is_final_answer(&self, tail: &str) -> bool {
-        self.continues_by_note
-            && !tail.trim().is_empty()
-            && crate::cut_turn::leading_think(tail).is_none()
-            && !(self.carries_own_opener && tail.contains(crate::budget_request::THINK_CLOSE.trim()))
+        if tail.trim().is_empty() || crate::cut_turn::leading_think(tail).is_some() {
+            return false;
+        }
+        let closes = self.closing_mark(tail).is_some();
+        if self.continues_by_note {
+            return !(self.carries_own_opener && closes);
+        }
+        // Why a promoted reply goes on with the thought here: #3966.
+        self.writing_thought()
+            && match self.last_reply {
+                ReplyShape::ReasonedAndWrote => true,
+                ReplyShape::OnlyReasoned => false,
+                ReplyShape::NoField => !closes,
+            }
+    }
+
+    fn ends_on_unmarked_text(&self, tail: &str) -> bool {
+        tail.trim().is_empty() && self.writing_thought() && !self.unmarked.trim().is_empty()
+    }
+
+    /// Why a reasoning-only last reply is then not the answer: #3966.
+    fn has_begun_answering(&self) -> bool {
+        self.has_prefill() && !(self.answer.trim().is_empty() && self.unmarked.trim().is_empty())
+    }
+
+    fn holds_only_reasoning(&self) -> bool {
+        self.writing_thought() && !self.thought.trim().is_empty() && self.answer.trim().is_empty()
+    }
+
+    /// Why said here and not in the text, which its readers parse: #3966.
+    fn say_if_unanswered(&self) {
+        if self.holds_only_reasoning() {
+            eprintln!(
+                "darkmux-runtime: ⚠ the turn ended with its reasoning still open; the text handed \
+                 over is reasoning, not a finished answer. (#3966)"
+            );
+        }
     }
 
     /// Why the message goes and the regions stay: #1221, #3614.
@@ -677,14 +796,20 @@ impl TurnAccum {
         self.clear();
     }
 
+    /// Why it closes on unmarked text as `fold` does: #3966.
     fn pending_answer(&self) -> Option<String> {
         if self.prefill_at.is_none() && !self.superseded {
             return None;
         }
-        let d = self.deliverable("");
+        let mut ended = self.clone();
+        if ended.ends_on_unmarked_text("") {
+            ended.close_as_answered();
+        }
+        let d = ended.deliverable("");
         if d.trim().is_empty() {
             None
         } else {
+            ended.say_if_unanswered();
             Some(d)
         }
     }
@@ -729,9 +854,19 @@ impl TurnAccum {
         self.superseded = false;
         self.unmarked.clear();
         self.rereads_in_a_row = 0;
+        self.last_reply = ReplyShape::NoField;
     }
 }
 
+
+/// What a reply held in its reasoning field and its content: #3966.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ReplyShape {
+    #[default]
+    NoField,
+    OnlyReasoned,
+    ReasonedAndWrote,
+}
 
 /// Why: #3833.
 fn seat_resumed_prefill(messages: &mut [Message]) -> Option<usize> {
@@ -749,6 +884,13 @@ enum SliceKind {
     Nothing,
     Reread,
     Progress,
+}
+
+/// How a reply ended: #3857.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyEnd {
+    Cut,
+    Finished,
 }
 
 #[derive(Default)]
@@ -1260,7 +1402,7 @@ fn run_streaming_turn(
         response.usage = None;
     }
     let estimated_completion_tokens = matches!(cut, CutSource::RuntimeAbort(_))
-        .then(|| saturating_u32(generated_bytes.div_ceil(crate::stream_gate::CHARS_PER_TOKEN) as u64));
+        .then(|| estimated_tokens(generated_bytes));
     // Why only on a call with no tool calls: #2836.
     let chars_per_token = response
         .usage
@@ -1298,6 +1440,24 @@ fn resolve_finish_reason(
     } else {
         finish_reason
     }
+}
+
+fn estimated_tokens(generated_bytes: usize) -> u32 {
+    saturating_u32(generated_bytes.div_ceil(crate::stream_gate::CHARS_PER_TOKEN) as u64)
+}
+
+/// Why a cut call with no reported count is counted from its text: #3018, #3074.
+fn uncounted_cut_estimate(response: &crate::lmstudio::ChatResponse) -> Option<u32> {
+    let cut = response.choices.first().filter(|c| c.finish_reason == "length")?;
+    let counted = response.usage.as_ref().is_some_and(|u| u.completion.is_some());
+    Some(estimated_tokens(generated_bytes(&cut.message))).filter(|&n| n > 0 && !counted)
+}
+
+/// Counts what `ChunkAccumulator::generated_bytes` does: #2877.
+fn generated_bytes(m: &Message) -> usize {
+    let text = |t: &Option<String>| t.as_ref().map_or(0, String::len);
+    let calls = m.tool_calls.iter().flatten().map(|c| c.function.name.len() + c.function.arguments.len());
+    text(&m.content) + text(&m.reasoning_content) + calls.sum::<usize>()
 }
 
 /// Returns the reasoning captured before stripping; read this, not the
@@ -3054,6 +3214,7 @@ mod tests {
                 think_closed: false,
                 is_reasoning: true,
                 carries_own_opener: false,
+                unmarked: String::new(),
             }),
             pending_tool_calls: None,
             pending_tool_calls_seq_base: 0,

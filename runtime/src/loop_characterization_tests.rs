@@ -787,7 +787,7 @@ fn a_restarted_inline_think_that_repeats_then_closes_routes_the_answer_out_of_th
     assert_eq!(delivered(ran), "The answer starts and ends here.");
 }
 
-/// Why: #3833, #3824.
+/// Why: #3833, #3824, #3858.
 #[test]
 #[serial_test::serial]
 fn a_stall_after_a_checkpoint_nudges_ahead_of_the_prefill() {
@@ -807,8 +807,7 @@ fn a_stall_after_a_checkpoint_nudges_ahead_of_the_prefill() {
     assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
     let ran = run_scenario(restarting("stall_after_checkpoint_restarts", replies()));
     let last = &last_texts(&ran.requests[2], 1)[0];
-    assert!(last.ends_with(&crate::cut_turn::note("the first part of a long answer that ", false)), "{last}");
-    assert!(last.contains(STALL_NUDGE_MESSAGE), "{last}");
+    assert_eq!(*last, format!("do the task\n\n{}", crate::cut_turn::note("the first part of a long answer that ", false)));
     assert_eq!(delivered(ran), "the first part of a long answer that ends here.");
 }
 
@@ -943,6 +942,7 @@ fn a_resume_from_a_checkpoint_with_a_note_after_the_prefill_finds_the_prefill() 
             think_closed: false,
             is_reasoning: false,
             carries_own_opener: false,
+            unmarked: String::new(),
         }),
         pending_tool_calls: None,
         pending_tool_calls_seq_base: 0,
@@ -989,6 +989,7 @@ fn a_resume_seats_no_prefill_when_a_user_message_follows_the_last_answer() {
             think_closed: false,
             is_reasoning: false,
             carries_own_opener: false,
+            unmarked: String::new(),
         }),
         pending_tool_calls: None,
         pending_tool_calls_seq_base: 0,

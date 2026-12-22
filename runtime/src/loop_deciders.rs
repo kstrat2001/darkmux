@@ -71,7 +71,7 @@ impl LoopState {
         true
     }
 
-    /// The endpoint's count, else the runtime's estimate of a call it cut, else nothing.
+    /// The endpoint's count, else the runtime's estimate of a cut call, else nothing.
     pub(super) fn fold_completion(&mut self, reported: Option<u32>, estimate: Option<u32>) {
         let spent = reported.or(estimate).unwrap_or(0);
         self.total_completion_tokens = self.total_completion_tokens.saturating_add(spent);
