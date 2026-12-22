@@ -267,6 +267,9 @@ impl SeatbeltBackend {
                 p.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical(Path::new(program)).to_string_lossy())));
             }
         }
+        // After system reads, mounts and entrypoint so a sandbox cannot copy `/bin/launchctl` to a writable
+        // path and exec the copy (macOS 15 runs a copied binary with its signature intact): #3870.
+        p.push_str("(deny file-read-data (literal \"/bin/launchctl\"))\n");
         match policy.network {
             // `localhost` binds match every local address, so no bind is held to the loopback: #3559.
             // No unix socket but the resolver's, never the Docker daemon's: #3553.

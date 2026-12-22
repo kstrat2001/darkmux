@@ -48,7 +48,7 @@ Seatbelt can hold a sandbox to ports: a policy naming `ports` binds and takes in
 
 Nor can it read launchd's listings: launchd asks the sandbox about process information before a `print`, `blame`, `dumpstate`, `print-cache` or `print-disabled`, and the profile denies it beyond the sandbox. Nor the kernel's: the `kern.proc` sysctls are denied but for its own process, so no other process's arguments and environment (`kern.procargs2`, an agent's API tokens) or the process table reach it.
 
-It also denies `process-exec` of `/bin/launchctl` (#3870), which stops `launchctl kickstart gui/<uid>/<label>` (a copied binary is killed by launch constraints, and a custom XPC client lacks Apple's private entitlement). The Python IPC names are the user's, not the sandbox's: a `/psm_` name's random part is 8 hex digits, found by trying in under 2 hours.
+It also denies `process-exec` and `file-read-data` of `/bin/launchctl` (#3870), which stops `launchctl kickstart gui/<uid>/<label>` both directly and by copying the binary to a writable path (macOS 15 still executes a copied binary with its signature intact, and a custom XPC client lacks Apple's private entitlement). The Python IPC names are the user's, not the sandbox's: a `/psm_` name's random part is 8 hex digits, found by trying in under 2 hours.
 
 Nor can Seatbelt end a process that started a session of its own (`setsid`): the launcher's guard, stop and remove kill the sandbox's whole group until it is empty, then every other process in its session (#3559: one that moved to a group of its own, as a runtime's tool command does), and `a_sandbox_ends_with_its_program` records the rest. Nothing else is killed: nothing marks an escapee as the sandbox's.
 

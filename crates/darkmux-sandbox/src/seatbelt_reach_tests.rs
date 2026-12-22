@@ -350,8 +350,12 @@ fn a_sandbox_cannot_read_another_processs_arguments_and_environment() {
 /// Why: #3870.
 #[test]
 fn launchctl_is_denied_exec_in_the_profile() {
-    let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/echo", &[], &[]), Path::new("/nonexistent-state/s"));
+    let p = SeatbeltBackend::profile(&policy("darkmux-dispatch-1", "/bin/launchctl", &[], &[]), Path::new("/nonexistent-state/s"));
     assert!(p.contains("(deny process-exec (literal \"/bin/launchctl\"))"), "{p}");
+    let read_deny = "(deny file-read-data (literal \"/bin/launchctl\"))";
+    let deny_pos = p.find(read_deny).unwrap_or_else(|| panic!("missing {read_deny}:\n{p}"));
+    let last_allow_read = p.rfind("(allow file-read*").unwrap();
+    assert!(deny_pos > last_allow_read, "launchctl file-read-data deny must come after all file-read* allows:\n{p}");
 }
 
 /// Why: #3870.
@@ -363,13 +367,18 @@ fn a_sandbox_cannot_exec_launchctl() {
     }
     let outside = control("/bin/launchctl", &["help"]);
     assert!(outside.status.success(), "the control runs launchctl: {}", text(&outside.stderr));
-    let script = r#"/bin/launchctl help >/dev/null 2>&1 && echo direct
-ln -s /bin/launchctl "$TMPDIR/lc" && "$TMPDIR/lc" help >/dev/null 2>&1 && echo symlink
-cp /bin/launchctl "$TMPDIR/lc-copy" && chmod 755 "$TMPDIR/lc-copy" && "$TMPDIR/lc-copy" help >/dev/null 2>&1 && echo copy
+    let script = r#"cp /bin/echo "$TMPDIR/echo-copy" || { echo control-cp-failed; exit 1; }
+/bin/launchctl help >/dev/null 2>&1 && echo direct
+/BIN/LAUNCHCTL help >/dev/null 2>&1 && echo case-direct
+ln -s /bin/launchctl "$TMPDIR/lc" || { echo symlink-setup-failed; exit 1; }
+"$TMPDIR/lc" help >/dev/null 2>&1 && echo symlink
+cp /bin/launchctl "$TMPDIR/lc-copy" >/dev/null 2>&1 && echo copy-read
+cp /BIN/LAUNCHCTL "$TMPDIR/lc-case" >/dev/null 2>&1 && echo case-copy-read
+if [ -f "$TMPDIR/lc-copy" ]; then chmod 755 "$TMPDIR/lc-copy" && "$TMPDIR/lc-copy" help >/dev/null 2>&1 && echo copy-exec; fi
 true"#;
     let out = sandboxed(SH, &["-c", script], &[]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "", "a sandbox executed launchctl: {}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "", "a sandbox read or executed launchctl: {}", text(&out.stderr));
 }
 
 /// Why: #3864, #3870 (keeps live coverage of `process-info*` now that `launchctl` cannot exec).
@@ -434,8 +443,14 @@ if ($ENV{CLEANUP}) {
         .output()
         .unwrap();
     let out_str = text(&outside.stdout);
+    assert!(outside.status.success(), "the control failed: {}", text(&outside.stderr));
     assert!(
-        !out_str.contains("shm=-1") && !out_str.contains("sem=-1") && !out_str.contains("msg=-1"),
+        out_str.contains("shm=")
+            && out_str.contains("sem=")
+            && out_str.contains("msg=")
+            && !out_str.contains("shm=-1")
+            && !out_str.contains("sem=-1")
+            && !out_str.contains("msg=-1"),
         "the control created System V IPC: {out_str}"
     );
     let inside = sandboxed("/usr/bin/perl", &["-e", probe], &[]);
