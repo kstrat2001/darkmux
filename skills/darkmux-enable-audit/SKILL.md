@@ -1,13 +1,13 @@
 ---
 name: darkmux-enable-audit
-description: Guide the operator through enabling AuditFileSink — the BLAKE3 hash-chained append-only sink that runs alongside the casual LocalFileSink. Walks through picking an audit directory, configuring the env var, verifying with `darkmux doctor`, and optionally wiring `darkmux flow integrity-check` into cron. Read + propose pattern; operator runs every state-mutating command. Use when the operator wants flow records on a hash-chained substrate (personal record-keeping, operator-claimed regulatory posture, fleet detection layer).
+description: Guide the operator through enabling AuditFileSink — the BLAKE3 hash-chained append-only sink that runs alongside the casual LocalFileSink. Walks through picking an audit directory, turning it on in config.json, verifying with `darkmux doctor`, and optionally wiring `darkmux flow integrity-check` into cron. Read + propose pattern; operator runs every state-mutating command. Use when the operator wants flow records on a hash-chained substrate (personal record-keeping, operator-claimed regulatory posture, fleet detection layer).
 user_invocable: true
 allowed-tools: "Bash(darkmux:*),Bash(lms:*),Bash(echo:*),Bash(ls:*),Bash(env:*),Read"
 ---
 
 # Darkmux enable audit
 
-This skill walks an operator through turning on **AuditFileSink** alongside the casual `LocalFileSink`. AuditFileSink writes a BLAKE3 hash-chained append-only JSONL log to a separate directory; `darkmux flow integrity-check` walks the chain and reports where it diverges — most post-write modifications are caught this way, but not all of them (see the limits below). The sink is opt-in via `DARKMUX_AUDIT_DIR`.
+This skill walks an operator through turning on **AuditFileSink** alongside the casual `LocalFileSink`. AuditFileSink writes a BLAKE3 hash-chained append-only JSONL log to a separate directory; `darkmux flow integrity-check` walks the chain and reports where it diverges — most post-write modifications are caught this way, but not all of them (see the limits below). The sink is opt-in: `audit.enabled` in `~/.darkmux/config.json`.
 
 The skill is read-and-propose throughout — operator runs every state-mutating command. The decision to enable audit is context-bearing (use case + retention strategy + recovery options); the skill surfaces the options and lets the operator pick.
 
@@ -29,7 +29,7 @@ Tell the operator these limits up-front, then ask whether the use case still fit
 
 ```bash
 darkmux --version
-darkmux doctor 2>&1 | grep -E "flow sink health|audit integrity"
+darkmux doctor -v 2>&1 | grep -E "flow sink health|audit integrity"
 ```
 
 The skill needs darkmux installed. (Internally, AuditFileSink uses flow schema 1.5.0 fields; any current darkmux release ships them — `darkmux --version` is informational, no specific version-string match required.) The doctor lines tell us:
@@ -59,32 +59,23 @@ Based on the use-case answer:
 
 Tell the operator the proposed path. **Wait for confirmation.** If they want a different path, accept it without argument — operator-sovereign.
 
-## Step 4 — Configure the env var
+## Step 4 — Turn it on
 
-The operator needs `DARKMUX_AUDIT_DIR` set in their shell rc (every shell that runs `darkmux`). The exact incantation depends on their shell:
+The operator runs, with the path Step 3 settled on:
 
 ```bash
-# zsh (macOS default):
-echo 'export DARKMUX_AUDIT_DIR="$HOME/.darkmux/audit"' >> ~/.zshrc
-
-# bash:
-echo 'export DARKMUX_AUDIT_DIR="$HOME/.darkmux/audit"' >> ~/.bashrc
-
-# fish:
-echo 'set -gx DARKMUX_AUDIT_DIR "$HOME/.darkmux/audit"' >> ~/.config/fish/config.fish
+darkmux config set audit.dir <audit-dir>
+darkmux config set audit.enabled true
 ```
 
-Replace `$HOME/.darkmux/audit` with whatever path Step 3 settled on.
-
-**Tell the operator to run the command themselves** (it appends to their rc file — operator state). After they run it, ask them to start a new shell (or `source` the rc) so the variable is exported in the current session.
+Every darkmux command on this machine reads the setting from `config.json`, with no shell setup. A running `darkmux serve` reads it once at start, so restart the daemon. `DARKMUX_AUDIT_DIR` overrides the setting for a single shell or CI job.
 
 Confirm with:
 
 ```bash
-echo "DARKMUX_AUDIT_DIR=${DARKMUX_AUDIT_DIR:-unset}"
+darkmux config get audit.enabled
+darkmux config get audit.dir
 ```
-
-Should print the resolved path. If it prints `unset`, the rc didn't reload — ask them to open a fresh terminal tab.
 
 ## Step 5 — Trigger a first audit-record write
 
@@ -97,11 +88,11 @@ darkmux flow note --text "audit substrate enable smoke"
 Should print one line (the stderr `flow: AuditFileSink enabled: audit_dir=… (hash-chained, flock-serialized)` notice on first invocation of the new sink; an interactive terminal prints it only under `--verbose` or `DARKMUX_VERBOSE=1`). Verify the file landed:
 
 ```bash
-ls "${DARKMUX_AUDIT_DIR}"
+ls <audit-dir>
 # Should show: <YYYY-MM-DD>.jsonl (today's date in UTC)
 ```
 
-If the file isn't there, the env var isn't propagating to `darkmux` invocations — debug by running `env | grep DARKMUX_AUDIT_DIR` in the same shell.
+If the file isn't there, re-check the two `darkmux config get` values above, and that `DARKMUX_AUDIT_DIR` isn't set to another directory in this shell.
 
 ## Step 6 — Verify the chain validates
 
@@ -122,7 +113,7 @@ The exit code is `0` on all-chains-valid. Run `echo $?` to confirm if the operat
 Then re-run doctor:
 
 ```bash
-darkmux doctor 2>&1 | grep "audit integrity"
+darkmux doctor -v 2>&1 | grep "audit integrity"
 ```
 
 Should now show `✓ audit integrity   1 file(s), 1 record(s), all chains pass the integrity walk at this check`.
@@ -142,7 +133,7 @@ Propose a sample cron entry that alerts on broken chain (operator decides whethe
     echo "darkmux audit chain broken or incomplete on $(hostname) at $(date) (exit 2: break, 3: restart or dropped write)" | mail -s "darkmux audit alert" you@example.com
 ```
 
-Tell the operator: this is **optional**, and it runs as the user who owns the crontab — make sure that user has `DARKMUX_AUDIT_DIR` set in their environment (cron doesn't read `.zshrc` by default; either inline the env var into the crontab or source the rc explicitly). Also: cron runs can miss alerts if mail delivery fails — for higher-stakes monitoring use a CI-side check or a monitoring agent that retries on failure.
+Tell the operator: this is **optional**, and it runs as the user who owns the crontab and reads that user's `~/.darkmux/config.json`. Also: cron runs can miss alerts if mail delivery fails — for higher-stakes monitoring use a CI-side check or a monitoring agent that retries on failure.
 
 If the operator runs CI rather than cron, the same exit-code contract works in a GitHub Actions / Jenkins / etc. step — fail the job when `darkmux flow integrity-check` exits non-zero.
 
@@ -162,7 +153,7 @@ If the operator wants the FS-flag layer, point them at their OS docs — this sk
 
 Report to the operator in one line:
 
-> AuditFileSink enabled — flow records now write to a hash-chained log at `DARKMUX_AUDIT_DIR=<path>`. doctor's `audit integrity` is `✓` at this check; `darkmux flow integrity-check` passes. Run `/darkmux-bootstrap` again any time you want to re-verify the substrate end-to-end.
+> AuditFileSink enabled — flow records now write to a hash-chained log at `<path>`. doctor's `audit integrity` is `✓` at this check; `darkmux flow integrity-check` passes. Run `/darkmux-bootstrap` again any time you want to re-verify the substrate end-to-end.
 
 If they wired cron, add: "Daily integrity check runs at 06:00; if the chain breaks, you'll be notified at the next scheduled run (detection window ~24h)."
 

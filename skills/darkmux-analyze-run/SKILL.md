@@ -29,15 +29,13 @@ Output shape:
 run:         <session-id>
 workload:    <workload-id>
 wall:        <seconds>s
+rest:        <ms>ms          (only when the run rested)
 turns:       N
 compactions: M
-mode:        fast | slow
+verify:      ok | FAILED: <details> | not checked
+mode:        fast | slow     (only when the workload classifies one)
 notes:
-  - turns=...
-  - compactions=...
-  - walltime=...s
-  - mode=...
-  - verify: ok | fail
+  - ...
 ```
 
 ## Step 3 — Report findings
@@ -64,13 +62,13 @@ There are four distinct files with overlapping but **non-identical** schemas. Mi
 | **Run manifest** | `~/.darkmux/lab/<run-id>/manifest.json` | host's view of the run: `run_id`, `workload`, `profile`, `provider`, `sandbox`, `ok`, `duration_ms`, `session_id`, `schema_version`. **schema_version 3+** adds `final_hash` (post-dispatch sandbox content hash, `blake3:<hex>`); **schema_version 4+** adds a `fixture` block (`source_path`, `baseline_hash`) for fixture-backed coding-task runs; **schema_version 5+** adds a `verify` object (`passed`, `details`) — the WORKLOAD's own result, which is NOT `ok` (that is the dispatch path's result; a run can dispatch cleanly and still fail its tests). A manifest with no `verify` key means "not checked", never "passed" — and note that a v4 manifest may predate `verify` entirely, so the version alone does not tell you a missing `verify` was a deliberate no-op | per-turn metrics; final assistant text; tool calls |
 | **QA reply** | `~/.darkmux/lab/<run-id>/qa-reply.json` | the dispatch envelope: `final_assistant` (string), `result` ("stop"/"max_turns"/"escalation_*"/"error"), `trajectory_path`, and a `metrics` block the host folds from THIS invocation's trajectory: `{model, wall_ms, turns, compactions, prompt_tokens, completion_tokens, total_tokens, reasoning_tokens, cached_tokens, rest_ms, rests}`. Every figure is this invocation's own, including on a resumed dispatch. | per-turn breakdown; tool calls; reasoning |
 | **Pre-send bound** (#2792) | a `dispatch.pre_send_bound` line in the trajectory | the assembled prompt exceeded the profile's DECLARED context window before it was sent, and what darkmux did: `tokens_before` / `tokens_after` (both INCLUDING the tools schema, which `measure_request_context` alone omits), `declared_window`, `results_trimmed`, and `fits`. **`fits: false` means darkmux sent a request it had already computed was too big** — it is the record to look for when a dispatch dies on a provider 400. `results_trimmed: 0` with `fits: false` means no tool result was large enough to trim, NOT that the weight is elsewhere | whether the endpoint actually refused it |
-| **Trajectory** | `<sandbox>/.darkmux-runtime/trajectory.jsonl` | event-by-event ground truth. JSONL — one event per line. Source for all derived analyses. | aggregates (derive them yourself) |
+| **Trajectory** | `~/.darkmux/lab/<run-id>/trajectory.jsonl` | event-by-event ground truth. JSONL — one event per line. Source for all derived analyses. | aggregates (derive them yourself) |
 
-Quick locator: `cat ~/.darkmux/lab/<run-id>/manifest.json | jq -r '.sandbox'` returns the sandbox path the runtime wrote into. For `provider: "prompt"` workloads the sandbox is `null` (fresh tempdir, cleaned up after dispatch) — the qa-reply.json is your only data source for those.
+The trajectory sits beside `manifest.json` for every provider; a run that ended before the runtime wrote one has none. `sandbox` in the manifest is the workspace the run edited, not where its records are, and it is `null` for `provider: "prompt"` runs.
 
 ## Trajectory event-type reference
 
-The first line is a `trajectory.header` event carrying the file's `schema_version` (no `ts`; it is not an execution event, so skip it when you read the first line as `dispatch.start`). Every line in `trajectory.jsonl` has a `type` field. Use `grep '"type":"<EVENT>"'` then `jq` for filtering. Here's the canonical schema for each event type, generated from `runtime/src/trajectory.rs`:
+The first line is a `trajectory.header` event carrying the file's `schema_version` (no `ts`; it is not an execution event, so skip it when you read the first line as `dispatch.start`). Every line in `trajectory.jsonl` has a `type` field. Use `grep '"type":"<EVENT>"'` then `jq` for filtering. The event types an analysis usually needs are below. The full list, with every field, is `crates/darkmux-trajectory/src/event.rs`; it also has the checkpoint and repetition-gate records (`dispatch.checkpoint`, `dispatch.gate.observation`, `dispatch.gate.abort`), `dispatch.context`, `runtime.rest`, `compaction.start`, `compaction.skipped` and `compaction.unproductive`.
 
 ### `dispatch.start` (1 per dispatch, first execution event)
 
@@ -226,7 +224,7 @@ These are emitted by the runtime's struggle-detectors and recovery paths (landed
 { "type": "dispatch.complete", "ts": <unix_ms>, "result": <str>, "wall_ms": <u128> }
 ```
 
-`result` discriminates terminal reason: `"stop"` (clean), `"max_turns"` (hit operator `--max-turns`), `"escalation_cumulative_tokens_exceeded"` (hit `--max-tokens`), `"escalation_intra_turn_stall_exhausted"` (**two producers, and they want opposite responses** — read the LAST `dispatch.checkpoint` record to tell them apart. `verdict: "conclude"` means the degeneracy gate stopped the turn because its output was repeating verbatim; since #2633 that is the modal producer at the shipped defaults and it is usually a NON-reasoning, generation-bound loop, so `runtime.max_stall_recoveries` is the wrong knob — a repeating turn wants a different model or a smaller task, not a bigger budget. No such record, or a final `verdict: "continue"`, means the older producer: the stall-recovery budget exhausted on a turn repeatedly cut at a bound while still writing, which IS what `runtime.max_stall_recoveries` tunes), `"escalation_empty_tool_calls"` (#2190 — the same stall-recovery budget exhausted, but for `finish_reason=tool_calls` with an empty array; a protocol-shaped miss, not a reasoning loop — operator-tunable via `runtime.max_stall_recoveries`, default 2), `"escalation_generation_checkpoint_budget_exhausted"` (#2171 — a turn kept hitting the generation check-in without converging AND was not repeating; since #2633 a repeating one reports as `escalation_intra_turn_stall_exhausted` instead), `"escalation_turn_continuations_exhausted"` (#3074 — one turn kept continuing past its checkpoints until it had generated as many tokens as the context window holds; its banked work is attached, and with no context window configured no such bound applies), `"escalation_compaction_limit_reached"` (hit `bail_after_compactions`), `"escalation_malformed_tool_calls"` (#2169 — 3 consecutive turns with no successfully dispatched tool call, every name either not a real tool or a real tool the role wasn't granted), `"escalation_cycle_unbroken"` (#3707: the same call returned the same result on ten turns in a row with nothing else in between, after the cycle warning was raised), `"error"`.
+`result` discriminates terminal reason: `"stop"` (clean), `"max_turns"` (hit operator `--max-turns`), `"escalation_cumulative_tokens_exceeded"` (hit `--max-tokens`), `"escalation_intra_turn_stall_exhausted"` (**two producers, and they want opposite responses** — read the LAST `dispatch.checkpoint` record to tell them apart. `verdict: "conclude"` means the degeneracy gate stopped the turn because its output was repeating verbatim; since #2633 that is the modal producer at the shipped defaults and it is usually a NON-reasoning, generation-bound loop, so `runtime.max_stall_recoveries` is the wrong knob — a repeating turn wants a different model or a smaller task, not a bigger budget. No such record, or a final `verdict: "continue"`, means the older producer: the stall-recovery budget exhausted on a turn repeatedly cut at a bound while still writing, which IS what `runtime.max_stall_recoveries` tunes), `"escalation_empty_tool_calls"` (#2190 — the same stall-recovery budget exhausted, but for `finish_reason=tool_calls` with an empty array; a protocol-shaped miss, not a reasoning loop — operator-tunable via `runtime.max_stall_recoveries`, default 2), `"escalation_generation_checkpoint_budget_exhausted"` (#2171 — a turn kept hitting the generation check-in without converging AND was not repeating; since #2633 a repeating one reports as `escalation_intra_turn_stall_exhausted` instead), `"escalation_turn_continuations_exhausted"` (#3074 — one turn kept continuing past its checkpoints until it had generated as many tokens as the context window holds; its banked work is attached, and with no context window configured no such bound applies), `"escalation_compaction_limit_reached"` (hit `bail_after_compactions`), `"escalation_compaction_reread_loop"` (five compactions in a row, each followed by a turn re-reading exactly what the turn before it read), `"escalation_compaction_unproductive"` (five compactions in a row that each left the thread at or above the compaction trigger), `"escalation_malformed_tool_calls"` (#2169 — 3 consecutive turns with no successfully dispatched tool call, every name either not a real tool or a real tool the role wasn't granted), `"escalation_cycle_unbroken"` (#3707: the same call returned the same result on ten turns in a row with nothing else in between, after the cycle warning was raised), `"error"`.
 
 ## Naming-convention traps — gotchas worth memorizing
 
@@ -270,7 +268,7 @@ The queries below were validated against Beat 44 + Beat 41 trajectories. Field n
 ### Per-turn token timeline
 
 ```bash
-TRAJ=<sandbox>/.darkmux-runtime/trajectory.jsonl
+TRAJ=~/.darkmux/lab/<run-id>/trajectory.jsonl
 grep '"type":"model.completed"' "$TRAJ" \
   | jq -c '{turn: .seq, prompt: .usage.prompt_tokens, completion: .usage.completion_tokens}'
 ```
@@ -318,31 +316,10 @@ grep '"type":"model.reasoning"' "$TRAJ" \
 
 ```bash
 grep '"type":"model.streaming.start"' "$TRAJ" \
-  | jq -s 'sort_by(.ts) | [.[0]] + (.[1:] | to_entries | map({seq: .value.seq, dt_ms: (.value.ts - (input | .[.key].ts // .value.ts))}))'
+  | jq -c -s 'sort_by(.ts) | [range(0; length - 1) as $i | {seq: .[$i].seq, dt_ms: (.[$i + 1].ts - .[$i].ts)}]'
 ```
 
-Useful for spotting variance — a turn that took 60s in wall-clock indicates either a long primary generation or a stuck compactor call.
-
-### Per-compaction "what did the agent know" (tier-2 only)
-
-When the dispatch ran with `compact-strategy: structured-slot`, persisted compaction artifacts live at `<sandbox>/.darkmux-runtime/compaction-<gen>.json`:
-
-```bash
-for f in <sandbox>/.darkmux-runtime/compaction-*.json; do
-  echo "=== $f ==="
-  cat "$f" | jq '{
-    gen: .compaction_metadata.generation,
-    objective_chars: (.objective | length),
-    files_chars: (.current_truth.active_files // "" | length),
-    test_chars: (.current_truth.test_outcomes // "" | length),
-    decisions_chars: (.completed_decisions // "" | length),
-    errors_chars: (.errors_to_preserve // "" | length),
-    next_chars: (.next_concrete_actions // "" | length)
-  }'
-done
-```
-
-Beat 41/42 forensic methodology: track which slots stay populated vs empty across compactions to grade compactor capability.
+`dt_ms` runs from one turn's start to the next, so the last turn has none. Useful for spotting variance — a turn that took 60s in wall-clock indicates either a long primary generation or a stuck compactor call.
 
 ### Reproducibility hashes (fixture-backed coding-task runs)
 

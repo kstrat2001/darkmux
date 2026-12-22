@@ -91,8 +91,8 @@ whole file.
 **If it does not hold, record nothing.** Say why, name what you read, and stop.
 A wrong mod is worse than no mod: it passes a gate on an unrelated test target
 and delivers as a one-click suggestion on a PR. `deliver.github_review` renders a
-finding with no mod as a question ("worth a double check"), which is the honest
-outcome for an unconfirmed intuition.
+finding with no mod as a plain inline comment (or only counts it, when its line
+is outside the diff), which is the honest outcome for an unconfirmed intuition.
 
 **Declining costs the run nothing.** A wait that ends with no mod completes
 cleanly (`{"waited": true, "found": false, …}`, exit 0), the gate records its
@@ -172,7 +172,7 @@ checkout, `git apply`s the kit and runs the run's `test_command` in the patched
 copy: in a container from the run's `gate_image` (the copy its only mount, no
 network), or on the host only with `gate_on_host: true`. A `test_command` with
 neither set is refused, and every mod records why (#2973). A gate-passed unified-diff kit renders as a one-click GitHub suggestion;
-anything else renders as a patch comment or a question.
+anything else renders as a quoted patch or a plain comment.
 
 ## The Claude monitor — watching for fired `create_finding` matches
 
@@ -255,15 +255,14 @@ inline suggestion.
 - **`mod_wait_seconds` defaults to `0` — do not wait.** That is correct for the
   unattended path (a self-hosted runner has no orchestrator session to receive
   the hook and no frontier seat): the step completes at once, the gate finds no
-  mod, and every finding delivers as a question. Detections only, no suggestions.
+  mod, and every finding delivers as a plain comment. Detections only, no suggestions.
 - **An attended run opts in**: `--param mod_wait_seconds=<N>`. Pick N from how
   long you actually need, and keep it under
   `runtime.step_command_timeout_seconds` (default 600) — that bound governs every
   `procedural.shell` command and will kill the poll first if it is smaller.
 
 So: launch with a wait long enough for you to work, watch the stream, and record
-each mod as its finding lands. Findings you decline still deliver — as questions,
-which is what they are.
+each mod as its finding lands. Findings you decline still deliver, as plain comments.
 
 ## What this skill must not do
 

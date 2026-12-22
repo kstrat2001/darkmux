@@ -22,10 +22,8 @@ This prints the 5 most-recent run IDs with their workload, profile, wall clock, 
 ## Step 1 — Diff
 
 ```bash
-darkmux run compare "$ARGUMENTS"
+darkmux run compare $ARGUMENTS
 ```
-
-(Pass both args separated by a space — clap parses them.)
 
 Output shape:
 
