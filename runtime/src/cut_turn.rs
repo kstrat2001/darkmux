@@ -44,6 +44,12 @@ pub const CUT_TURN_NOTE_OPEN: &str = concat!(
     " This is what it had written:\n\n<previous_turn>\n"
 );
 
+/// Opens a note whose reasoning is longer than one call can write: #3866.
+pub const CUT_TURN_NOTE_OPEN_TAIL: &str = concat!(
+    cut_off!(),
+    " This is the last part of what it had written; the beginning of its reasoning was left out:\n\n<previous_turn>\n"
+);
+
 /// For a turn still being written.
 pub const CUT_TURN_NOTE_CONTINUE: &str = concat!("\n</previous_turn>\n\n", continue_exactly!());
 
@@ -55,15 +61,20 @@ written.";
 
 /// `concluded`: the turn's reasoning is closed.
 pub fn note(written: &str, concluded: bool) -> String {
-    let close = if concluded {
-        CUT_TURN_NOTE_CONCLUDE
-    } else {
-        CUT_TURN_NOTE_CONTINUE
-    };
-    format!("{CUT_TURN_NOTE_OPEN}{written}{close}")
+    wrap(CUT_TURN_NOTE_OPEN, written, concluded)
 }
 
-/// Parts of a leading `<think>` block, keeping whether it closed: #3833, #3856, #3866.
+/// `note` for a turn whose reasoning lost its beginning: #3866.
+pub fn tail_note(written: &str, concluded: bool) -> String {
+    wrap(CUT_TURN_NOTE_OPEN_TAIL, written, concluded)
+}
+
+fn wrap(open: &str, written: &str, concluded: bool) -> String {
+    let close = if concluded { CUT_TURN_NOTE_CONCLUDE } else { CUT_TURN_NOTE_CONTINUE };
+    format!("{open}{written}{close}")
+}
+
+/// The think block a reply opens with: #3833.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LeadingThink<'a> {
     pub reasoning: &'a str,
@@ -71,72 +82,57 @@ pub struct LeadingThink<'a> {
     pub rest: &'a str,
 }
 
-pub fn split_leading_think_parts(content: &str) -> LeadingThink<'_> {
-    let open = crate::budget_request::THINK_OPEN.trim();
+pub fn leading_think(content: &str) -> Option<LeadingThink<'_>> {
     let close = crate::budget_request::THINK_CLOSE.trim();
-    let Some(after) = content.trim_start().strip_prefix(open) else {
-        return LeadingThink { reasoning: "", closed: false, rest: content };
+    let after = without_opener(content)?;
+    let Some(at) = after.find(close) else {
+        return Some(LeadingThink { reasoning: after, closed: false, rest: "" });
     };
-    let after = after.strip_prefix('\n').unwrap_or(after);
-    match after.find(close) {
-        Some(at) => {
-            let inner = &after[..at];
-            LeadingThink {
-                reasoning: inner.strip_suffix('\n').unwrap_or(inner),
-                closed: true,
-                rest: after[at + close.len()..].trim_start(),
-            }
-        }
-        None => LeadingThink { reasoning: after, closed: false, rest: "" },
+    let inner = &after[..at];
+    Some(LeadingThink {
+        reasoning: inner.strip_suffix('\n').unwrap_or(inner),
+        closed: true,
+        rest: after[at + close.len()..].trim_start_matches(['\n', '\r']),
+    })
+}
+
+pub fn without_opener(text: &str) -> Option<&str> {
+    let after = text.trim_start().strip_prefix(crate::budget_request::THINK_OPEN.trim())?;
+    Some(after.strip_prefix('\n').unwrap_or(after))
+}
+
+/// One reply's reasoning, once when both channels carry the same text: #3856.
+pub fn join_reasoning(separate: &str, inline: &str) -> String {
+    if separate.trim() == inline.trim() {
+        inline.to_string()
+    } else {
+        format!("{separate}{inline}")
     }
 }
 
-/// Keeps the thought carried in a restart note constant-size: #3866.
-pub const RESTART_THOUGHT_TAIL_BYTES: usize = 2048;
-
-/// Reasoning-only restart continuations allowed before closing the thought and
-/// spending the stall budget: #3866.
-pub const RESTART_REASONING_GRACE_CALLS: u32 = 2;
-
-/// UTF-8-safe tail of `text` of at most `max_bytes`, snapped after leading
-/// whitespace within 64 bytes so a word is not split in half: #3866.
-pub fn bound_tail(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
+pub fn tail(text: &str, max_bytes: usize) -> &str {
     let mut from = text.len().saturating_sub(max_bytes);
     while !text.is_char_boundary(from) {
         from += 1;
     }
-    let tail = &text[from..];
-    tail.find(char::is_whitespace)
-        .filter(|&ws| ws <= 64)
-        .map(|ws| tail[ws..].trim_start())
-        .filter(|t| !t.is_empty())
-        .unwrap_or(tail)
+    &text[from..]
 }
 
-/// Bounds the leading thought region of `written` to a UTF-8-safe tail of at most
-/// `max_thought_bytes`, preserving short thoughts and any answer verbatim: #3866.
-pub fn bound_thought_in_note(written: &str, max_thought_bytes: usize) -> String {
-    if !written.trim_start().starts_with(crate::budget_request::THINK_OPEN.trim()) {
-        return written.to_string();
-    }
-    let parts = split_leading_think_parts(written);
-    if parts.reasoning.len() <= max_thought_bytes {
-        return written.to_string();
-    }
-    let tail = bound_tail(parts.reasoning, max_thought_bytes);
-    if parts.closed {
-        format!(
-            "{}{tail}{}{}",
-            crate::budget_request::THINK_OPEN,
-            crate::budget_request::THINK_CLOSE,
-            parts.rest
-        )
-    } else {
-        format!("{}{tail}", crate::budget_request::THINK_OPEN)
-    }
+/// Why most of the three-word runs, and how that was measured: #3866.
+pub fn mostly_repeats(handed: &str, reply: &str) -> bool {
+    let handed = words(handed);
+    let known: std::collections::HashSet<&[String]> = handed.windows(MIN_OVERLAP_WORDS).collect();
+    let reply = words(reply);
+    let runs = reply.windows(MIN_OVERLAP_WORDS);
+    let total = runs.len();
+    2 * runs.filter(|run| known.contains(run)).count() > total
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Why sixteen characters: #3894.
@@ -151,10 +147,7 @@ pub const OVERLAP_WINDOW_BYTES: usize = 8192;
 /// `reply` without the longest prefix that is also a suffix of `banked`, at word
 /// boundaries and meeting both minimums; `reply` itself when there is none.
 pub fn trim_overlap<'a>(banked: &str, reply: &'a str) -> &'a str {
-    let mut from = banked.len().saturating_sub(OVERLAP_WINDOW_BYTES);
-    while !banked.is_char_boundary(from) {
-        from += 1;
-    }
+    let from = banked.len() - tail(banked, OVERLAP_WINDOW_BYTES).len();
     // Counted down as the start advances, so the scan stays linear.
     let mut remaining = banked[from..].chars().count();
     for (i, c) in banked[from..].char_indices().map(|(i, c)| (i + from, c)) {
@@ -229,30 +222,28 @@ mod tests {
              complete. Do not reason further: write your final answer now, continuing it where it stopped if it \
              had begun, without repeating anything already written."
         );
+        for concluded in [false, true] {
+            let whole = note("<think>\nso I", concluded);
+            assert_eq!(
+                tail_note("<think>\nso I", concluded),
+                whole.replace(
+                    " This is what it had written:",
+                    " This is the last part of what it had written; the beginning of its reasoning was left out:"
+                )
+            );
+            assert_ne!(tail_note("<think>\nso I", concluded), whole);
+        }
     }
 
     #[test]
     fn a_leading_think_block_splits_off_as_reasoning() {
-        assert_eq!(
-            split_leading_think_parts("<think>\nmore\n</think>\n\nends here."),
-            LeadingThink { reasoning: "more", closed: true, rest: "ends here." }
-        );
-        assert_eq!(
-            split_leading_think_parts("  <think>still going"),
-            LeadingThink { reasoning: "still going", closed: false, rest: "" }
-        );
-        assert_eq!(
-            split_leading_think_parts("ends here."),
-            LeadingThink { reasoning: "", closed: false, rest: "ends here." }
-        );
-        assert_eq!(
-            split_leading_think_parts("quote <think> later"),
-            LeadingThink { reasoning: "", closed: false, rest: "quote <think> later" }
-        );
-        assert_eq!(
-            split_leading_think_parts(""),
-            LeadingThink { reasoning: "", closed: false, rest: "" }
-        );
+        let block = |reasoning, closed, rest| Some(LeadingThink { reasoning, closed, rest });
+        assert_eq!(leading_think("<think>\nmore\n</think>\n\nends here."), block("more", true, "ends here."));
+        assert_eq!(leading_think("<think>a</think>\r\n    x"), block("a", true, "    x"));
+        assert_eq!(leading_think("  <think>still going"), block("still going", false, ""));
+        for plain in ["ends here.", "quote <think> later", ""] {
+            assert_eq!(leading_think(plain), None, "{plain}");
+        }
     }
 
     #[test]
@@ -332,28 +323,30 @@ mod tests {
         assert!(trim_overlap(&far, "words that repeat far back z").starts_with("words"));
     }
 
-    /// Why: #3866.
     #[test]
-    fn bound_thought_in_note_caps_long_thoughts_and_keeps_short_and_answer_verbatim() {
-        let short = "<think>\nThe file holds a greeting, so I";
-        assert_eq!(bound_thought_in_note(short, RESTART_THOUGHT_TAIL_BYTES), short);
-        let plain = "plain answer text ".repeat(300);
-        assert_eq!(bound_thought_in_note(&plain, RESTART_THOUGHT_TAIL_BYTES), plain);
+    fn a_tail_never_splits_a_character() {
+        assert_eq!(tail("ab日本", 6), "日本");
+        assert_eq!(tail("ab日本", 5), "本");
+        assert_eq!(tail("ab", 2), "ab");
+        assert_eq!(tail("ab", usize::MAX), "ab");
+        assert_eq!(tail("ab", 0), "");
+    }
 
-        let long_body = format!("{}é final words", "alpha beta ".repeat(400));
-        let open = format!("<think>\n{long_body}");
-        let bounded_open = bound_thought_in_note(&open, 256);
-        assert!(bounded_open.starts_with("<think>\n"), "{bounded_open}");
-        assert!(bounded_open.ends_with("final words"), "{bounded_open}");
-        assert!(bounded_open.len() <= 256 + crate::budget_request::THINK_OPEN.len());
+    #[test]
+    fn a_reply_mostly_repeats_when_over_half_its_three_word_runs_are_known() {
+        let handed = "one two three four five six";
+        assert!(mostly_repeats(handed, "One, two: three FOUR five"));
+        assert!(mostly_repeats(handed, "one two three four new"));
+        assert!(!mostly_repeats(handed, "one two three new"), "exactly half is not most");
+        assert!(!mostly_repeats(handed, "six five four three two one"), "the same words in a new order are new");
+        assert!(!mostly_repeats(handed, "one two"), "too short to hold a run");
+        assert!(!mostly_repeats("", "one two three"));
+    }
 
-        let closed = format!("<think>\n{long_body}\n</think>\nThe real answer so far.");
-        let bounded_closed = bound_thought_in_note(&closed, 256);
-        assert!(bounded_closed.starts_with("<think>\n"), "{bounded_closed}");
-        assert!(
-            bounded_closed.ends_with("\n</think>\nThe real answer so far."),
-            "{bounded_closed}"
-        );
-        assert!(bounded_closed.len() < 350);
+    #[test]
+    fn a_reply_that_reasons_in_both_channels_counts_the_same_text_once() {
+        assert_eq!(join_reasoning("same \n", "same"), "same");
+        assert_eq!(join_reasoning("one ", "two"), "one two");
+        assert_eq!(join_reasoning("one", ""), "one");
     }
 }

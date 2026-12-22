@@ -143,6 +143,11 @@ impl Limits {
             streaming,
         }
     }
+
+    /// The most text one call can write: the per-call cap, in bytes. Why: #3866.
+    pub(super) fn one_call_bytes(&self) -> usize {
+        (self.answer_max_tokens as usize).saturating_mul(crate::stream_gate::CHARS_PER_TOKEN)
+    }
 }
 
 

@@ -120,12 +120,13 @@ impl<'a> AgentLoop<'a> {
                 prefill_at: seat_resumed_prefill(&mut messages),
                 superseded: false,
                 continues_by_note: false,
-                restart_reasoning_continuations: 0,
+                note_tail_bytes: None,
+                rereads_in_a_row: 0,
             },
             None => TurnAccum::default(),
         };
         // Why: #3833.
-        let turn = TurnAccum { continues_by_note: w.client.carries_cut_turn_as_note(), ..turn };
+        let mut turn = TurnAccum { continues_by_note: w.client.carries_cut_turn_as_note(), ..turn };
         // A soft warning ahead of the host's hard kill at the same budget: #466, #474.
         // Why a streamed chunk resets it too: #1222, #2114.
         let inactivity_budget_secs: u64 = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS")
@@ -153,6 +154,8 @@ impl<'a> AgentLoop<'a> {
         if let Some(w) = &turn_delay_warning {
             eprintln!("{w}");
         }
+        let limits = Limits::resolve(knobs, inactivity_budget_secs, turn_delay_ms, streaming);
+        turn.note_tail_bytes = Some(limits.one_call_bytes());
         Self {
             client: w.client,
             compactor_client: w.compactor_client,
@@ -166,7 +169,7 @@ impl<'a> AgentLoop<'a> {
             tool_defs: w.tools.iter().map(|t| t.to_tool_def()).collect(),
             // A promoted plain-text call naming any other tool is rejected: #406.
             allowed_tool_names: w.tools.iter().map(|t| t.name().to_string()).collect(),
-            limits: Limits::resolve(knobs, inactivity_budget_secs, turn_delay_ms, streaming),
+            limits,
             inactivity_bound,
             max_pause_ms,
             state: LoopState::seeded(resume_seed),
@@ -572,15 +575,18 @@ impl<'a> AgentLoop<'a> {
         let window = self.cfg.context_window?;
         // Serialized only when a window is declared: #2792.
         let tools_bytes = serde_json::to_string(&self.tool_defs).map(|t| t.len()).unwrap_or(0);
-        let (sys_c, prompt_c) = measure_request_context(&self.messages);
+        let sent = self.turn.sent_chars(&self.messages);
         // Why the endpoint's own count, carried forward: #2792.
-        let before_tokens = estimate_prompt_tokens(sys_c + prompt_c, tools_bytes, self.state.prompt_anchor);
+        let before_tokens = estimate_prompt_tokens(sent, tools_bytes, self.state.prompt_anchor);
         if before_tokens <= window {
             return None;
         }
         let prompt_anchor = self.state.prompt_anchor;
         // Inverts the same estimator, so the target measures as fitting: #2792.
-        let message_budget = message_chars_budget(window, tools_bytes, prompt_anchor);
+        let (sys_c, prompt_c) = measure_request_context(&self.messages);
+        // Why the target counts the held thought back in: #3866.
+        let message_budget =
+            (message_chars_budget(window, tools_bytes, prompt_anchor) + sys_c + prompt_c).saturating_sub(sent);
         // Why this floor: #2792. Why newest first: #3202.
         let stats = crate::tool_result_prune::hard_trim_to_fit(
             &mut self.messages,
@@ -588,8 +594,7 @@ impl<'a> AgentLoop<'a> {
             HARD_TRIM_MIN_BODY_BYTES,
             crate::tool_result_prune::TrimOrder::NewestFirst,
         );
-        let (sys_a, prompt_a) = measure_request_context(&self.messages);
-        let after_tokens = estimate_prompt_tokens(sys_a + prompt_a, tools_bytes, prompt_anchor);
+        let after_tokens = estimate_prompt_tokens(self.turn.sent_chars(&self.messages), tools_bytes, prompt_anchor);
         let fits = after_tokens <= window;
         if stats.results_trimmed > 0 {
             eprintln!(
@@ -657,10 +662,7 @@ impl<'a> AgentLoop<'a> {
     fn send(&mut self, bound: &CallBound) -> Result<Sent> {
         // Measured after the bound's trim; with this request's reported prompt tokens it
         // becomes the next anchor: #2792.
-        let request_message_chars = {
-            let (s_c, p_c) = measure_request_context(&self.messages);
-            s_c + p_c
-        };
+        let request_message_chars = self.turn.sent_chars(&self.messages);
         let request = ChatRequest {
             model: self.model.to_string(),
             // (#3833) The live prefill as a note where the endpoint would
@@ -1474,46 +1476,24 @@ impl<'a> AgentLoop<'a> {
         let content_slice = message.content.as_deref().unwrap_or("");
         // Why: #3856.
         let separate_reasoning = message.reasoning_content.as_deref().unwrap_or("");
-        // Emptiness is judged on this call, not the turn: #1221. A reply that only repeats
-        // the banked tail adds nothing too: #3833.
-        let this_call_produced_nothing = self.turn.adds_nothing(separate_reasoning, content_slice);
-        // Why: #3866.
-        let reasoning_only_restart =
-            !this_call_produced_nothing && self.turn.adds_only_reasoning_on_restart(separate_reasoning, content_slice);
-        let restart_reasoning_stalled = reasoning_only_restart
-            && self.turn.restart_reasoning_continuations.saturating_add(1)
-                > crate::cut_turn::RESTART_REASONING_GRACE_CALLS;
-        match length_effect(
-            &self.state,
-            &self.limits,
-            is_useless_stall,
-            cap_cliff,
-            this_call_produced_nothing || restart_reasoning_stalled,
-        ) {
-            LengthEffect::Overflow => return Err(context_overflow(call)),
-            LengthEffect::Escalate => return Ok(Some(self.escalate_stall())),
-            LengthEffect::RecoverStall | LengthEffect::Checkpoint => {}
-        }
-        if reasoning_only_restart {
-            self.turn.restart_reasoning_continuations =
-                self.turn.restart_reasoning_continuations.saturating_add(1);
-        } else if !this_call_produced_nothing {
-            self.turn.restart_reasoning_continuations = 0;
-        }
-        // Why a silent checkpoint, handed back as a prefill, with the closing delimiter as
-        // the switch and the slice routed by region: #1221.
+        // Emptiness is judged on this call, not the turn: #1221, #3833.
+        let slice = self.turn.slice_kind(separate_reasoning, content_slice);
+        let stalled = self.turn.stalls(slice, self.limits.stall_recovery_budget);
+        let effect = length_effect(&self.state, &self.limits, is_useless_stall, cap_cliff, stalled);
+        // Why this call is banked before any exit: #3866.
+        self.turn.count(slice);
         self.turn.absorb_reply(separate_reasoning, content_slice);
-        if this_call_produced_nothing || restart_reasoning_stalled {
-            if restart_reasoning_stalled && !self.turn.think_closed {
-                self.turn.close_thought();
+        let ended = match effect {
+            LengthEffect::Overflow => return Err(context_overflow(call)),
+            LengthEffect::Escalate => Some(self.escalate_stall()),
+            LengthEffect::Checkpoint => self.checkpoint(call),
+            LengthEffect::RecoverStall => {
+                self.recover_cut_stall(call);
+                None
             }
-            self.record_discarded_calls(call.cut);
-            self.recover_stall(call);
-            if self.turn.has_prefill() {
-                self.turn.hand_back(&mut self.messages);
-            }
-        } else if let Some(outcome) = self.checkpoint(call) {
-            return Ok(Some(outcome));
+        };
+        if ended.is_some() {
+            return Ok(ended);
         }
         let tokens_str = completion_tokens_label(call.completion_tokens, call.cut_estimate);
         let shape = if is_useless_stall {
@@ -1532,6 +1512,18 @@ impl<'a> AgentLoop<'a> {
         Ok(None)
     }
 
+    /// Why: #3866.
+    fn recover_cut_stall(&mut self, call: &Call) {
+        if self.turn.replies_to_a_note() && self.turn.writing_thought() {
+            self.turn.close_thought();
+        }
+        self.record_discarded_calls(call.cut);
+        self.recover_stall(call);
+        if self.turn.replies_to_a_note() {
+            self.turn.hand_back(&mut self.messages);
+        }
+    }
+
     fn escalate_stall(&mut self) -> LoopOutcome {
         let (stall_recoveries_used, stall_recovery_budget) =
             (self.state.stall_recoveries_used, self.limits.stall_recovery_budget);
@@ -1543,7 +1535,7 @@ impl<'a> AgentLoop<'a> {
              is exhausted; the nudge isn't breaking the pattern. \
              Emitting EscalationTriggered for frontier handoff. (#2229)"
         );
-        let final_answer = self.turn.pending_answer();
+        let final_answer = self.turn.answer_at_escalation();
         self.escalate(EscalationReason::IntraTurnStallExhausted, final_answer)
     }
 
@@ -1560,14 +1552,22 @@ impl<'a> AgentLoop<'a> {
             self.limits.stall_recovery_budget,
             bound,
         );
-        self.turn.add_notes(&mut self.messages, vec![Message::system(STALL_NUDGE_MESSAGE)]);
+        // Why a note that concludes stands alone: #3858.
+        if !self.turn.concludes_by_note() {
+            self.turn.add_notes(&mut self.messages, vec![Message::system(STALL_NUDGE_MESSAGE)]);
+        }
         // Only a turn with nothing banked starts fresh: #1221.
         self.state.resuming_after_checkpoint = self.turn.has_prefill();
         let (turns, stall_recoveries_used, stall_recovery_budget) =
             (self.state.turns, self.state.stall_recoveries_used, self.limits.stall_recovery_budget);
         eprintln!(
             "{}",
-            empty_stall_recovered_line(turns, stall_recoveries_used, stall_recovery_budget, &bound.describe())
+            stall_recovered_line(
+                has_no_text(&call.assistant_message),
+                turns,
+                &format!("{stall_recoveries_used}/{stall_recovery_budget}"),
+                &bound.describe(),
+            )
         );
     }
 
@@ -1755,13 +1755,15 @@ fn context_overflow(call: &Call) -> anyhow::Error {
     )
 }
 
-/// The stderr line for an intra-turn stall whose completion was empty.
-fn empty_stall_recovered_line(turns: u32, stall_recoveries_used: u32, stall_recovery_budget: u32, hit: &str) -> String {
+fn stall_recovered_line(empty: bool, turns: u32, budget: &str, hit: &str) -> String {
+    let what = if empty {
+        "with an EMPTY completion, so there is nothing to resume. Dropped the useless turn"
+    } else {
+        "but only repeated what it had already written"
+    };
     format!(
         "darkmux-runtime: ⏸ intra-turn stall recovered — turn {turns} hit \
-         the boundary with an EMPTY completion, so there is nothing to \
-         resume. Dropped the useless turn, injected a nudge; budget \
-         {stall_recoveries_used}/{stall_recovery_budget} used, hit {hit}. (#1123/#1221)"
+         the boundary {what}; budget {budget} used, hit {hit}. (#1123/#1221)"
     )
 }
 
@@ -1773,9 +1775,17 @@ mod line_tests {
     /// a source line break used to be.
     #[test]
     fn the_empty_stall_line_has_no_broken_join() {
-        let line = empty_stall_recovered_line(7, 1, 3, "the generation check-in");
+        let line = stall_recovered_line(true, 7, "1/3", "the generation check-in");
         assert!(!line.contains("  "), "{line}");
         assert!(line.contains("turn 7 hit the boundary with an EMPTY completion, so there is nothing to resume."), "{line}");
         assert!(line.contains("budget 1/3 used, hit the generation check-in."), "{line}");
+    }
+
+    /// Why: #3866.
+    #[test]
+    fn a_stall_that_wrote_text_is_not_called_empty() {
+        let line = stall_recovered_line(false, 7, "1/3", "the generation check-in");
+        assert!(line.contains("turn 7 hit the boundary but only repeated what it had already written; budget 1/3"), "{line}");
+        assert!(!line.contains("EMPTY") && !line.contains("nudge") && !line.contains("  "), "{line}");
     }
 }
