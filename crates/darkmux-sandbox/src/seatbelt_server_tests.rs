@@ -450,6 +450,55 @@ fn ending_a_running_sandbox_asks_its_postgres_before_killing_it() {
     }
 }
 
+/// (#3977) A program that starts its server again each time it ends does not hold the kill up: the orphan
+/// reaper gives one 10 s (`DOCKER_CALL_BOUND`).
+#[test]
+#[serial_test::serial]
+fn a_sandbox_that_restarts_its_postgres_is_killed_in_time() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let _state = StateDir::new();
+    let built = tempfile::TempDir::new().unwrap();
+    let program = canonical(&daemon_named(built.path(), "postgres"));
+    let mut p = server("darkmux-server-restarted", true);
+    p.mounts.push(crate::Mount { host: built.path().into(), at: "/unused".into(), access: crate::Access::ReadWrite });
+    p.entrypoint = Some("/bin/sh".into());
+    p.command = vec!["-c".into(), format!("while :; do '{}' \"$TMPDIR\" 2; done", program.display())];
+    let (mut create, handle) = SeatbeltBackend.create(&p);
+    assert!(create.status().unwrap().success());
+    let mut started = SeatbeltBackend.start(&handle).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    while !built.path().join("postgres.ready").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let asked = std::time::Instant::now();
+    assert!(SeatbeltBackend.kill(&handle).status().unwrap().success());
+    let took = asked.elapsed();
+    let _ = started.wait();
+    assert!(took < std::time::Duration::from_secs(8), "the kill took {took:?}");
+    assert!(!dir_of(&p.name).unwrap().exists());
+}
+
+/// (#3977) The memory watch stops the program, never the launcher's own cleanup after it.
+fn a_local_server_over_its_memory_limit_is_cleaned_up() {
+    for round in 0..3 {
+        let _state = StateDir::new();
+        let mut p = server(&format!("darkmux-server-over-memory-{round}"), true);
+        p.limits.memory = Some("60m".into());
+        let hog = "if (!fork) { my $x = q(x) x 300_000_000; sleep 30; exit }";
+        p.command = vec!["-e".into(), FAKE_POSTGRES.replace("else { sleep 30 }", &format!("else {{ {hog} sleep 30 }}")), "serve".into()];
+        let (mut cmd, _) = SeatbeltBackend.run(&p);
+        let out = cmd.output().unwrap();
+        let fixture = fixture_in(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|| panic!("{out:?}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(137), "{stderr}");
+        assert!(stderr.lines().last().is_some_and(|l| l.contains("over the 60 MiB")), "not the last line: {stderr}");
+        assert!(!dir_of(&p.name).unwrap().exists(), "its directory was left");
+        assert!(freed(&[fixture]), "its System V objects were left");
+    }
+}
+
 /// (#3977) Only a `postgres` working in the sandbox's own `tmp` is ended: never another program there,
 /// nor a `postgres` elsewhere, whatever pid the sandbox wrote in a `postmaster.pid`.
 #[test]
@@ -1211,6 +1260,7 @@ fn the_system_v_cases_one_at_a_time() {
     nothing_made_outside_the_sandbox_is_freed();
     a_forged_pid_file_frees_nothing_that_existed_when_the_sandbox_started();
     the_free_step_goes_by_pid_start_time_and_snapshot();
+    a_local_server_over_its_memory_limit_is_cleaned_up();
 }
 
 /// (#3834) Frees what the cases' own fixtures left, never another process's.
