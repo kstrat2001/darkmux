@@ -99,10 +99,14 @@ finished. The default cap, 32,000, is not affected in the runs made so far (#397
   a sandbox can read any System V object whose mode lets its user in, and remove it, which
   crash-restarts a host PostgreSQL whose semaphores it removes; PostgreSQL cannot run without the
   grant (its macOS build uses System V semaphores, and its shared memory makes a System V interlock
-  segment). When such a sandbox ends, however it ends, the objects its own PostgreSQL declares (its
+  segment). When such a sandbox ends, however it ends, a PostgreSQL whose data folder is in
+  the sandbox's tmp is shut down first, though `pg_ctl` starts it in a session of its own (#3977; one
+  whose data folder is in the workspace keeps running); then the objects that server declares (its
   `postmaster.pid` under the sandbox's tmp: the segment it created, and the sets after its data
   folder's inode whose magic semaphore its postmaster set) are freed, a killed server's included, and nothing that
-  existed when the sandbox started; whatever else a sandbox leaves stays in the kernel (#3867).
+  existed when the sandbox started; whatever else a sandbox leaves stays in the kernel (#3867), such as
+  the dynamic shared memory of a server that was killed instead of asked to stop, unless its `initdb` was given
+  `-c dynamic_shared_memory_type=mmap`.
   Landlock
   cannot give it a short enough path yet: `lab run` refuses such a workload under Landlock at its
   preflight, and `lab doctor` warns. Under Docker a declared PostgreSQL is measured in the image as
