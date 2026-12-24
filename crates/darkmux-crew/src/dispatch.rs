@@ -333,6 +333,11 @@ pub fn one_call_context(opts: &DispatchOpts) -> Result<Option<OneCallContext>> {
     crate::dispatch_internal::one_call_context(opts)
 }
 
+/// Whether the endpoint refused the call over how long a reply it asked for. Why: #3994.
+pub fn refused_reply_cap(err: &anyhow::Error) -> bool {
+    crate::dispatch_internal::refused_reply_cap(err)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OneCallContext {
     pub model: String,

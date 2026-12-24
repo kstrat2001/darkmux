@@ -59,7 +59,8 @@ impl WorkloadProvider for PromptProvider {
         let guard = PromptDispatchGuard::arm(&role, &loaded.manifest.workload.id, run_dir, &mut opts);
         let route = one_call_route(&opts, &loaded.manifest.workload.id, loaded.manifest.workload.reply_room, &prompt)?;
         opts.max_completion_tokens = route.reply_cap;
-        let (dispatched, out_dir) = dispatch_via_internal(opts)?;
+        let (dispatched, out_dir) = dispatch_via_internal(opts)
+            .map_err(|e| with_output_limit_fix(e, &route, profile, profile_name, config_path))?;
         // Disarmed before the one-call trajectory is written, or the guard would mark it interrupted. Why: #3351.
         let refused = guard.keep(out_dir.as_deref(), run_dir);
         // The one-call path mounts no out dir. Why: #3350.
@@ -329,7 +330,32 @@ fn finish_recorded(f: &FinishInputs<'_>, d: &Dispatched, image_note: Option<&str
     Ok(result)
 }
 
+/// Only a cap `replyRoom` chose follows the profile's `max_output_tokens`, so only then is it the fix.
+/// The endpoint's own words come first. Why: #3994.
+fn with_output_limit_fix(
+    e: anyhow::Error,
+    route: &OneCallFacts,
+    profile: &Profile,
+    profile_name: &str,
+    config_path: Option<&str>,
+) -> anyhow::Error {
+    let (Some(cap), true) = (route.reply_cap, darkmux_crew::dispatch::refused_reply_cap(&e)) else {
+        return e;
+    };
+    let Some(index) = profile.models.iter().position(|m| Some(&m.id) == route.model.as_ref()) else {
+        return e;
+    };
+    let file = darkmux_profiles::profiles::registry_path(config_path)
+        .map_or_else(|| "profiles.json".to_string(), |p| p.display().to_string());
+    anyhow!(
+        "{e:#}. This run asked for a reply of up to {cap} tokens (replyRoom \"context\"). If that is above the \
+         model's own output limit, set `profiles.{profile_name}.models[{index}].max_output_tokens` in {file} to \
+         that limit (`\"max_output_tokens\": <limit>`) and run again"
+    )
+}
+
 struct OneCallFacts {
+    model: Option<String>,
     reply_cap: Option<u32>,
     system_chars: usize,
     n_ctx: Option<u32>,
@@ -352,6 +378,7 @@ fn one_call_route(
     let reply_cap = if asked { reply_room_for(ctx.clone(), prompt, workload_id)? } else { None };
     let prompt_tokens_counted = ctx.as_ref().map(|c| counted_prompt_tokens(c.system_prompt_bytes + prompt.len()));
     Ok(OneCallFacts {
+        model: ctx.as_ref().map(|c| c.model.clone()),
         reply_cap,
         system_chars: ctx.as_ref().map_or(0, |c| c.system_prompt_chars),
         n_ctx: ctx.and_then(|c| c.n_ctx),
@@ -1466,7 +1493,7 @@ mod tests {
         spec.runtimes = [("node".to_string(), "24".to_string())].into();
         let mut loaded = make_loaded(spec, tmp.path().to_path_buf());
         loaded.image_runtimes = [("node".to_string(), "24.1.0".to_string())].into();
-        let route = OneCallFacts { reply_cap: Some(700), system_chars: 9, n_ctx: Some(4096), prompt_tokens_counted: Some(600) };
+        let route = OneCallFacts { model: None, reply_cap: Some(700), system_chars: 9, n_ctx: Some(4096), prompt_tokens_counted: Some(600) };
         let stdout = serde_json::json!({"result": "stop", "metrics": {"reasoning_effort": "high"}}).to_string();
         let mut d = Dispatched { exit_code: 0, stdout, stderr: String::new(), runtimes: Default::default() };
         let here = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, true);
