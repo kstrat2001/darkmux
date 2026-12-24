@@ -14,6 +14,38 @@ darkmux release.
 
 ## [Unreleased]
 
+### Added
+
+- **A workload can list edits that keep behavior (#3994).** `verify.grade.behaviors.harmless_edits`,
+  beside `mutants`, takes `{description, file, find, replace}` entries, such as a renamed local. The
+  grader applies each to a copy, and when the suite goes red on one the `behaviors` check fails,
+  saying the tests react to a harmless edit to the source: a test that reads the source with its
+  whitespace removed passed before. A `find` that is not in the fixture's file exactly once is
+  refused, as a mutant's is, and an edit or mutant that changes nothing is refused before any model
+  loads. When the fixture's own passing tests fail on the edit too, the grade is an error naming the
+  workload, not a fail for the model. Each edit costs one more run of the suite. Workload schema 1.4
+  (additive); darkmux 5.0 to 5.14 refuse a workload that declares it.
+
+### Fixed
+
+- **A failing `todo` test no longer turns a green suite red (#3994).** Node's JUnit report marks such
+  a test both skipped and failed, and the grader counted the failure. It now counts as skipped, never
+  as a pass, and on its own a skipped or `todo` test does not catch a planted bug (a `todo` that throws
+  after it returned still can: Node fails its whole file). Before, a suite
+  whose only tests of a behavior were `todo` passed the `behaviors` check. A kept run's verdict can
+  change either way when it is graded again.
+- **A criterion that could not be graded is no longer recorded as missed (#3994).** When the suite is
+  red, or not portable, without any planted bug, or its tests react to an edit that keeps behavior, the
+  criteria that planted bugs decide are recorded with `not_graded: true` (coding-task schema 12), and
+  `lab grade` lists them apart from the missed ones. `passed` stays false for them, so an older reader
+  fails closed. A suite that is green in place and red from another path no longer has its planted
+  bugs graded: each would have read as caught. The evals site takes only passed or not passed for
+  each declared criterion, so `lab submit` still shares these as not passed and says which they are.
+- **A refused reply cap names the setting that lowers it (#3994).** When an endpoint refuses a one-call
+  run whose workload sets `replyRoom: "context"` because the reply cap is above the model's output
+  limit, the error keeps the endpoint's words and names the profile key to set,
+  `profiles.<name>.models[<i>].max_output_tokens`, and its file.
+
 ## [5.14.0] - 2026-12-22
 
 Evals run without Docker on a Mac, and local servers other than LM Studio can finish long runs. A

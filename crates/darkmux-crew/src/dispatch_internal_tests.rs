@@ -19772,6 +19772,38 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         assert!(refusal(400, r#"{"error":{"message":"streaming is not supported"}}"#));
     }
 
+    /// Why: #3994.
+    #[test]
+    fn a_refused_reply_cap_is_known_in_each_providers_words() {
+        let refusal = |status: u16, message: &str| {
+            let body = serde_json::json!({"error": {"message": message}}).to_string();
+            match classify_hosted_response(Some(status), body.as_bytes()) {
+                Err(HostedCallError::Other(e)) => refused_reply_cap(&e.context("lab harness"), 190_000),
+                other => panic!("expected a terminal error, got {other:?}"),
+            }
+        };
+        for message in [
+            "max_tokens: 190000 > 64000, which is the maximum allowed number of output tokens for m",
+            "max_tokens is too large: 190000. This model supports at most 16384 completion tokens",
+            "'max_completion_tokens' is too large: 190000",
+            "max_tokens must be at most 64,000, got 190,000",
+            "it has a maxOutputTokens value of 190000 but the supported range is from 1 to 65537",
+        ] {
+            assert!(refusal(400, message), "{message}");
+            assert!(!refusal(500, message), "a 5xx is not a refusal");
+        }
+        assert!(!refusal(400, "maximum context length is 8192 tokens, you requested 9000 in the messages"));
+        assert!(!refusal(401, "bad key"));
+        for about_something_else in [
+            "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+            "max_tokens must be greater than thinking.budget_tokens",
+            "max_tokens: 1900001 is not the length asked for",
+            "maximum context length is 8192 tokens, you requested 190000 in the messages",
+        ] {
+            assert!(!refusal(400, about_something_else), "{about_something_else}");
+        }
+    }
+
     #[test]
     fn a_messages_error_event_in_a_stream_is_classified_as_its_http_twin() {
         let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"par\"}}\n\n";

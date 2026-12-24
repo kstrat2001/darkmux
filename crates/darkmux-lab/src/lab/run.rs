@@ -152,6 +152,7 @@ fn prepare_workload(loaded: &mut crate::workloads::types::LoadedWorkload, ctx: O
     // Refused before any model runs; the anchors wait for the fixture (`check_criteria_anchors`). Why: #3386.
     if let Some(spec) = loaded.manifest.workload.verify.as_ref().and_then(|v| v.grade.as_ref()) {
         crate::lab::grade::check_criteria(spec, None)
+            .and_then(|()| crate::lab::grade::check_edits(spec))
             .with_context(|| format!("workload \"{}\"", loaded.manifest.workload.id))?;
     }
     if !context_reads_the_run_copy(loaded) {
@@ -1348,6 +1349,30 @@ mod tests {
             assert!(err.contains("eval-fx/.fixture.json") && err.contains(problem), "{problem}: {err}");
             assert!(err.contains("`eval-fx`"), "names the registered fixture: {err}");
         }
+    }
+
+    /// Why: #3994.
+    #[test]
+    fn a_harmless_edit_that_changes_nothing_is_refused_before_the_run() {
+        let edit = |replace: &str| serde_json::json!({"description": "d", "file": "a", "find": "x", "replace": replace});
+        let prepared = |replace: &str| {
+            let doc = serde_json::json!({"workload": {"id": "w", "provider": "coding-task", "verify": {"grade": {
+                "behaviors": {"asks": ["a"], "mutants": [], "harmless_edits": [edit(replace)]}}}}});
+            prepare_workload(
+                &mut crate::workloads::types::LoadedWorkload {
+                    manifest: serde_json::from_value(doc).unwrap(),
+                    base_dir: Default::default(),
+                    source: crate::workloads::types::WorkloadSource::OnDisk,
+                    lab_inputs: None,
+                    image_runtimes: Default::default(),
+                    placement: None,
+                },
+                None,
+            )
+        };
+        prepared("y").unwrap();
+        let err = format!("{:#}", prepared("x").unwrap_err());
+        assert!(err.contains("workload \"w\"") && err.contains("harmless edit 1 (d) changes nothing"), "{err}");
     }
 
     /// Why: #3386.

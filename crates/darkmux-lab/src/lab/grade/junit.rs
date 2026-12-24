@@ -40,10 +40,11 @@ pub(crate) fn parse(xml: &str) -> Option<Counts> {
                 body_end,
             )
         };
-        if failed {
-            counts.failed += 1;
-        } else if skipped {
+        // Skipped wins: Node reports a failing `todo` as both, and does not count the failure. Why: #3994.
+        if skipped {
             counts.skipped += 1;
+        } else if failed {
+            counts.failed += 1;
         } else {
             counts
                 .passing

@@ -2857,6 +2857,18 @@ fn refused_stream_request(err: &anyhow::Error) -> bool {
     matches!(kind, Some(HostedFailure::Rejected)) && names_streaming
 }
 
+/// A 4xx that names the reply's length and quotes the cap sent, which a refusal of the setting itself, or of
+/// its relation to another one, does not. Why: #3994.
+pub(crate) fn refused_reply_cap(err: &anyhow::Error, cap: u32) -> bool {
+    let kind = err.chain().find_map(|c| c.downcast_ref::<HostedFailureError>()).map(|e| e.kind);
+    let text = format!("{err:#}").to_ascii_lowercase().replace(['_', ','], "");
+    let quotes_cap = text.split(|c: char| !c.is_ascii_digit()).any(|n| n == cap.to_string());
+    let names_length = ["maxtokens", "maxcompletiontokens", "maxoutputtokens", "output tokens", "completion tokens"]
+        .iter()
+        .any(|name| text.contains(name));
+    matches!(kind, Some(HostedFailure::Rejected)) && names_length && quotes_cap
+}
+
 /// Well under the 2 s heartbeat coalescing, so the first event shows promptly.
 const STREAM_POLL: Duration = Duration::from_millis(100);
 

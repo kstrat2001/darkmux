@@ -13,7 +13,7 @@ use crate::lab::manifest::{
     CriterionResult, GradeCheck, GradeRecord, ManifestVerify, ManifestVerifyReport, RunManifest,
 };
 use crate::lab::verify_gate::WorkGateResult;
-use crate::workloads::grade_spec::{GradeSpec, SuiteGrade, TestReport};
+use crate::workloads::grade_spec::{BehaviorsGrade, Criterion, GradeSpec, HarmlessEdit, Mutant, SuiteGrade, TestReport};
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub(crate) use crate::providers::coding_task::TestRunner as Runner;
 
 pub(crate) struct GradeInput<'a> {
     pub spec: &'a GradeSpec,
+    /// The workload's id, when the run's manifest names it.
+    pub workload: Option<&'a str>,
     /// Placeholders expanded, as the model was given it.
     pub prompt: &'a str,
     pub fixture: &'a Path,
@@ -69,15 +71,16 @@ impl<'a> Copies<'a> {
 pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     check_asks(input.spec, input.prompt)?;
     check_criteria(input.spec, Some(input.fixture))?;
+    check_edits(input.spec)?;
     let changes = files::compare(input.fixture, input.result)?;
     let copies = Copies::new(input.work);
     let mut checks = vec![run_finished(input.dispatch, input.result_kind)];
     checks.extend(scope_row(input, &changes));
     let (suite_checks, run) = suite_rows(input, &copies)?;
+    let ungradable = bugs_ungradable(run.as_ref(), &suite_checks);
     checks.extend(suite_checks);
     checks.extend(style_row(input, &changes)?);
-    let green = run.as_ref().is_some_and(|run| run.green());
-    let (behaviors, survived) = behaviors_row(input, green, &copies)?;
+    let (behaviors, survived) = behaviors_row(input, ungradable, &copies)?;
     checks.extend(behaviors);
     checks.extend(reply_row(input));
     Ok(GradeRecord {
@@ -89,35 +92,51 @@ pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     })
 }
 
-/// `survived` lists the bugs by index; `None` when they could not be graded, so no criterion is met. Why: #3386.
+/// `survived` lists the bugs by index; `None` when they could not be graded. Why: #3386, #3994.
 fn criteria_met(
     spec: &GradeSpec,
     survived: Option<&[usize]>,
     run: Option<&SuiteRun>,
 ) -> Option<Vec<CriterionResult>> {
-    let criteria = spec.criteria.as_ref()?;
     let mutants = spec.behaviors.as_ref().map_or(&[][..], |b| &b.mutants[..]);
-    let passing: Vec<&str> = run
-        .and_then(|r| r.counts.as_ref())
-        .map(|c| c.passing.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-    Some(
-        criteria
-            .iter()
-            .map(|c| {
-                let bugs_caught = mutants
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.criterion.as_deref() == Some(c.id.as_str()))
-                    .all(|(i, _)| survived.is_some_and(|s| !s.contains(&i)));
-                let tests_pass = c.tests.iter().all(|t| passing.contains(&t.as_str()));
-                CriterionResult {
-                    id: c.id.clone(),
-                    passed: bugs_caught && tests_pass,
-                }
-            })
-            .collect(),
-    )
+    let passing = run.and_then(|r| r.counts.as_ref()).map(|c| &c.passing[..]);
+    let one = |c: &Criterion| criterion_result(c, mutants, survived, passing);
+    Some(spec.criteria.as_ref()?.iter().map(one).collect())
+}
+
+/// A known miss decides it; a part that could not be graded otherwise leaves it not graded. Why: #3994.
+fn criterion_result(
+    c: &Criterion,
+    mutants: &[Mutant],
+    survived: Option<&[usize]>,
+    passing: Option<&[String]>,
+) -> CriterionResult {
+    let own: Vec<usize> = (0..mutants.len())
+        .filter(|i| mutants[*i].criterion.as_deref() == Some(c.id.as_str()))
+        .collect();
+    let bugs_caught = when_needed(!own.is_empty(), survived.map(|s| own.iter().all(|i| !s.contains(i))));
+    let tests_pass = when_needed(!c.tests.is_empty(), passing.map(|p| c.tests.iter().all(|t| p.contains(t))));
+    let missed = bugs_caught == Some(false) || tests_pass == Some(false);
+    let graded = bugs_caught.is_some() && tests_pass.is_some();
+    CriterionResult {
+        id: c.id.clone(),
+        passed: graded && !missed,
+        not_graded: !graded && !missed,
+    }
+}
+
+/// A part the criterion does not name is met.
+fn when_needed(needed: bool, met: Option<bool>) -> Option<bool> {
+    if needed { met } else { Some(true) }
+}
+
+/// An edit that changes nothing would always survive, and be the model's miss. Why: #3994.
+pub(crate) fn check_edits(spec: &GradeSpec) -> Result<()> {
+    let edits = spec.behaviors.iter().flat_map(declared_edits);
+    match edits.into_iter().find(|e| e.find == e.replace) {
+        Some(e) => bail!("verify.grade.behaviors: {} ({}) changes nothing: its find and replace are the same", e.name, e.what),
+        None => Ok(()),
+    }
 }
 
 /// The evals site's own bounds. Why: #3386.
@@ -165,8 +184,8 @@ fn is_criterion_id(id: &str) -> bool {
 
 fn criterion_shape_problems(
     at: &str,
-    c: &crate::workloads::grade_spec::Criterion,
-    earlier: &[crate::workloads::grade_spec::Criterion],
+    c: &Criterion,
+    earlier: &[Criterion],
 ) -> Vec<String> {
     let mut problems = Vec::new();
     if !is_criterion_id(&c.id) {
@@ -191,8 +210,8 @@ fn criterion_shape_problems(
 
 fn criterion_grading_problems(
     at: &str,
-    c: &crate::workloads::grade_spec::Criterion,
-    mutants: &[crate::workloads::grade_spec::Mutant],
+    c: &Criterion,
+    mutants: &[Mutant],
     has_suite: bool,
 ) -> Vec<String> {
     let named = mutants.iter().any(|m| m.criterion.as_deref() == Some(c.id.as_str()));
@@ -210,7 +229,7 @@ fn criterion_grading_problems(
 
 fn criterion_source_problem(
     at: &str,
-    c: &crate::workloads::grade_spec::Criterion,
+    c: &Criterion,
     root: Option<&Path>,
 ) -> Option<String> {
     let path = &c.source.path;
@@ -228,8 +247,8 @@ fn criterion_source_problem(
 }
 
 fn undeclared_criteria(
-    mutants: &[crate::workloads::grade_spec::Mutant],
-    criteria: &[crate::workloads::grade_spec::Criterion],
+    mutants: &[Mutant],
+    criteria: &[Criterion],
 ) -> Vec<String> {
     mutants
         .iter()
@@ -299,7 +318,7 @@ fn portable_row(
         (false, _) => vec![format!("red from another path: {}", elsewhere.describe())],
     };
     Ok(Some(row(
-        "portable",
+        PORTABLE_CHECK,
         &portable.asks,
         problems,
         "green from a second copy at another path",
@@ -318,19 +337,32 @@ fn style_row(input: &GradeInput, changes: &files::Changes) -> Result<Option<Grad
     )))
 }
 
-/// Bugs by index. `None` when they could not be graded: none declared, a red suite, or source-text tests.
+/// Why no planted bug can be graded: each one's copy sits at another path, so both would read as caught.
+/// Why: #3994.
+fn bugs_ungradable(run: Option<&SuiteRun>, suite_checks: &[GradeCheck]) -> Option<&'static str> {
+    if !run.is_some_and(SuiteRun::green) {
+        return Some("not graded: the suite is red without any planted bug");
+    }
+    suite_checks
+        .iter()
+        .any(|c| c.id == PORTABLE_CHECK && !c.passed)
+        .then_some("not graded: the suite is not portable without any planted bug")
+}
+
+const PORTABLE_CHECK: &str = "portable";
+
+/// Bugs by index. `None` when they could not be graded: none declared, `ungradable`, or source-text tests.
 fn behaviors_row(
     input: &GradeInput,
-    suite_green: bool,
+    ungradable: Option<&str>,
     copies: &Copies,
 ) -> Result<(Option<GradeCheck>, Option<Vec<usize>>)> {
     let Some(behaviors) = &input.spec.behaviors else {
         return Ok((None, None));
     };
-    let (problems, survived) = if suite_green {
-        missed_behaviors(input, behaviors, copies)?
-    } else {
-        (vec!["not graded: the suite is red without any planted bug".to_string()], None)
+    let (problems, survived) = match ungradable {
+        Some(why) => (vec![why.to_string()], None),
+        None => missed_behaviors(input, behaviors, copies)?,
     };
     let caught = format!(
         "every planted bug turns the suite red ({})",
@@ -611,7 +643,7 @@ fn no_longer_passing(before: &SuiteRun, after: &SuiteRun) -> Vec<String> {
         .collect()
 }
 
-fn behavior_names(spec: &crate::workloads::grade_spec::BehaviorsGrade) -> Vec<String> {
+fn behavior_names(spec: &BehaviorsGrade) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for m in &spec.mutants {
         if !names.contains(&m.behavior) {
@@ -625,7 +657,7 @@ fn behavior_names(spec: &crate::workloads::grade_spec::BehaviorsGrade) -> Vec<St
 /// `None` when the control failed. Why: #3354.
 fn missed_behaviors(
     input: &GradeInput,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
+    spec: &BehaviorsGrade,
     copies: &Copies,
 ) -> Result<(Vec<String>, Option<Vec<usize>>)> {
     let suite = input
@@ -633,7 +665,7 @@ fn missed_behaviors(
         .suite
         .as_ref()
         .ok_or_else(|| anyhow!("verify.grade.behaviors needs a suite"))?;
-    let originals = planted_files(input.fixture, spec)?;
+    let originals = edited_files(input.fixture, spec)?;
     if let Some(problem) = control_problem(input, spec, suite, copies, &originals)? {
         return Ok((vec![problem], None));
     }
@@ -654,7 +686,7 @@ fn missed_behaviors(
 
 fn surviving_bugs(
     input: &GradeInput,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
+    spec: &BehaviorsGrade,
     suite: &SuiteGrade,
     copies: &Copies,
     originals: &std::collections::BTreeMap<String, String>,
@@ -663,7 +695,7 @@ fn surviving_bugs(
     for (i, mutant) in spec.mutants.iter().enumerate() {
         let original = &originals[&mutant.file];
         let planted = original.replacen(&mutant.find, &mutant.replace, 1);
-        // A timeout counts as caught: the suite did not pass with the bug in.
+        // A timeout or a red exit code alone counts as caught: Node exits 0 when only a `todo` fails. Why: #3994.
         if run_planted(input, suite, copies, &mutant.file, &planted)?.green() {
             match survived.iter_mut().find(|(b, _)| *b == mutant.behavior) {
                 Some((_, ids)) => ids.push(i + 1),
@@ -677,7 +709,7 @@ fn surviving_bugs(
 /// A suite that fails on an added blank line tests the source text. Why: #3354.
 fn control_problem(
     input: &GradeInput,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
+    spec: &BehaviorsGrade,
     suite: &SuiteGrade,
     copies: &Copies,
     originals: &std::collections::BTreeMap<String, String>,
@@ -708,7 +740,62 @@ fn control_problem(
             )));
         }
     }
+    harmless_edit_problem(input, spec, suite, copies, originals)
+}
+
+/// Whitespace edits miss a test that drops whitespace first, so the workload declares edits only running the
+/// code sees through. Why: #3994.
+fn harmless_edit_problem(
+    input: &GradeInput,
+    spec: &BehaviorsGrade,
+    suite: &SuiteGrade,
+    copies: &Copies,
+    originals: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    for (i, edit) in spec.harmless_edits.iter().enumerate() {
+        let edited = originals[&edit.file].replacen(&edit.find, &edit.replace, 1);
+        let run = run_planted(input, suite, copies, &edit.file, &edited)?;
+        if !run.green() {
+            refuse_harmful_edit(input, suite, copies, i, edit, &edited)?;
+            return Ok(Some(format!(
+                "the tests react to a harmless edit to the source (harmless edit {} in {}: {}), which changes no \
+                 behavior ({})",
+                i + 1,
+                edit.file,
+                edit.description,
+                run.describe()
+            )));
+        }
+    }
     Ok(None)
+}
+
+/// An edit the fixture's own passing tests fail on is the eval author's mistake, never the model's. Compared
+/// with an unedited run, since a fixture's suite may start red. Why: #3994.
+fn refuse_harmful_edit(
+    input: &GradeInput,
+    suite: &SuiteGrade,
+    copies: &Copies,
+    index: usize,
+    edit: &HarmlessEdit,
+    edited: &str,
+) -> Result<()> {
+    let before = run_suite(input.runner, suite, input.fixture, &copies.fresh()?, "")?;
+    let at = copies.fresh()?;
+    let dir = copy_into(input.fixture, &at)?;
+    write_planted(&dir.join(&edit.file), edited)?;
+    let after = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
+    if (after.green() || !before.green()) && no_longer_passing(&before, &after).is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "harmless edit {} ({}) of workload \"{}\" is not harmless: the fixture's own suite fails with it ({}). Fix \
+         `verify.grade.behaviors.harmless_edits[{index}]` in the eval's workload",
+        index + 1,
+        edit.description,
+        input.workload.unwrap_or("(unnamed)"),
+        after.describe()
+    )
 }
 
 /// A test that asserts the span's own text goes red on a doubled space; code does not. Skips the leading
@@ -722,30 +809,49 @@ fn respace(find: &str) -> Option<String> {
     Some(format!("{} {}", &find[..at], &find[at..]))
 }
 
-/// Each bug's text must be there exactly once.
-fn planted_files(
-    fixture: &Path,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
-) -> Result<std::collections::BTreeMap<String, String>> {
+/// A declared edit: one planted bug or one harmless edit, as its refusals name it.
+struct DeclaredEdit<'a> {
+    name: String,
+    what: &'a str,
+    file: &'a str,
+    find: &'a str,
+    replace: &'a str,
+}
+
+fn declared_edits(spec: &BehaviorsGrade) -> Vec<DeclaredEdit<'_>> {
+    let bugs = spec.mutants.iter().enumerate().map(|(i, m)| DeclaredEdit {
+        name: format!("planted bug {}", i + 1),
+        what: &m.behavior,
+        file: &m.file,
+        find: &m.find,
+        replace: &m.replace,
+    });
+    let harmless = spec.harmless_edits.iter().enumerate().map(|(i, e)| DeclaredEdit {
+        name: format!("harmless edit {}", i + 1),
+        what: &e.description,
+        file: &e.file,
+        find: &e.find,
+        replace: &e.replace,
+    });
+    bugs.chain(harmless).collect()
+}
+
+/// Each edit's text must be there exactly once.
+fn edited_files(fixture: &Path, spec: &BehaviorsGrade) -> Result<std::collections::BTreeMap<String, String>> {
     if spec.mutants.is_empty() {
         bail!("verify.grade.behaviors declares no mutants");
     }
     let mut originals = std::collections::BTreeMap::new();
-    for (i, mutant) in spec.mutants.iter().enumerate() {
-        if let Some(block) = planted_path_block(fixture, &mutant.file)? {
-            bail!("planted bug {} cannot be written: the fixture {block}", i + 1);
+    for DeclaredEdit { name, what, file, find, .. } in declared_edits(spec) {
+        if let Some(block) = planted_path_block(fixture, file)? {
+            bail!("{name} cannot be written: the fixture {block}");
         }
-        let original = fs::read_to_string(fixture.join(&mutant.file))
-            .with_context(|| format!("reading the fixture's {} for a planted bug", mutant.file))?;
-        if original.matches(&mutant.find).count() != 1 {
-            bail!(
-                "planted bug {} ({}) no longer applies: its text is not in the fixture's {} exactly once",
-                i + 1,
-                mutant.behavior,
-                mutant.file
-            );
+        let original = fs::read_to_string(fixture.join(file))
+            .with_context(|| format!("reading the fixture's {file} for {name}"))?;
+        if original.matches(find).count() != 1 {
+            bail!("{name} ({what}) no longer applies: its text is not in the fixture's {file} exactly once");
         }
-        originals.insert(mutant.file.clone(), original);
+        originals.insert(file.to_string(), original);
     }
     Ok(originals)
 }
@@ -784,7 +890,7 @@ fn planted_path_block(dir: &Path, file: &str) -> Result<Option<String>> {
     let mut walked = dir.to_path_buf();
     for (i, part) in parts.iter().enumerate() {
         let std::path::Component::Normal(name) = part else {
-            bail!("planted bug file {file} is not a plain relative path");
+            bail!("the file to edit, {file}, is not a plain relative path");
         };
         walked.push(name);
         let Some(why) = fs::symlink_metadata(&walked).ok().and_then(|m| blocks(&m, i + 1 == parts.len())) else {
@@ -894,11 +1000,13 @@ pub(crate) fn try_grade_run(
     let _ = fs::remove_dir_all(&work);
     let reply = final_reply(run_dir);
     let result_kind = result_kind(run_dir);
+    let workload = RunManifest::read(run_dir).ok().and_then(|m| m.workload);
     let graded = fs::create_dir_all(&work)
         .map_err(anyhow::Error::from)
         .and_then(|()| {
             grade(&GradeInput {
                 spec,
+                workload: workload.as_deref(),
                 prompt,
                 fixture,
                 result,
@@ -1047,8 +1155,12 @@ pub(crate) fn record(
     Ok(record)
 }
 
-/// v9 adds `verify.grade` (#3353), v10 its `criteria` (#3386), v11 its `ran_in` (#3832).
+/// v9 adds `verify.grade` (#3353), v10 its `criteria` (#3386), v11 its `ran_in` (#3832), v12 a criterion's
+/// `not_graded` (#3994).
 fn grade_schema_version(record: &GradeRecord) -> u64 {
+    if record.criteria.iter().flatten().any(|c| c.not_graded) {
+        return 12;
+    }
     match (record.ran_in.is_some(), record.criteria.is_some()) {
         (true, _) => 11,
         (false, true) => 10,
@@ -1523,6 +1635,21 @@ impl Regrade {
     }
 }
 
+/// A criterion that was not graded is never listed as missed. Why: #3994.
+fn criteria_line(record: &GradeRecord) -> Option<String> {
+    let criteria = record.criteria.as_ref()?;
+    let met = criteria.iter().filter(|c| c.passed).count();
+    let mut parts = vec![format!("{met} met")];
+    for (word, not_graded) in [("missed", false), ("not graded", true)] {
+        let ids: Vec<&str> =
+            criteria.iter().filter(|c| !c.passed && c.not_graded == not_graded).map(|c| c.id.as_str()).collect();
+        if !ids.is_empty() {
+            parts.push(format!("{} {word} ({})", ids.len(), ids.join(", ")));
+        }
+    }
+    Some(format!("criteria: {}", parts.join("; ")))
+}
+
 pub fn render(regrade: &Regrade) -> String {
     let mut out = String::new();
     p!(out, "{}", regrade.run_dir.display());
@@ -1541,6 +1668,9 @@ pub fn render(regrade: &Regrade) -> String {
             d => d,
         };
         p!(out, "  FAIL  {:<15} {why}", "ungraded");
+    }
+    if let Some(line) = criteria_line(&regrade.record) {
+        p!(out, "  {line}");
     }
     p!(
         out,

@@ -108,6 +108,21 @@ pub(crate) struct StyleGrade {
 pub(crate) struct BehaviorsGrade {
     pub asks: Vec<String>,
     pub mutants: Vec<Mutant>,
+    /// Edits that keep behavior: a suite that goes red on one reads the source text, and the check fails.
+    /// Why: #3994.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harmless_edits: Vec<HarmlessEdit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub(crate) struct HarmlessEdit {
+    /// What the edit does, such as "renames a local".
+    pub description: String,
+    /// Path relative to the fixture root.
+    pub file: String,
+    /// Text that occurs exactly once in the fixture's file.
+    pub find: String,
+    pub replace: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

@@ -14,8 +14,8 @@ pub const SKILL_SCHEMA_VERSION: &str = "1.0";
 pub const CREW_SCHEMA_VERSION: &str = "1.0";
 /// Rule file (`rules/<id>.json`).
 pub const RULE_SCHEMA_VERSION: &str = "1.0";
-/// Workload manifest (`workloads/<id>.json`). Why: #3353, #3831.
-pub const WORKLOAD_SCHEMA_VERSION: &str = "1.3";
+/// Workload manifest (`workloads/<id>.json`). Why: #3353, #3831, #3994.
+pub const WORKLOAD_SCHEMA_VERSION: &str = "1.4";
 /// Lab fixture manifest (`.fixture.json`); 1.2 means the eval owns its roles. Why: #3361, #3363.
 pub const LAB_FIXTURE_SCHEMA_VERSION: &str = "1.2";
 /// The first lab fixture schema whose eval owns its roles. Why: #3363.
