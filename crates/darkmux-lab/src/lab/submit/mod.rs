@@ -524,6 +524,28 @@ pub fn criteria_from(manifest: &Value) -> Value {
     }
 }
 
+/// Bundle format 8 has no word for a criterion that was not graded, and the site refuses a run that leaves a
+/// declared one out. Why: #3994.
+fn ungraded_criteria_note(run_id: &str, manifest: &Value) -> Option<String> {
+    let ids: Vec<&str> = manifest
+        .pointer("/verify/grade/criteria")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|c| c["not_graded"] == true)
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    let were = match ids.len() {
+        0 => return None,
+        1 => "criterion was",
+        _ => "criteria were",
+    };
+    Some(format!(
+        "{run_id}: {} {were} not graded ({}); the evals site cannot say so yet, so they are shown as missed there",
+        ids.len(),
+        ids.join(", ")
+    ))
+}
+
 fn with_reply_cap(mut stack: Value, manifest: &Value) -> Value {
     stack["maxCompletionTokens"] = count(manifest.get("max_completion_tokens"));
     stack
@@ -904,6 +926,7 @@ fn bundle_all(
         out.starts.push(input.started());
         out.runs.push(run);
         out.notes.push(note);
+        out.notes.extend(ungraded_criteria_note(&input.run_id, &input.manifest));
         // Said for the submitter to weigh, never refused. Why: #3397.
         if let Some(check) = hardware_check(by.hardware, &input.stats) {
             out.notes.push(format!("{}: check the hardware: {check}", input.run_id));

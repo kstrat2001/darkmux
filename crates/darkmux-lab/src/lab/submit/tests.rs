@@ -1605,3 +1605,30 @@ fn a_run_regraded_in_another_placement_is_refused() {
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[stayed], &Stated::default()).unwrap();
     assert_eq!(built.bundle["runs"][0]["isolation"]["tests"], "seatbelt");
 }
+
+/// The site takes every declared criterion as passed or not, and nothing else. Why: #3994.
+#[test]
+fn a_criterion_not_graded_is_shared_as_not_passed_and_said() {
+    let mut m = manifest();
+    m["verify"] = json!({"passed": false, "details": "d", "grade": {"passed": false, "checks": [],
+        "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}, {"id": "nonce", "passed": false}]}});
+    assert_eq!(criteria_from(&m), json!([{"id": "raw-body", "passed": false}, {"id": "nonce", "passed": false}]));
+    let note = ungraded_criteria_note("r-1", &m).unwrap();
+    assert!(note.starts_with("r-1: 1 criterion was not graded (raw-body)") && note.contains("shown as missed"), "{note}");
+    m["verify"]["grade"]["criteria"][1]["not_graded"] = json!(true);
+    assert!(ungraded_criteria_note("r-1", &m).unwrap().contains("2 criteria were not graded (raw-body, nonce)"));
+    m["verify"]["grade"]["criteria"] = json!([{"id": "raw-body", "passed": true}]);
+    assert_eq!(ungraded_criteria_note("r-1", &m), None);
+}
+
+/// Why: #3994.
+#[test]
+fn sharing_a_run_with_ungraded_criteria_says_so() {
+    let b = bench();
+    let run = b.run("r1", "darkmux:m1", json!({"isolation": {"sandbox": "seatbelt", "tests": "seatbelt"},
+        "verify": {"passed": false, "details": "d", "grade": {"passed": false, "checks": [], "ran_in": "seatbelt",
+            "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}]}}}));
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
+    assert_eq!(built.bundle["runs"][0]["criteria"], json!([{"id": "raw-body", "passed": false}]));
+    assert_eq!(built.notes.iter().filter(|n| n.contains("not graded (raw-body)")).count(), 1, "{:?}", built.notes);
+}

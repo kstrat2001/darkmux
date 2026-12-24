@@ -13,7 +13,7 @@ use crate::lab::manifest::{
     CriterionResult, GradeCheck, GradeRecord, ManifestVerify, ManifestVerifyReport, RunManifest,
 };
 use crate::lab::verify_gate::WorkGateResult;
-use crate::workloads::grade_spec::{GradeSpec, SuiteGrade, TestReport};
+use crate::workloads::grade_spec::{Criterion, GradeSpec, Mutant, SuiteGrade, TestReport};
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -74,10 +74,10 @@ pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     let mut checks = vec![run_finished(input.dispatch, input.result_kind)];
     checks.extend(scope_row(input, &changes));
     let (suite_checks, run) = suite_rows(input, &copies)?;
+    let ungradable = bugs_ungradable(run.as_ref(), &suite_checks);
     checks.extend(suite_checks);
     checks.extend(style_row(input, &changes)?);
-    let green = run.as_ref().is_some_and(|run| run.green());
-    let (behaviors, survived) = behaviors_row(input, green, &copies)?;
+    let (behaviors, survived) = behaviors_row(input, ungradable, &copies)?;
     checks.extend(behaviors);
     checks.extend(reply_row(input));
     Ok(GradeRecord {
@@ -89,35 +89,42 @@ pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     })
 }
 
-/// `survived` lists the bugs by index; `None` when they could not be graded, so no criterion is met. Why: #3386.
+/// `survived` lists the bugs by index; `None` when they could not be graded. Why: #3386, #3994.
 fn criteria_met(
     spec: &GradeSpec,
     survived: Option<&[usize]>,
     run: Option<&SuiteRun>,
 ) -> Option<Vec<CriterionResult>> {
-    let criteria = spec.criteria.as_ref()?;
     let mutants = spec.behaviors.as_ref().map_or(&[][..], |b| &b.mutants[..]);
-    let passing: Vec<&str> = run
-        .and_then(|r| r.counts.as_ref())
-        .map(|c| c.passing.iter().map(String::as_str).collect())
-        .unwrap_or_default();
-    Some(
-        criteria
-            .iter()
-            .map(|c| {
-                let bugs_caught = mutants
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.criterion.as_deref() == Some(c.id.as_str()))
-                    .all(|(i, _)| survived.is_some_and(|s| !s.contains(&i)));
-                let tests_pass = c.tests.iter().all(|t| passing.contains(&t.as_str()));
-                CriterionResult {
-                    id: c.id.clone(),
-                    passed: bugs_caught && tests_pass,
-                }
-            })
-            .collect(),
-    )
+    let passing = run.and_then(|r| r.counts.as_ref()).map(|c| &c.passing[..]);
+    let one = |c: &Criterion| criterion_result(c, mutants, survived, passing);
+    Some(spec.criteria.as_ref()?.iter().map(one).collect())
+}
+
+/// A known miss decides it; a part that could not be graded otherwise leaves it not graded. Why: #3994.
+fn criterion_result(
+    c: &Criterion,
+    mutants: &[Mutant],
+    survived: Option<&[usize]>,
+    passing: Option<&[String]>,
+) -> CriterionResult {
+    let own: Vec<usize> = (0..mutants.len())
+        .filter(|i| mutants[*i].criterion.as_deref() == Some(c.id.as_str()))
+        .collect();
+    let bugs_caught = when_needed(!own.is_empty(), survived.map(|s| own.iter().all(|i| !s.contains(i))));
+    let tests_pass = when_needed(!c.tests.is_empty(), passing.map(|p| c.tests.iter().all(|t| p.contains(t))));
+    let missed = bugs_caught == Some(false) || tests_pass == Some(false);
+    let graded = bugs_caught.is_some() && tests_pass.is_some();
+    CriterionResult {
+        id: c.id.clone(),
+        passed: graded && !missed,
+        not_graded: !graded && !missed,
+    }
+}
+
+/// A part the criterion does not name is met.
+fn when_needed(needed: bool, met: Option<bool>) -> Option<bool> {
+    if needed { met } else { Some(true) }
 }
 
 /// The evals site's own bounds. Why: #3386.
@@ -165,8 +172,8 @@ fn is_criterion_id(id: &str) -> bool {
 
 fn criterion_shape_problems(
     at: &str,
-    c: &crate::workloads::grade_spec::Criterion,
-    earlier: &[crate::workloads::grade_spec::Criterion],
+    c: &Criterion,
+    earlier: &[Criterion],
 ) -> Vec<String> {
     let mut problems = Vec::new();
     if !is_criterion_id(&c.id) {
@@ -191,8 +198,8 @@ fn criterion_shape_problems(
 
 fn criterion_grading_problems(
     at: &str,
-    c: &crate::workloads::grade_spec::Criterion,
-    mutants: &[crate::workloads::grade_spec::Mutant],
+    c: &Criterion,
+    mutants: &[Mutant],
     has_suite: bool,
 ) -> Vec<String> {
     let named = mutants.iter().any(|m| m.criterion.as_deref() == Some(c.id.as_str()));
@@ -210,7 +217,7 @@ fn criterion_grading_problems(
 
 fn criterion_source_problem(
     at: &str,
-    c: &crate::workloads::grade_spec::Criterion,
+    c: &Criterion,
     root: Option<&Path>,
 ) -> Option<String> {
     let path = &c.source.path;
@@ -228,8 +235,8 @@ fn criterion_source_problem(
 }
 
 fn undeclared_criteria(
-    mutants: &[crate::workloads::grade_spec::Mutant],
-    criteria: &[crate::workloads::grade_spec::Criterion],
+    mutants: &[Mutant],
+    criteria: &[Criterion],
 ) -> Vec<String> {
     mutants
         .iter()
@@ -299,7 +306,7 @@ fn portable_row(
         (false, _) => vec![format!("red from another path: {}", elsewhere.describe())],
     };
     Ok(Some(row(
-        "portable",
+        PORTABLE_CHECK,
         &portable.asks,
         problems,
         "green from a second copy at another path",
@@ -318,19 +325,32 @@ fn style_row(input: &GradeInput, changes: &files::Changes) -> Result<Option<Grad
     )))
 }
 
-/// Bugs by index. `None` when they could not be graded: none declared, a red suite, or source-text tests.
+/// Why no planted bug can be graded: each one's copy sits at another path, so both would read as caught.
+/// Why: #3994.
+fn bugs_ungradable(run: Option<&SuiteRun>, suite_checks: &[GradeCheck]) -> Option<&'static str> {
+    if !run.is_some_and(SuiteRun::green) {
+        return Some("not graded: the suite is red without any planted bug");
+    }
+    suite_checks
+        .iter()
+        .any(|c| c.id == PORTABLE_CHECK && !c.passed)
+        .then_some("not graded: the suite is not portable without any planted bug")
+}
+
+const PORTABLE_CHECK: &str = "portable";
+
+/// Bugs by index. `None` when they could not be graded: none declared, `ungradable`, or source-text tests.
 fn behaviors_row(
     input: &GradeInput,
-    suite_green: bool,
+    ungradable: Option<&str>,
     copies: &Copies,
 ) -> Result<(Option<GradeCheck>, Option<Vec<usize>>)> {
     let Some(behaviors) = &input.spec.behaviors else {
         return Ok((None, None));
     };
-    let (problems, survived) = if suite_green {
-        missed_behaviors(input, behaviors, copies)?
-    } else {
-        (vec!["not graded: the suite is red without any planted bug".to_string()], None)
+    let (problems, survived) = match ungradable {
+        Some(why) => (vec![why.to_string()], None),
+        None => missed_behaviors(input, behaviors, copies)?,
     };
     let caught = format!(
         "every planted bug turns the suite red ({})",
@@ -1057,8 +1077,12 @@ pub(crate) fn record(
     Ok(record)
 }
 
-/// v9 adds `verify.grade` (#3353), v10 its `criteria` (#3386), v11 its `ran_in` (#3832).
+/// v9 adds `verify.grade` (#3353), v10 its `criteria` (#3386), v11 its `ran_in` (#3832), v12 a criterion's
+/// `not_graded` (#3994).
 fn grade_schema_version(record: &GradeRecord) -> u64 {
+    if record.criteria.iter().flatten().any(|c| c.not_graded) {
+        return 12;
+    }
     match (record.ran_in.is_some(), record.criteria.is_some()) {
         (true, _) => 11,
         (false, true) => 10,
@@ -1533,6 +1557,21 @@ impl Regrade {
     }
 }
 
+/// A criterion that was not graded is never listed as missed. Why: #3994.
+fn criteria_line(record: &GradeRecord) -> Option<String> {
+    let criteria = record.criteria.as_ref()?;
+    let met = criteria.iter().filter(|c| c.passed).count();
+    let mut parts = vec![format!("{met} met")];
+    for (word, not_graded) in [("missed", false), ("not graded", true)] {
+        let ids: Vec<&str> =
+            criteria.iter().filter(|c| !c.passed && c.not_graded == not_graded).map(|c| c.id.as_str()).collect();
+        if !ids.is_empty() {
+            parts.push(format!("{} {word} ({})", ids.len(), ids.join(", ")));
+        }
+    }
+    Some(format!("criteria: {}", parts.join("; ")))
+}
+
 pub fn render(regrade: &Regrade) -> String {
     let mut out = String::new();
     p!(out, "{}", regrade.run_dir.display());
@@ -1551,6 +1590,9 @@ pub fn render(regrade: &Regrade) -> String {
             d => d,
         };
         p!(out, "  FAIL  {:<15} {why}", "ungraded");
+    }
+    if let Some(line) = criteria_line(&regrade.record) {
+        p!(out, "  {line}");
     }
     p!(
         out,

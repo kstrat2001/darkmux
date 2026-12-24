@@ -282,7 +282,11 @@ pub struct GradeRecord {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CriterionResult {
     pub id: String,
+    /// Also false when `not_graded`, so a reader that does not know that key fails closed.
     pub passed: bool,
+    /// (#3994) The planted bugs that decide it could not be run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_graded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

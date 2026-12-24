@@ -665,8 +665,8 @@ fn recording_into_a_manifest_without_verify_creates_it_and_criteria_raise_schema
         passed: false,
         checks: vec![GradeCheck { id: "suite".into(), passed: false, evidence: "e".into(), ..Default::default() }],
         criteria: Some(vec![
-            crate::lab::manifest::CriterionResult { id: "raw-body".into(), passed: false },
-            crate::lab::manifest::CriterionResult { id: "applied-once".into(), passed: true },
+            crate::lab::manifest::CriterionResult { id: "raw-body".into(), passed: false, ..Default::default() },
+            crate::lab::manifest::CriterionResult { id: "applied-once".into(), passed: true, ..Default::default() },
         ]),
         ..Default::default()
     };
@@ -1932,14 +1932,15 @@ fn criteria_fixture(root: &Path) -> PathBuf {
     f
 }
 
-fn results(record: &GradeRecord) -> Vec<(String, bool)> {
-    record
-        .criteria
-        .as_ref()
-        .expect("criteria recorded")
-        .iter()
-        .map(|c| (c.id.clone(), c.passed))
-        .collect()
+fn results(record: &GradeRecord) -> Vec<(&str, &str)> {
+    let criteria = record.criteria.as_ref().expect("criteria recorded");
+    let word = |c: &crate::lab::manifest::CriterionResult| match (c.not_graded, c.passed) {
+        (true, false) => "not graded",
+        (false, true) => "met",
+        (false, false) => "missed",
+        (true, true) => "both",
+    };
+    criteria.iter().map(|c| (c.id.as_str(), word(c))).collect()
 }
 
 #[test]
@@ -1952,35 +1953,82 @@ fn each_criterion_is_recorded_met_or_missed_in_the_registry_order() {
     assert_eq!(
         results(&record),
         [
-            ("value-checked".to_string(), true),
-            ("other-checked".to_string(), true),
+            ("value-checked", "met"),
+            ("other-checked", "met"),
             // No test reads the third line: its planted bug survives.
-            ("third-checked".to_string(), false),
-            ("b-passes".to_string(), true),
-            ("missing-passes".to_string(), false),
+            ("third-checked", "missed"),
+            ("b-passes", "met"),
+            ("missing-passes", "missed"),
         ]
     );
 }
 
+/// Why: #3994.
 #[test]
-fn every_criterion_is_missed_when_the_suite_is_red() {
+fn a_criterion_planted_bugs_grade_is_not_graded_when_the_suite_is_red_or_not_portable() {
+    let ungraded = [
+        ("value-checked", "not graded"),
+        ("other-checked", "not graded"),
+        ("third-checked", "not graded"),
+        // These two are graded by test names, which the suite's own report answers.
+        ("b-passes", "met"),
+        ("missing-passes", "missed"),
+    ];
     let tmp = TempDir::new().unwrap();
-    let f = criteria_fixture(tmp.path());
-    let r = result_from(tmp.path(), &f);
-    write(&r, "test/b.t", "value=1");
-    write(&r, "test/c.t", "nowhere=0");
-    let record = run(&criteria_spec(), &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).unwrap();
-    // test/b.t still passes by name; the planted bugs could not be graded.
-    assert_eq!(
-        results(&record),
-        [
-            ("value-checked".to_string(), false),
-            ("other-checked".to_string(), false),
-            ("third-checked".to_string(), false),
-            ("b-passes".to_string(), true),
-            ("missing-passes".to_string(), false),
-        ]
+    let red = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
+    assert_eq!(results(&red), ungraded);
+    assert_eq!(evidence(&red, "behaviors"), "not graded: the suite is red without any planted bug");
+
+    // Red only from another path, which would read as every planted bug caught.
+    let tmp = TempDir::new().unwrap();
+    let mut s = criteria_spec();
+    s.suite.as_mut().unwrap().command = "case $PWD in *elsewhere*) exit 1;; esac; sh run.sh ${REPORT}".into();
+    let moved = graded(&s, tmp.path(), &[("test/b.t", "value=1")]);
+    assert_eq!(failed(&moved), ["portable", "behaviors"]);
+    assert_eq!(results(&moved), ungraded);
+    assert_eq!(evidence(&moved, "behaviors"), "not graded: the suite is not portable without any planted bug");
+}
+
+/// Why: #3994.
+#[test]
+fn a_criterion_is_missed_by_its_own_failing_test_and_ungraded_without_a_report() {
+    let mut s = criteria_spec();
+    let criteria = s.criteria.as_mut().unwrap();
+    criteria[0].tests = vec!["test/c.t".into()];
+    criteria[1].tests = vec!["test/b.t".into()];
+    let tests = [("test/b.t", "value=1"), ("test/c.t", "nowhere=0")];
+    let tmp = TempDir::new().unwrap();
+    let red = graded(&s, tmp.path(), &tests);
+    assert_eq!(results(&red)[..2], [("value-checked", "missed"), ("other-checked", "not graded")]);
+
+    let tmp = TempDir::new().unwrap();
+    s.suite.as_mut().unwrap().command = "test -e test/c.t || sh run.sh ${REPORT}".into();
+    let silent = graded(&s, tmp.path(), &tests);
+    assert!(results(&silent).iter().all(|(_, word)| *word == "not graded"), "{silent:?}");
+}
+
+/// Why: #3994.
+#[test]
+fn a_grade_says_which_criteria_were_not_graded() {
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
+    let ungraded = Ungraded { passed: true, details: String::new() };
+    let shown = |record| render(&Regrade { run_dir: tmp.path().into(), record, ungraded: ungraded.clone(), recorded: false });
+    let text = shown(record.clone());
+    assert!(
+        text.contains("  criteria: 1 met; 1 missed (missing-passes); 3 not graded (value-checked, other-checked, third-checked)\n"),
+        "{text}"
     );
+    assert!(!shown(GradeRecord { criteria: None, ..record.clone() }).contains("criteria"));
+
+    fs::write(tmp.path().join("manifest.json"), "{}").unwrap();
+    self::record(tmp.path(), record, &ungraded).unwrap();
+    let m = RunManifest::read(tmp.path()).unwrap();
+    assert_eq!(m.schema_version, Some(12));
+    let kept = m.verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(results(&kept)[0], ("value-checked", "not graded"));
+    let text = fs::read_to_string(tmp.path().join("manifest.json")).unwrap();
+    assert_eq!(text.matches("not_graded").count(), 3, "a graded criterion is written as before: {text}");
 }
 
 #[test]
