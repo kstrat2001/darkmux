@@ -12,7 +12,15 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
-## [Unreleased]
+## [5.15.0] - 2026-12-24
+
+`lab grade` and `lab run` judge a model's tests more fairly. A test marked as a known failure no longer
+fails a green suite, a check that could not be graded is no longer called missed, and an eval can catch
+tests that only read the source code.
+
+A workload at schema 1.4 needs this version. darkmux 5.0 to 5.14 refuse one, and while a fixture that
+holds one is registered they refuse to start any lab run, naming the file. Upgrade before you register
+the newest versions of the darkmux evals.
 
 ### Added
 
@@ -5996,6 +6004,7 @@ hand are in the one-time upgrade skill (`docs/upgrade/darkmux-upgrade/SKILL.md`)
   does. `FLOW_SCHEMA_VERSION` unchanged at 1.52.0; `RULES_SCHEMA_VERSION`
   unchanged at 3.0.0.
 
+[5.15.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.15.0
 [5.14.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.14.0
 [5.13.2]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.2
 [5.13.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.1
