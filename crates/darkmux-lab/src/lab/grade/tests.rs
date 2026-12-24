@@ -11,13 +11,22 @@ use tempfile::TempDir;
 
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";
 
-/// `skip…` switches a test off; `exact` passes only while `src/a.txt` equals `test/exact.copy` byte for byte.
+/// `skip…` switches a test off; `todo V` checks V as Node's `todo` does, a failure reported but not counted;
+/// `teardown V` is a skipped test whose failing cleanup turns the exit red. `exact` passes only while `src/a.txt` equals `test/exact.copy` byte for byte.
 const SUITE_SH: &str = r#"report="$1"
 pass=0; fail=0; cases=""
 for t in test/*.t; do
   want="$(cat "$t")"
   case "$want" in
     skip*) continue;;
+    todo*|teardown*)
+      why=""
+      if ! grep -qx "${want#* }" src/a.txt; then
+        why="<failure message=\"x\"/>"
+        case "$want" in teardown*) fail=1;; esac
+      fi
+      cases="$cases<testcase name=\"$t\"><skipped type=\"todo\"/>$why</testcase>"
+      continue;;
     exact) cmp -s src/a.txt test/exact.copy; ok=$?;;
     *) grep -qx "$want" src/a.txt; ok=$?;;
   esac
@@ -480,6 +489,110 @@ fn junit_counts_testcases_and_ignores_comments_and_cdata() {
         junit::parse("<testsuite><testcases/></testsuite>").map(|c| c.tests),
         Some(0)
     );
+}
+
+/// The reports are what Node 24 wrote for these tests, stack traces cut. Why: #3994.
+#[test]
+fn a_failure_inside_a_skipped_testcase_is_a_skip_and_never_a_pass() {
+    let node = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="todo fails" time="0.000513" classname="test" file="/x/a.test.js" failure="1 == 2">
+		<skipped type="todo" message="fix later"/>
+		<failure type="testCodeFailure" message="1 == 2">
+[Error [ERR_TEST_FAILURE]: 1 == 2] { code: 'ERR_TEST_FAILURE' }
+		</failure>
+	</testcase>
+	<testcase name="todo passes" time="0.000071" classname="test" file="/x/a.test.js">
+		<skipped type="todo" message="true"/>
+	</testcase>
+	<testcase name="skipped" time="0.000033" classname="test" file="/x/a.test.js">
+		<skipped type="skipped" message="why"/>
+	</testcase>
+	<testcase name="expected failure" time="0.000069" classname="test" file="/x/a.test.js"/>
+	<testsuite name="outer" time="0.000591" disabled="0" errors="0" tests="2" failures="1" skipped="1" hostname="h">
+		<testcase name="ok" time="0.000046" classname="test" file="/x/a.test.js"/>
+		<testsuite name="inner" time="0.000179" disabled="0" errors="0" tests="1" failures="1" skipped="1" hostname="h">
+			<testcase name="deep todo" time="0.000110" classname="test" file="/x/a.test.js" failure="d">
+				<skipped type="todo" message="true"/>
+				<failure type="testCodeFailure" message="d">
+Error [ERR_TEST_FAILURE]: d
+				</failure>
+			</testcase>
+		</testsuite>
+	</testsuite>
+	<!-- fail 0 -->
+</testsuites>"#;
+    let c = junit::parse(node).unwrap();
+    assert_eq!((c.tests, c.failed, c.skipped, c.passed()), (6, 0, 4, 2));
+    assert_eq!(c.excused, 2, "the two skipped tests that also failed");
+    assert_eq!(c.passing, ["expected failure", "ok"]);
+
+    let unexpected_pass = r#"<testsuites><testcase name="xf" failure="test was expected to fail but passed">
+        <failure type="expectedFailure" message="test was expected to fail but passed"></failure></testcase></testsuites>"#;
+    assert_eq!(junit::parse(unexpected_pass).map(|c| (c.failed, c.skipped)), Some((1, 0)));
+
+    let vitest = r#"<testsuites name="vitest tests" tests="3" failures="1" errors="0" time="0.1">
+        <testsuite name="a.test.ts" tests="3" failures="1" errors="0" skipped="1">
+        <testcase classname="a.test.ts" name="s &gt; ok" time="0.001"></testcase>
+        <testcase classname="a.test.ts" name="s &gt; later" time="0"><skipped/></testcase>
+        <testcase classname="a.test.ts" name="s &gt; bad" time="0.002">
+        <failure message="expected 1 to be 2" type="AssertionError">at a.test.ts:3:9</failure></testcase>
+        </testsuite></testsuites>"#;
+    let c = junit::parse(vitest).unwrap();
+    assert_eq!((c.failed, c.skipped, c.excused, c.passed()), (1, 1, 0, 1));
+
+    // The evals' own `unittest` runner.
+    let python = r#"<testsuites><testsuite>
+<testcase name="tests.test_a.A.test_ok"/>
+<testcase name="tests.test_a.A.test_skip"><skipped message="why"/></testcase>
+<testcase name="tests.test_a.A.test_bad"><failure message="Traceback"/></testcase>
+<testcase name="tests.test_a.A.test_err"><error message="Traceback"/></testcase>
+</testsuite></testsuites>"#;
+    let c = junit::parse(python).unwrap();
+    assert_eq!((c.failed, c.skipped, c.excused, c.passed()), (2, 1, 0, 1));
+}
+
+fn graded(s: &GradeSpec, root: &Path, tests: &[(&str, &str)]) -> GradeRecord {
+    let f = criteria_fixture(root);
+    let r = result_from(root, &f);
+    for (name, checks) in tests {
+        write(&r, name, checks);
+    }
+    run(s, &f, &r, DispatchEnd::Completed, Some("done"), root).unwrap()
+}
+
+fn evidence<'a>(record: &'a GradeRecord, id: &str) -> &'a str {
+    &record.checks.iter().find(|c| c.id == id).unwrap().evidence
+}
+
+/// Why: #3994.
+#[test]
+fn a_failing_todo_leaves_the_suite_green_and_is_not_an_added_test() {
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "todo never=there")]);
+    assert!(record.passed, "{record:?}");
+    assert_eq!(evidence(&record, "suite"), "green, exit 0, 2 passing, 0 failing, 1 skipped");
+
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&spec(), tmp.path(), &[("test/c.t", "todo value=1")]);
+    assert!(evidence(&record, "suite").contains("no tests added: 1 passing"), "{record:?}");
+}
+
+/// The failing cleanup turns the exit code red, which alone would read as a catch. Why: #3994.
+#[test]
+fn a_todo_or_skipped_test_never_catches_a_planted_bug() {
+    let mut s = spec();
+    s.suite.as_mut().unwrap().more_than_baseline = false;
+    for only in ["todo value=1", "teardown value=1"] {
+        let tmp = TempDir::new().unwrap();
+        let record = graded(&s, tmp.path(), &[("test/b.t", only)]);
+        assert_eq!(failed(&record), ["behaviors"], "{only}: {record:?}");
+        assert!(evidence(&record, "behaviors").contains("planted bug in value (bug #1)"), "{only}: {record:?}");
+
+        let tmp = TempDir::new().unwrap();
+        let record = graded(&s, tmp.path(), &[("test/b.t", only), ("test/c.t", "value=1")]);
+        assert!(record.passed, "a real test beside {only} still catches it: {record:?}");
+    }
 }
 
 /// Why: #3354.

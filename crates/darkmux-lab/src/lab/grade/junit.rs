@@ -6,6 +6,8 @@ pub(crate) struct Counts {
     pub tests: u64,
     pub failed: u64,
     pub skipped: u64,
+    /// Skipped tests that also reported a failure, as Node's failing `todo` does. Why: #3994.
+    pub excused: u64,
     pub passing: Vec<String>,
 }
 
@@ -40,10 +42,12 @@ pub(crate) fn parse(xml: &str) -> Option<Counts> {
                 body_end,
             )
         };
-        if failed {
-            counts.failed += 1;
-        } else if skipped {
+        // Skipped wins: Node reports a failing `todo` as both, and does not count the failure. Why: #3994.
+        if skipped {
             counts.skipped += 1;
+            counts.excused += u64::from(failed);
+        } else if failed {
+            counts.failed += 1;
         } else {
             counts
                 .passing

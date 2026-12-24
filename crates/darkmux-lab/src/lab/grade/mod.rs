@@ -446,6 +446,16 @@ impl SuiteRun {
             && self.counts.as_ref().is_some_and(|c| c.failed == 0)
     }
 
+    /// Red for a planted bug, unless skipped tests' own failures are all that turned the exit code. Why: #3994.
+    fn caught(&self) -> bool {
+        !self.green() && !self.only_excused_failures()
+    }
+
+    fn only_excused_failures(&self) -> bool {
+        matches!(self.outcome, SuiteOutcome::Exited { code: Some(_) })
+            && self.counts.as_ref().is_some_and(|c| c.failed == 0 && c.excused > 0)
+    }
+
     fn passed_text(&self) -> String {
         self.counts
             .as_ref()
@@ -664,7 +674,7 @@ fn surviving_bugs(
         let original = &originals[&mutant.file];
         let planted = original.replacen(&mutant.find, &mutant.replace, 1);
         // A timeout counts as caught: the suite did not pass with the bug in.
-        if run_planted(input, suite, copies, &mutant.file, &planted)?.green() {
+        if !run_planted(input, suite, copies, &mutant.file, &planted)?.caught() {
             match survived.iter_mut().find(|(b, _)| *b == mutant.behavior) {
                 Some((_, ids)) => ids.push(i + 1),
                 None => survived.push((mutant.behavior.clone(), vec![i + 1])),
