@@ -2572,3 +2572,23 @@ fn the_summary_says_the_reaction_to_a_harmless_edit_not_that_nothing_was_graded(
     let reason = text.find("react to a harmless edit").unwrap();
     assert!(reason < text.find("not graded").unwrap(), "{text}");
 }
+
+#[test]
+fn an_edit_breaks_a_suite_that_turns_red_or_loses_a_passing_test() {
+    let run = |code: i32, failed: u64, passing: &[&str]| SuiteRun {
+        outcome: SuiteOutcome::Exited { code: Some(code) },
+        counts: Some(junit::Counts {
+            tests: failed + passing.len() as u64,
+            failed,
+            skipped: 0,
+            passing: passing.iter().map(|s| s.to_string()).collect(),
+        }),
+    };
+    let green = run(0, 0, &["a", "b"]);
+    let started_red = run(1, 1, &["a"]);
+    assert!(!edit_breaks_suite(&green, &run(0, 0, &["a", "b"])));
+    assert!(edit_breaks_suite(&green, &run(1, 0, &["a", "b"])), "only the exit code turned red");
+    assert!(edit_breaks_suite(&green, &run(0, 0, &["a"])), "a passing test is gone");
+    assert!(!edit_breaks_suite(&started_red, &run(1, 1, &["a"])), "it was red before the edit");
+    assert!(edit_breaks_suite(&started_red, &run(1, 2, &[])), "red before, and it lost a test");
+}
