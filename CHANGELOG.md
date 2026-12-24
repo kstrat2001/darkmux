@@ -21,14 +21,17 @@ darkmux release.
   grader applies each to a copy, and when the suite goes red on one the `behaviors` check fails,
   saying the tests react to a harmless edit to the source: a test that reads the source with its
   whitespace removed passed before. A `find` that is not in the fixture's file exactly once is
-  refused, as a mutant's is. Each edit costs one more run of the suite. Workload schema 1.4
+  refused, as a mutant's is, and an edit or mutant that changes nothing is refused before any model
+  loads. When the fixture's own passing tests fail on the edit too, the grade is an error naming the
+  workload, not a fail for the model. Each edit costs one more run of the suite. Workload schema 1.4
   (additive); darkmux 5.0 to 5.14 refuse a workload that declares it.
 
 ### Fixed
 
 - **A failing `todo` test no longer turns a green suite red (#3994).** Node's JUnit report marks such
   a test both skipped and failed, and the grader counted the failure. It now counts as skipped, never
-  as a pass, and a skipped or `todo` test never counts as catching a planted bug: before, a suite
+  as a pass, and on its own a skipped or `todo` test does not catch a planted bug (a `todo` that throws
+  after it returned still can: Node fails its whole file). Before, a suite
   whose only tests of a behavior were `todo` passed the `behaviors` check. A kept run's verdict can
   change either way when it is graded again.
 - **A criterion that could not be graded is no longer recorded as missed (#3994).** When the suite is

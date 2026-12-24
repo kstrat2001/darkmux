@@ -280,7 +280,8 @@ fn a_refused_reply_cap_names_the_profile_key_that_lowers_it() {
             &format!(
                 r#"{{"default_profile":"stub","profiles":{{"stub":{{"default_model":"stub-model","models":[
                     {{"id":"other","n_ctx":8000,"endpoint":"stub"}},
-                    {{"id":"stub-model","n_ctx":200000,"endpoint":"stub"}}]}}}},
+                    {{"id":"stub-model","n_ctx":200000,"max_output_tokens":190000,"endpoint":"stub"}},
+                    {{"id":"stub-model","n_ctx":200000,"max_output_tokens":64000,"endpoint":"stub"}}]}}}},
                     "endpoints":{{"stub":{{"url":"http://127.0.0.1:{port}"}}}}}}"#
             ),
             &[w],
@@ -294,6 +295,10 @@ fn a_refused_reply_cap_names_the_profile_key_that_lowers_it() {
     assert!(notes.contains(&format!("HTTP 400: {refusal}")), "the endpoint's own words are kept: {notes}");
     assert!(notes.contains("`profiles.stub.models[1].max_output_tokens`") && notes.contains(&file), "{notes}");
 
+    for other in ["Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead", "max_tokens must be greater than thinking.budget_tokens"] {
+        let (notes, _) = said(other, true);
+        assert!(notes.contains(other) && !notes.contains("max_output_tokens"), "{notes}");
+    }
     let (notes, _) = said("messages: at least one message is required", true);
     assert!(notes.contains("at least one message") && !notes.contains("max_output_tokens"), "{notes}");
     let (notes, _) = said(refusal, false);

@@ -13,7 +13,7 @@ use crate::lab::manifest::{
     CriterionResult, GradeCheck, GradeRecord, ManifestVerify, ManifestVerifyReport, RunManifest,
 };
 use crate::lab::verify_gate::WorkGateResult;
-use crate::workloads::grade_spec::{BehaviorsGrade, Criterion, GradeSpec, Mutant, SuiteGrade, TestReport};
+use crate::workloads::grade_spec::{BehaviorsGrade, Criterion, GradeSpec, HarmlessEdit, Mutant, SuiteGrade, TestReport};
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub(crate) use crate::providers::coding_task::TestRunner as Runner;
 
 pub(crate) struct GradeInput<'a> {
     pub spec: &'a GradeSpec,
+    /// The workload's id, when the run's manifest names it.
+    pub workload: Option<&'a str>,
     /// Placeholders expanded, as the model was given it.
     pub prompt: &'a str,
     pub fixture: &'a Path,
@@ -69,6 +71,7 @@ impl<'a> Copies<'a> {
 pub(crate) fn grade(input: &GradeInput) -> Result<GradeRecord> {
     check_asks(input.spec, input.prompt)?;
     check_criteria(input.spec, Some(input.fixture))?;
+    check_edits(input.spec)?;
     let changes = files::compare(input.fixture, input.result)?;
     let copies = Copies::new(input.work);
     let mut checks = vec![run_finished(input.dispatch, input.result_kind)];
@@ -125,6 +128,15 @@ fn criterion_result(
 /// A part the criterion does not name is met.
 fn when_needed(needed: bool, met: Option<bool>) -> Option<bool> {
     if needed { met } else { Some(true) }
+}
+
+/// An edit that changes nothing would always survive, and be the model's miss. Why: #3994.
+pub(crate) fn check_edits(spec: &GradeSpec) -> Result<()> {
+    let edits = spec.behaviors.iter().flat_map(declared_edits);
+    match edits.into_iter().find(|e| e.find == e.replace) {
+        Some(e) => bail!("verify.grade.behaviors: {} ({}) changes nothing: its find and replace are the same", e.name, e.what),
+        None => Ok(()),
+    }
 }
 
 /// The evals site's own bounds. Why: #3386.
@@ -466,16 +478,6 @@ impl SuiteRun {
             && self.counts.as_ref().is_some_and(|c| c.failed == 0)
     }
 
-    /// Red for a planted bug, unless skipped tests' own failures are all that turned the exit code. Why: #3994.
-    fn caught(&self) -> bool {
-        !self.green() && !self.only_excused_failures()
-    }
-
-    fn only_excused_failures(&self) -> bool {
-        matches!(self.outcome, SuiteOutcome::Exited { code: Some(_) })
-            && self.counts.as_ref().is_some_and(|c| c.failed == 0 && c.excused > 0)
-    }
-
     fn passed_text(&self) -> String {
         self.counts
             .as_ref()
@@ -693,8 +695,8 @@ fn surviving_bugs(
     for (i, mutant) in spec.mutants.iter().enumerate() {
         let original = &originals[&mutant.file];
         let planted = original.replacen(&mutant.find, &mutant.replace, 1);
-        // A timeout counts as caught: the suite did not pass with the bug in.
-        if !run_planted(input, suite, copies, &mutant.file, &planted)?.caught() {
+        // A timeout or a red exit code alone counts as caught: Node exits 0 when only a `todo` fails. Why: #3994.
+        if run_planted(input, suite, copies, &mutant.file, &planted)?.green() {
             match survived.iter_mut().find(|(b, _)| *b == mutant.behavior) {
                 Some((_, ids)) => ids.push(i + 1),
                 None => survived.push((mutant.behavior.clone(), vec![i + 1])),
@@ -754,6 +756,7 @@ fn harmless_edit_problem(
         let edited = originals[&edit.file].replacen(&edit.find, &edit.replace, 1);
         let run = run_planted(input, suite, copies, &edit.file, &edited)?;
         if !run.green() {
+            refuse_harmful_edit(input, suite, copies, i, edit, &edited)?;
             return Ok(Some(format!(
                 "the tests react to a harmless edit to the source (harmless edit {} in {}: {}), which changes no \
                  behavior ({})",
@@ -765,6 +768,34 @@ fn harmless_edit_problem(
         }
     }
     Ok(None)
+}
+
+/// An edit the fixture's own passing tests fail on is the eval author's mistake, never the model's. Compared
+/// with an unedited run, since a fixture's suite may start red. Why: #3994.
+fn refuse_harmful_edit(
+    input: &GradeInput,
+    suite: &SuiteGrade,
+    copies: &Copies,
+    index: usize,
+    edit: &HarmlessEdit,
+    edited: &str,
+) -> Result<()> {
+    let before = run_suite(input.runner, suite, input.fixture, &copies.fresh()?, "")?;
+    let at = copies.fresh()?;
+    let dir = copy_into(input.fixture, &at)?;
+    write_planted(&dir.join(&edit.file), edited)?;
+    let after = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
+    if (after.green() || !before.green()) && no_longer_passing(&before, &after).is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "harmless edit {} ({}) of workload \"{}\" is not harmless: the fixture's own suite fails with it ({}). Fix \
+         `verify.grade.behaviors.harmless_edits[{index}]` in the eval's workload",
+        index + 1,
+        edit.description,
+        input.workload.unwrap_or("(unnamed)"),
+        after.describe()
+    )
 }
 
 /// A test that asserts the span's own text goes red on a doubled space; code does not. Skips the leading
@@ -784,6 +815,7 @@ struct DeclaredEdit<'a> {
     what: &'a str,
     file: &'a str,
     find: &'a str,
+    replace: &'a str,
 }
 
 fn declared_edits(spec: &BehaviorsGrade) -> Vec<DeclaredEdit<'_>> {
@@ -792,12 +824,14 @@ fn declared_edits(spec: &BehaviorsGrade) -> Vec<DeclaredEdit<'_>> {
         what: &m.behavior,
         file: &m.file,
         find: &m.find,
+        replace: &m.replace,
     });
     let harmless = spec.harmless_edits.iter().enumerate().map(|(i, e)| DeclaredEdit {
         name: format!("harmless edit {}", i + 1),
         what: &e.description,
         file: &e.file,
         find: &e.find,
+        replace: &e.replace,
     });
     bugs.chain(harmless).collect()
 }
@@ -808,7 +842,7 @@ fn edited_files(fixture: &Path, spec: &BehaviorsGrade) -> Result<std::collection
         bail!("verify.grade.behaviors declares no mutants");
     }
     let mut originals = std::collections::BTreeMap::new();
-    for DeclaredEdit { name, what, file, find } in declared_edits(spec) {
+    for DeclaredEdit { name, what, file, find, .. } in declared_edits(spec) {
         if let Some(block) = planted_path_block(fixture, file)? {
             bail!("{name} cannot be written: the fixture {block}");
         }
@@ -966,11 +1000,13 @@ pub(crate) fn try_grade_run(
     let _ = fs::remove_dir_all(&work);
     let reply = final_reply(run_dir);
     let result_kind = result_kind(run_dir);
+    let workload = RunManifest::read(run_dir).ok().and_then(|m| m.workload);
     let graded = fs::create_dir_all(&work)
         .map_err(anyhow::Error::from)
         .and_then(|()| {
             grade(&GradeInput {
                 spec,
+                workload: workload.as_deref(),
                 prompt,
                 fixture,
                 result,

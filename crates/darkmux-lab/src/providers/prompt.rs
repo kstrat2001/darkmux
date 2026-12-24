@@ -339,7 +339,7 @@ fn with_output_limit_fix(
     profile_name: &str,
     config_path: Option<&str>,
 ) -> anyhow::Error {
-    let (Some(cap), true) = (route.reply_cap, darkmux_crew::dispatch::refused_reply_cap(&e)) else {
+    let Some(cap) = route.reply_cap.filter(|cap| darkmux_crew::dispatch::refused_reply_cap(&e, *cap)) else {
         return e;
     };
     let Some(index) = profile.models.iter().position(|m| Some(&m.id) == route.model.as_ref()) else {
