@@ -303,6 +303,25 @@ fn a_grader_with_a_mistyped_key_or_an_unknown_report_is_refused() {
     assert!(refusal.contains("workload.verify.grade.suite.report"), "{refusal}");
 }
 
+/// Why: #3994.
+#[test]
+#[serial_test::serial]
+fn a_harmless_edit_is_workload_schema_1_4_and_its_typo_is_refused() {
+    let state = IsolatedState::new();
+    let mut wl = quick_q();
+    wl["schema_version"] = json!("1.4");
+    wl["workload"]["provider"] = json!("coding-task");
+    let edit = json!({"description": "renames a local", "file": "src/a.js", "find": "let a", "replace": "let b"});
+    wl["workload"]["verify"] = json!({"grade": {
+        "suite": {"asks": ["a"], "command": "sh t.sh ${REPORT}", "report": "junit"},
+        "behaviors": {"asks": ["a"], "mutants": [], "harmless_edits": [edit]}}});
+    write_workload(&state, &wl);
+    assert_eq!(preflight_with(Scope::LabRun, None, Some(PROBE_FIXTURE)), Ok(()));
+    wl["workload"]["verify"]["grade"]["behaviors"]["harmless_edits"][0]["behavior"] = json!("x");
+    write_workload(&state, &wl);
+    let refusal = preflight_with(Scope::LabRun, None, Some(PROBE_FIXTURE)).unwrap_err().to_string();
+    assert!(refusal.contains("workload.verify.grade.behaviors.harmless_edits"), "{refusal}");
+}
 
 fn pointers(v: &Value, at: String, out: &mut Vec<String>) {
     match v {

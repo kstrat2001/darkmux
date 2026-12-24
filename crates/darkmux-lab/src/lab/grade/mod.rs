@@ -13,7 +13,7 @@ use crate::lab::manifest::{
     CriterionResult, GradeCheck, GradeRecord, ManifestVerify, ManifestVerifyReport, RunManifest,
 };
 use crate::lab::verify_gate::WorkGateResult;
-use crate::workloads::grade_spec::{Criterion, GradeSpec, Mutant, SuiteGrade, TestReport};
+use crate::workloads::grade_spec::{BehaviorsGrade, Criterion, GradeSpec, Mutant, SuiteGrade, TestReport};
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -641,7 +641,7 @@ fn no_longer_passing(before: &SuiteRun, after: &SuiteRun) -> Vec<String> {
         .collect()
 }
 
-fn behavior_names(spec: &crate::workloads::grade_spec::BehaviorsGrade) -> Vec<String> {
+fn behavior_names(spec: &BehaviorsGrade) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for m in &spec.mutants {
         if !names.contains(&m.behavior) {
@@ -655,7 +655,7 @@ fn behavior_names(spec: &crate::workloads::grade_spec::BehaviorsGrade) -> Vec<St
 /// `None` when the control failed. Why: #3354.
 fn missed_behaviors(
     input: &GradeInput,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
+    spec: &BehaviorsGrade,
     copies: &Copies,
 ) -> Result<(Vec<String>, Option<Vec<usize>>)> {
     let suite = input
@@ -663,7 +663,7 @@ fn missed_behaviors(
         .suite
         .as_ref()
         .ok_or_else(|| anyhow!("verify.grade.behaviors needs a suite"))?;
-    let originals = planted_files(input.fixture, spec)?;
+    let originals = edited_files(input.fixture, spec)?;
     if let Some(problem) = control_problem(input, spec, suite, copies, &originals)? {
         return Ok((vec![problem], None));
     }
@@ -684,7 +684,7 @@ fn missed_behaviors(
 
 fn surviving_bugs(
     input: &GradeInput,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
+    spec: &BehaviorsGrade,
     suite: &SuiteGrade,
     copies: &Copies,
     originals: &std::collections::BTreeMap<String, String>,
@@ -707,7 +707,7 @@ fn surviving_bugs(
 /// A suite that fails on an added blank line tests the source text. Why: #3354.
 fn control_problem(
     input: &GradeInput,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
+    spec: &BehaviorsGrade,
     suite: &SuiteGrade,
     copies: &Copies,
     originals: &std::collections::BTreeMap<String, String>,
@@ -738,6 +738,32 @@ fn control_problem(
             )));
         }
     }
+    harmless_edit_problem(input, spec, suite, copies, originals)
+}
+
+/// Whitespace edits miss a test that drops whitespace first, so the workload declares edits only running the
+/// code sees through. Why: #3994.
+fn harmless_edit_problem(
+    input: &GradeInput,
+    spec: &BehaviorsGrade,
+    suite: &SuiteGrade,
+    copies: &Copies,
+    originals: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    for (i, edit) in spec.harmless_edits.iter().enumerate() {
+        let edited = originals[&edit.file].replacen(&edit.find, &edit.replace, 1);
+        let run = run_planted(input, suite, copies, &edit.file, &edited)?;
+        if !run.green() {
+            return Ok(Some(format!(
+                "the tests react to a harmless edit to the source (harmless edit {} in {}: {}), which changes no \
+                 behavior ({})",
+                i + 1,
+                edit.file,
+                edit.description,
+                run.describe()
+            )));
+        }
+    }
     Ok(None)
 }
 
@@ -752,30 +778,46 @@ fn respace(find: &str) -> Option<String> {
     Some(format!("{} {}", &find[..at], &find[at..]))
 }
 
-/// Each bug's text must be there exactly once.
-fn planted_files(
-    fixture: &Path,
-    spec: &crate::workloads::grade_spec::BehaviorsGrade,
-) -> Result<std::collections::BTreeMap<String, String>> {
+/// A declared edit: one planted bug or one harmless edit, as its refusals name it.
+struct DeclaredEdit<'a> {
+    name: String,
+    what: &'a str,
+    file: &'a str,
+    find: &'a str,
+}
+
+fn declared_edits(spec: &BehaviorsGrade) -> Vec<DeclaredEdit<'_>> {
+    let bugs = spec.mutants.iter().enumerate().map(|(i, m)| DeclaredEdit {
+        name: format!("planted bug {}", i + 1),
+        what: &m.behavior,
+        file: &m.file,
+        find: &m.find,
+    });
+    let harmless = spec.harmless_edits.iter().enumerate().map(|(i, e)| DeclaredEdit {
+        name: format!("harmless edit {}", i + 1),
+        what: &e.description,
+        file: &e.file,
+        find: &e.find,
+    });
+    bugs.chain(harmless).collect()
+}
+
+/// Each edit's text must be there exactly once.
+fn edited_files(fixture: &Path, spec: &BehaviorsGrade) -> Result<std::collections::BTreeMap<String, String>> {
     if spec.mutants.is_empty() {
         bail!("verify.grade.behaviors declares no mutants");
     }
     let mut originals = std::collections::BTreeMap::new();
-    for (i, mutant) in spec.mutants.iter().enumerate() {
-        if let Some(block) = planted_path_block(fixture, &mutant.file)? {
-            bail!("planted bug {} cannot be written: the fixture {block}", i + 1);
+    for DeclaredEdit { name, what, file, find } in declared_edits(spec) {
+        if let Some(block) = planted_path_block(fixture, file)? {
+            bail!("{name} cannot be written: the fixture {block}");
         }
-        let original = fs::read_to_string(fixture.join(&mutant.file))
-            .with_context(|| format!("reading the fixture's {} for a planted bug", mutant.file))?;
-        if original.matches(&mutant.find).count() != 1 {
-            bail!(
-                "planted bug {} ({}) no longer applies: its text is not in the fixture's {} exactly once",
-                i + 1,
-                mutant.behavior,
-                mutant.file
-            );
+        let original = fs::read_to_string(fixture.join(file))
+            .with_context(|| format!("reading the fixture's {file} for {name}"))?;
+        if original.matches(find).count() != 1 {
+            bail!("{name} ({what}) no longer applies: its text is not in the fixture's {file} exactly once");
         }
-        originals.insert(mutant.file.clone(), original);
+        originals.insert(file.to_string(), original);
     }
     Ok(originals)
 }
@@ -814,7 +856,7 @@ fn planted_path_block(dir: &Path, file: &str) -> Result<Option<String>> {
     let mut walked = dir.to_path_buf();
     for (i, part) in parts.iter().enumerate() {
         let std::path::Component::Normal(name) = part else {
-            bail!("planted bug file {file} is not a plain relative path");
+            bail!("the file to edit, {file}, is not a plain relative path");
         };
         walked.push(name);
         let Some(why) = fs::symlink_metadata(&walked).ok().and_then(|m| blocks(&m, i + 1 == parts.len())) else {

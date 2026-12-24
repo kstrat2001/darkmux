@@ -12,7 +12,8 @@ use tempfile::TempDir;
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";
 
 /// `skip…` switches a test off; `todo V` checks V as Node's `todo` does, a failure reported but not counted;
-/// `teardown V` is a skipped test whose failing cleanup turns the exit red. `exact` passes only while `src/a.txt` equals `test/exact.copy` byte for byte.
+/// `teardown V` is a skipped test whose failing cleanup turns the exit red. `exact` passes only while `src/a.txt` equals `test/exact.copy` byte for byte,
+/// `squeezed` while they are equal without whitespace.
 const SUITE_SH: &str = r#"report="$1"
 pass=0; fail=0; cases=""
 for t in test/*.t; do
@@ -28,6 +29,7 @@ for t in test/*.t; do
       cases="$cases<testcase name=\"$t\"><skipped type=\"todo\"/>$why</testcase>"
       continue;;
     exact) cmp -s src/a.txt test/exact.copy; ok=$?;;
+    squeezed) [ "$(tr -d ' \n' < src/a.txt)" = "$(tr -d ' \n' < test/exact.copy)" ]; ok=$?;;
     *) grep -qx "$want" src/a.txt; ok=$?;;
   esac
   if [ $ok = 0 ]; then cases="$cases<testcase name=\"$t\"/>"
@@ -86,6 +88,7 @@ fn spec() -> GradeSpec {
                 replace: "value=9".into(),
                 criterion: None,
             }],
+            harmless_edits: vec![],
         }),
         reply: Some(ReplyGrade {
             asks: vec!["Say what you did.".into()],
@@ -2418,4 +2421,62 @@ fn record_with_tests_on_the_host_probes_no_image() {
     let graded = graded.unwrap();
     assert!(graded.passed() && graded.recorded, "graded and recorded on the host");
     assert_eq!(probed.get(), 0, "no image to re-measure");
+}
+
+fn with_harmless_edit(find: &str) -> GradeSpec {
+    let mut s = criteria_spec();
+    s.behaviors.as_mut().unwrap().harmless_edits = vec![HarmlessEdit {
+        description: "adds an unread setting".into(),
+        file: "src/a.txt".into(),
+        find: find.into(),
+        replace: format!("unread=0\n{find}"),
+    }];
+    s
+}
+
+/// Why: #3994.
+#[test]
+fn tests_that_react_to_a_harmless_edit_fail_behaviors_and_catch_nothing() {
+    let reads_the_source = [("test/b.t", "squeezed"), ("test/exact.copy", "value=1\nother=2\nthird=3\n")];
+    let tmp = TempDir::new().unwrap();
+    let undeclared = graded(&criteria_spec(), tmp.path(), &reads_the_source);
+    assert!(undeclared.passed, "the whitespace edits alone miss it: {undeclared:?}");
+
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&with_harmless_edit("other=2"), tmp.path(), &reads_the_source);
+    assert_eq!(failed(&record), ["behaviors"], "{record:?}");
+    let why = evidence(&record, "behaviors");
+    assert!(
+        why.starts_with(
+            "the tests react to a harmless edit to the source (harmless edit 1 in src/a.txt: adds an unread setting)"
+        ),
+        "{why}"
+    );
+    assert_eq!(results(&record)[0], ("value-checked", "not graded"), "a catch by such a test proves nothing");
+
+    let tmp = TempDir::new().unwrap();
+    let real = [("test/b.t", "value=1"), ("test/c.t", "third=3")];
+    let record = graded(&with_harmless_edit("other=2"), tmp.path(), &real);
+    assert!(record.passed, "{record:?}");
+}
+
+/// Why: #3994.
+#[test]
+fn a_harmless_edit_that_does_not_apply_refuses_to_grade_as_a_planted_bug_does() {
+    let tmp = TempDir::new().unwrap();
+    let f = criteria_fixture(tmp.path());
+    let r = result_from(tmp.path(), &f);
+    let refused = |s: &GradeSpec| {
+        format!("{:#}", run(s, &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).unwrap_err())
+    };
+    for find in ["gone=1", "="] {
+        let err = refused(&with_harmless_edit(find));
+        let want = "harmless edit 1 (adds an unread setting) no longer applies: its text is not in the fixture's \
+                    src/a.txt exactly once";
+        assert!(err.contains(want), "{err}");
+    }
+    let mut s = with_harmless_edit("other=2");
+    s.behaviors.as_mut().unwrap().harmless_edits[0].file = "../a.txt".into();
+    let err = refused(&s);
+    assert!(err.contains("../a.txt, is not a plain relative path"), "{err}");
 }
