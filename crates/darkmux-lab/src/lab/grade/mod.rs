@@ -780,12 +780,8 @@ fn refuse_harmful_edit(
     edit: &HarmlessEdit,
     edited: &str,
 ) -> Result<()> {
-    let before = run_suite(input.runner, suite, input.fixture, &copies.fresh()?, "")?;
-    let at = copies.fresh()?;
-    let dir = copy_into(input.fixture, &at)?;
-    write_planted(&dir.join(&edit.file), edited)?;
-    let after = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
-    if (after.green() || !before.green()) && no_longer_passing(&before, &after).is_empty() {
+    let (before, after) = fixture_with_and_without(input, suite, copies, &edit.file, edited)?;
+    if !edit_breaks_suite(&before, &after) {
         return Ok(());
     }
     bail!(
@@ -796,6 +792,26 @@ fn refuse_harmful_edit(
         input.workload.unwrap_or("(unnamed)"),
         after.describe()
     )
+}
+
+/// The fixture's own suite, unedited and then with the edit.
+fn fixture_with_and_without(
+    input: &GradeInput,
+    suite: &SuiteGrade,
+    copies: &Copies,
+    file: &str,
+    edited: &str,
+) -> Result<(SuiteRun, SuiteRun)> {
+    let before = run_suite(input.runner, suite, input.fixture, &copies.fresh()?, "")?;
+    let at = copies.fresh()?;
+    write_planted(&copy_into(input.fixture, &at)?.join(file), edited)?;
+    let after = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
+    Ok((before, after))
+}
+
+fn edit_breaks_suite(before: &SuiteRun, after: &SuiteRun) -> bool {
+    let turned_red = before.green() && !after.green();
+    turned_red || !no_longer_passing(before, after).is_empty()
 }
 
 /// A test that asserts the span's own text goes red on a doubled space; code does not. Skips the leading
