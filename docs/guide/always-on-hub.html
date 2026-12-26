@@ -32,32 +32,31 @@
   <div class="wrap">
     <div class="label">05 <span class="dot">·</span> machine setup</div>
     <h1>Set up an always-on hub</h1>
-    <p class="lede">A copy/paste walkthrough for turning one always-on machine into the secure 24/7 hub the rest of your fleet relies on. The hub runs Redis (the coordination substrate) and the darkmux daemon (the live viewer + flow endpoints). This page assumes a clean machine and a tailnet: <strong>every command after <code>brew install</code> should work as written.</strong> Setting up a worker peer? Do this page first, then the <a href="fleet.html">peer setup guide</a>.</p>
+    <p class="lede">Turn one always-on machine into the 24/7 hub the rest of your fleet relies on. The hub runs Redis (the shared record stream) and the darkmux daemon (the live viewer). This page assumes a clean machine and a tailnet: <strong>every command after <code>brew install</code> should work as written.</strong> Setting up a worker peer? Do this page first, then the <a href="fleet.html">peer setup guide</a>.</p>
   </div>
 </header>
 
 <section>
   <div class="wrap">
     <h2>Who this page is for</h2>
-    <p>You have one machine that's going to stay on (a Mac mini, a Mac Studio, a Linux box in a closet) and you want other machines on your tailnet to coordinate through it. This page hardens THAT machine: the one everything else depends on.</p>
-    <p>If you only have one machine and you're staying single-machine, you don't need a hub at all. <a href="getting-started.html">Getting started</a> + <a href="observability.html">the daemon + viewer</a> is the whole story; flow records land on disk locally and the viewer reads them. Come back here when you add a second machine.</p>
+    <p>You have one machine that's going to stay on (a Mac mini, a Mac Studio, a Linux box in a closet) and you want other machines on your tailnet to coordinate through it.</p>
+    <p>With only one machine you don't need a hub: <a href="getting-started.html">Getting started</a> and <a href="observability.html">the daemon and viewer</a> cover everything.</p>
   </div>
 </section>
 
-<section>
+<section id="security-model">
   <div class="wrap">
     <h2>The security model: the tailnet is the perimeter</h2>
-    <p>This guide sets up <strong>password-less Redis</strong>. That works <em>only</em> because of how the listener is bound — read the points below before running it, and decide whether it fits your threat model. The logic:</p>
+    <p>This guide sets up <strong>password-less Redis</strong>. That is safe <em>only</em> because of the address Redis is bound to, so read this before running it and decide whether it fits your threat model:</p>
     <ul>
-      <li><strong>Redis listens only on loopback + your tailnet interface</strong> (<code>127.0.0.1</code> and the hub's <code>100.x.y.z</code> Tailscale address). It does NOT listen on your physical LAN, your WiFi, or any public interface. On a network you trust, that means only your tailnet devices use it.</li>
-      <li><strong>The tailnet is the authentication boundary.</strong> Tailscale (or WireGuard / your mesh VPN) already gates who joins with WireGuard encryption + your ACLs. Tailscale gives devices outside your tailnet no route to the hub's address.</li>
+      <li><strong>Redis listens only on loopback and your tailnet address</strong> (<code>127.0.0.1</code> and the hub's <code>100.x.y.z</code> Tailscale address), not on your LAN, your WiFi, or any public interface.</li>
+      <li><strong>The tailnet is the only authentication.</strong> Tailscale decides who joins, and gives devices outside your tailnet no route to that address. Every device on the tailnet can use this Redis, so if you don't fully trust one of them, also set <a href="#requirepass"><code>requirepass</code></a>.</li>
       <li><strong>The bind is not a firewall.</strong> It sets which addresses Redis answers on, not which network interfaces packets can arrive on. If the hub sits on a network you don't trust, also set <a href="#requirepass"><code>requirepass</code></a> or block port 6379 on every interface except Tailscale.</li>
-      <li><strong>A Redis password would be a second lock on a door only your own devices can reach.</strong> It's useful defense-in-depth if you don't fully trust every device on your tailnet (this guide shows the optional <code>requirepass</code> path at the end), but the <em>bind</em> is the primary control, and on a single-operator tailnet, with the hub on a network you trust, it's sufficient.</li>
     </ul>
     <div class="callout warn">
       <strong>Never <code>bind 0.0.0.0</code>.</strong> That makes Redis listen on <em>every</em> interface, including whatever LAN or coffee-shop WiFi the machine is on. The old advice of "<code>0.0.0.0</code> + a password" trades an interface restriction for a credential you have to manage and protect. Binding the specific loopback + tailnet addresses means the listener answers only on those addresses, and there is no password to leak, rotate, or fat-finger. That property depends entirely on the bind line staying correct: re-verify it after any Tailscale device re-add, since the tailnet address can change.
     </div>
-    <p class="muted">One caveat to know: Tailscale assigns each device a stable <code>100.x.y.z</code> address that persists across reboots. It only changes if you remove and re-add the device in the admin console. If you ever do that, update the <code>bind</code> line (and peers' <code>redis.host</code>) and restart. In normal operation the address is stable.</p>
+    <p class="muted">The <code>100.x.y.z</code> address persists across reboots. It changes only if you remove and re-add the device in the admin console; then update the <code>bind</code> line and every peer's <code>redis.host</code>, and restart.</p>
   </div>
 </section>
 
@@ -95,32 +94,15 @@ brew services start darkmux
 <span class="comment"># 6. Verify. -v shows the passing rows too.</span>
 darkmux doctor -v</code></pre>
     <p><code>darkmux doctor</code> ends with a one-line verdict banner (<code>● ok</code> / <code>needs attention</code> / <code>broken</code>). Green on <strong>daemon reachable</strong>, <strong>flow sink health</strong> (should read a Redis-backed sink), and <strong>machine_id</strong> means the hub is live. The peer machines now point their <code>redis.host</code> at this hub's <code>$TS_IP</code>; that's the <a href="fleet.html">peer setup guide</a>.</p>
-    <div class="callout">
-      <strong>Why this works without a Redis password in any config file:</strong> darkmux resolves its Redis connection from <code>config.redis</code> (the <code>enabled</code> + <code>host</code> you just set) and only layers in a Keychain password <em>if one exists</em>. With none stored, it connects password-less, exactly matching the password-less bind. The <code>brew services</code> daemon follows the same resolution. Nothing to store, nothing to leak.
-    </div>
-    <p>The rest of this page is the deeper operational reference: what each piece does, how to run the daemon under explicit launchd control, the audit substrate, log rotation, daily integrity checks, the cross-tailnet viewer, and the optional <code>requirepass</code> defense-in-depth layer. The quick path above is enough to be operational; read on to harden for weeks of unattended operation.</p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>What you'll have at the end</h2>
-    <ul>
-      <li>Redis bound to loopback + your tailnet interface only (never the public internet), AOF-persistent, and started when the hub's user logs in (at boot, if auto-login is on)</li>
-      <li>darkmux declared as <code>fleet.mode hub</code>, connected to the local Redis</li>
-      <li>The darkmux daemon running as an OS-managed service with auto-restart on crash</li>
-      <li>(Optional) the audit substrate enabled with daily integrity checks and a desktop notification on chain break</li>
-      <li>Logs that rotate weekly</li>
-      <li>A clear rollback path for every phase</li>
-    </ul>
-    <p>The hub is one machine, but the discipline matters because other machines depend on it. A flaky hub means a flaky fleet, no matter how stable the peers are.</p>
+    <p>No password goes in any config file: darkmux connects with the <code>redis.enabled</code> and <code>redis.host</code> you just set, and adds a Keychain password only if one exists.</p>
+    <p>The hub now works. The rest of this page explains each piece and prepares the hub to run unattended for weeks.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2 id="harden">Before you start: keep the hub awake and reachable</h2>
-    <p>The most common multi-machine failure mode is the operator-default-macOS one: the hub sleeps overnight, drops Tailscale, your other machines' dispatches start timing out, and you don't notice until you try to use it. Walk through this once on the hub:</p>
+    <p>The most common multi-machine failure: the hub sleeps overnight, drops Tailscale, and your other machines lose it before you notice. Walk through this once on the hub:</p>
     <pre><code><span class="comment"># Stop sleeping. Mac defaults assume "lid closed = sleep"; wrong for a 24/7 hub.</span>
 sudo pmset -a sleep 0 disksleep 0 autorestart 1
 pmset -g                                          <span class="comment"># verify the settings landed</span>
@@ -131,18 +113,18 @@ pmset -g                                          <span class="comment"># verify
 #               and FileVault stops protecting the volume once it is up. Skip if the machine
 #               is not physically secure.</span>
 <span class="comment"># Updates:    set major-version auto-install OFF; schedule them manually.</span></code></pre>
-    <p><code>autorestart 1</code> recovers from a brief power blip. Tailscale "Run at login" + an auto-login user means: after any reboot the machine boots straight into a session where Tailscale + your services start automatically, instead of sitting at the login screen with Tailscale down and no remote way in.</p>
-    <p>You also need <a href="https://brew.sh">Homebrew</a> (to install darkmux and Redis) and a private mesh network reaching the hub. This guide assumes <a href="https://tailscale.com">Tailscale</a>; WireGuard and ZeroTier substitute cleanly, because they too are authenticated mesh networks. <strong>A plain LAN does not</strong> — the password-less posture below depends on the network itself gating who can reach the machine. On a LAN, set <code>requirepass</code> and keep <code>protected-mode yes</code>. And run darkmux on a version that ships <code>darkmux machine</code> + <code>darkmux config</code> (check with <code>darkmux config --help</code>; if it errors, <code>brew upgrade darkmux</code>).</p>
+    <p><code>autorestart 1</code> recovers from a brief power blip. With Tailscale "Run at login" and an auto-login user, a reboot lands in a session where Tailscale and your services start on their own, instead of sitting at the login screen with no remote way in.</p>
+    <p>You also need <a href="https://brew.sh">Homebrew</a> and a private mesh network reaching the hub. This guide assumes <a href="https://tailscale.com">Tailscale</a>; for the hub's records, WireGuard and ZeroTier substitute cleanly, because they too are authenticated mesh networks. (Sending work between machines does need Tailscale, because the receiver asks it who is calling.) <strong>A plain LAN is not a substitute</strong>: password-less Redis is safe only when the network itself controls who can reach the machine. On a LAN, set <code>requirepass</code> and keep <code>protected-mode yes</code>.</p>
     <div class="callout">
-      <strong>macOS vs Linux:</strong> the deep phases below use launchd + newsyslog (macOS-native). Linux operators substitute systemd units for launchd plists, logrotate for newsyslog, and your distro's <code>redis.conf</code> path (<code>/etc/redis/redis.conf</code>). The decisions and verification steps are the same; only the file formats change. The Homebrew service runs a <code>zsh</code> script, so on Linux install <code>zsh</code> first.
+      <strong>macOS vs Linux:</strong> the phases below use launchd + newsyslog (macOS-native). On Linux, use systemd units for launchd plists, logrotate for newsyslog, and your distro's <code>redis.conf</code> path (<code>/etc/redis/redis.conf</code>). The decisions and checks are the same. The Homebrew service runs a <code>zsh</code> script, so on Linux install <code>zsh</code> first.
     </div>
   </div>
 </section>
 
 <section id="phase-1">
   <div class="wrap">
-    <h2>Phase 1: Redis, the secure password-less posture (in depth)</h2>
-    <p>The <a href="#quick-path">quick path</a> already set the bind, protected-mode, and AOF. This section explains each line so you can verify and tune it.</p>
+    <h2>Phase 1: Redis, in depth</h2>
+    <p>The <a href="#quick-path">quick path</a> already set the bind, protected-mode, and AOF. This section explains each one so you can verify and tune it.</p>
 
     <h3>The bind: loopback + tailnet only</h3>
     <pre><code>TS_IP=$(tailscale ip -4)                           <span class="comment"># this hub's 100.x.y.z address</span>
@@ -150,13 +132,14 @@ redis-cli CONFIG SET bind "127.0.0.1 $TS_IP"
 redis-cli CONFIG SET protected-mode no
 redis-cli CONFIG REWRITE
 brew services restart redis</code></pre>
-    <p>Two interfaces, deliberately: <code>127.0.0.1</code> so the hub's own daemon connects over loopback, and the tailnet IP so peers can reach it across the tailnet. Nothing else. <code>protected-mode no</code> is required for the password-less posture: with <code>protected-mode yes</code> (the default) and no <code>requirepass</code>, Redis refuses every non-loopback connection, so peers couldn't connect. Turning it off removes Redis’s own refusal of non-loopback connections, which makes the <code>bind</code> line the only remaining control. If that line is ever wrong, the port is open and unauthenticated.</p>
+    <p><code>127.0.0.1</code> lets the hub's own daemon connect, and the tailnet address lets peers reach it. <a href="#security-model">Nothing else is bound.</a></p>
+    <p><code>protected-mode no</code> is required without a password: with <code>yes</code> (the default) and no <code>requirepass</code>, Redis refuses every non-loopback connection, so peers couldn't connect. Turning it off makes the <code>bind</code> line the only remaining control. <strong>If that line is ever wrong, the port is open and unauthenticated.</strong></p>
     <p>Confirm:</p>
     <pre><code>redis-cli CONFIG GET bind                           <span class="comment"># "127.0.0.1 100.x.y.z"</span>
 redis-cli CONFIG GET protected-mode                 <span class="comment"># "no"</span></code></pre>
 
     <h3>AOF persistence</h3>
-    <p>The default Redis install does periodic RDB snapshots; a crash between snapshots loses minutes of flow records. AOF (append-only file) with <code>appendfsync everysec</code> caps loss at ≤1 second on crash, at negligible cost for hub-class write volume.</p>
+    <p>By default Redis saves periodic snapshots, so a crash loses minutes of flow records. AOF (append-only file) with <code>appendfsync everysec</code> caps the loss at about 1 second.</p>
     <p>Back up <code>redis.conf</code> first (always), then apply at runtime + persist:</p>
     <pre><code><span class="comment"># -n: don't overwrite the backup the quick path made</span>
 cp -n /opt/homebrew/etc/redis.conf /opt/homebrew/etc/redis.conf.bak-pre-hub
@@ -167,14 +150,14 @@ redis-cli CONFIG SET maxmemory 4gb
 redis-cli CONFIG SET maxmemory-policy noeviction
 redis-cli CONFIG REWRITE
 redis-cli BGREWRITEAOF</code></pre>
-    <p>The <code>maxmemory 4gb</code> + <code>noeviction</code> pair is deliberate: the flow streams are already <code>XADD MAXLEN</code>-bounded by darkmux (default 10,000 entries each: <code>DARKMUX_REDIS_MAXLEN</code> for work records, <code>DARKMUX_REDIS_TELEMETRY_MAXLEN</code> for the machine samples that ride their own <code>darkmux:flow:telemetry</code> stream), so Redis never needs to evict. You do NOT want it to, either, because eviction policies that touch streams can drop records silently. <code>noeviction</code> means "if you'd hit the cap, reject the write and surface an error," the right posture for a record-keeping substrate.</p>
+    <p>darkmux already trims its streams to about 10,000 entries each, so Redis never needs to evict. <code>noeviction</code> is the backstop: at the 4 GB cap, Redis rejects the write with an error instead of silently dropping records. (The caps are <code>DARKMUX_REDIS_MAXLEN</code> and <code>DARKMUX_REDIS_TELEMETRY_MAXLEN</code>, in the <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/ENVIRONMENT.md">environment reference</a>.)</p>
     <p>Verify:</p>
     <pre><code>redis-cli CONFIG GET appendonly                     <span class="comment"># "yes"</span>
 redis-cli CONFIG GET appendfsync                    <span class="comment"># "everysec"</span>
 ls /opt/homebrew/var/db/redis/appendonlydir/        <span class="comment"># appendonly.aof.* files appear</span></code></pre>
 
     <h3>Cross-tailnet reachability check</h3>
-    <p>From a peer machine on the same tailnet, prove the hub's Redis is reachable, and that it's reachable <em>only</em> over the tailnet:</p>
+    <p>From a peer machine on the same tailnet, prove the hub's Redis is reachable:</p>
     <pre><code><span class="comment"># On a peer:</span>
 nc -zvw1 &lt;hub-tailnet-addr&gt; 6379                    <span class="comment"># expect "succeeded"</span>
 redis-cli -h &lt;hub-tailnet-addr&gt; PING                <span class="comment"># expect PONG (no -a flag; password-less)</span>
@@ -192,7 +175,7 @@ redis-cli -h &lt;hub-tailnet-addr&gt; XLEN darkmux:flow</code></pre>
     "dst":    ["tag:darkmux-fleet:6379", "tag:darkmux-fleet:8766"]
   }]
 }</code></pre>
-    <p>Tag each fleet device in the Tailscale admin console; untagged devices then can't reach the hub's Redis (6379) or its fleet listener (8766). These rules replace the allow-everything default, so add a rule for anything else you use, such as SSH or opening the viewer from your phone (port 80). This is also the point at which adding <code>requirepass</code> (see <a href="#requirepass">defense-in-depth</a> below) earns its keep.</p>
+    <p>Tag each fleet device in the Tailscale admin console; untagged devices then can't reach the hub's Redis (6379) or its fleet listener (8766). These rules replace the allow-everything default, so add a rule for anything else you use, such as SSH or opening the viewer from your phone (port 80). This is also the point to add <a href="#requirepass"><code>requirepass</code></a>.</p>
 
     <h3>Phase 1 rollback</h3>
     <pre><code><span class="comment"># Restore the original config; restart.</span>
@@ -205,25 +188,22 @@ brew services restart redis</code></pre>
 <section id="phase-2">
   <div class="wrap">
     <h2>Phase 2: Run the daemon as a managed service</h2>
-    <p><code>darkmux serve</code> is the local HTTP daemon: flow records, mission/phase state, machine status, the bundled live viewer. For a 24/7 hub you want it under a service manager so it auto-starts at boot and respawns on crash.</p>
+    <p><code>darkmux serve</code> is the local HTTP daemon: flow records, mission state, machine status, and the live viewer. On a 24/7 hub, run it under a service manager so it starts at login and respawns on crash.</p>
 
     <h3>The easy path: brew services</h3>
-    <p>If you installed via Homebrew, the formula already ships a launchd-managed service. Because your Redis is password-less, there's nothing to wire up: the daemon resolves its Redis connection from the <code>config.redis</code> you set in the quick path:</p>
+    <p>The Homebrew formula ships a launchd-managed service. It reads the Redis settings you set in the quick path, and a Redis password from the Keychain if you <a href="#requirepass">add one</a>:</p>
     <pre><code>brew services start darkmux
 sleep 3
 curl -s http://127.0.0.1:8765/health               <span class="comment"># 8765 unless you set serve.port; expect {"darkmux_version":"…",…}</span>
 darkmux doctor -v 2>&amp;1 | grep -i "daemon reachable"   <span class="comment"># expect ✓ + the viewer URL</span></code></pre>
-    <p>The daemon binds <code>127.0.0.1:8765</code> by default. That's correct: the live viewer loads on the hub itself, and for cross-tailnet browser access you proxy through Tailscale Serve (see <a href="#viewer">the viewer section</a>) rather than exposing the daemon's port directly. The service reports the <code>machine_id</code> you set in the config. A variable exported in your shell rc does not reach it.</p>
-    <p><strong>If you need a different port, put it in the config rather than only in the launch command:</strong> <code>darkmux config set serve.port 8799</code>. The daemon reads it, and so does every client that goes looking for the daemon — the per-dispatch <em>&ldquo;you won&rsquo;t see records live&rdquo;</em> nudge, <code>darkmux doctor</code>, and the viewer links <code>darkmux mission status</code> prints. A port that lives only on the command line is the one thing a reboot, a <code>brew services</code> restart, or a hand-typed <code>darkmux serve</code> can silently drop: the daemon comes back healthy on the built-in <code>8765</code> while whatever proxies this machine still points at the port you chose, and nothing reports an error. The <code>serve address</code> row of <code>darkmux doctor -v</code> prints the resolved value and which tier it came from.</p>
+    <p>The daemon binds <code>127.0.0.1:8765</code> by default. Leave it there: other devices reach the viewer <a href="#viewer">through Tailscale Serve</a>, not on the daemon's own port. The service reports the <code>machine_id</code> you set in the config. A variable exported in your shell rc does not reach it.</p>
+    <p id="serve-port"><strong>To use a different port, set it in the config, not on the command line:</strong> <code>darkmux config set serve.port 8799</code>, then restart the daemon. The daemon and every command that connects to it read that setting. A port given only as a flag is lost at the next restart: the daemon comes back on <code>8765</code> while your <code>tailscale serve</code> route still points at the old choice, and nothing reports an error. The <code>serve address</code> row of <code>darkmux doctor -v</code> prints the value in force and where it came from.</p>
     <div class="callout">
-      <strong>Upgrade note: <code>serve</code> refuses to start on a config problem.</strong> The daemon checks <code>~/.darkmux/config.json</code> against the schema before it binds anything, and any problem stops it, including a key an upgrade retired, an unknown key, or a wrong-typed value. Under launchd or <code>brew services</code> the dashboard then stays down until the config is fixed. After upgrading, run <code>darkmux doctor</code> and fix the keys it names, then restart the hub (<code>brew services restart darkmux</code> or reload the plist).
-    </div>
-    <div class="callout">
-      <strong>The brew service + Redis passwords:</strong> the bundled service wrapper reads a Redis password from the Keychain item <code>darkmux-redis</code> <em>only if it exists</em>. On the password-less posture there's no such item, so the wrapper does nothing and the daemon connects from <code>config.redis</code> password-less. If you later add <code>requirepass</code> (<a href="#requirepass">below</a>), store the password in that Keychain item and the wrapper picks it up automatically, no plist edit.
+      <strong>After an upgrade: <code>serve</code> refuses to start on a config problem.</strong> A retired key, an unknown key or a wrong-typed value in <code>~/.darkmux/config.json</code> stops the daemon before it binds anything, and the dashboard stays down until it is fixed. Run <code>darkmux doctor</code>, fix the keys it names, then restart the hub (<code>brew services restart darkmux</code> or reload the plist).
     </div>
 
     <h3>The explicit path: a hand-rolled launchd plist</h3>
-    <p>If you'd rather control the service definition directly (or you built from source), here's the equivalent plist. File: <code>~/Library/LaunchAgents/com.darkmux.serve.plist</code></p>
+    <p>If you'd rather control the service definition directly (or you built from source), here's the equivalent. File: <code>~/Library/LaunchAgents/com.darkmux.serve.plist</code></p>
     <pre><code>&lt;?xml version="1.0" encoding="UTF-8"?&gt;
 &lt;!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"&gt;
 &lt;plist version="1.0"&gt;
@@ -254,8 +234,7 @@ darkmux doctor -v 2>&amp;1 | grep -i "daemon reachable"   <span class="comment">
   &lt;key&gt;ProcessType&lt;/key&gt;&lt;string&gt;Background&lt;/string&gt;
 &lt;/dict&gt;
 &lt;/plist&gt;</code></pre>
-    <p><strong>No <code>--bind</code> / <code>--port</code> in the plist either, deliberately.</strong> Omitted, they resolve <code>env &gt; config.serve.* &gt; 127.0.0.1:8765</code> — so the paragraph above (&ldquo;put the port in the config, not only in the launch command&rdquo;) actually holds. Naming them here is the launch-command-only port that paragraph warns about, one layer worse: a plist written months ago would pin <code>8765</code> and silently override the <code>serve.port</code> you set today, because a flag outranks the config tier.</p>
-    <p>No Redis URL in the plist either: the daemon resolves Redis from <code>config.redis</code> (the <code>~/.darkmux/config.json</code> the quick path wrote). The password-less posture means there's no secret to inject at process-start, so the <code>/bin/zsh -lc</code> Keychain-reading wrapper the old guide used is unnecessary. If you add <code>requirepass</code> later, the plist stays the same: darkmux reads the password from the Keychain when it starts, so restart the daemon.</p>
+    <p><strong>Leave <code>--bind</code> and <code>--port</code> out of the plist.</strong> A flag overrides the config, so a port written here would silently beat the <a href="#serve-port"><code>serve.port</code></a> you set later. No Redis URL or password goes in it either: the daemon reads both from the config and the Keychain when it starts.</p>
     <pre><code>mkdir -p ~/Library/Logs/darkmux
 plutil -lint ~/Library/LaunchAgents/com.darkmux.serve.plist
 launchctl load -w ~/Library/LaunchAgents/com.darkmux.serve.plist
@@ -271,10 +250,10 @@ sleep 14                                            <span class="comment"># Thro
 launchctl list | grep com.darkmux.serve            <span class="comment"># expect: a NEW PID</span></code></pre>
 
     <h3>Register the hub in its own fleet roster</h3>
-    <p>Register the hub under its own <code>machine_id</code> (the name in the <code>machine_id</code> row of <code>darkmux doctor -v</code>) and its tailnet DNS name. That one name is what flow records, presence and the roster join on. Don&rsquo;t use <code>127.0.0.1</code>: other machines read this roster, and a loopback address reaches whichever machine reads it, so <code>machine add</code> refuses it. <code>tailscale status</code> prints the DNS name.</p>
+    <p>Register the hub under its own <code>machine_id</code> (the name in the <code>machine_id</code> row of <code>darkmux doctor -v</code>) and its tailnet DNS name, which <code>tailscale status</code> prints. Don&rsquo;t use <code>127.0.0.1</code>: a loopback address reaches whichever machine reads it, so <code>machine add</code> refuses it.</p>
     <pre><code>darkmux machine add &lt;your-machine-id&gt; --address &lt;hub-tailnet-dns-name&gt;
 darkmux machine list</code></pre>
-    <p><code>machine list</code> always has a row for this machine and builds its card locally, so the hub reads live here even though nothing answers its roster address. A roster entry that verifies to this machine&rsquo;s own node folds into that row. The DNS name is what <em>peers</em> dial; with the daemon on loopback behind <code>tailscale serve</code>, what they can reach is not <code>:8765</code> but the hub&rsquo;s <strong>fleet listener</strong>, which binds the tailnet address. The listener needs the fleet token and starts with the daemon; <a href="fleet.html">the peer setup guide</a> has the commands (store the token, turn on <code>fleet.listener.enabled</code>, restart). The listener is the one channel a card travels on, so without it a peer cannot read the hub&rsquo;s card at all and shows the hub as unreachable (<code>listener_off</code>). With it on, every peer that holds the fleet token sees the hub&rsquo;s card, and the card says what the hub accepts from that peer (or that it has no entry for it) beside the card.</p>
+    <p>The hub's own row always reads live here. For <em>other</em> machines to see the hub's card, turn on its <strong>fleet listener</strong>, with the fleet token: <a href="fleet.html#part-2">Part 2 of the peer guide</a> has the commands. Without it, other machines show the hub as unreachable (<code>listener_off</code>). Being able to read the card doesn't let a machine run work on the hub; you grant that separately.</p>
 
     <h3>Phase 2 rollback</h3>
     <pre><code><span class="comment"># brew path:</span>
@@ -289,13 +268,14 @@ rm ~/Library/LaunchAgents/com.darkmux.serve.plist</code></pre>
 <section id="phase-3">
   <div class="wrap">
     <h2>Phase 3: Enable the audit substrate (optional)</h2>
-    <p>The <strong>casual</strong> per-day JSONL under <code>~/.darkmux/flows/</code> is enough for personal record-keeping. The <strong>audit</strong> sink adds BLAKE3 hash-chained records; a daily <code>darkmux flow integrity-check</code> (Phase 4) recomputes the chain and reports where it diverges — a useful tripwire even for personal use. The chain is un-anchored, so it <em>detects</em> edits (absent a full re-chain) rather than preventing them, and it does not catch every edit: records removed from the END of a day file are not detected by the chain check (edits, reordering, and deletions from the head or middle are). See <code>SECURITY.md</code> for the known gaps. A write interrupted mid-line leaves an incomplete last line; the next append moves those bytes to a <code>&lt;day&gt;.jsonl.torn-&lt;ts&gt;</code> file beside the day file and continues the chain from the last complete line, and <code>flow integrity-check</code> and <code>darkmux doctor</code> name that file. For a stronger guarantee, pair it with OS append-only flags on the audit files or an off-box co-signature.</p>
+    <p>The per-day JSONL under <code>~/.darkmux/flows/</code> is enough for personal record-keeping. The <strong>audit</strong> sink adds a second copy whose records are chained by BLAKE3 hash, and <code>darkmux flow integrity-check</code> reports where the chain diverges.</p>
+    <p>It <em>detects</em> edits, reordering, and deletions from the start or middle of a day file. It does not prevent them, it does not detect a rewrite of the whole chain, and it does not detect records removed from the <strong>end</strong> of a file. For a stronger guarantee, set the operating system's append-only flag on the audit files, or have another machine co-sign them. The known gaps, and how an interrupted write is handled, are in <a href="https://github.com/kstrat2001/darkmux/blob/main/SECURITY.md">SECURITY.md</a>.</p>
     <div class="callout">
-      <strong>Use the skill, don't re-implement.</strong> The authoritative walkthrough for enabling the audit substrate is the <code>/darkmux-enable-audit</code> Claude Code skill (shipped with darkmux). Invoke it in a Claude Code session on the hub; it walks you through the use-case framing, the dir choice, the config keys, the first-write verification, and the doctor check. This section captures only the hub-specific decisions.
+      <strong>Let the skill walk you through it.</strong> <code>/darkmux-enable-audit</code>, a Claude Code skill shipped with darkmux, covers the use case, the directory, the config keys, the first write and the doctor check. Below are only the hub's own decisions.
     </div>
     <h3>Hub-specific decisions</h3>
     <ul>
-      <li><strong>Audit dir:</strong> <code>~/.darkmux/audit/</code> by default: same filesystem as the casual sink, simplest backup posture. Put it on a different volume if your backup policy needs that.</li>
+      <li><strong>Audit dir:</strong> <code>~/.darkmux/audit/</code> by default. Put it on a different volume if your backup policy needs that.</li>
       <li><strong>Turn it on in the config, not in your shell:</strong> the daemon and every command on the hub read <code>audit.enabled</code>. A variable exported in <code>~/.zshrc</code> never reaches the daemon, so the daemon's writes would go unaudited.</li>
       <li><strong>Restart the daemon after enabling</strong> (<code>brew services restart darkmux</code> or reload the plist).</li>
     </ul>
@@ -305,17 +285,17 @@ brew services restart darkmux
 darkmux flow note --text "audit substrate enable smoke"
 darkmux flow integrity-check                        <span class="comment"># expect: ✓ valid …  (exit 0)</span>
 darkmux doctor -v 2>&amp;1 | grep -iE "audit integrity|flow sink"</code></pre>
-    <p><strong>Linux substitution:</strong> the audit substrate is POSIX-only by design (uses <code>flock(2)</code>). Same config keys, same skill, same integrity check + exit codes; only the path conventions differ.</p>
+    <p><strong>Linux substitution:</strong> same config keys, skill, integrity check and exit codes; only the paths differ.</p>
   </div>
 </section>
 
 <section id="phase-4">
   <div class="wrap">
     <h2>Phase 4: Survive at scale</h2>
-    <p>Two habits the hub needs that the daemon doesn't ship: <strong>log rotation</strong> so <code>serve.err</code> doesn't grow forever, and (if you enabled the audit substrate) <strong>a daily integrity check</strong> that fires a notification if the chain ever breaks or the trail is incomplete.</p>
+    <p>The daemon leaves two jobs to you: <strong>log rotation</strong>, so <code>serve.err</code> doesn't grow forever, and (if you enabled auditing) <strong>a daily integrity check</strong> that notifies you if the chain breaks or the trail is incomplete.</p>
 
     <h3>Log rotation via newsyslog</h3>
-    <p>macOS's native rotation system is <code>newsyslog</code>. Drop-in configs live under <code>/etc/newsyslog.d/</code>. Save this as <code>/tmp/darkmux-newsyslog.conf</code>, then install it. The paths below match the hand-written plist; under <code>brew services</code>, use <code>/opt/homebrew/var/log/darkmux/serve.out</code> and <code>serve.err</code>. After a rotation the daemon keeps writing to the old file until you restart it.</p>
+    <p>Save this as <code>/tmp/darkmux-newsyslog.conf</code>, then install it into <code>/etc/newsyslog.d/</code>. The paths below match the hand-written plist; under <code>brew services</code>, use <code>/opt/homebrew/var/log/darkmux/serve.out</code> and <code>serve.err</code>. After a rotation the daemon keeps writing to the old file until you restart it.</p>
     <pre><code><span class="comment"># darkmux daemon logs: rotate weekly Saturday 00:00, keep 8, compress</span>
 <span class="comment"># fields: logfilename                              owner:group  mode count size  when    flags</span>
 /Users/&lt;your-user&gt;/Library/Logs/darkmux/serve.out        &lt;you&gt;:staff  644  8     *     $W6D0   ZN
@@ -324,7 +304,7 @@ darkmux doctor -v 2>&amp;1 | grep -iE "audit integrity|flow sink"</code></pre>
     <pre><code>sudo install -m 644 -o root -g wheel /tmp/darkmux-newsyslog.conf /etc/newsyslog.d/darkmux.conf
 sudo newsyslog -nv | grep -i darkmux               <span class="comment"># "will trim at Sat … 00:00:00" ×3</span></code></pre>
     <div class="callout warn">
-      <strong>Redis log can't share this rotation.</strong> <code>redis-server</code> doesn't reopen its log fd on SIGHUP; rotating its file mid-process silently orphans the fd and you stop seeing Redis logs with no error. Hub-scale Redis log volume is tiny; a manual <code>brew services restart redis</code> a couple times a year is the practical workaround.
+      <strong>Redis log can't share this rotation.</strong> <code>redis-server</code> doesn't reopen its log on SIGHUP, so if you rotate the file while Redis runs, new log lines stop appearing, with no error. The log is tiny; a manual <code>brew services restart redis</code> a couple of times a year is enough.
     </div>
 
     <h3>Daily integrity-check via launchd (if audit is enabled)</h3>
@@ -352,7 +332,7 @@ sudo newsyslog -nv | grep -i darkmux               <span class="comment"># "will
   &lt;key&gt;RunAtLoad&lt;/key&gt;&lt;false/&gt;
 &lt;/dict&gt;
 &lt;/plist&gt;</code></pre>
-    <p><code>darkmux flow integrity-check</code> exits 2 on a chain break and 3 when every chain verifies but the trail is incomplete (a day file's chain restarted, or the local flow files record a dropped audit write); any other non-zero exit is a check that could not run. Every non-zero exit fires a desktop notification you can't miss, a break with its own wording. Exit 0 (the happy path) appends a <code>✓ valid</code> line silently. Load + smoke-test:</p>
+    <p>Every non-zero exit fires a desktop notification: <strong>2</strong> is a chain break, <strong>3</strong> means every chain verifies but the trail is incomplete (a day file's chain restarted, or an audit write was dropped), and anything else is a check that could not run. Exit 0 appends a <code>✓ valid</code> line silently. Load + smoke-test:</p>
     <pre><code>plutil -lint ~/Library/LaunchAgents/com.darkmux.flow-integrity-check.plist
 launchctl load -w ~/Library/LaunchAgents/com.darkmux.flow-integrity-check.plist
 launchctl start com.darkmux.flow-integrity-check
@@ -365,45 +345,46 @@ cat ~/Library/Logs/darkmux/integrity.log           <span class="comment"># expec
 <section id="phase-5">
   <div class="wrap">
     <h2>Phase 5: Join worker peers</h2>
-    <p>The hub is operational. Bringing the next machine online (pointing its <code>redis.host</code> at this hub's tailnet address, declaring it <code>fleet.mode peer</code>, and verifying it reaches the hub) is its own walkthrough: the <a href="fleet.html"><strong>peer setup guide</strong></a>. It's a clean-machine, brew-only, copy/paste recipe, and it opens by linking back here in case you landed there without a hub yet.</p>
-    <p>The one fact peers need from this page: <strong>the hub's tailnet address</strong> (<code>tailscale ip -4</code> on the hub). That's the value each peer sets as its <code>redis.host</code>. No password, because the bind is the perimeter.</p>
+    <p>Bring the next machine online with the <a href="fleet.html"><strong>peer setup guide</strong></a>. It asks for two values from the hub: its <strong>tailnet address</strong> (<code>tailscale ip -4</code>), which each peer sets as its <code>redis.host</code>, and its <strong>tailnet DNS name</strong> (<code>tailscale status</code>).</p>
   </div>
 </section>
 
 <section id="viewer">
   <div class="wrap">
     <h2>The cross-tailnet viewer</h2>
-    <p>The daemon binds <code>127.0.0.1:8765</code> by default and serves the live viewer there. To open it from another device's browser (your phone, another Mac), proxy through Tailscale Serve. This works the same on any machine in the fleet, not just the hub. The daemon stays on loopback, and Tailscale handles the cross-tailnet hop. Plain HTTP needs no extra tailnet settings, and the WireGuard tunnel already encrypts the traffic:</p>
+    <p>The daemon stays on <code>127.0.0.1:8765</code> and serves the live viewer there. To open it from another device's browser (your phone, another Mac), proxy to it with Tailscale Serve. This works the same on any machine in the fleet, not just the hub. Plain HTTP needs no extra tailnet settings, and the WireGuard tunnel already encrypts the traffic:</p>
     <pre><code><span class="comment"># On the hub. --bg persists across reboots via tailscaled.</span>
 <span class="comment"># The proxy target must name the port this daemon LISTENS on — 8765 unless</span>
 <span class="comment"># you set serve.port. The `serve address` row of `darkmux doctor -v` prints it.</span>
 tailscale serve --bg --http=80 http://127.0.0.1:8765
 tailscale serve status                              <span class="comment"># should say "(tailnet only)"</span></code></pre>
-    <p>Now <code>http://&lt;machine&gt;/</code> (its tailnet DNS name) loads the live viewer on any device in your tailnet, and the daemon never leaves loopback. Any free port works in place of <code>80</code> (<code>--http=8090</code>, then <code>http://&lt;machine&gt;:8090/</code>), which lets one Mac serve several daemons.</p>
+    <p>Now <code>http://&lt;machine&gt;/</code> (its tailnet DNS name) loads the live viewer on any device in your tailnet. Any free port works in place of <code>80</code> (<code>--http=8090</code>, then <code>http://&lt;machine&gt;:8090/</code>), which lets one Mac serve several daemons.</p>
     <p><strong>Optional, HTTPS:</strong> <code>tailscale serve --bg --https=443 http://127.0.0.1:8765</code> gives a <code>https://&lt;machine&gt;.&lt;tailnet&gt;.ts.net/</code> URL. It needs the HTTPS certificates setting turned on once for the tailnet in the Tailscale admin console, and that setting writes the machine's name to a public certificate log. That's why darkmux doesn't require it.</p>
-    <div class="callout">
-      <strong>A route pointed at the wrong port fails silently, in both directions.</strong> A <code>tailscale serve</code> target is written once and outlives the config change that moves the daemon: set <code>serve.port 8799</code> after running the command above and the tailnet URL keeps resolving, keeps terminating TLS, and proxies to a port nothing listens on. Tailscale reports the route as healthy because it is &mdash; the dead end is on the far side. And <code>darkmux doctor</code> reports <em>no</em> tailnet viewer URL for that hub, because it finds the URL by matching the proxy target against this daemon's resolved address; a target at the old port matches nothing. Re-run <code>tailscale serve</code> with the new port whenever you change <code>serve.port</code>, and re-check <code>tailscale serve status</code>.
-    </div>
-    <div class="callout">
-      <strong>Why Tailscale Serve, not a non-loopback <code>--bind</code>:</strong> binding the daemon to the tailnet IP directly would trip darkmux's remote-auth gate. A non-loopback bind requires read auth on (<code>serve.read_auth</code>) with a bearer token, and a browser page-navigation can't send an <code>Authorization</code> header, so the viewer would 401. Tailscale Serve keeps the daemon on <code>127.0.0.1</code> and, with read auth off (<code>serve.read_auth false</code>, the default), the viewer loads freely while Tailscale enforces the tailnet boundary. That holds on a hub that takes fleet work too: the fleet token is the credential for work submission, which always needs it, and it does not close reads. It's the same reason the bind-to-loopback + serve pattern is the recommended phone-dashboard setup.
-    </div>
-    <div class="callout">
-      <strong>With read auth on, a proxied request is not loopback.</strong> The connection reaches the daemon on <code>127.0.0.1</code>, but Tailscale Serve adds <code>X-Forwarded-For</code> (and, for a user-owned node, <code>Tailscale-User-Login</code>) to every request it proxies. With <code>darkmux config set serve.read_auth true</code>, the daemon treats any loopback request carrying one of those headers as a remote peer and requires the bearer token, so the browser viewer over the tailnet answers 401. Only a request made on the hub itself, with no proxy header and a <code>Host</code> naming the daemon (<code>localhost</code>, <code>127.0.0.1</code>, <code>[::1]</code> or the bound address), stays open: a page rebound by DNS to loopback carries the attacker's <code>Host</code>, and a browser reaching the daemon through a proxy that adds no header carries the tailnet name, so neither counts as the hub itself. The limit: <code>Host</code> is set by the client, so a non-browser client behind a TCP forward that adds no headers (<code>tailscale serve --tcp</code>) can send <code>Host: localhost</code> and cannot be told apart from the hub itself. For that setup use the HTTPS <code>tailscale serve</code> above, which adds headers, or keep read auth on with a non-loopback <code>--bind</code>. Every console panel follows the read setting, and a viewer that is not the hub itself (and holds no token) reads each one redacted, as the next note describes. <code>darkmux doctor</code>'s <code>serve reads</code> row shows which posture is in force.
-    </div>
-    <div class="callout">
-      <strong>The console over the tailnet is redacted, not refused.</strong> Every console panel opens from the phone, and each is redacted for a viewer that is not the hub itself: addresses, tailnet names and home paths are hidden as on every read, <code>doctor</code> still runs every check and shows every row and remedy but withholds the fleet listener's address, port and busy policy and the allow-list's entries, <code>config list</code> withholds every value that names an address, a path, a URL or a credential pointer, and the panel says so in one plain line below the output. For the full output, run the command on the hub itself, or over ssh.
-    </div>
     <div class="callout">
       <strong>Never enable Funnel.</strong> Tailscale's consent page for Serve offers it pre-ticked. Funnel publishes the service to the public internet, and "access for all Members" edits your tailnet policy. darkmux reads are open to the tailnet by design (<code>serve.read_auth</code> off), so Funnel would open them to anyone. Serve alone is tailnet-only.
     </div>
-    <p class="muted">Tailscale Serve is only for the viewer. The fleet itself never needs it: each machine's fleet listener binds its own tailnet address on port 8766 (see the <a href="fleet.html">fleet guide</a>), and a listener behind Serve would make every caller look like the machine itself.</p>
+    <div class="callout">
+      <strong>Changed <code>serve.port</code>? Re-run <code>tailscale serve</code> with the new port.</strong> The old route keeps pointing at the old port, and nothing reports an error: Tailscale still calls it healthy, and <code>darkmux doctor</code> just stops showing a tailnet viewer URL. Check with <code>tailscale serve status</code>.
+    </div>
+    <h3>Who can read it</h3>
+    <ul>
+      <li><strong>Reads are open to your tailnet by default</strong> (<code>serve.read_auth false</code>): anyone who can reach the daemon can read your flow records and load the viewer. That is still true once the hub has a fleet token: work always needs the token, but reads don't.</li>
+      <li><strong>The console is redacted for remote viewers.</strong> Every panel opens from your phone, but addresses, tailnet names, paths and the allow-list are hidden, and a line on the panel says so. For the full output, run the command on the hub, or over ssh.</li>
+      <li><strong>With <code>darkmux config set serve.read_auth true</code>, only the hub itself reads without the token.</strong> A browser can't send one, so the viewer through Tailscale Serve answers 401. <code>darkmux doctor</code>'s <code>serve reads</code> row shows which setting is in force.</li>
+      <li><strong>Don't bind the daemon to the tailnet address instead.</strong> A non-loopback <code>--bind</code> requires read auth and a token, so the viewer would answer 401 there too.</li>
+    </ul>
+    <div class="callout warn">
+      <strong>Don't use <code>tailscale serve --tcp</code>.</strong> It adds no headers, so a non-browser client behind it can send <code>Host: localhost</code> and cannot be told apart from the hub itself, even with read auth on. Use the <code>--http</code> or <code>--https</code> form above, which add headers, or keep read auth on with a non-loopback <code>--bind</code>.
+    </div>
+    <p>The exact rule, and what a remote viewer doesn't see, is in the <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/architecture/FLEET-REFERENCE.md#10-who-may-read-a-daemon">fleet reference</a>.</p>
+    <p class="muted">Tailscale Serve is only for the viewer. Fleet work never needs it, and must not go through it: see <a href="fleet.html#part-2">the fleet listener</a>.</p>
   </div>
 </section>
 
 <section id="requirepass">
   <div class="wrap">
     <h2>Optional: add a Redis password (defense-in-depth)</h2>
-    <p>Password-less + tailnet-bound is sufficient on a single-operator tailnet. Add <code>requirepass</code> if you want a second layer: say you run untrusted tagged devices on the tailnet, or you run untrusted tagged devices and want authentication that does not depend on the network boundary. The password lives in the macOS Keychain, never in a file:</p>
+    <p>On a tailnet where you trust every device, password-less Redis bound to the tailnet is enough. Add <code>requirepass</code> if you run untrusted tagged devices on the tailnet, or want authentication that does not depend on the network boundary. The password lives in the macOS Keychain, never in a file:</p>
     <pre><code><span class="comment"># Generate a URL-safe password and store it in the Keychain.</span>
 PASS=$(openssl rand -base64 36 | tr -d '/+=' | head -c 48)
 security add-generic-password -a "$USER" -s darkmux-redis -w "$PASS"
@@ -414,11 +395,7 @@ redis-cli -a "$PASS" --no-auth-warning CONFIG REWRITE
 unset PASS
 brew services restart redis
 brew services restart darkmux                       <span class="comment"># it reads the password only at start</span></code></pre>
-    <p>With the password in the <code>darkmux-redis</code> Keychain item, darkmux picks it up automatically on both sides:</p>
-    <ul>
-      <li><strong>The hub's brew service</strong> reads it at process-start and connects with it: no plist edit, no config change.</li>
-      <li><strong>Each peer</strong> stores the same password in its own <code>darkmux-redis</code> Keychain item; its <code>config.redis</code> connection then carries the password. (The peer guide notes this branch.)</li>
-    </ul>
+    <p>darkmux picks the password up from that Keychain item, with no config or plist change. <strong>Each peer needs it too:</strong> store the same password in its own <code>darkmux-redis</code> Keychain item.</p>
     <div class="callout warn">
       <strong>Keep the password URL-safe.</strong> Use the generator above (alphanumeric + <code>.~_-</code> only). A password containing <code>@ : / # ? &amp;</code> or whitespace breaks the Redis URL parser; the brew service wrapper validates this and exits with a clear message rather than silently failing to connect. The <code>protected-mode</code> setting can stay <code>no</code> (the bind still restricts the listener) or go back to <code>yes</code> (belt-and-suspenders) once a password is set.
     </div>
@@ -428,8 +405,7 @@ brew services restart darkmux                       <span class="comment"># it r
 <section>
   <div class="wrap">
     <h2>End-to-end verification</h2>
-    <p>If the hub's Redis is down, each machine keeps writing its own day files. A long-lived <code>darkmux serve</code> probes on a capped backoff and, when the hub answers, re-sends the records written during the outage, marked <code>late</code>. The earliest unsent timestamp is kept in <code>state/hub-outage.json</code> under the darkmux root, so it survives a daemon restart and covers records that one-shot CLI runs wrote while the hub was down. Delivery is at-least-once: a record may reach the hub twice, and readers de-duplicate on record identity.</p>
-    <p>After setup, the load-bearing test is <strong>reboot the hub and confirm everything comes back unaided</strong>. KeepAlive and "starts on boot" are different guarantees; only a real reboot exercises both.</p>
+    <p>The test that matters is <strong>reboot the hub and confirm everything comes back unaided</strong>. KeepAlive and "starts on boot" are different guarantees; only a real reboot exercises both.</p>
     <pre><code>sudo shutdown -r now
 <span class="comment"># Log back in once the machine reboots, then:</span>
 
@@ -464,7 +440,7 @@ redis-cli XLEN darkmux:flow                         <span class="comment"># high
     <h2>Good to know</h2>
     <ul>
       <li><strong>Retention is your policy.</strong> Flow and audit JSONL files grow per-day. A quarterly find-and-delete is plenty for casual use; audit retention is yours to set against whatever obligations you have.</li>
-      <li><strong>The hub is one machine.</strong> If its disk dies, the AOF goes with it, but each peer's local <code>~/.darkmux/flows/</code> sink survives independently, so per-machine history is preserved everywhere. The hub is the coordination point, not the sole source of truth: back it up like any machine you rely on.</li>
+      <li><strong>The hub is one machine.</strong> While it is down, each machine keeps writing its own day files under <code>~/.darkmux/flows/</code>, and a running <code>darkmux serve</code> re-sends the missed records when the hub answers again (<a href="https://github.com/kstrat2001/darkmux/blob/main/docs/architecture/FLEET-REFERENCE.md#after-the-hub-was-unreachable">how</a>). If the hub's disk dies, the AOF goes with it but those local files survive. Back it up like any machine you rely on.</li>
       <li><strong>Rosters are per-machine.</strong> Each machine's <code>~/.darkmux/fleet.json</code> is its own, so adding a machine means registering it on the machines that need to see it (the <code>machine add</code> commands above).</li>
     </ul>
   </div>
