@@ -1273,8 +1273,16 @@ fn bootstrap_config(dry_run: bool, confirm: &mut dyn Confirm) -> Result<(PathBuf
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    write_config(&config_path, &default_config()?)?;
-    Ok((config_path, true, None))
+    let (created, gap) = create_config(&config_path, confirm)?;
+    Ok((config_path, created, gap))
+}
+
+/// Another writer may have made the file first; then it is theirs, as one found already there is. Why: #3722.
+fn create_config(path: &Path, confirm: &mut dyn Confirm) -> Result<(bool, Option<ConfigGap>)> {
+    match crate::config_cmd::replace_config(path, None, &default_config()?)? {
+        true => Ok((true, None)),
+        false => Ok((false, offer_missing_settings(path, false, confirm)?)),
+    }
 }
 
 /// The defaults, a seeded `machine_id`, and the hooks and audit directories under a non-default `DARKMUX_HOME`.
@@ -1297,12 +1305,6 @@ fn default_config() -> Result<Value> {
         }
     }
     serde_json::to_value(&cfg).context("serializing config.json")
-}
-
-fn write_config(path: &Path, value: &Value) -> Result<()> {
-    let mut json = serde_json::to_string_pretty(value).context("serializing config.json")?;
-    json.push('\n');
-    fs::write(path, json).with_context(|| format!("writing {}", path.display()))
 }
 
 pub fn config_line(report: &InitReport) -> Option<String> {
@@ -1363,7 +1365,7 @@ fn missing_settings_question(path: &Path, missing: &[String]) -> String {
 }
 
 fn offer_missing_settings(path: &Path, dry_run: bool, confirm: &mut dyn Confirm) -> Result<Option<ConfigGap>> {
-    let before = fs::read(path).ok();
+    let before = fs::read_to_string(path).ok();
     let Some((completed, missing)) = plan_completion(path)? else { return Ok(None) };
     let outcome = if dry_run {
         GapOutcome::DryRun
@@ -1371,11 +1373,10 @@ fn offer_missing_settings(path: &Path, dry_run: bool, confirm: &mut dyn Confirm)
         match confirm.confirm(&missing_settings_question(path, &missing)) {
             None => GapOutcome::NoTerminal,
             Some(false) => GapOutcome::Declined,
-            Some(true) if fs::read(path).ok() != before => GapOutcome::ChangedMeanwhile,
-            Some(true) => {
-                write_config(path, &completed)?;
-                GapOutcome::Added
-            }
+            Some(true) => match crate::config_cmd::replace_config(path, before.as_deref(), &completed)? {
+                true => GapOutcome::Added,
+                false => GapOutcome::ChangedMeanwhile,
+            },
         }
     };
     Ok(Some(ConfigGap { missing, outcome }))
@@ -1927,6 +1928,26 @@ mod tests {
                 None => std::env::remove_var("DARKMUX_HOME"),
             }
         }
+    }
+
+    /// Why: #3722.
+    #[serial_test::serial]
+    #[test]
+    fn a_config_another_writer_made_first_is_kept_and_not_reported_as_created() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let theirs = r#"{"machine_id":"theirs"}"#;
+        fs::write(&path, theirs).unwrap();
+        struct SaysNo;
+        impl Confirm for SaysNo {
+            fn confirm(&mut self, _: &str) -> Option<bool> {
+                Some(false)
+            }
+        }
+        let (created, gap) = create_config(&path, &mut SaysNo).unwrap();
+        assert!(!created, "init reports only what it created");
+        assert_eq!(gap.map(|g| g.outcome), Some(GapOutcome::Declined), "and offers what the file lacks");
+        assert_eq!(fs::read_to_string(&path).unwrap(), theirs);
     }
 
     #[serial_test::serial]
