@@ -783,31 +783,57 @@ fn needs_restart(usable_at_load: bool, usable_now: bool) -> bool {
     !usable_at_load && usable_now
 }
 
-/// The enum values `scope` refuses, and what to restart when the file they came from is fixed by `now`;
+fn in_file(set_in: &SetIn) -> bool {
+    matches!(set_in, SetIn::Config(_))
+}
+
+/// What `scope` refuses in the settings' values.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct BadValues {
+    bad: Vec<BadEnumValue>,
+    invalid: Vec<InvalidSetting>,
+}
+
+impl BadValues {
+    fn of(scope: Scope, cfg: &DarkmuxConfig) -> Self {
+        let settings = ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&scope));
+        let bad = settings.flat_map(|s| bad_in(s, cfg, crate::config_access::env_str)).collect();
+        let memory = crate::config_access::sandbox_memory_problem_in(cfg);
+        Self { bad, invalid: memory.into_iter().chain(crate::config_access::lmstudio_url_problem_in(cfg)).collect() }
+    }
+
+    /// Those set in the environment, which a restart alone does not change.
+    fn outside_the_file(self) -> Self {
+        Self {
+            bad: self.bad.into_iter().filter(|b| !in_file(&b.set_in)).collect(),
+            invalid: self.invalid.into_iter().filter(|i| !in_file(&i.set_in)).collect(),
+        }
+    }
+
+    fn any_in_the_file(&self) -> bool {
+        self.bad.iter().any(|b| in_file(&b.set_in)) || self.invalid.iter().any(|i| in_file(&i.set_in))
+    }
+}
+
+/// The values `scope` refuses, and what to restart when the file they came from is fixed by `now`;
 /// `still_refused` is the key and type gate's answer on that file.
-fn enum_refusals(
+fn value_refusals(
     scope: Scope,
-    (cfg, parsed): (&DarkmuxConfig, bool),
+    (cfg, passed): (&DarkmuxConfig, bool),
     still_refused: bool,
     now: impl FnOnce() -> (DarkmuxConfig, bool),
-) -> (Vec<BadEnumValue>, Option<&'static str>) {
-    let in_file = |b: &BadEnumValue| matches!(b.set_in, SetIn::Config(_));
-    let bad_of = |cfg: &DarkmuxConfig| -> Vec<BadEnumValue> {
-        let settings = ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&scope));
-        settings.flat_map(|s| bad_in(s, cfg, crate::config_access::env_str)).collect()
-    };
-    let mut bad = bad_of(cfg);
-    let usable_at_load = parsed && !bad.iter().any(in_file);
+) -> (BadValues, Option<&'static str>) {
+    let at_load = BadValues::of(scope, cfg);
+    let usable_at_load = passed && !at_load.any_in_the_file();
     let usable_now = !still_refused
         && (usable_at_load || {
-            let (cfg, parsed) = now();
-            parsed && !bad_of(&cfg).iter().any(in_file)
+            let (cfg, passed) = now();
+            passed && !BadValues::of(scope, &cfg).any_in_the_file()
         });
     if !needs_restart(usable_at_load, usable_now) {
-        return (bad, None);
+        return (at_load, None);
     }
-    bad.retain(|b| !in_file(b));
-    (bad, Some(RESTART_WHAT.get().copied().unwrap_or("this darkmux process")))
+    (at_load.outside_the_file(), Some(RESTART_WHAT.get().copied().unwrap_or("this darkmux process")))
 }
 
 /// The preflight pass for one entry point. Not skippable by `--skip-preflight`: that flag skips a probe,
@@ -815,9 +841,8 @@ fn enum_refusals(
 pub fn preflight(scope: Scope) -> Result<(), PreflightRefusal> {
     let files = crate::user_files::config_json_problems();
     let at_load = crate::config_access::config_json_at_load();
-    let (bad, restart) = enum_refusals(scope, at_load, !files.is_empty(), crate::config_access::config_json_now);
-    let mut invalid: Vec<InvalidSetting> = crate::config_access::sandbox_memory_problem().into_iter().collect();
-    invalid.extend(crate::config_access::lmstudio_url_problem());
+    let (BadValues { bad, mut invalid }, restart) =
+        value_refusals(scope, at_load, !files.is_empty(), crate::config_access::config_json_now);
     invalid.extend(crate::numeric_env::bad_values());
     PreflightRefusal { scope, bad, invalid, files, restart }.into_result()
 }
@@ -1072,15 +1097,15 @@ mod tests {
     #[serial_test::serial]
     fn a_fixed_enum_value_asks_for_a_restart_instead_of_naming_the_old_one() {
         let bad = pausing_at("melting");
-        let (kept, restart) = enum_refusals(Scope::Dispatch, (&bad, true), false, || (pausing_at("critical"), true));
-        assert_eq!((kept, restart.is_some()), (Vec::new(), true));
+        let (kept, restart) = value_refusals(Scope::Dispatch, (&bad, true), false, || (pausing_at("critical"), true));
+        assert_eq!((kept, restart.is_some()), (BadValues::default(), true));
 
-        let (kept, restart) = enum_refusals(Scope::Dispatch, (&bad, true), false, || (bad.clone(), true));
-        assert_eq!((kept.len(), restart), (1, None), "still bad: the value is named");
-        let (kept, restart) = enum_refusals(Scope::Dispatch, (&bad, true), false, || (DarkmuxConfig::default(), false));
-        assert_eq!((kept.len(), restart), (1, None), "now it does not parse");
-        let (kept, restart) = enum_refusals(Scope::Serve, (&bad, true), false, || panic!("this scope does not read the setting"));
-        assert_eq!((kept, restart), (Vec::new(), None));
+        let (kept, restart) = value_refusals(Scope::Dispatch, (&bad, true), false, || (bad.clone(), true));
+        assert_eq!((kept.bad.len(), restart), (1, None), "still bad: the value is named");
+        let (kept, restart) = value_refusals(Scope::Dispatch, (&bad, true), false, || (DarkmuxConfig::default(), false));
+        assert_eq!((kept.bad.len(), restart), (1, None), "now it does not parse");
+        let (kept, restart) = value_refusals(Scope::Serve, (&bad, true), false, || panic!("this scope does not read the setting"));
+        assert_eq!((kept, restart), (BadValues::default(), None));
     }
 
     /// Why: #3770.
@@ -1088,12 +1113,12 @@ mod tests {
     #[serial_test::serial]
     fn a_file_that_did_not_parse_at_load_asks_for_a_restart_once_it_does() {
         let defaults = DarkmuxConfig::default();
-        assert!(enum_refusals(Scope::Dispatch, (&defaults, false), false, || (pausing_at("critical"), true)).1.is_some());
-        assert_eq!(enum_refusals(Scope::Dispatch, (&defaults, false), false, || (DarkmuxConfig::default(), false)).1, None);
-        let refused = enum_refusals(Scope::Dispatch, (&defaults, false), true, || (DarkmuxConfig::default(), true));
-        assert_eq!(refused, (Vec::new(), None), "the key gate still refuses it, so its message stands alone");
-        let good = enum_refusals(Scope::Dispatch, (&defaults, true), false, || panic!("a usable file is not read again"));
-        assert_eq!(good, (Vec::new(), None));
+        assert!(value_refusals(Scope::Dispatch, (&defaults, false), false, || (pausing_at("critical"), true)).1.is_some());
+        assert_eq!(value_refusals(Scope::Dispatch, (&defaults, false), false, || (DarkmuxConfig::default(), false)).1, None);
+        let refused = value_refusals(Scope::Dispatch, (&defaults, false), true, || (DarkmuxConfig::default(), true));
+        assert_eq!(refused, (BadValues::default(), None), "the key gate still refuses it, so its message stands alone");
+        let good = value_refusals(Scope::Dispatch, (&defaults, true), false, || panic!("a usable file is not read again"));
+        assert_eq!(good, (BadValues::default(), None));
     }
 
     /// Why: #3770.
@@ -1101,9 +1126,26 @@ mod tests {
     #[serial_test::serial]
     fn a_bad_env_value_outlives_the_fixed_file() {
         with_env_var("DARKMUX_THERMAL_PAUSE_AT", "melting", || {
-            let (kept, restart) = enum_refusals(Scope::Dispatch, (&DarkmuxConfig::default(), false), false, || (DarkmuxConfig::default(), true));
-            assert!(matches!(kept.as_slice(), [b] if b.set_in == SetIn::Env("DARKMUX_THERMAL_PAUSE_AT")), "{kept:?}");
+            let (kept, restart) = value_refusals(Scope::Dispatch, (&DarkmuxConfig::default(), false), false, || (DarkmuxConfig::default(), true));
+            assert!(matches!(kept.bad.as_slice(), [b] if b.set_in == SetIn::Env("DARKMUX_THERMAL_PAUSE_AT")), "{kept:?}");
             assert!(restart.is_some());
+        });
+    }
+
+    /// Why: #3770.
+    #[test]
+    #[serial_test::serial]
+    fn a_fixed_sandbox_memory_or_lmstudio_url_asks_for_a_restart_too() {
+        for written in [serde_json::json!({ "sandbox": { "memory": "lots" } }), serde_json::json!({ "lmstudio_url": "localhost" })] {
+            let bad: DarkmuxConfig = serde_json::from_value(written).unwrap();
+            let (kept, restart) = value_refusals(Scope::Dispatch, (&bad, true), false, || (DarkmuxConfig::default(), true));
+            assert_eq!((kept, restart.is_some()), (BadValues::default(), true));
+            let (kept, restart) = value_refusals(Scope::Dispatch, (&bad, true), false, || (bad.clone(), true));
+            assert_eq!((kept.invalid.len(), restart), (1, None), "still bad: the value is named");
+        }
+        with_env_var("DARKMUX_SANDBOX_MEMORY", "lots", || {
+            let (kept, _) = value_refusals(Scope::Dispatch, (&DarkmuxConfig::default(), false), false, || (DarkmuxConfig::default(), true));
+            assert_eq!(kept.invalid.len(), 1, "one set in the environment outlives the fixed file");
         });
     }
 

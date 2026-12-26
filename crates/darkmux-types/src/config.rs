@@ -1320,18 +1320,21 @@ impl DarkmuxConfig {
     /// Load from `path`; default on a missing, unreadable or unparseable file (contract 7). The user-file gate refuses
     /// every document this load fails on (`whatever_the_gate_passes_the_typed_load_accepts`).
     pub fn load_from(path: &Path) -> Self {
-        Self::load_checked(path).0
+        Self::load_with_text(path).0
     }
 
-    /// [`Self::load_from`], and whether the file was usable; a missing one is. Why: #3770.
-    pub fn load_checked(path: &Path) -> (Self, bool) {
-        let parsed = match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::default()),
-            Err(_) => None,
-        };
-        let usable = parsed.is_some();
-        (parsed.unwrap_or_default(), usable)
+    /// [`Self::load_from`], and the text it read: `{}` for a missing file, `None` for one it could not read.
+    pub fn load_with_text(path: &Path) -> (Self, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => (serde_json::from_str(&raw).unwrap_or_default(), Some(raw)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Self::default(), Some("{}".to_string())),
+            Err(_) => (Self::default(), None),
+        }
+    }
+
+    /// Whether the user-file gate passes what [`Self::load_with_text`] read, a misspelled key included. Why: #3770.
+    pub fn text_is_usable(text: Option<&str>) -> bool {
+        text.is_some_and(|t| crate::user_files::config_check_text(Path::new("config.json"), t).refusal.is_none())
     }
 }
 
@@ -1737,20 +1740,20 @@ mod tests {
         assert!(redis.extras.contains_key("password"), "password is overflow, not typed");
     }
 
-    /// A file the typed load refuses is not usable; a missing one is. Why: #3770.
+    /// A file the gate refuses is not usable; a missing one is. Why: #3770.
     #[test]
-    fn load_checked_says_whether_the_file_was_usable() {
+    fn only_a_text_the_gate_passes_is_usable() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("config.json");
-        let usable = || DarkmuxConfig::load_checked(&path).1;
+        let usable = || DarkmuxConfig::text_is_usable(DarkmuxConfig::load_with_text(&path).1.as_deref());
         assert!(usable(), "missing");
-        for (text, want) in [("{}", true), (r#"{"redis": {"port": 6379}}"#, true), (r#"{"redis": {"port": "x"}}"#, false), ("{", false)] {
+        for (text, want) in [("{}", true), (r#"{"redis": {"port": 6379}}"#, true), (r#"{"redis": {"port": "x"}}"#, false), (r#"{"redis": {"prot": 6379}}"#, false), ("{", false)] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(usable(), want, "{text}");
         }
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
         assert!(!usable(), "not text");
-        assert!(!DarkmuxConfig::load_checked(tmp.path()).1, "a folder cannot be read");
+        assert_eq!(DarkmuxConfig::load_with_text(tmp.path()).1, None, "a folder cannot be read");
     }
 
     #[test]
