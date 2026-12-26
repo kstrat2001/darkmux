@@ -486,12 +486,16 @@ pub fn redis_db() -> Option<u8> {
     config().redis.as_ref().and_then(|r| r.db)
 }
 
-/// `env(DARKMUX_AUDIT_DIR) > config.audit.dir` (tilde-expanded), or `None`; the caller defaults it.
+/// `env(DARKMUX_AUDIT_DIR) > config.audit.dir > config.dirs.audit` (tilde-expanded), or `None`; the caller defaults it. Why: #3724.
 pub fn audit_dir_override() -> Option<std::path::PathBuf> {
-    pick_dir_override(
-        env_str("DARKMUX_AUDIT_DIR"),
-        config().audit.as_ref().and_then(|a| a.dir.as_deref()),
-    )
+    let cfg = config();
+    let from_config = cfg
+        .audit
+        .as_ref()
+        .and_then(|a| a.dir.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cfg.dirs.as_ref().and_then(|d| d.audit.as_deref()));
+    pick_dir_override(env_str("DARKMUX_AUDIT_DIR"), from_config)
 }
 /// `DARKMUX_AUDIT_DIR` set, or `config.audit.enabled`. No `DARKMUX_AUDIT_ENABLED`: setting the dir is the env path.
 pub fn audit_enabled() -> bool {
@@ -4696,6 +4700,39 @@ mod tests {
             match prev {
                 Some(v) => std::env::set_var(k, v),
                 None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    /// Why: #3724.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::serial]
+    fn audit_dir_override_reads_dirs_audit_and_prefers_audit_dir() {
+        let prev = std::env::var("DARKMUX_AUDIT_DIR").ok();
+        unsafe { std::env::remove_var("DARKMUX_AUDIT_DIR") };
+
+        let cfg: DarkmuxConfig =
+            serde_json::from_value(serde_json::json!({"dirs": {"audit": "/tmp/from-dirs-audit"}})).unwrap();
+        {
+            let _guard = set_config_for_test(cfg);
+            assert_eq!(audit_dir_override(), Some(std::path::PathBuf::from("/tmp/from-dirs-audit")));
+        }
+
+        let cfg_both: DarkmuxConfig = serde_json::from_value(serde_json::json!({
+            "dirs": {"audit": "/tmp/from-dirs-audit"},
+            "audit": {"dir": "/tmp/from-audit-dir"}
+        }))
+        .unwrap();
+        {
+            let _guard = set_config_for_test(cfg_both);
+            assert_eq!(audit_dir_override(), Some(std::path::PathBuf::from("/tmp/from-audit-dir")));
+        }
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_AUDIT_DIR", v),
+                None => std::env::remove_var("DARKMUX_AUDIT_DIR"),
             }
         }
     }

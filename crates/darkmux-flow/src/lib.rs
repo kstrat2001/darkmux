@@ -1636,6 +1636,38 @@ mod tests {
         ));
     }
 
+    /// Why: #3987.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn integrity_check_all_returns_err_when_audit_dir_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let audit_dir = dir.path().join("audit");
+        fs::create_dir_all(&audit_dir).unwrap();
+        let prev = env::var("DARKMUX_AUDIT_DIR").ok();
+        unsafe { env::set_var("DARKMUX_AUDIT_DIR", &audit_dir) };
+
+        // Missing subdir returns Ok(empty)
+        let missing = dir.path().join("does-not-exist");
+        unsafe { env::set_var("DARKMUX_AUDIT_DIR", &missing) };
+        assert!(integrity_check_all().unwrap().is_empty());
+
+        // Unreadable dir (chmod 000) returns Err, never silently Ok(empty)
+        unsafe { env::set_var("DARKMUX_AUDIT_DIR", &audit_dir) };
+        fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let res = integrity_check_all();
+        fs::set_permissions(&audit_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("DARKMUX_AUDIT_DIR", v),
+                None => env::remove_var("DARKMUX_AUDIT_DIR"),
+            }
+        }
+        assert!(res.is_err(), "unreadable audit dir must fail closed, got {res:?}");
+    }
+
     #[test]
     fn a_clean_read_still_yields_the_secret() {
         match super::keychain_outcome(true, Some(b"super-secret-value".to_vec())) {

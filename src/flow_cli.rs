@@ -529,12 +529,34 @@ fn print_dropped_writes(dropped: &[flow::DroppedAuditWrites]) {
 fn print_integrity_check(path: Option<std::path::PathBuf>, json: bool) -> Result<()> {
     let (reports, dropped) = integrity_walk(path.as_deref())?;
 
-    let exit_code = flow::integrity_exit_code(&reports, &dropped);
+    let empty_while_enabled = path.is_none()
+        && reports.is_empty()
+        && dropped.is_empty()
+        && darkmux_types::config_access::audit_enabled();
+    let exit_code = if empty_while_enabled {
+        1
+    } else {
+        flow::integrity_exit_code(&reports, &dropped)
+    };
 
     use darkmux_types::style;
     if json {
         style::set_colorize_override(Some(false));
         cli_json::emit(&IntegrityCheckOutput { reports: &reports, dropped_writes: &dropped })?;
+        if empty_while_enabled {
+            eprintln!(
+                "darkmux flow integrity-check — auditing is enabled, but no audit files exist under {}",
+                flow::audit_dir().display()
+            );
+        }
+    } else if empty_while_enabled {
+        eprintln!(
+            "{}",
+            style::error(&format!(
+                "darkmux flow integrity-check — auditing is enabled, but no audit files exist under {}",
+                flow::audit_dir().display()
+            ))
+        );
     } else if reports.is_empty() && dropped.is_empty() {
         println!(
             "{}",

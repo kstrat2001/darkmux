@@ -660,20 +660,24 @@ fn audit_write_failures_in(path: &Path) -> u64 {
 
 pub fn integrity_check_all() -> Result<Vec<IntegrityReport>> {
     let dir = crate::audit_dir();
+    // Only NotFound means "no audit dir yet"; permission/IO errors must fail closed: #3987.
     let entries = match fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(_) => return Ok(vec![]), // missing dir = nothing to check
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => {
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("reading audit directory {}", dir.display()));
+        }
     };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e == "jsonl")
-                .unwrap_or(false)
-        })
-        .collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let p = entry
+            .with_context(|| format!("reading entry in audit directory {}", dir.display()))?
+            .path();
+        if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            paths.push(p);
+        }
+    }
     paths.sort();
     let mut reports = Vec::with_capacity(paths.len());
     for p in paths {

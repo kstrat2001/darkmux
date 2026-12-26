@@ -366,6 +366,14 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     }
 
     let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
+    // Run the user-file gate on the newly-set key so unknown keys inside JSON values (e.g. hooks.rules)
+    // are refused without blocking unrelated writes on a pre-existing dirty config. Why: #3723.
+    let mut probe = Value::Object(Default::default());
+    set_path(&mut probe, key, parsed.clone());
+    let probe_text = serde_json::to_string_pretty(&probe).context("serializing config probe")?;
+    if let Some(refusal) = darkmux_types::user_files::config_check_text(path, &probe_text).refusal {
+        bail!("{refusal}");
+    }
     create_private_parent(path)?;
     std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
@@ -1649,6 +1657,33 @@ mod tests {
         let out = get_at(f.path(), "redis.password").unwrap();
         assert!(out.contains("Keychain"), "{out}");
         assert!(out.contains("darkmux-redis"), "names the item: {out}");
+    }
+
+    /// Why: #3723.
+    #[test]
+    fn set_at_refuses_unknown_key_inside_hooks_rules() {
+        let f = tmp();
+        std::fs::write(f.path(), "{}\n").unwrap();
+
+        let err = set_at(
+            f.path(),
+            "hooks.rules",
+            r#"[{"htpp":"http://127.0.0.1:9999/hook","match":{"action":"dispatch.complete"}}]"#,
+        )
+        .expect_err("unknown key `htpp` inside hooks.rules must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("htpp"), "error must name the unknown key: {msg}");
+        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "{}\n", "file must remain untouched");
+
+        let err = set_at(
+            f.path(),
+            "hooks.rules",
+            r#"[{"http":"http://127.0.0.1:9999/hook","match":{"acton":"dispatch.complete"}}]"#,
+        )
+        .expect_err("unknown key `acton` inside hooks.rules[].match must be refused");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("acton"), "error must name the unknown match key: {msg}");
+        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "{}\n", "file must remain untouched");
     }
 
     /// Canary for the secret-in-file tests. Not a credential — it exists so an

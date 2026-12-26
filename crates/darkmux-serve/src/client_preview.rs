@@ -118,7 +118,8 @@ fn read_capped(file: &Path) -> Result<String, RecipeRefusal> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK prevents opening a FIFO from blocking before the regular-file check runs: #3788.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut text = String::new();
     opts.open(file)
@@ -1151,6 +1152,21 @@ impl Previews {
         source: &RecipeSource,
         hold: impl Send + 'static,
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
+        {
+            let entries = self.entries.lock().unwrap();
+            if self.stopping() {
+                return Err(Self::refused_while_stopping());
+            }
+            if let Some(e) = entries.get(name) {
+                let mut e = e.lock().unwrap();
+                if e.status.live() {
+                    e.last_asked = (self.clock)();
+                    return Ok((Self::snapshot(name, &e), true));
+                }
+            }
+        }
+        // Load recipe outside `self.entries` so a slow or invalid recipe never stalls other previews: #3788.
+        let recipe = source.load()?;
         let mut entries = self.entries.lock().unwrap();
         if self.stopping() {
             return Err(Self::refused_while_stopping());
@@ -1162,7 +1178,6 @@ impl Previews {
                 return Ok((Self::snapshot(name, &e), true));
             }
         }
-        let recipe = source.load()?;
         let unreadable = |e: String| RecipeRefusal::Unreadable(e);
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| unreadable(format!("{}: {e}", self.dir.display())))?;
@@ -4473,6 +4488,33 @@ pub(crate) mod tests_shared {
         assert!(previews.stop("ws"));
         assert!(!http_ok(state.port, "/"), "nothing answers any more");
         (seen, name)
+    }
+
+    /// Why: #3788.
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_refuses_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("preview.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_capped(&fifo_clone));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("read_capped must not block on a FIFO");
+        let err = res.expect_err("FIFO must be refused as not a regular file");
+        assert!(
+            format!("{err:?}").contains("not a file"),
+            "expected not-a-file refusal, got {err:?}"
+        );
     }
 }
 

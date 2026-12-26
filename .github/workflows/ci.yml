@@ -252,6 +252,13 @@ jobs:
         if: needs.changes.outputs.tests != 'false'
         run: cargo nextest run --workspace --profile ci
 
+      # (#3989) Seatbelt is the Mac default sandbox; run its ignored conformance
+      # suite on every macOS PR/main build so default-sandbox regressions cannot ship green.
+      # `--test-threads 1` avoids per-UID `ulimit -u` contention in the fork-limit case.
+      - name: Seatbelt conformance suite (macos-latest)
+        if: needs.changes.outputs.tests != 'false'
+        run: cargo nextest run -p darkmux-crew --profile ci --test-threads 1 --run-ignored only -E 'test(sandbox_conformance_tests::seatbelt)'
+
       # (#2896) The one doctest nextest skips: a `compile_fail` check that
       # `WorkspaceLock` stays `!Send` (#2399), guarding a measured bug where a
       # guard moved across threads let a second materialize tear the tree

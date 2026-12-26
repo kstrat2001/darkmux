@@ -5855,6 +5855,36 @@ fn integrity_check_exits_3_for_an_emptied_day_file_and_for_a_dropped_write() {
     assert_eq!(check(&["--path", one_day.to_str().unwrap()]).status.code(), Some(0), "another day's drop is not this file's");
 }
 
+/// Why: #3987.
+#[test]
+fn integrity_check_exits_1_when_auditing_enabled_but_no_files_exist() {
+    let audit = TempDir::new().unwrap();
+    let flows = TempDir::new().unwrap();
+    let out = darkmux_cmd()
+        .env("DARKMUX_AUDIT_DIR", audit.path())
+        .env("DARKMUX_FLOWS_DIR", flows.path())
+        .args(["flow", "integrity-check"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no audit files exist"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out_json = darkmux_cmd()
+        .env("DARKMUX_AUDIT_DIR", audit.path())
+        .env("DARKMUX_FLOWS_DIR", flows.path())
+        .args(["flow", "integrity-check", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out_json.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(v["reports"].as_array().unwrap().len(), 0);
+    assert!(String::from_utf8_lossy(&out_json.stderr).contains("no audit files exist"));
+}
+
 /// Why: #3650.
 #[test]
 fn an_unwritable_flows_dir_is_said_on_stderr() {
