@@ -16,6 +16,10 @@ darkmux release.
 
 ### Fixed
 
+- **A hook rule never posts without a secret it was given (#3986).** When the Keychain item for its signing secret or a header cannot be read, the rule now waits, keeps its records, and reads the item again about once a minute. Before, it posted unsigned or without the header. Off macOS an item can never be read, so such a rule waits until `DARKMUX_HOOK_SECRET_<rule-index>` supplies its signing secret. `flow status` (with a new `stall_reason` under `--json`) and `doctor` say why, and a `file` rule's dump shows what would not be sent.
+- **Two darkmux processes that change `config.json` at once keep both changes (#3722).** `config set`, `init`, `machine trust` and `machine untrust` now write under one lock, and refuse when the file changed underneath them. A `config.json` that is a symlink stays one, and one that points at nothing is refused. The lock is a file beside it, so `config set` now needs a folder it can write to.
+- **Processes that write the first flow records of a day at the same moment no longer overwrite each other's (#3735).**
+- **A client workspace's fetch or push reads your git config from its own repository, never from one planted in the files a sandbox can write (#3717).** Reading your credential helpers now also ends after 5 seconds.
 - **`darkmux init --with-hook` no longer erases a Claude `settings.json` it cannot read as JSON.** It refuses, naming the file, and leaves it unchanged (#3982).
 - **`darkmux mission abort --phase` no longer deletes a worktree or branch the mission did not make**, or one kept by a completed phase. It still cleans up after a failed run (#3743).
 - **A failed hand edit no longer overwrites a newer save.** darkmux takes its edit back only while the file still holds it, and says what it could not put back (#3984).

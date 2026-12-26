@@ -465,10 +465,35 @@ fn run_security_bounded(
     }
 }
 
+/// What a Keychain read that timed out means for its caller. Why: #3986.
+#[derive(Debug, Clone, Copy)]
+pub enum WithoutSecret {
+    FeatureOff,
+    HookSendsNothing,
+}
+
+pub fn keychain_timeout_warning(item: &str, elapsed_ms: u128, without_it: WithoutSecret) -> String {
+    let then = match without_it {
+        WithoutSecret::FeatureOff => {
+            "Continuing WITHOUT it (this optional integration is disabled for this run). Unlock it \
+             (`security unlock-keychain`) or use the env override."
+        }
+        WithoutSecret::HookSendsNothing => {
+            "The hook rule that names it sends nothing without it, and darkmux reads it again later. Unlock it \
+             (`security unlock-keychain`)."
+        }
+    };
+    format!(
+        "[darkmux] WARNING: Keychain read for `{item}` timed out after {}s \
+         ({elapsed_ms}ms elapsed) — is the login keychain locked on this machine? {then} (#1311)",
+        KEYCHAIN_READ_TIMEOUT.as_secs()
+    )
+}
+
 /// Marks liveness before the read, warns loudly and degrades to `None` on a timeout;
 /// never logs the value: #1311, #563.
 #[cfg(target_os = "macos")]
-fn read_optional_keychain_secret(item: &str) -> Option<String> {
+fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Option<String> {
     let user = std::env::var("USER").ok()?;
     darkmux_types::dispatch_liveness::liveness_case(
         &format!("credential-read:{item}"),
@@ -499,13 +524,7 @@ fn read_optional_keychain_secret(item: &str) -> Option<String> {
         }
         KeychainRead::Absent | KeychainRead::Unavailable => None,
         KeychainRead::TimedOut => {
-            eprintln!(
-                "[darkmux] WARNING: Keychain read for `{item}` timed out after {}s \
-                 ({ms}ms elapsed) — is the login keychain locked on this machine? Continuing \
-                 WITHOUT it (this optional integration is disabled for this run). Unlock it \
-                 (`security unlock-keychain`) or use the env override. (#1311)",
-                KEYCHAIN_READ_TIMEOUT.as_secs()
-            );
+            eprintln!("{}", keychain_timeout_warning(item, ms, without_it));
             None
         }
     }
@@ -515,7 +534,7 @@ fn read_optional_keychain_secret(item: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn keychain_redis_password() -> Option<String> {
     static PW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PW.get_or_init(|| read_optional_keychain_secret("darkmux-redis")).clone()
+    PW.get_or_init(|| read_optional_keychain_secret("darkmux-redis", WithoutSecret::FeatureOff)).clone()
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_redis_password() -> Option<String> {
@@ -606,7 +625,7 @@ impl RawServeToken {
 #[cfg(target_os = "macos")]
 fn keychain_serve_token() -> Option<String> {
     static TOK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    TOK.get_or_init(|| read_optional_keychain_secret("darkmux-serve-token")).clone()
+    TOK.get_or_init(|| read_optional_keychain_secret("darkmux-serve-token", WithoutSecret::FeatureOff)).clone()
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_serve_token() -> Option<String> {
@@ -664,35 +683,52 @@ impl RawHookSecret {
 
 #[cfg(target_os = "macos")]
 fn keychain_hook_secret(item: &str) -> Option<String> {
-    read_optional_keychain_secret(item)
+    read_optional_keychain_secret(item, WithoutSecret::HookSendsNothing)
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_hook_secret(_item: &str) -> Option<String> {
     None
 }
 
-/// Env secret, then the rule's Keychain item, then unsigned: #2135.
-pub fn hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> Option<RawHookSecret> {
+/// Not configured and unreadable are different answers, so a rule set to sign never posts unsigned. Why: #3986.
+#[derive(Debug, Clone)]
+pub enum ResolvedHookSecret {
+    NotConfigured,
+    Ready(RawHookSecret),
+    Unreadable { item: String },
+}
+
+/// Env secret, then the rule's Keychain item, then not configured: #2135, #3986.
+pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> ResolvedHookSecret {
     let env_key = format!("DARKMUX_HOOK_SECRET_{rule_index}");
     // Why: #2643.
     #[cfg(any(test, feature = "test-support"))]
     darkmux_types::env_audit::audit_env_read(&env_key);
     if let Some(tok) = std::env::var(&env_key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return Some(RawHookSecret::new(tok));
+        return ResolvedHookSecret::Ready(RawHookSecret::new(tok));
     }
-    let item = keychain_item.filter(|s| !s.trim().is_empty())?;
-    keychain_hook_secret(item).map(RawHookSecret::new)
+    let Some(item) = keychain_item.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ResolvedHookSecret::NotConfigured;
+    };
+    keychain_backed(item)
+}
+
+pub(crate) fn keychain_backed(item: &str) -> ResolvedHookSecret {
+    match keychain_hook_secret(item) {
+        Some(secret) => ResolvedHookSecret::Ready(RawHookSecret::new(secret)),
+        None => ResolvedHookSecret::Unreadable { item: item.to_string() },
+    }
 }
 
 // Why header values reuse `RawHookSecret`, with `is_secret` beside it: #2183.
 
-/// An unreadable Keychain value drops the header at delivery, never sends it empty: #2183.
-pub fn resolve_hook_header_value(v: &darkmux_types::config::HeaderValue) -> (bool, Option<RawHookSecret>) {
+/// `true` for a Keychain value, which no dump may show: #2183, #3986.
+pub fn resolve_hook_header_secret(v: &darkmux_types::config::HeaderValue) -> (bool, ResolvedHookSecret) {
     match v {
-        darkmux_types::config::HeaderValue::Literal(s) => (false, Some(RawHookSecret::new(s.clone()))),
-        darkmux_types::config::HeaderValue::Keychain { keychain_item } => {
-            (true, keychain_hook_secret(keychain_item).map(RawHookSecret::new))
+        darkmux_types::config::HeaderValue::Literal(s) => {
+            (false, ResolvedHookSecret::Ready(RawHookSecret::new(s.clone())))
         }
+        darkmux_types::config::HeaderValue::Keychain { keychain_item } => (true, keychain_backed(keychain_item)),
     }
 }
 
@@ -1556,7 +1592,8 @@ pub(crate) fn record_to(sink: &dyn FlowSink, record: FlowRecord) -> Result<()> {
     sink.write(&rec)
 }
 
-/// Why the header and first record go in one `create_new` write, then `sync_all`: #66.
+/// The creator appends the header and its record in one write, then `sync_all`. A racing writer's record can
+/// land first, so the header is not always line 1. Why: #66, #3735.
 pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1570,13 +1607,14 @@ pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
     let record_line = serde_json::to_string(record)?;
 
     // Owner-only on the create that wins the race; an existing 0o644 file is not chmod'ed: #2451.
+    // Appending, so it never writes over a racing writer's record: #3735.
     #[cfg(unix)]
     let opened = {
         use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+        fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(path)
     };
     #[cfg(not(unix))]
-    let opened = fs::OpenOptions::new().create_new(true).write(true).open(path);
+    let opened = fs::OpenOptions::new().create_new(true).append(true).open(path);
     match opened {
         Ok(mut file) => {
             file.write_all(format!("{header_line}\n{record_line}\n").as_bytes())
@@ -1629,11 +1667,68 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_out_read_says_what_its_own_caller_does_without_the_secret() {
+        let off = super::keychain_timeout_warning("i", 15_010, super::WithoutSecret::FeatureOff);
+        assert_eq!(
+            off,
+            "[darkmux] WARNING: Keychain read for `i` timed out after 15s (15010ms elapsed) — is the login keychain \
+             locked on this machine? Continuing WITHOUT it (this optional integration is disabled for this run). \
+             Unlock it (`security unlock-keychain`) or use the env override. (#1311)"
+        );
+        let hook = super::keychain_timeout_warning("i", 15_010, super::WithoutSecret::HookSendsNothing);
+        assert!(hook.contains("sends nothing without it, and darkmux reads it again later"), "{hook}");
+        assert!(!hook.contains("Continuing WITHOUT") && !hook.contains("disabled for this run"), "{hook}");
+    }
+
+    #[test]
     fn a_panicked_drain_thread_is_also_not_a_found_secret() {
         assert!(matches!(
             super::keychain_outcome(true, None),
             KeychainRead::Unavailable
         ));
+    }
+
+    /// Why: #3735.
+    #[test]
+    fn concurrent_first_writes_to_new_day_file_never_lose_or_corrupt_records() {
+        let dir = TempDir::new().unwrap();
+        for round in 0..40 {
+            let path = dir.path().join(format!("day-{round}.jsonl"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let p = path.clone();
+                    let b = barrier.clone();
+                    std::thread::spawn(move || {
+                        let run = darkmux_types::session_id::RunId::standalone(format!("s-{round}-{i}")).unwrap();
+                        let session = darkmux_types::session_id::SessionId::adhoc(run, "coder", "n");
+                        let rec = FlowRecord::for_session(
+                            &session,
+                            Level::Info,
+                            Category::Work,
+                            Stage::Dispatch,
+                            FlowAction::DispatchStart,
+                            format!("worker-{i}"),
+                        );
+                        b.wait();
+                        record_at(&rec, &p).unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let content = fs::read_to_string(&path).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for line in content.lines() {
+                let v: Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("round {round} had unparseable line `{line}`: {e}"));
+                if let Some(w) = v.get("handle").and_then(|x| x.as_str()) {
+                    seen.insert(w.to_string());
+                }
+            }
+            assert_eq!(seen.len(), 8, "round {round} lost record(s): {seen:?}\n{content}");
+        }
     }
 
     /// A file where the folder should be, so the case holds for root too. Why: #3987.

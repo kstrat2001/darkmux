@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
+use darkmux_profiles::registry_write::{self, WriteError};
 use darkmux_types::config::DarkmuxConfig;
 use darkmux_types::config_enum::{self, EnumSetting};
 use darkmux_types::paths::{ResolveScope, resolve};
@@ -346,27 +347,26 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     let parsed = parse_value(ty, value).map_err(|e| anyhow!("invalid value for `{key}`: {e}"))?;
     check_value(key, value)?;
 
-    let mut root = load_object_for_write(path)?;
-    set_path(&mut root, key, parsed.clone());
+    update_config(path, |root| {
+        set_path(root, key, parsed.clone());
 
-    // The result must still deserialize, so a write never produces a config the loader rejects.
-    let parsed_cfg = serde_json::from_value::<DarkmuxConfig>(root.clone())
-        .context("the resulting config.json would not parse — aborting the write")?;
-    // Enum-valued fields inside a structured key are checked too, so a typo is refused, not silently unmatched.
-    // Why: #2947.
-    let bad: Vec<String> = config_enum::ENUM_SETTINGS
-        .iter()
-        .filter(|s| s.is_per_item() && s.key.starts_with(&format!("{key}[].")))
-        .flat_map(|s| config_enum::bad_in(s, &parsed_cfg, |_| None))
-        .map(|b| format!("{}. {}", b.summary(), b.valid_line()))
-        .collect();
-    if !bad.is_empty() {
-        bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
-    }
+        // The result must still deserialize, so a write never produces a config the loader rejects.
+        let parsed_cfg = serde_json::from_value::<DarkmuxConfig>(root.clone())
+            .context("the resulting config.json would not parse — aborting the write")?;
+        // Enum-valued fields inside a structured key are checked too, so a typo is refused, not silently unmatched.
+        // Why: #2947.
+        let bad: Vec<String> = config_enum::ENUM_SETTINGS
+            .iter()
+            .filter(|s| s.is_per_item() && s.key.starts_with(&format!("{key}[].")))
+            .flat_map(|s| config_enum::bad_in(s, &parsed_cfg, |_| None))
+            .map(|b| format!("{}. {}", b.summary(), b.valid_line()))
+            .collect();
+        if !bad.is_empty() {
+            bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
+        }
+        Ok(Some(()))
+    })?;
 
-    let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
-    create_private_parent(path)?;
-    std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
         "set `{key}` = {parsed} in {}\n{RESTART_CLAUSE}",
         path.display()
@@ -685,6 +685,37 @@ pub(crate) fn load_object_for_write(path: &Path) -> Result<Value> {
         );
     }
     Ok(root)
+}
+
+fn write_failed(path: &Path, e: WriteError) -> anyhow::Error {
+    match e {
+        WriteError::Changed => anyhow!("{} changed since it was read; nothing was written. Run it again", path.display()),
+        WriteError::Failed(why) => anyhow!(why),
+    }
+}
+
+fn config_text(root: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(root).context("serializing config.json")? + "\n")
+}
+
+/// One hold of the file's lock from the read to the write; `mutate` returning `None` writes nothing. Why: #3722.
+pub(crate) fn update_config<T>(path: &Path, mutate: impl FnOnce(&mut Value) -> Result<Option<T>>) -> Result<Option<T>> {
+    create_private_parent(path)?;
+    let _held = registry_write::lock(path).map_err(|e| write_failed(path, e))?;
+    let before = registry_write::read_now(path).map_err(|e| write_failed(path, e))?;
+    let mut root = load_object_for_write(path)?;
+    let Some(out) = mutate(&mut root)? else { return Ok(None) };
+    registry_write::replace_locked(path, before.as_deref(), &config_text(&root)?).map_err(|e| write_failed(path, e))?;
+    Ok(Some(out))
+}
+
+/// `false`, and nothing written, when the file no longer holds `expected` (`None`: no file). Why: #3722.
+pub(crate) fn replace_config(path: &Path, expected: Option<&str>, value: &Value) -> Result<bool> {
+    match registry_write::replace(path, expected, &config_text(value)?) {
+        Ok(()) => Ok(true),
+        Err(WriteError::Changed) => Ok(false),
+        Err(e) => Err(write_failed(path, e)),
+    }
 }
 
 fn parse_value(ty: Ty, raw: &str) -> Result<Value> {
@@ -1666,6 +1697,69 @@ mod tests {
         let out = get_at(f.path(), "redis.password").unwrap();
         assert!(out.contains("Keychain"), "{out}");
         assert!(out.contains("darkmux-redis"), "names the item: {out}");
+    }
+
+    /// Why: #3722.
+    #[test]
+    fn concurrent_config_set_preserves_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..15 {
+            let path = dir.path().join(format!("config-{round}.json"));
+            std::fs::write(&path, "{}\n").unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (p1, b1) = (path.clone(), barrier.clone());
+            let (p2, b2) = (path.clone(), barrier.clone());
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                set_at(&p1, "machine_id", "box-a").unwrap();
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                set_at(&p2, "lmstudio_url", "http://127.0.0.1:1234").unwrap();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(parsed["machine_id"], "box-a", "round {round} lost machine_id: {parsed}");
+            assert_eq!(parsed["lmstudio_url"], "http://127.0.0.1:1234", "round {round} lost lmstudio_url: {parsed}");
+        }
+    }
+
+    /// The write goes through the link, and the file keeps its mode. Why: #3722.
+    #[test]
+    fn config_set_writes_the_file_a_link_points_at_and_refuses_one_that_points_nowhere() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("dotfiles.json"), dir.path().join("config.json"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refused = set_at(&link, "machine_id", "box").unwrap_err().to_string();
+        assert!(refused.contains("is a symlink to") && refused.contains("dotfiles.json"), "{refused}");
+        assert!(!real.exists(), "nothing is made at the far end");
+
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        set_at(&link, "machine_id", "box").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&real).unwrap()).unwrap()["machine_id"], "box");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// An editor takes no lock, so the write also compares with what it read. Why: #3722.
+    #[test]
+    fn an_edit_made_during_an_update_is_kept_and_the_update_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let by_hand = r#"{"machine_id":"by-hand"}"#;
+        let refused = update_config(&path, |root| {
+            std::fs::write(&path, by_hand)?;
+            set_path(root, "machine_id", Value::from("ours"));
+            Ok(Some(()))
+        });
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("config.json changed since it was read; nothing was written"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
     }
 
     /// Why: #3723.
