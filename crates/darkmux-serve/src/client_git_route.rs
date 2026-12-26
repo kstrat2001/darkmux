@@ -346,6 +346,10 @@ pub(crate) fn scrub(text: &str, token: Option<&GitToken>) -> String {
     }
 }
 
+fn network_failure(what: &str) -> ClientCode {
+    if what == "pushed" { ClientCode::PushFailed } else { ClientCode::FetchFailed }
+}
+
 /// With a token: only `github.com`, through askpass, no helper; without: the operator's own helpers and ssh.
 fn net_plan(wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, to_url: bool) -> Result<(Vec<String>, bool), Refused> {
     use crate::client_workspace as ws;
@@ -355,7 +359,9 @@ fn net_plan(wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, t
             format!("not {what}: {remote} is not on github.com, and darkmux hands a token only to GitHub"),
         )),
         Some(_) => Ok((ws::token_network_config(), true)),
-        None => Ok((ws::operator_network_config(wc), to_url)),
+        None => ws::operator_network_config(wc)
+            .map(|net| (net, to_url))
+            .map_err(|e| coded(network_failure(what), format!("not {what}: {e}"))),
     }
 }
 
@@ -387,8 +393,7 @@ fn net_git(
     if let Some(t) = token {
         env.extend([("GIT_ASKPASS", askpass.as_os_str()), (ASKPASS_ENV, "1".as_ref()), (TOKEN_ENV, t.0.as_ref())]);
     }
-    let failed = if what == "pushed" { ClientCode::PushFailed } else { ClientCode::FetchFailed };
-    ws::git_network(&net, &extra, &full, &env, NET_TIMEOUT).map_err(|e| coded(failed, format!("not {what}: {}", scrub(&e, token))))
+    ws::git_network(&net, &extra, &full, &env, NET_TIMEOUT).map_err(|e| coded(network_failure(what), format!("not {what}: {}", scrub(&e, token))))
 }
 
 const TARGET: &str = "\u{0}target";

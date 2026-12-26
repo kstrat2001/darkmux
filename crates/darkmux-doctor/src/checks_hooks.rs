@@ -309,6 +309,8 @@ fn signing(s: &HookRuleSummary) -> &'static str {
         "signing configured"
     } else if s.signed {
         "signed"
+    } else if s.signature_left_out {
+        "unsigned: `attribution_headers` is false, so its signing secret is not used"
     } else {
         "unsigned"
     }
@@ -1136,6 +1138,21 @@ mod tests {
         let row = named(&checks, "hooks.rule.0");
         assert_eq!(row.status, Status::Warn);
         assert!(row.message.contains("[STALLED: 3 consecutive cursor-write failure(s);"), "{}", row.message);
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_secret_whose_signature_is_left_out_reads_unsigned_and_says_why() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut rule = hook_rule(Some(&live_action()), Some("http://100.64.1.2:8080/events"));
+        rule.signing_secret_keychain_item = Some("darkmux-hook-0".into());
+        rule.attribution_headers = Some(false);
+        let checks = checks_for(std::slice::from_ref(&rule), tmp.path());
+        let row = named(&checks, "hooks.rule.0");
+        assert_eq!(row.status, Status::Warn);
+        for said in ["[tailnet, unsigned: `attribution_headers` is false", "TAILNET TARGET, UNSIGNED"] {
+            assert!(row.message.contains(said), "{said}: {}", row.message);
+        }
     }
 
     /// Why: #3986.

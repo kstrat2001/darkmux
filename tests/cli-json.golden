@@ -1212,7 +1212,7 @@ SinkSummary
   active_kinds: string[]
   composition: string
 SourceState = { state: "ok" } | { age_ms: uint64; detail: string; state: "stale" } | { detail: string; state: "unavailable" } | { state: "off" }
-StallReason = "cursor_write" | "transform_backlog" | "signing_secret_unreadable" | "header_unreadable"
+StallReason = "cursor_write" | "transform_backlog" | "signing_secret_unreadable" | "header_unreadable" | "unknown"
 StepJson
   id: string
   kind: string

@@ -173,7 +173,7 @@ fn git_bounded_with(
     args: &[&std::ffi::OsStr],
     timeout: Duration,
 ) -> Result<(), String> {
-    let net = global_network_config(&HostGit::trusted(config_dir));
+    let net = global_network_config(&HostGit::trusted(config_dir))?;
     let out = git_network(&net, extra, args, &[], timeout)?;
     match out.status.success() {
         true => Ok(()),
@@ -243,7 +243,7 @@ pub fn token_network_config() -> Vec<String> {
 }
 
 /// Read through the git dir darkmux holds, never the work tree a run may have changed. Why: #3681, #3717.
-pub fn operator_network_config(wc: &crate::client_git::WorkCopy) -> Vec<String> {
+pub fn operator_network_config(wc: &crate::client_git::WorkCopy) -> Result<Vec<String>, String> {
     global_network_config(&HostGit::held_git_dir(&wc.git_dir))
 }
 
@@ -276,7 +276,7 @@ const GLOBAL_ONLY_KEYS: [&str; 5] =
     ["credential.helper", "core.sshcommand", "core.askpass", "core.hookspath", "core.fsmonitor"];
 
 /// `at` is where its config is read (`/` before a clone exists), so an `includeIf "gitdir:"` applies. Why: #3496.
-fn global_network_config(at: &HostGit) -> Vec<String> {
+fn global_network_config(at: &HostGit) -> Result<Vec<String>, String> {
     let global = |key: &str| -> Vec<String> {
         darkmux_types::host_git::HostGit::trusted("/")
             .stdout(&["config", "--global", "--get-all", key])
@@ -287,10 +287,10 @@ fn global_network_config(at: &HostGit) -> Vec<String> {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    c.extend(operator_credential_helpers(at, HELPER_READ_BOUND));
+    c.extend(operator_credential_helpers(at, HELPER_READ_BOUND)?);
     c.push(format!("core.sshCommand={}", global("core.sshCommand").pop().unwrap_or_else(|| "ssh".to_string())));
     c.push(format!("core.askPass={}", global("core.askPass").pop().unwrap_or_default()));
-    c.into_iter().flat_map(|s| ["-c".to_string(), s]).collect()
+    Ok(c.into_iter().flat_map(|s| ["-c".to_string(), s]).collect())
 }
 
 /// Never `local` or `worktree` (a run may have written them); `unknown` is Xcode's, with `osxkeychain`.
@@ -302,14 +302,18 @@ const HELPER_READ_BOUND: Duration = Duration::from_secs(5);
 
 /// In the order git read them, so git's URL matching builds the operator's own list minus the checkout's.
 /// An entry whose key holds `=` cannot be given as `-c`. Why: #3496.
-fn operator_credential_helpers(at: &HostGit, bound: Duration) -> Vec<String> {
+fn operator_credential_helpers(at: &HostGit, bound: Duration) -> Result<Vec<String>, String> {
     let mut cmd =
         at.command_with_drivers(&["config", "-z", "--show-scope", "--get-regexp", r"^credential\.(.+\.)?helper$"], &[]);
     cmd.env_remove("GIT_CONFIG_NOSYSTEM");
-    let Some(out) = darkmux_platform::output_within(cmd, bound).filter(|o| o.status.success()) else {
-        return Vec::new();
-    };
-    out.stdout
+    // Not "no helpers", which the remote would then report as a refused sign-in: #3717.
+    let out = darkmux_platform::output_within(cmd, bound)
+        .ok_or_else(|| format!("reading the credential helpers in your git config did not finish within {bound:?}"))?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    Ok(out
+        .stdout
         .split(|b| *b == 0)
         .collect::<Vec<_>>()
         .chunks_exact(2)
@@ -319,7 +323,7 @@ fn operator_credential_helpers(at: &HostGit, bound: Duration) -> Vec<String> {
             let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
             (!key.contains('=')).then(|| format!("{key}={value}"))
         })
-        .collect()
+        .collect())
 }
 
 fn repo_local_keys(dir: &Path) -> Vec<String> {
@@ -1763,7 +1767,7 @@ mod tests {
             ("GIT_CONFIG_NOSYSTEM", None),
         ];
         let (plain, gh) = with_env(&env, || {
-            let args = global_network_config(&HostGit::trusted(&src));
+            let args = global_network_config(&HostGit::trusted(&src)).unwrap();
             (fill(&args, "plain.invalid"), fill(&args, "forge.example.invalid"))
         });
         assert_eq!(plain, ["system", "global"], "the system and global helpers, never the checkout's");
@@ -1798,7 +1802,7 @@ mod tests {
         darkmux_types::host_git::fixture::git(&wc.work_tree, &["init", "-q"]);
         std::fs::write(wc.work_tree.join(".git/config"), "[broken\n\tnot valid git config\n").unwrap();
 
-        let args = with_global_config(&root, "[credential]\n\thelper = store\n", || operator_network_config(&wc));
+        let args = with_global_config(&root, "[credential]\n\thelper = store\n", || operator_network_config(&wc).unwrap());
 
         assert!(args.iter().any(|a| a == "credential.helper=store"), "{args:?}");
     }
@@ -1825,8 +1829,8 @@ mod tests {
             args.into_iter().filter(|a| ["credential.helper=copy", "credential.helper=checkout"].contains(&a.as_str())).collect()
         };
 
-        let copy = with_global_config(&root, &global, || operator_network_config(&wc));
-        let own = with_global_config(&root, &global, || global_network_config(&HostGit::trusted(&checkout)));
+        let copy = with_global_config(&root, &global, || operator_network_config(&wc).unwrap());
+        let own = with_global_config(&root, &global, || global_network_config(&HostGit::trusted(&checkout)).unwrap());
 
         assert_eq!(helpers(copy), ["credential.helper=copy"], "a work copy's fetch and push");
         assert_eq!(helpers(own), ["credential.helper=checkout"], "a fetch in the operator's own checkout");
@@ -1849,7 +1853,7 @@ mod tests {
 
         // Release a reader left behind if the bound did not hold.
         let _ = std::fs::OpenOptions::new().read(true).write(true).open(&config);
-        assert_eq!(helpers, Vec::<String>::new());
+        assert!(helpers.is_err_and(|e| e.contains("credential helpers") && e.contains("50ms")), "a timeout is not `no helpers`");
     }
 
     #[test]

@@ -499,7 +499,7 @@ fn write_cursor_write_status(path: &Path, cursor_write_failures: u64, stall: Opt
         #[cfg(test)]
         fire_last_status_race_hook(path);
         status.cursor_write_failures = cursor_write_failures;
-        if stall.is_none() && status.stall().is_some_and(StallReason::owns_last_error) {
+        if status.stall() != stall && status.stall().is_some_and(StallReason::owns_last_error) {
             status.error = None;
         }
         status.set_stall(stall);
@@ -536,7 +536,7 @@ pub struct ResolvedRule {
     pub receiver_rejected_path: PathBuf,
     /// Re-validated at every POST. `None` for a `file` rule: #2135, #2183.
     pub target_kind: Option<HookTargetKind>,
-    /// As read at load; [`RuleRuntime`] holds the copy it reads again: #2135, #3986.
+    /// As read at load; [`SecretStore`] holds the copy that is read again: #2135, #3986.
     pub secrets: RuleSecrets,
     pub file_dir: Option<PathBuf>,
     pub transform: Option<Arc<crate::hook_transform::LoadedAdapter>>,
@@ -559,14 +559,10 @@ impl RuleSecrets {
 
     /// Reads only what could not be read before: a secret that was read is kept until the process ends, as one
     /// read at load is. Why: #2135, #3986.
-    fn read_missing(&mut self, rule_index: usize) {
-        use crate::ResolvedHookSecret::Unreadable;
-        if let Unreadable { item } = &self.signing {
-            self.signing = crate::resolve_hook_signing_secret(rule_index, Some(item));
-        }
-        for (_, _, value) in &mut self.headers {
-            if let Unreadable { item } = value {
-                *value = crate::keychain_backed(item);
+    fn read_missing(&mut self, read: &dyn Fn(&str) -> crate::ResolvedHookSecret) {
+        for secret in std::iter::once(&mut self.signing).chain(self.headers.iter_mut().map(|(_, _, value)| value)) {
+            if let crate::ResolvedHookSecret::Unreadable { item } = secret {
+                *secret = read(item);
             }
         }
     }
@@ -586,6 +582,49 @@ impl RuleSecrets {
     }
 }
 
+type SecretReader = Arc<dyn Fn(&str) -> crate::ResolvedHookSecret + Send + Sync>;
+
+/// All rules share one drainer thread and a locked Keychain can hold a read for `KEYCHAIN_READ_TIMEOUT`, so a
+/// missing secret is read again on its own thread, one at a time per rule. Why: #3986.
+struct SecretStore {
+    known: RuleSecrets,
+    reading: Option<std::sync::mpsc::Receiver<RuleSecrets>>,
+    reader: SecretReader,
+}
+
+impl SecretStore {
+    /// Never blocks. Takes in a finished read, or starts one when a secret is missing and none is running.
+    fn poll(&mut self) -> SecretsNow {
+        use std::sync::mpsc::TryRecvError;
+        match self.reading.take() {
+            None if self.known.unreadable().is_some() => self.reading = self.start_read(),
+            None => {}
+            Some(result) => match result.try_recv() {
+                Ok(secrets) => self.known = secrets,
+                Err(TryRecvError::Empty) => self.reading = Some(result),
+                Err(TryRecvError::Disconnected) => {}
+            },
+        }
+        SecretsNow { secrets: self.known.clone(), reading: self.reading.is_some() }
+    }
+
+    /// Detached: the process may end while it runs.
+    fn start_read(&self) -> Option<std::sync::mpsc::Receiver<RuleSecrets>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut secrets, reader) = (self.known.clone(), self.reader.clone());
+        let spawned = std::thread::Builder::new().name("hook-secret-reader".to_string()).spawn(move || {
+            secrets.read_missing(&*reader);
+            let _ = tx.send(secrets);
+        });
+        spawned.is_ok().then_some(rx)
+    }
+}
+
+struct SecretsNow {
+    secrets: RuleSecrets,
+    reading: bool,
+}
+
 /// Why a rule has stopped sending; `flow status` and `doctor` both print [`StallReason::describe`]. Why: #3986.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -596,6 +635,9 @@ pub enum StallReason {
     TransformBacklog,
     SigningSecretUnreadable,
     HeaderUnreadable,
+    // Lenient on read: a newer darkmux's reason must not hide the rest of the sidecar. Nothing writes it.
+    #[serde(other)]
+    Unknown,
 }
 
 impl StallReason {
@@ -609,20 +651,25 @@ impl StallReason {
                 "too many timed-out evaluations of its transform are still running; nothing is sent until one ends".to_string()
             }
             Self::SigningSecretUnreadable => format!(
-                "its signing secret cannot be read, and nothing is sent unsigned; it is read again at least once a \
+                "its signing secret cannot be read, and nothing is sent unsigned; it is read again about once a \
                  minute (`DARKMUX_HOOK_SECRET_{rule_index}`, set where darkmux runs, supplies it without the Keychain)"
             ),
             Self::HeaderUnreadable => {
-                "a header's Keychain item cannot be read, and nothing is sent without it; it is read again at least once \
-                 a minute"
+                "a header's Keychain item cannot be read, and nothing is sent without it; it is read again about once a \
+                 minute"
                     .to_string()
             }
+            Self::Unknown => "for a reason this version of darkmux does not know; a newer one recorded it".to_string(),
         }
+    }
+
+    fn is_secret(self) -> bool {
+        matches!(self, Self::SigningSecretUnreadable | Self::HeaderUnreadable)
     }
 
     /// The last error names this stall's cause, so it goes when the stall does.
     fn owns_last_error(self) -> bool {
-        self != Self::CursorWrite
+        self.is_secret() || self == Self::TransformBacklog
     }
 }
 
@@ -949,6 +996,8 @@ pub struct HookRuleSummary {
     pub destination_problem: Option<DestinationProblem>,
     /// Config presence only, not a live Keychain probe: #2135.
     pub signed: bool,
+    /// The rule names a signing secret, but `attribution_headers: false` leaves the signature out: #3986.
+    pub signature_left_out: bool,
     pub is_empty_match: bool,
     pub outbox_path: PathBuf,
     pub cursor_path: PathBuf,
@@ -1022,7 +1071,8 @@ pub fn summarize_configured_rules(rules: &[HookRule], outbox_dir: &Path) -> Vec<
             let is_loopback = target_kind == Some(HookTargetKind::Loopback);
             let is_tailnet = target_kind == Some(HookTargetKind::Tailnet);
             let is_refused = destination_problem.is_some() || (!is_file && target_kind.is_none());
-            let signed = r.signing_secret_keychain_item.as_ref().is_some_and(|s| !s.trim().is_empty());
+            let names_secret = r.signing_secret_keychain_item.as_ref().is_some_and(|s| !s.trim().is_empty());
+            let sends_signature = r.attribution_headers.unwrap_or(true);
             let key = rule_key(&m, &url);
             let (outbox_path, cursor_path) = outbox_paths(outbox_dir, &key);
             let cursor = read_cursor(&cursor_path);
@@ -1047,7 +1097,8 @@ pub fn summarize_configured_rules(rules: &[HookRule], outbox_dir: &Path) -> Vec<
                 is_tailnet,
                 is_refused,
                 destination_problem,
-                signed,
+                signed: names_secret && sends_signature,
+                signature_left_out: names_secret && !sends_signature,
                 is_empty_match: m.is_empty(),
                 outbox_path,
                 cursor_path,
@@ -1990,7 +2041,9 @@ struct RuleRuntime {
     /// Reset only by a successful cursor write, never by a delivery outcome: #2093.
     cursor_write_failures: AtomicU64,
     stall: Mutex<Option<StallReason>>,
-    secrets: Mutex<RuleSecrets>,
+    secrets: Mutex<SecretStore>,
+    /// Whether this process has looked for a secret stall that a process before it left in the status: #3986.
+    checked_leftover_stall: AtomicBool,
     last_cursor_write_warning: Mutex<Option<Instant>>,
     non_record_lines: AtomicU64,
     /// Shared so an orphaned thread decrements it when it finishes: #2183.
@@ -2002,8 +2055,13 @@ struct RuleRuntime {
 
 impl RuleRuntime {
     fn new(rule: ResolvedRule) -> Self {
+        Self::with_secret_reader(rule, Arc::new(crate::keychain_backed))
+    }
+
+    fn with_secret_reader(rule: ResolvedRule, reader: SecretReader) -> Self {
         Self {
-            secrets: Mutex::new(rule.secrets.clone()),
+            secrets: Mutex::new(SecretStore { known: rule.secrets.clone(), reading: None, reader }),
+            checked_leftover_stall: AtomicBool::new(false),
             rule,
             backoff: Mutex::new(INITIAL_BACKOFF),
             next_attempt: Mutex::new(Instant::now()),
@@ -2030,15 +2088,39 @@ impl RuleRuntime {
         std::mem::replace(&mut *self.stall.lock().unwrap_or_else(|e| e.into_inner()), stall)
     }
 
-    fn current_secrets(&self) -> RuleSecrets {
-        let mut secrets = self.secrets.lock().unwrap_or_else(|e| e.into_inner());
-        secrets.read_missing(self.rule.index);
-        secrets.clone()
+    fn secrets_now(&self) -> SecretsNow {
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner()).poll()
     }
 
     /// A `file` rule sends nothing, so its dump shows the unreadable secret and it never waits. Why: #3986.
     fn waits_for(&self, secrets: &RuleSecrets) -> Option<(StallReason, String)> {
         if self.rule.file_dir.is_some() { None } else { secrets.unreadable() }
+    }
+
+    /// Another process may have rewritten the status, so it is compared, and written only when it differs. Why: #3986.
+    fn say_waiting(&self, stall: StallReason, why: &str) {
+        self.set_stall(Some(stall));
+        let shown = read_last_status(&self.rule.last_status_path).map(|s| (s.stall(), s.error));
+        if shown != Some((Some(stall), Some(why.to_string()))) {
+            write_last_status(self, false, Some(why));
+        }
+    }
+
+    /// A process that can send clears, once, the secret stall that one before it left behind. Why: #3986.
+    fn clear_leftover_secret_stall(&self) {
+        if self.checked_leftover_stall.load(Ordering::Acquire) {
+            return;
+        }
+        // Looks without starting a read: an idle rule must not read the Keychain on every poll.
+        let known = self.secrets.lock().unwrap_or_else(|e| e.into_inner()).known.clone();
+        if self.waits_for(&known).is_some() {
+            return;
+        }
+        self.checked_leftover_stall.store(true, Ordering::Release);
+        let path = &self.rule.last_status_path;
+        if let Some(left) = read_last_status(path).filter(|s| s.stall().is_some_and(StallReason::is_secret)) {
+            write_cursor_write_status(path, left.cursor_write_failures, None);
+        }
     }
 }
 
@@ -2366,6 +2448,7 @@ fn drain_rule(rt: &RuleRuntime, report_sink: &dyn FlowSink) -> bool {
     if rt.stall().is_some() && !stall_cleared(rt) {
         return false;
     }
+    rt.clear_leftover_secret_stall();
     if !maybe_compact_outbox(&rt.rule.outbox_path, &rt.rule.cursor_path, DEFAULT_COMPACTION_THRESHOLD_BYTES) {
         return false;
     }
@@ -2387,12 +2470,12 @@ fn stall_cleared(rt: &RuleRuntime) -> bool {
         apply_backoff(rt);
         return false;
     }
-    if rt.waits_for(&rt.current_secrets()).is_some() {
-        apply_backoff(rt);
+    if !secrets_ready(rt) {
         return false;
     }
     let probe_cursor = read_cursor(&rt.rule.cursor_path);
     if write_cursor(&rt.rule.cursor_path, probe_cursor).is_err() {
+        note_cursor_stall_after_secret(rt);
         apply_backoff(rt);
         return false;
     }
@@ -2403,6 +2486,29 @@ fn stall_cleared(rt: &RuleRuntime) -> bool {
     rt.consecutive_busy.store(0, Ordering::Release);
     reset_backoff(rt);
     true
+}
+
+/// While a read runs, the next poll only looks for its result; a read that failed backs off. Why: #3986.
+fn secrets_ready(rt: &RuleRuntime) -> bool {
+    let now = rt.secrets_now();
+    let Some((stall, why)) = rt.waits_for(&now.secrets) else { return true };
+    if !now.reading || rt.stall() != Some(stall) {
+        rt.say_waiting(stall, &why);
+    }
+    if !now.reading {
+        apply_backoff(rt);
+    }
+    false
+}
+
+/// The secret has been read and now the cursor is what holds the rule. Why: #3986.
+fn note_cursor_stall_after_secret(rt: &RuleRuntime) {
+    if rt.stall().is_some_and(StallReason::is_secret) {
+        let stall = Some(StallReason::CursorWrite);
+        rt.set_stall(stall);
+        let failures = rt.cursor_write_failures.fetch_add(1, Ordering::AcqRel) + 1;
+        write_cursor_write_status(&rt.rule.last_status_path, failures, stall);
+    }
 }
 
 struct Pending<'a> {
@@ -2444,7 +2550,7 @@ impl Pending<'_> {
         let Some(body) = self.body() else {
             return;
         };
-        let secrets = rt.current_secrets();
+        let secrets = rt.secrets_now().secrets;
         if let Some((stall, why)) = rt.waits_for(&secrets) {
             self.on_unreadable_secret(stall, &why);
             return;
@@ -2524,11 +2630,10 @@ impl Pending<'_> {
         apply_backoff(rt);
     }
 
-    /// The record waits in the outbox; [`stall_cleared`] reads the secret again. Why: #3986.
+    /// The record waits in the outbox; [`stall_cleared`] takes in the next read of the secret. Why: #3986.
     fn on_unreadable_secret(&self, stall: StallReason, why: &str) {
         let rt = self.rt;
-        rt.set_stall(Some(stall));
-        write_last_status(rt, false, Some(why));
+        rt.say_waiting(stall, why);
         eprintln!("flow::HookSink: rule #{} is waiting, nothing sent: {why}", rt.rule.index);
         apply_backoff(rt);
     }
@@ -6876,55 +6981,226 @@ mod tests {
         append_outbox_line(&rt.rule.outbox_path, &serde_json::to_string(&record(crate::FlowAction::DispatchTool)).unwrap()).unwrap();
     }
 
+    /// A Keychain whose answer a test sets; `None` is unreadable.
+    type FakeKeychain = Arc<Mutex<Option<&'static str>>>;
+
+    fn answer(keychain: &FakeKeychain, item: &str) -> crate::ResolvedHookSecret {
+        match *keychain.lock().unwrap() {
+            Some(v) => crate::ResolvedHookSecret::Ready(crate::RawHookSecret::new(v.to_string())),
+            None => crate::ResolvedHookSecret::Unreadable { item: item.to_string() },
+        }
+    }
+
+    fn runtime_reading(rule: &HookRule, outbox_dir: &Path, keychain: &FakeKeychain) -> RuleRuntime {
+        let keychain = keychain.clone();
+        let resolved = resolve_one_rule(0, rule, outbox_dir).unwrap();
+        RuleRuntime::with_secret_reader(resolved, Arc::new(move |item| answer(&keychain, item)))
+    }
+
+    /// Waits for the read in flight and leaves its result for the next poll.
+    fn finish_read(rt: &RuleRuntime) {
+        let mut store = rt.secrets.lock().unwrap();
+        let result = store.reading.take().expect("a read is in flight").recv_timeout(Duration::from_secs(30)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(result).unwrap();
+        store.reading = Some(rx);
+    }
+
+    /// A pass that starts a read, its result, and the pass that takes it in.
+    fn drain_through_a_read(rt: &RuleRuntime) {
+        if rt.secrets.lock().unwrap().reading.is_none() {
+            drain_now(rt);
+        }
+        finish_read(rt);
+        drain_now(rt);
+    }
+
     /// Why: #3986.
     #[test]
     #[serial_test::serial]
     fn a_waiting_rule_stays_stalled_until_its_secret_reads_then_keeps_it() {
-        darkmux_types::run_in_own_process!();
-        const ENV: &str = "DARKMUX_HOOK_SECRET_0";
-        let receiver = HookReceiver::start();
-        let rule = HookRule { http: Some(receiver.url("/events")), ..rule_signing_with_no_such_item() };
-        let tmp = tempfile::TempDir::new().unwrap();
-        let rt = runtime_for(&rule, tmp.path());
-        enqueue(&rt);
-        drain_now(&rt);
-        let backoff = *rt.backoff.lock().unwrap();
-        drain_now(&rt);
-        assert_eq!(rt.stall(), Some(StallReason::SigningSecretUnreadable), "the second pass clears nothing");
-        assert!(*rt.backoff.lock().unwrap() > backoff, "it waits longer each time");
-        assert_eq!(receiver.request_count(), 0);
+        let signing = rule_signing_with_no_such_item();
+        let header = HookRule { signing_secret_keychain_item: None, headers: keychain_header("X-Api-Key"), ..signing.clone() };
+        for (rule, stall, sent) in [
+            (signing, StallReason::SigningSecretUnreadable, "x-darkmux-signature"),
+            (header, StallReason::HeaderUnreadable, "x-api-key"),
+        ] {
+            let receiver = HookReceiver::start();
+            let rule = HookRule { http: Some(receiver.url("/events")), ..rule };
+            let tmp = tempfile::TempDir::new().unwrap();
+            let keychain = FakeKeychain::default();
+            let rt = runtime_reading(&rule, tmp.path(), &keychain);
+            enqueue(&rt);
+            drain_now(&rt);
+            let backoff = *rt.backoff.lock().unwrap();
+            drain_through_a_read(&rt);
+            assert_eq!((rt.stall(), receiver.request_count()), (Some(stall), 0), "a read that failed clears nothing");
+            assert!(*rt.backoff.lock().unwrap() > backoff, "it waits longer each time");
 
-        unsafe { std::env::set_var(ENV, "k") };
-        drain_now(&rt);
-        unsafe { std::env::remove_var(ENV) };
-        enqueue(&rt);
-        drain_now(&rt);
+            *keychain.lock().unwrap() = Some("k");
+            drain_through_a_read(&rt);
+            *keychain.lock().unwrap() = None;
+            enqueue(&rt);
+            drain_now(&rt);
 
-        assert_eq!(receiver.request_count(), 2, "the second is signed with the secret already read");
-        assert!(receiver.headers().iter().all(|h| h.contains_key("x-darkmux-signature")), "{:?}", receiver.headers());
-        let after = summary_of(&rule, tmp.path());
-        assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 0));
+            assert_eq!(receiver.request_count(), 2, "the second goes with the secret already read");
+            assert!(receiver.headers().iter().all(|h| h.contains_key(sent)), "{:?}", receiver.headers());
+            let after = summary_of(&rule, tmp.path());
+            assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 0));
+        }
     }
 
-    /// The receiver is down, so no delivery rewrites the status. Why: #3986.
+    /// Why: #3986.
     #[test]
     #[serial_test::serial]
-    fn status_drops_a_cause_that_has_passed_before_the_next_delivery_succeeds() {
-        darkmux_types::run_in_own_process!();
-        const ENV: &str = "DARKMUX_HOOK_SECRET_0";
+    fn a_keychain_that_never_answers_holds_only_the_rule_that_needs_it() {
+        let receiver = HookReceiver::start();
+        let healthy = HookRule { http: Some(receiver.url("/healthy")), signing_secret_keychain_item: None, ..rule_signing_with_no_such_item() };
+        let waiting = HookRule { http: Some(receiver.url("/waiting")), ..rule_signing_with_no_such_item() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (held, reads) = (Mutex::new(held), Arc::new(AtomicU32::new(0)));
+        let counted = reads.clone();
+        let stuck: SecretReader = Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::AcqRel);
+            let _ = held.lock().unwrap().recv();
+            crate::ResolvedHookSecret::Ready(crate::RawHookSecret::new("k".to_string()))
+        });
+        let waiting = Arc::new(RuleRuntime::with_secret_reader(resolve_one_rule(0, &waiting, tmp.path()).unwrap(), stuck));
+        let healthy = Arc::new(RuleRuntime::new(resolve_one_rule(1, &healthy, tmp.path()).unwrap()));
+        enqueue(&waiting);
+        let (first_pass, passed) = (waiting.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            drain_now(&first_pass);
+            passed.0.send(())
+        });
+        passed.1.recv_timeout(Duration::from_secs(20)).expect("a pass returns while the read is held");
+
+        for sent in 1..=3 {
+            enqueue(&healthy);
+            drain_now(&waiting);
+            drain_now(&healthy);
+            assert_eq!(receiver.request_count(), sent, "the healthy rule keeps sending, the waiting one sends nothing");
+        }
+        assert!(wait_until(|| reads.load(Ordering::Acquire) == 1, Duration::from_secs(20)));
+        assert!(waiting.secrets.lock().unwrap().reading.is_some(), "the one read is still in flight");
+
+        let_go.send(()).unwrap();
+        finish_read(&waiting);
+        drain_now(&waiting);
+        assert_eq!((receiver.request_count(), reads.load(Ordering::Acquire)), (4, 1), "one read, then the record goes");
+    }
+
+    /// An idle rule reads nothing until it has a record to send. Why: #3986.
+    #[test]
+    fn a_rule_with_nothing_to_send_does_not_read_the_keychain() {
         let rule = HookRule { http: Some("http://127.0.0.1:1/events".to_string()), ..rule_signing_with_no_such_item() };
         let tmp = tempfile::TempDir::new().unwrap();
-        let rt = runtime_for(&rule, tmp.path());
+        let rt = runtime_reading(&rule, tmp.path(), &FakeKeychain::default());
+        drain_now(&rt);
+        assert!(rt.secrets.lock().unwrap().reading.is_none());
+    }
+
+    /// The receiver is down in these, so no delivery rewrites the status.
+    fn waiting_rule_with_no_receiver() -> HookRule {
+        HookRule { http: Some("http://127.0.0.1:1/events".to_string()), ..rule_signing_with_no_such_item() }
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn status_drops_a_cause_that_has_passed_before_the_next_delivery_succeeds() {
+        let rule = waiting_rule_with_no_receiver();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let keychain = FakeKeychain::default();
+        let rt = runtime_reading(&rule, tmp.path(), &keychain);
+        *keychain.lock().unwrap() = Some("k");
         enqueue(&rt);
         drain_now(&rt);
         assert!(summary_of(&rule, tmp.path()).last_error.is_some(), "it waits first");
-
-        unsafe { std::env::set_var(ENV, "k") };
-        drain_now(&rt);
-        unsafe { std::env::remove_var(ENV) };
+        drain_through_a_read(&rt);
 
         let after = summary_of(&rule, tmp.path());
         assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 1));
+    }
+
+    /// A restart with the secret in the environment. Why: #3986.
+    #[test]
+    fn a_new_process_that_can_send_clears_the_secret_stall_the_last_one_left() {
+        let rule = waiting_rule_with_no_receiver();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let before = runtime_reading(&rule, tmp.path(), &FakeKeychain::default());
+        enqueue(&before);
+        drain_now(&before);
+        runtime_reading(&rule, tmp.path(), &FakeKeychain::default()).clear_leftover_secret_stall();
+        assert_eq!(summary_of(&rule, tmp.path()).stall, Some(StallReason::SigningSecretUnreadable), "one that cannot send leaves it");
+
+        let mut resolved = resolve_one_rule(0, &rule, tmp.path()).unwrap();
+        resolved.secrets.signing = crate::ResolvedHookSecret::Ready(crate::RawHookSecret::new("k".to_string()));
+        drain_now(&RuleRuntime::new(resolved));
+
+        let after = summary_of(&rule, tmp.path());
+        assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 1));
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_rule_still_waiting_puts_its_stall_back_when_another_process_cleared_it() {
+        let rule = waiting_rule_with_no_receiver();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime_reading(&rule, tmp.path(), &FakeKeychain::default());
+        enqueue(&rt);
+        drain_now(&rt);
+        write_cursor_write_status(&rt.rule.last_status_path, 0, None);
+
+        drain_through_a_read(&rt);
+        let shown = summary_of(&rule, tmp.path());
+        assert_eq!(shown.stall, Some(StallReason::SigningSecretUnreadable));
+        assert!(shown.last_error.is_some_and(|e| e.contains(NO_SUCH_ITEM)));
+
+        // The same answer again is not written again.
+        let marked = fs::read_to_string(&rt.rule.last_status_path).unwrap() + " ";
+        fs::write(&rt.rule.last_status_path, &marked).unwrap();
+        drain_through_a_read(&rt);
+        assert_eq!(fs::read_to_string(&rt.rule.last_status_path).unwrap(), marked);
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_stall_whose_cause_changes_shows_the_cause_it_has_now() {
+        let rule = waiting_rule_with_no_receiver();
+        for first in [StallReason::CursorWrite, StallReason::TransformBacklog] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let keychain = FakeKeychain::default();
+            let rt = runtime_reading(&rule, tmp.path(), &keychain);
+            // What the read will find; the one at load found nothing.
+            *keychain.lock().unwrap() = Some("k");
+            enqueue(&rt);
+            rt.set_stall(Some(first));
+            write_cursor_write_status(&rt.rule.last_status_path, 3, Some(first));
+            drain_now(&rt);
+            assert_eq!(summary_of(&rule, tmp.path()).stall, Some(StallReason::SigningSecretUnreadable), "after {first:?}");
+
+            finish_read(&rt);
+            set_force_cursor_write_failure(&rt.rule.cursor_path, true);
+            drain_now(&rt);
+            set_force_cursor_write_failure(&rt.rule.cursor_path, false);
+            let shown = summary_of(&rule, tmp.path());
+            assert_eq!((shown.stall, shown.last_error), (Some(StallReason::CursorWrite), None), "then the cursor");
+            assert!(shown.cursor_write_failures > 0);
+        }
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_cursor_stall_that_clears_keeps_an_error_that_was_not_its_own() {
+        let rule = HookRule { signing_secret_keychain_item: None, ..waiting_rule_with_no_receiver() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime_for(&rule, tmp.path());
+        rt.set_stall(Some(StallReason::CursorWrite));
+        write_last_status(&rt, false, Some("4xx response"));
+        drain_now(&rt);
+        let after = summary_of(&rule, tmp.path());
+        assert_eq!((after.stall, after.last_error.as_deref()), (None, Some("4xx response")));
     }
 
     /// Why: #3986.
@@ -6964,6 +7240,8 @@ mod tests {
         enqueue(&rt);
         drain_now(&rt);
         assert_eq!((rt.stall(), receiver.request_count()), (None, 1));
+        let shown = summary_of(&rule, tmp.path());
+        assert_eq!((shown.signed, shown.signature_left_out), (false, true), "nothing it sends is signed");
     }
 
     /// Why: #2183.
@@ -6988,6 +7266,9 @@ mod tests {
         assert_eq!(older.stall(), Some(StallReason::CursorWrite));
         let running: LastStatus = serde_json::from_str(r#"{"ts":"t","ok":true}"#).unwrap();
         assert_eq!(running.stall(), None);
+        let newer = r#"{"ts":"t","ok":false,"error":"why","stalled":true,"stall_reason":"from_the_future"}"#;
+        let newer: LastStatus = serde_json::from_str(newer).unwrap();
+        assert_eq!((newer.stall(), newer.error.as_deref()), (Some(StallReason::Unknown), Some("why")));
     }
 
     #[test]

@@ -476,6 +476,20 @@ pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
     )
 }
 
+/// Racing first writers can put a few records before the header: #3735. Capped against a newline-free file: #170.
+fn day_file_schema(path: &std::path::Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    const HEADER_WITHIN_LINES: usize = 32;
+    let file = fs::File::open(path).ok()?;
+    BufReader::new(file.take(64 * 1024))
+        .lines()
+        .take(HEADER_WITHIN_LINES)
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find(|v| v.get("_type").and_then(|t| t.as_str()) == Some("schema"))
+        .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string))
+}
+
 pub(crate) fn probe_disk() -> DiskStatus {
     let dir = flows_dir();
     let dir_str = dir.display().to_string();
@@ -510,19 +524,7 @@ pub(crate) fn probe_disk() -> DiskStatus {
         if let Ok(meta) = entry.metadata() {
             total_bytes += meta.len();
         }
-        // First line only, capped at 64 KiB against a newline-free file: #170.
-        if let Ok(file) = fs::File::open(&path) {
-            use std::io::{BufRead, BufReader, Read};
-            let mut reader = BufReader::new(file.take(64 * 1024));
-            let mut first = String::new();
-            if reader.read_line(&mut first).is_ok() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(first.trim()) {
-                    if let Some(v) = val.get("version").and_then(|v| v.as_str()) {
-                        schemas.push(v.to_string());
-                    }
-                }
-            }
-        }
+        schemas.extend(day_file_schema(&path));
     }
 
     schemas.sort();
@@ -1590,7 +1592,20 @@ mod hooks_status_tests {
         }
     }
 
-    /// Why: #2694 (inverted case).
+    /// Why: #3735.
+    #[test]
+    fn a_day_files_schema_is_found_below_the_records_that_raced_its_header() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let day = tmp.path().join("2026-01-01.jsonl");
+        let header = crate::integrity::schema_header_line().unwrap();
+        // A record's own `version` is not the file's.
+        let record = r#"{"version":"0.0.1","action":"dispatch.tool"}"#;
+        std::fs::write(&day, format!("{record}\n{record}\n{header}\n{record}\n")).unwrap();
+        assert_eq!(day_file_schema(&day).as_deref(), Some(crate::FLOW_SCHEMA_VERSION));
+        std::fs::write(&day, format!("{record}\n")).unwrap();
+        assert_eq!(day_file_schema(&day), None);
+    }
+
     /// Why: #3986.
     #[test]
     fn flow_status_says_why_a_rule_is_stalled() {
@@ -1603,6 +1618,7 @@ mod hooks_status_tests {
             ("signing_secret_unreadable", "its signing secret cannot be read"),
             ("header_unreadable", "a header's Keychain item cannot be read"),
             ("transform_backlog", "timed-out evaluations of its transform"),
+            ("a_reason_from_the_future", "a reason this version of darkmux does not know"),
         ] {
             let out = stalled(serde_json::json!({ "stall_reason": reason }));
             assert!(out.contains("[STALLED]") && out.contains(says) && !out.contains("cursor-write"), "{reason}: {out}");
@@ -1611,6 +1627,7 @@ mod hooks_status_tests {
         assert!(older.contains("STALLED: 3 consecutive cursor-write failure(s)"), "{older}");
     }
 
+    /// Why: #2694 (inverted case).
     #[test]
     fn flow_status_keeps_a_short_last_error_on_one_row_and_omits_it_when_absent() {
         let rendered = render_with_last_error("invalid outbox line");

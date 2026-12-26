@@ -465,10 +465,35 @@ fn run_security_bounded(
     }
 }
 
+/// What a Keychain read that timed out means for its caller. Why: #3986.
+#[derive(Debug, Clone, Copy)]
+pub enum WithoutSecret {
+    FeatureOff,
+    HookSendsNothing,
+}
+
+pub fn keychain_timeout_warning(item: &str, elapsed_ms: u128, without_it: WithoutSecret) -> String {
+    let then = match without_it {
+        WithoutSecret::FeatureOff => {
+            "Continuing WITHOUT it (this optional integration is disabled for this run). Unlock it \
+             (`security unlock-keychain`) or use the env override."
+        }
+        WithoutSecret::HookSendsNothing => {
+            "The hook rule that names it sends nothing without it, and darkmux reads it again later. Unlock it \
+             (`security unlock-keychain`)."
+        }
+    };
+    format!(
+        "[darkmux] WARNING: Keychain read for `{item}` timed out after {}s \
+         ({elapsed_ms}ms elapsed) — is the login keychain locked on this machine? {then} (#1311)",
+        KEYCHAIN_READ_TIMEOUT.as_secs()
+    )
+}
+
 /// Marks liveness before the read, warns loudly and degrades to `None` on a timeout;
 /// never logs the value: #1311, #563.
 #[cfg(target_os = "macos")]
-fn read_optional_keychain_secret(item: &str) -> Option<String> {
+fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Option<String> {
     let user = std::env::var("USER").ok()?;
     darkmux_types::dispatch_liveness::liveness_case(
         &format!("credential-read:{item}"),
@@ -499,13 +524,7 @@ fn read_optional_keychain_secret(item: &str) -> Option<String> {
         }
         KeychainRead::Absent | KeychainRead::Unavailable => None,
         KeychainRead::TimedOut => {
-            eprintln!(
-                "[darkmux] WARNING: Keychain read for `{item}` timed out after {}s \
-                 ({ms}ms elapsed) — is the login keychain locked on this machine? Continuing \
-                 WITHOUT it (this optional integration is disabled for this run). Unlock it \
-                 (`security unlock-keychain`) or use the env override. (#1311)",
-                KEYCHAIN_READ_TIMEOUT.as_secs()
-            );
+            eprintln!("{}", keychain_timeout_warning(item, ms, without_it));
             None
         }
     }
@@ -515,7 +534,7 @@ fn read_optional_keychain_secret(item: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn keychain_redis_password() -> Option<String> {
     static PW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PW.get_or_init(|| read_optional_keychain_secret("darkmux-redis")).clone()
+    PW.get_or_init(|| read_optional_keychain_secret("darkmux-redis", WithoutSecret::FeatureOff)).clone()
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_redis_password() -> Option<String> {
@@ -606,7 +625,7 @@ impl RawServeToken {
 #[cfg(target_os = "macos")]
 fn keychain_serve_token() -> Option<String> {
     static TOK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    TOK.get_or_init(|| read_optional_keychain_secret("darkmux-serve-token")).clone()
+    TOK.get_or_init(|| read_optional_keychain_secret("darkmux-serve-token", WithoutSecret::FeatureOff)).clone()
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_serve_token() -> Option<String> {
@@ -664,7 +683,7 @@ impl RawHookSecret {
 
 #[cfg(target_os = "macos")]
 fn keychain_hook_secret(item: &str) -> Option<String> {
-    read_optional_keychain_secret(item)
+    read_optional_keychain_secret(item, WithoutSecret::HookSendsNothing)
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_hook_secret(_item: &str) -> Option<String> {
@@ -1645,6 +1664,20 @@ mod tests {
             "a partial read must not present as a complete secret, got {out:?}"
         );
         assert!(matches!(out, KeychainRead::Unavailable), "got {out:?}");
+    }
+
+    #[test]
+    fn a_timed_out_read_says_what_its_own_caller_does_without_the_secret() {
+        let off = super::keychain_timeout_warning("i", 15_010, super::WithoutSecret::FeatureOff);
+        assert_eq!(
+            off,
+            "[darkmux] WARNING: Keychain read for `i` timed out after 15s (15010ms elapsed) — is the login keychain \
+             locked on this machine? Continuing WITHOUT it (this optional integration is disabled for this run). \
+             Unlock it (`security unlock-keychain`) or use the env override. (#1311)"
+        );
+        let hook = super::keychain_timeout_warning("i", 15_010, super::WithoutSecret::HookSendsNothing);
+        assert!(hook.contains("sends nothing without it, and darkmux reads it again later"), "{hook}");
+        assert!(!hook.contains("Continuing WITHOUT") && !hook.contains("disabled for this run"), "{hook}");
     }
 
     #[test]
