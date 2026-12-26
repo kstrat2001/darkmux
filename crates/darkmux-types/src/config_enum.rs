@@ -718,15 +718,17 @@ pub struct PreflightRefusal {
     /// User files the scope consumes that carry a key their schema does not
     /// know, or are not JSON (`crate::user_files`).
     pub files: Vec<crate::user_files::FileProblem>,
+    /// `config.json` was fixed after this process read it: what to restart. Why: #3770.
+    pub restart: Option<&'static str>,
 }
 
 impl PreflightRefusal {
     pub fn none(scope: Scope) -> Self {
-        PreflightRefusal { scope, bad: Vec::new(), invalid: Vec::new(), files: Vec::new() }
+        PreflightRefusal { scope, bad: Vec::new(), invalid: Vec::new(), files: Vec::new(), restart: None }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bad.is_empty() && self.invalid.is_empty() && self.files.is_empty()
+        self.bad.is_empty() && self.invalid.is_empty() && self.files.is_empty() && self.restart.is_none()
     }
 
     pub fn into_result(self) -> Result<(), PreflightRefusal> {
@@ -760,28 +762,64 @@ impl std::fmt::Display for PreflightRefusal {
             .collect();
         lines.extend(self.invalid.iter().map(|v| format!("  {}: {}\n    valid: {}", v.set_in, v.problem, v.valid)));
         lines.extend(self.files.iter().map(|p| format!("  {p}")));
+        lines.extend(self.restart.map(|what| {
+            format!("  config.json was not valid when this process started, and is now: restart {what} to use the fixed file (#3770)")
+        }));
         write!(f, "{}", lines.join("\n"))
     }
 }
 
 impl std::error::Error for PreflightRefusal {}
 
+static RESTART_WHAT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// A long-lived process names itself, so a refusal can say what to restart. Why: #3770.
+pub fn name_this_process(what: &'static str) {
+    let _ = RESTART_WHAT.set(what);
+}
+
+/// Only a file fixed since this process read it asks for a restart, never one merely changed. Why: #3770.
+fn needs_restart(usable_at_load: bool, usable_now: bool) -> bool {
+    !usable_at_load && usable_now
+}
+
+/// The enum values `scope` refuses, and what to restart when the file they came from is fixed by `now`;
+/// `still_refused` is the key and type gate's answer on that file.
+fn enum_refusals(
+    scope: Scope,
+    (cfg, parsed): (&DarkmuxConfig, bool),
+    still_refused: bool,
+    now: impl FnOnce() -> (DarkmuxConfig, bool),
+) -> (Vec<BadEnumValue>, Option<&'static str>) {
+    let in_file = |b: &BadEnumValue| matches!(b.set_in, SetIn::Config(_));
+    let bad_of = |cfg: &DarkmuxConfig| -> Vec<BadEnumValue> {
+        let settings = ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&scope));
+        settings.flat_map(|s| bad_in(s, cfg, crate::config_access::env_str)).collect()
+    };
+    let mut bad = bad_of(cfg);
+    let usable_at_load = parsed && !bad.iter().any(in_file);
+    let usable_now = !still_refused
+        && (usable_at_load || {
+            let (cfg, parsed) = now();
+            parsed && !bad_of(&cfg).iter().any(in_file)
+        });
+    if !needs_restart(usable_at_load, usable_now) {
+        return (bad, None);
+    }
+    bad.retain(|b| !in_file(b));
+    (bad, Some(RESTART_WHAT.get().copied().unwrap_or("this darkmux process")))
+}
+
 /// The preflight pass for one entry point. Not skippable by `--skip-preflight`: that flag skips a probe,
 /// and bad config cannot be stale.
 pub fn preflight(scope: Scope) -> Result<(), PreflightRefusal> {
-    // Re-read config.json if it changed since process start so long-lived processes (acp, serve) judge
-    // enum settings against the current file on disk: #3770.
-    crate::config_access::refresh_config_if_changed();
-    let bad: Vec<BadEnumValue> = ENUM_SETTINGS
-        .iter()
-        .filter(|s| s.scopes.contains(&scope))
-        .flat_map(crate::config_access::enum_bad_values)
-        .collect();
     let files = crate::user_files::config_json_problems();
+    let at_load = crate::config_access::config_json_at_load();
+    let (bad, restart) = enum_refusals(scope, at_load, !files.is_empty(), crate::config_access::config_json_now);
     let mut invalid: Vec<InvalidSetting> = crate::config_access::sandbox_memory_problem().into_iter().collect();
     invalid.extend(crate::config_access::lmstudio_url_problem());
     invalid.extend(crate::numeric_env::bad_values());
-    PreflightRefusal { scope, bad, invalid, files }.into_result()
+    PreflightRefusal { scope, bad, invalid, files, restart }.into_result()
 }
 
 pub fn setting(key: &str) -> Option<&'static EnumSetting> {
@@ -1014,6 +1052,69 @@ mod tests {
             assert_eq!(preflight(Scope::Dispatch), Ok(()), "a readable value, padded, passes");
         });
         assert_eq!(preflight(Scope::Dispatch), Ok(()), "unset passes");
+    }
+
+    /// Why: #3770.
+    #[test]
+    fn only_a_file_fixed_since_load_needs_a_restart() {
+        assert!(needs_restart(false, true), "bad at load, fixed now");
+        assert!(!needs_restart(false, false), "still bad: today's refusal stands");
+        assert!(!needs_restart(true, true), "a good file that changed is never refused");
+        assert!(!needs_restart(true, false), "a good file gone bad is the file gate's to refuse");
+    }
+
+    fn pausing_at(state: &str) -> DarkmuxConfig {
+        serde_json::from_value(serde_json::json!({ "runtime": { "thermal": { "pause_at": state } } })).unwrap()
+    }
+
+    /// Why: #3770.
+    #[test]
+    #[serial_test::serial]
+    fn a_fixed_enum_value_asks_for_a_restart_instead_of_naming_the_old_one() {
+        let bad = pausing_at("melting");
+        let (kept, restart) = enum_refusals(Scope::Dispatch, (&bad, true), false, || (pausing_at("critical"), true));
+        assert_eq!((kept, restart.is_some()), (Vec::new(), true));
+
+        let (kept, restart) = enum_refusals(Scope::Dispatch, (&bad, true), false, || (bad.clone(), true));
+        assert_eq!((kept.len(), restart), (1, None), "still bad: the value is named");
+        let (kept, restart) = enum_refusals(Scope::Dispatch, (&bad, true), false, || (DarkmuxConfig::default(), false));
+        assert_eq!((kept.len(), restart), (1, None), "now it does not parse");
+        let (kept, restart) = enum_refusals(Scope::Serve, (&bad, true), false, || panic!("this scope does not read the setting"));
+        assert_eq!((kept, restart), (Vec::new(), None));
+    }
+
+    /// Why: #3770.
+    #[test]
+    #[serial_test::serial]
+    fn a_file_that_did_not_parse_at_load_asks_for_a_restart_once_it_does() {
+        let defaults = DarkmuxConfig::default();
+        assert!(enum_refusals(Scope::Dispatch, (&defaults, false), false, || (pausing_at("critical"), true)).1.is_some());
+        assert_eq!(enum_refusals(Scope::Dispatch, (&defaults, false), false, || (DarkmuxConfig::default(), false)).1, None);
+        let refused = enum_refusals(Scope::Dispatch, (&defaults, false), true, || (DarkmuxConfig::default(), true));
+        assert_eq!(refused, (Vec::new(), None), "the key gate still refuses it, so its message stands alone");
+        let good = enum_refusals(Scope::Dispatch, (&defaults, true), false, || panic!("a usable file is not read again"));
+        assert_eq!(good, (Vec::new(), None));
+    }
+
+    /// Why: #3770.
+    #[test]
+    #[serial_test::serial]
+    fn a_bad_env_value_outlives_the_fixed_file() {
+        with_env_var("DARKMUX_THERMAL_PAUSE_AT", "melting", || {
+            let (kept, restart) = enum_refusals(Scope::Dispatch, (&DarkmuxConfig::default(), false), false, || (DarkmuxConfig::default(), true));
+            assert!(matches!(kept.as_slice(), [b] if b.set_in == SetIn::Env("DARKMUX_THERMAL_PAUSE_AT")), "{kept:?}");
+            assert!(restart.is_some());
+        });
+    }
+
+    /// Why: #3770.
+    #[test]
+    fn a_restart_refuses_on_its_own_and_names_what_to_restart() {
+        let refusal = PreflightRefusal { restart: Some("`darkmux serve`"), ..PreflightRefusal::none(Scope::Dispatch) };
+        let text = refusal.into_result().expect_err("refused").to_string();
+        assert!(text.ends_with(
+            "config.json was not valid when this process started, and is now: restart `darkmux serve` to use the fixed file (#3770)"
+        ), "{text}");
     }
 
     /// `runtime.memory.pressure_gate` is registered, so a bad value never

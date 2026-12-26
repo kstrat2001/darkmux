@@ -1320,10 +1320,18 @@ impl DarkmuxConfig {
     /// Load from `path`; default on a missing, unreadable or unparseable file (contract 7). The user-file gate refuses
     /// every document this load fails on (`whatever_the_gate_passes_the_typed_load_accepts`).
     pub fn load_from(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
+        Self::load_checked(path).0
+    }
+
+    /// [`Self::load_from`], and whether the file was usable; a missing one is. Why: #3770.
+    pub fn load_checked(path: &Path) -> (Self, bool) {
+        let parsed = match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str(&raw).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::default()),
+            Err(_) => None,
+        };
+        let usable = parsed.is_some();
+        (parsed.unwrap_or_default(), usable)
     }
 }
 
@@ -1727,6 +1735,22 @@ mod tests {
         let redis = cfg.redis.unwrap();
         assert_eq!(redis.host.as_deref(), Some("h"));
         assert!(redis.extras.contains_key("password"), "password is overflow, not typed");
+    }
+
+    /// A file the typed load refuses is not usable; a missing one is. Why: #3770.
+    #[test]
+    fn load_checked_says_whether_the_file_was_usable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.json");
+        let usable = || DarkmuxConfig::load_checked(&path).1;
+        assert!(usable(), "missing");
+        for (text, want) in [("{}", true), (r#"{"redis": {"port": 6379}}"#, true), (r#"{"redis": {"port": "x"}}"#, false), ("{", false)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(usable(), want, "{text}");
+        }
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(!usable(), "not text");
+        assert!(!DarkmuxConfig::load_checked(tmp.path()).1, "a folder cannot be read");
     }
 
     #[test]

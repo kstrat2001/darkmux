@@ -3,42 +3,11 @@
 
 use crate::config::DarkmuxConfig;
 use std::str::FromStr;
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::OnceLock;
 
 // The loaded `config.json`, production only: a test build's `config()` is empty (#811).
-// Stored behind an AtomicPtr so long-lived processes (`acp`, `serve`) can reload on preflight when
-// config.json changes on disk (#3770).
 #[cfg(not(any(test, feature = "test-support")))]
-static CONFIG_PTR: std::sync::atomic::AtomicPtr<DarkmuxConfig> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-#[cfg(not(any(test, feature = "test-support")))]
-static CONFIG_LOADED_BYTES: std::sync::Mutex<Option<Option<Vec<u8>>>> = std::sync::Mutex::new(None);
-
-/// Reloads the process's `config()` snapshot when `config.json` changed on disk since last load. Why: #3770.
-pub fn refresh_config_if_changed() {
-    #[cfg(not(any(test, feature = "test-support")))]
-    {
-        // Hold the lock across read + swap so a slower reader can never overwrite a newer config (#3770).
-        let mut guard = CONFIG_LOADED_BYTES.lock().unwrap_or_else(|e| e.into_inner());
-        let path = crate::paths::resolve(crate::paths::ResolveScope::ForceUser).config;
-        let now_bytes = std::fs::read(&path).ok();
-        let ptr = CONFIG_PTR.load(std::sync::atomic::Ordering::Acquire);
-        if ptr.is_null() || guard.as_ref() != Some(&now_bytes) {
-            let loaded = match &now_bytes {
-                Some(b) => std::str::from_utf8(b)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<DarkmuxConfig>(s).ok())
-                    .unwrap_or_default(),
-                None => DarkmuxConfig::default(),
-            };
-            let leaked = Box::into_raw(Box::new(loaded));
-            CONFIG_PTR.store(leaked, std::sync::atomic::Ordering::Release);
-            *guard = Some(now_bytes);
-        }
-    }
-}
+static CONFIG: OnceLock<(DarkmuxConfig, bool)> = OnceLock::new();
 
 // (#811) The empty config a test or test-support build returns.
 #[cfg(any(test, feature = "test-support"))]
@@ -69,15 +38,26 @@ pub(crate) fn config() -> &'static DarkmuxConfig {
         EMPTY_CONFIG.get_or_init(DarkmuxConfig::default)
     }
     #[cfg(not(any(test, feature = "test-support")))]
+    config_json_at_load().0
+}
+
+/// [`config`], and whether its file was usable when this process read it. Why: #3770.
+pub(crate) fn config_json_at_load() -> (&'static DarkmuxConfig, bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    return (config(), true);
+    #[cfg(not(any(test, feature = "test-support")))]
     {
-        let ptr = CONFIG_PTR.load(std::sync::atomic::Ordering::Acquire);
-        if let Some(cfg) = unsafe { ptr.as_ref() } {
-            return cfg;
-        }
-        refresh_config_if_changed();
-        let ptr = CONFIG_PTR.load(std::sync::atomic::Ordering::Acquire);
-        unsafe { ptr.as_ref().expect("refresh_config_if_changed initializes CONFIG_PTR") }
+        let (cfg, usable) = CONFIG.get_or_init(config_json_now);
+        (cfg, *usable)
     }
+}
+
+/// The resolved `config.json` as it is on disk now; this process keeps running on [`config`].
+pub(crate) fn config_json_now() -> (DarkmuxConfig, bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    return (config().clone(), true);
+    #[cfg(not(any(test, feature = "test-support")))]
+    DarkmuxConfig::load_checked(&crate::paths::resolve(crate::paths::ResolveScope::ForceUser).config)
 }
 
 /// (#2498) Restores the config tier this guard displaced, on unwind too. Bind it to a named variable; the test and every
@@ -1870,6 +1850,8 @@ mod location_guard {
 
     /// Accessors that return text but name no location, each with why.
     const NOT_LOCATIONS: &[(&str, &str)] = &[
+        ("config_json_at_load", "the whole config, for a preflight; every value in it is read through its own accessor"),
+        ("config_json_now", "the whole config as the file has it now, for the same preflight"),
         ("SERVE_BIND_DEFAULT", "the default bind, public in the source; the bind in effect is read through `serve_bind`"),
         ("FLEET_BUSY_POLICY_DEFAULT", "the default busy policy token, public in the source (the policy in effect is withheld where printed)"),
         ("FLEET_IDENTITY_PROVIDER_DEFAULT", "the default provider's name"),
