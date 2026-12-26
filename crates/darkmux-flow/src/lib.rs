@@ -1731,6 +1731,43 @@ mod tests {
         }
     }
 
+    /// A file where the folder should be, so the case holds for root too. Why: #3987.
+    #[test]
+    #[serial_test::serial]
+    fn integrity_check_all_errs_unless_the_audit_dir_is_absent() {
+        let dir = TempDir::new().unwrap();
+        let not_a_dir = dir.path().join("audit");
+        fs::write(&not_a_dir, "x").unwrap();
+        let prev = env::var("DARKMUX_AUDIT_DIR").ok();
+        let walk = |at: &Path| {
+            unsafe { env::set_var("DARKMUX_AUDIT_DIR", at) };
+            integrity_check_all()
+        };
+        let absent = walk(&dir.path().join("does-not-exist"));
+        let unreadable = walk(&not_a_dir);
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("DARKMUX_AUDIT_DIR", v),
+                None => env::remove_var("DARKMUX_AUDIT_DIR"),
+            }
+        }
+        assert!(absent.unwrap().is_empty(), "no folder yet: nothing to check");
+        let why = format!("{:#}", unreadable.unwrap_err());
+        assert!(why.contains(&not_a_dir.display().to_string()), "{why}");
+    }
+
+    /// Why: #3987.
+    #[test]
+    fn an_audit_folder_entry_that_cannot_be_read_fails_the_walk() {
+        let dir = Path::new("/a");
+        let day = |n: &str| Ok(dir.join(n));
+        let read = crate::integrity::audit_files_in(dir, [day("2.jsonl"), day("1.jsonl"), day("1.jsonl.torn-9")].into_iter());
+        assert_eq!(read.unwrap(), [dir.join("1.jsonl"), dir.join("2.jsonl")]);
+        let gone = std::io::Error::other("the volume went away");
+        let why = format!("{:#}", crate::integrity::audit_files_in(dir, [day("1.jsonl"), Err(gone)].into_iter()).unwrap_err());
+        assert!(why.contains("/a") && why.contains("the volume went away"), "{why}");
+    }
+
     #[test]
     fn a_clean_read_still_yields_the_secret() {
         match super::keychain_outcome(true, Some(b"super-secret-value".to_vec())) {
@@ -4928,6 +4965,16 @@ mod tests {
     #[test]
     fn integrity_exit_code_is_zero_for_no_files() {
         assert_eq!(crate::integrity::integrity_exit_code(&[], &[]), 0);
+    }
+
+    /// Why: #3987.
+    #[test]
+    fn a_missing_trail_is_one_auditing_should_have_written() {
+        let dropped = [crate::integrity::DroppedAuditWrites { day: "d".into(), path: "x".into(), count: 1 }];
+        assert!(crate::integrity::audit_trail_missing(&[], &[], true));
+        assert!(!crate::integrity::audit_trail_missing(&[], &[], false), "auditing is off");
+        assert!(!crate::integrity::audit_trail_missing(&[report(true)], &[], true), "there is a trail");
+        assert!(!crate::integrity::audit_trail_missing(&[], &dropped, true), "a dropped write exits 3 instead");
     }
 
     #[test]
