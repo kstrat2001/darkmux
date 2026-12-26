@@ -128,12 +128,19 @@ darkmux lab submit &lt;run id&gt;</code></pre>
 <section id="agent">
   <div class="wrap">
     <h2>Hand it to an AI agent</h2>
-    <p>Each prompt below walks an AI agent through the whole job. It tells an agent that can run commands on your computer to run them one at a time and to ask before it installs, downloads, changes your darkmux config or uploads anything. An agent that can only chat is told to give you each command and wait for the output. Either way you choose the model, and you store the upload token yourself, so the agent never has to see it. If you don't have upload access yet, the prompt has you ask for it first, so it can come through while the run goes. The same prompts are on your <a href="https://evals.darkmux.com/account?tab=token">Contribute</a> page once you have upload access.</p>
-    <h3>macOS</h3>
+    <p>This prompt walks an AI agent through the whole job, on macOS or on Omarchy. An agent that can run commands on your computer is told to run them one at a time, and to ask before it installs, downloads or uploads anything or changes your darkmux config. An agent that can only chat is told to give you each command and wait for the output. Either way you choose the model, and you store the upload token yourself, so the agent never has to see it.</p>
+    <p>If you don't have upload access yet, the prompt has you ask for it early, so it can come through during the run. Once you have it, your <a href="https://evals.darkmux.com/account?tab=token">Contribute</a> page has a prompt for each system too.</p>
     <pre><code>You are helping me run a darkmux eval on this computer and share the result on
 darkmux evals (https://evals.darkmux.com). darkmux is a command-line tool for
 running AI models locally. Its guide for this is
 https://darkmux.com/guide/share-runs.html
+
+First, find out which system this computer runs. If you can't check, ask me.
+- macOS on an Apple Silicon Mac: follow the lines marked macOS.
+- Omarchy (Asahi Linux) on an Apple Silicon Mac: follow the lines marked
+  Omarchy, and set darkmux up by https://darkmux.com/guide/omarchy.html
+- Anything else: stop and tell me.
+Lines with no mark apply to both. Never mix the two.
 
 How to work:
 - If you can run commands on this computer, run them one step at a time and show
@@ -141,25 +148,39 @@ How to work:
   for me to paste back what it printed.
 - Ask me before you install anything, download a model, change anything in
   ~/.darkmux, or upload anything.
+- Omarchy: never run sudo yourself. When a step needs it, give me the command
+  to run.
 - If darkmux refuses something, tell me what it said. Don't work around it.
 
 Rules for a run that counts:
-- This must be an Apple Silicon Mac on macOS. If it isn't, stop and tell me.
-- Use the Homebrew release of darkmux (brew install kstrat2001/tap/darkmux),
-  never a build from source. darkmux --version must not say it is a
-  development build.
+- macOS: use the Homebrew release of darkmux (brew install
+  kstrat2001/tap/darkmux), never a build from source.
+- Omarchy: there is no Homebrew here. Build darkmux from the latest release tag
+  exactly as the Omarchy guide's "Build and install" section says, so it builds
+  as a release.
+- darkmux --version must name the release and must not say it is a development
+  build.
 - I choose the model. If the one I pick looks too big for this Mac's memory,
   say so, but don't choose a different one for me.
-- One model at a time: before the run, unload every model in LM Studio, so the
-  run has the memory and GPU to itself (darkmux loads its own copy), and start
-  no other model work on this computer until the run finishes.
+- Omarchy: the model runs on the local model server from the Omarchy guide, not
+  on LM Studio.
+- One model at a time: start no other model work on this computer, and let
+  nothing else use the GPU, until the run finishes.
+- macOS: before the run, unload every model in LM Studio, so the run has the
+  memory and GPU to itself (darkmux loads its own copy).
 - Don't set the context length or the reply length lower than the eval asks for.
 - Never edit the eval's files or the run's sandbox, and don't run it again to
   get a pass. A failed run is a result, and it can be shared.
 
 Steps:
-1. Check darkmux --version, that LM Studio is installed, and that doctor's
-   sandbox row passes (Docker matters only if runtime.sandbox is docker). Run darkmux init if darkmux has no config yet, then darkmux doctor.
+1. Get darkmux ready. On both, Docker matters only if runtime.sandbox is docker.
+   - macOS: check darkmux --version and that LM Studio is installed. Run darkmux
+     init if darkmux has no config yet, then darkmux doctor. Its sandbox row
+     must pass.
+   - Omarchy: check darkmux --version, that the model server answers, and that
+     the darkmux profile points at it. Fix anything missing by following the
+     Omarchy guide. Then run darkmux doctor. Warnings on checks that only apply
+     to macOS are expected.
 2. If I don't have upload access on darkmux evals yet, ask me to request it now
    on the Tokens tab of https://evals.darkmux.com/account. The maintainer grants
    it, and I get an email either way. The run can go ahead while I wait.
@@ -169,63 +190,6 @@ Steps:
 4. Clone that repository, check out that exact commit, and leave the checkout
    unchanged. Register it: darkmux lab fixture register &lt;checkout folder&gt;
 5. Find or make a darkmux profile for the model I chose (darkmux profile list).
-   The workload names are the files in the workloads folder inside the eval's
-   folder (its .fixture.json names that folder, usually eval). Run:
-   darkmux lab run &lt;workload&gt; -p &lt;profile&gt;
-   It can take a long time. Wait for it to finish.
-6. Show me the result: darkmux run inspect &lt;run id&gt;
-7. Show me what would be sent: darkmux lab submit &lt;run id&gt; --dry-run
-8. Ask me to make an upload token on https://evals.darkmux.com/account (Tokens
-   tab) and to run darkmux lab submit login myself, so you never need to
-   see the token.
-9. When I say so, send it: darkmux lab submit &lt;run id&gt;
-10. Tell me the run waits for the maintainer's review before it is shown, and
-    that I can see it at https://evals.darkmux.com/account?tab=runs</code></pre>
-    <h3>Omarchy</h3>
-    <pre><code>You are helping me run a darkmux eval on this computer and share the result on
-darkmux evals (https://evals.darkmux.com). darkmux is a command-line tool for
-running AI models locally. This computer runs Omarchy Linux on an Apple Silicon
-Mac. Set darkmux up by following https://darkmux.com/guide/omarchy.html and
-share the run by following https://darkmux.com/guide/share-runs.html
-
-How to work:
-- If you can run commands on this computer, run them one step at a time and show
-  me what each one printed. If you can't, give me each command to run and wait
-  for me to paste back what it printed.
-- Ask me before you install anything, download a model, change anything in
-  ~/.darkmux, or upload anything.
-- Never run sudo yourself. When a step needs it, give me the command to run.
-- If darkmux refuses something, tell me what it said. Don't work around it.
-
-Rules for a run that counts:
-- This must be Omarchy on an Apple Silicon Mac (Asahi Linux). If it isn't, stop
-  and tell me.
-- There is no Homebrew here. Build darkmux from the latest release tag exactly
-  as the Omarchy guide's "Build and install" section says, so it builds as a
-  release. darkmux --version must name the release and must not say it is a
-  development build.
-- The model runs on the local model server from the Omarchy guide, not on
-  LM Studio. I choose the model. If the one I pick looks too big for this Mac's
-  memory, say so, but don't choose a different one for me.
-- One model at a time: nothing else may use the GPU while the run is going.
-- Don't set the context length or the reply length lower than the eval asks for.
-- Never edit the eval's files or the run's sandbox, and don't run it again to
-  get a pass. A failed run is a result, and it can be shared.
-
-Steps:
-1. Check darkmux --version, that the model server answers, and that the
-   profile points at it. Fix anything missing by following the Omarchy guide.
-   Docker is needed only if runtime.sandbox is docker. Then run darkmux
-   doctor. Warnings on checks that only apply to macOS are expected.
-2. If I don't have upload access on darkmux evals yet, ask me to request it now
-   on the Tokens tab of https://evals.darkmux.com/account. The maintainer grants
-   it, and I get an email either way. The run can go ahead while I wait.
-3. Show me the evals on https://evals.darkmux.com/evals (as data:
-   https://evals.darkmux.com/api/v1/evals). Ask me which eval to run and with
-   which model. Each eval names its GitHub repository and its approved commit.
-4. Clone that repository, check out that exact commit, and leave the checkout
-   unchanged. Register it: darkmux lab fixture register &lt;checkout folder&gt;
-5. Make sure a darkmux profile serves the model I chose (darkmux profile list).
    The workload names are the files in the workloads folder inside the eval's
    folder (its .fixture.json names that folder, usually eval). Run:
    darkmux lab run &lt;workload&gt; -p &lt;profile&gt;

@@ -30,10 +30,10 @@
 
 <header class="page-head">
   <div class="wrap">
-    <div class="label">10 <span class="dot">·</span> advanced</div>
+    <div class="label">09 <span class="dot">·</span> advanced</div>
     <h1>Crawl a codebase against your rules, and route what it finds</h1>
 <p class="note"><strong>Beta.</strong> The crawl mission and hooks shipped in 3.4.0 as a public beta. They run on darkmux's own code every day, but mission inputs and hook record shapes may still change between minor releases without a deprecation period.</p>
-    <p class="lede">A <strong>crawl</strong> (#1959) is a mission like any other: point it at source trees, name the rules to check, and a local model reads bounded slices of code and records each match with <code>create_finding</code>. Every accepted call becomes a <strong>finding</strong> you can list and show with no hook configured. <strong>Hooks</strong> (#2093) route matching flow records to a receiver you run, on loopback or your own tailnet, and nowhere else. darkmux is the worker, never the orchestrator: it never reads a tracker and never opens a PR. The two halves ship independently; this page walks both in the order you'd set them up.</p>
+    <p class="lede">A <strong>crawl</strong> is a mission that checks source trees against rules you name: a local model reads bounded slices of the code and records each match as a <strong>finding</strong> you can list and show. <strong>Hooks</strong> send matching flow records to a receiver you run, on loopback or your own tailnet, and nowhere else. darkmux never reads your tracker and never opens a PR.</p>
   </div>
 </header>
 
@@ -60,7 +60,7 @@
     </ul>
 
     <h3>Preview the graph with <code>--dry-run</code></h3>
-    <p>Nothing minted, nothing dispatched. Tracks <code>--param rules=</code> leaves out are gone from the graph, not greyed out:</p>
+    <p>This prints the graph without creating a mission or calling a model. Rules that <code>--param rules=</code> leaves out don't appear in it:</p>
     <pre><code>darkmux mission launch crawl --param workspace=/path/to/darkmux-self.json --param rules=swallowed-error --dry-run</code></pre>
     <pre><code>graph:
   phase Plan (1 task(s))
@@ -120,36 +120,22 @@
     <pre><code>darkmux mission launch crawl --param workspace=/path/to/darkmux-self.json --param rules=swallowed-error</code></pre>
 
     <h3>The record sequence</h3>
-    <p>Generic mission and dispatch bookends wrap each unit:</p>
-    <pre><code>mission.start          <span class="comment"># operator-tier: the graph this run minted (and what it pruned)</span>
+    <p>A crawl writes these actions in order; a hook rule matches on them:</p>
+    <pre><code>mission.start          <span class="comment"># the graph this run minted (and what it pruned)</span>
 phase.start
 step.complete           <span class="comment"># one per rule: the plan it wrote</span>
 step.start
 step.queue.wait         <span class="comment"># only when the unit waits its turn: its model's wave, or its endpoint's call slot</span>
 step.queue.resume       <span class="comment"># it took its slot; its work starts here</span>
-dispatch.start          <span class="comment"># local-tier: role=crawler, the assembled prompt, the model</span>
+dispatch.start          <span class="comment"># role=crawler, the assembled prompt, the model</span>
 dispatch.turn / dispatch.tool / dispatch.reasoning   <span class="comment"># the loop, repeated per turn</span>
-dispatch.rest           <span class="comment"># only when runtime.turn_delay_ms is set — see the knobs table below</span>
-dispatch.complete        <span class="comment"># wall_ms, rests, total_turns, total_tools, total_tokens</span>
-step.complete            <span class="comment"># the unit's typed outcome: findings, wall_ms, per-unit token counts</span>
+dispatch.rest           <span class="comment"># only when runtime.turn_delay_ms is set (see the knobs below)</span>
+dispatch.complete        <span class="comment"># or dispatch.error</span>
+step.complete            <span class="comment"># the unit's outcome: findings, wall_ms, token counts</span>
 <span class="comment"># ...repeated per planned unit...</span>
-mission.close            <span class="comment"># units_completed/errored/skipped, stopped_by, tokens_per_hour</span></code></pre>
-    <p>Real records from a completed crawl, scrubbed of local paths and the machine id:</p>
-    <pre><code>{"action":"mission.start","tier":"operator","mission_id":"crawl-1787979698-b5961a",
- "payload":{"graph":{"tasks_in_config":9,"tasks_minted":3,
-                     "pruned":[{"id":"plan-unnamed-predicate","reason":"not_selected"}]}}}
-
-{"action":"dispatch.rest","tier":"darkmux","mission_id":"crawl-1787979698-b5961a",
- "payload":{"ms":2000,"turn":1,"rest_ms":2000,"rests":1,
-            "context":{"workspace":"darkmux-self","rule":"swallowed-error","unit":"u-0001"}}}
-
-<span class="comment"># a unit step's own output — a typed `dispatch.unit`, hashed and stamped</span>
-{"kind":"dispatch.unit","hash":"9f2c...","producer":{"mission":"crawl-1787979698-b5961a"},
- "body":{"unit":"u-0001","rule":"swallowed-error","result":"stop",
-         "findings":2,"findings_rejected":2,"prompt_tokens":657998,"completion_tokens":11719,
-         "wall_ms":265649,"rest_ms":34000}}
-
-{"action":"dispatch.complete","tier":"darkmux","mission_id":"crawl-1787979698-b5961a",
+mission.close            <span class="comment"># the run's totals</span></code></pre>
+    <p>The two closing records from a completed crawl, scrubbed of local paths and the machine id:</p>
+    <pre><code>{"action":"dispatch.complete","tier":"darkmux","mission_id":"crawl-1787979698-b5961a",
  "payload":{"wall_ms":268865,"rest_ms":34000,"rests":17,"turn_delay_effective_ms":2000,
             "exit_code":0,"result_class":"ok","total_turns":18,"total_tools":55,
             "total_tokens":669717}}
@@ -158,82 +144,59 @@ mission.close            <span class="comment"># units_completed/errored/skipped
  "payload":{"units_in_plan":2,"units_selected":2,"units_not_run":0,
             "units_completed":2,"units_errored":0,"findings":2,
             "wall_ms":349707,"tokens_per_hour":7875514,"stopped_by":"done"}}</code></pre>
-    <p><code>wall_ms</code> includes rest time; subtract <code>rest_ms</code> for model-only time. The close payload IS the run's own <code>dispatch.summary</code> step output. <code>--param rules=</code> narrows the PLAN itself, not just which units dispatch, so <code>units_in_plan</code>/<code>units_selected</code> reflect the narrowed scope here rather than the full rule registry's unit count &mdash; and <code>units_not_run</code> is <code>0</code> for a run that reached every unit it planned.</p>
+    <p><code>wall_ms</code> includes rest time; subtract <code>rest_ms</code> for the time spent working. <code>--param rules=</code> narrows the plan itself, so <code>units_in_plan</code> counts only the rules you named.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>4. Findings and mods</h2>
-    <p>The runtime tool is <code>create_finding</code> (renamed from <code>report_finding</code> on 2026-09-03). Each accepted call writes one record at <code>~/.darkmux/findings/&lt;execution&gt;/&lt;seq&gt;/finding.json</code>: the context the crawl supplied (mission, unit, rule, source, sha) plus the model's emission verbatim. darkmux never interprets the emission and never rewrites the record.</p>
-    <p><code>finding list [--mission &lt;id&gt;|--execution &lt;id&gt;|--rule &lt;id&gt;] [--json]</code> reads the store, one row per record with a truncated preview of the emission:</p>
-    <pre><code>$ darkmux finding list
-crawl-crawl-1788400556-b1119b-u-0001/1  2026-09-03T01:59:29Z  crawler (qwen3.6-35b-a3b-turboquant-mlx)  [mission=crawl-1788400556-b1119b unit=u-0001 rule=unnamed-predicate]
-    {"evidence":"  const playhead = transport.active &amp;&amp; transport.scrubbed &amp;&amp; transport.t &lt; transport.tM…
-crawl-crawl-1788402801-729335-u-0004/1  2026-09-03T02:42:16Z  crawler (qwen3.6-35b-a3b-turboquant-mlx)  [mission=crawl-1788402801-729335 unit=u-0004 rule=unnamed-predicate]
-    {"evidence":"  const pending = open &amp;&amp; (!daysQuery.data || !missionsQuery.data);","file":"/workspace…
-<span class="comment"># ...6 more rows...</span>
-
-8 finding(s) in ~/.darkmux/findings</code></pre>
-    <p><code>finding show &lt;key&gt;</code> prints one record whole. This one was captured before the 2026-09-03 rename, so its <code>tool</code> line still reads <code>report_finding</code>; a fresh dispatch writes <code>create_finding</code> there. Newer keys begin <code>exec-</code>, and the <code>dispatch</code> line is now <code>execution</code>.</p>
-    <pre><code>$ darkmux finding show crawl-crawl-1788400556-b1119b-u-0001/1
-finding   crawl-crawl-1788400556-b1119b-u-0001/1
-dispatch  crawl-crawl-1788400556-b1119b-u-0001
+    <p>The model records a finding by calling the <code>create_finding</code> tool. Each accepted call writes one record at <code>~/.darkmux/findings/&lt;execution&gt;/&lt;seq&gt;/finding.json</code>: the context the run supplied (mission, unit, rule, source, sha) plus the model's own words, verbatim. darkmux never interprets or rewrites them.</p>
+    <pre><code>darkmux finding list [--mission &lt;id&gt;|--execution &lt;id&gt;|--rule &lt;id&gt;] [--json]
+darkmux finding show &lt;key&gt;
+darkmux finding sync [--since YYYY-MM-DD]   <span class="comment"># replay the flow stream for anything the store missed; safe to repeat</span></code></pre>
+    <p><code>list</code> prints one row per record; <code>show</code> prints one record whole:</p>
+    <pre><code>$ darkmux finding show exec-65d53f3e200fb-10432-3/1
+finding   exec-65d53f3e200fb-10432-3/1
+execution exec-65d53f3e200fb-10432-3
 seq       1
-recorded  2026-09-03T01:59:29Z
-tool      report_finding
-mission   crawl-1788400556-b1119b
-phase     crawl-1788400556-b1119b-crawl
-step      crawl-1788400556-b1119b-crawl-task-001-step-0001
-proposer  crawler (qwen3.6-35b-a3b-turboquant-mlx) on MacBook-Pro
-context   {"workspace":"darkmux-ui","source":"darkmux","sha":"20c77504...","rule":"unnamed-predicate",
-           "rules":["unnamed-predicate"],"unit":"u-0001","model":"qwen3.6-35b-a3b-turboquant-mlx",
-           "locality":"local","profile":"balanced"}
+recorded  2026-10-08T13:10:37Z
+tool      create_finding
+mission   review-1791464951-e859f6
+phase     review-1791464951-e859f6-review
+step      unit-swallowed-error-step-u-0001
+proposer  reviewer (darkmux:qwen3.6-35b-a3b-turboquant-mlx) on MacBook-Pro
+context   {"sha":"238e3bc8...","rule":"swallowed-error","unit":"u-0001","model":"qwen3.6-35b-a3b-turboquant-mlx","locality":"local","profile":"deep",...}
 
 emitted
   {
-    "evidence": "  const playhead = transport.active &amp;&amp; transport.scrubbed &amp;&amp; transport.t &lt; transport.tMax ? transport.t : null;",
-    "file": "/workspace/darkmux/ui/src/App.tsx",
-    "line": 206,
-    "pattern": "unnamed-predicate",
-    "why": "The condition combines THREE operands with `&amp;&amp;` to express a \"playhead readiness\"
-           concept — whether there's an active, scrubbed playhead with valid time. Proposed
-           extraction: `isPlayheadReady({ active, scrubbed, t, tMax })`."
-  }</code></pre>
-    <p><code>finding sync [--since YYYY-MM-DD]</code> replays the flow stream into the store for anything the live tailer missed (an older binary, a killed process). It is idempotent, and it skips records written before FLOW 1.33.0, which carry no emission.</p>
+    "evidence": "    const all = ((await res.json().catch(() =&gt; ({}))) as Record&lt;string, PanelResponse&gt;);",
+    "file": "ui/src/lenses/console/fetchPanel.ts",
+    "line": 41,
+    "pattern": "swallowed-error",
+    "why": "The .catch(() =&gt; ({})) silently swallows any JSON parse error from res.json() and replaces it with an empty object. The outer try/catch (lines 36-55) never sees this error because .catch() already handled it. The function then returns { ok: false, message: \"...\" } for a panel-not-found case, but the actual parse failure is lost — downstream code cannot distinguish between \"panel not found\" and \"response body was invalid JSON\"."
+  }
+
+mods
+  mod-1791465039-a298bb  2026-10-08T13:10:39Z  reviewer (darkmux:qwen3.6-35b-a3b-turboquant-mlx)</code></pre>
+    <p class="session-caption">Captured 2026-12-26; the <code>context</code> line is trimmed. A local model recorded this finding during a <code>review</code> run, which uses the same store and the same rule.</p>
 
     <h3>The finding on the flow stream</h3>
-    <p>The store is built from the same <code>dispatch.tool</code> record hooks match on: <code>payload.tool_name</code>, <code>payload.ok</code>, <code>payload.emitted</code> (the model's object, verbatim), and <code>payload.emit_seq</code> (1-based within the dispatch). The same finding as above; captured before the rename, so <code>payload.tool_name</code> still reads <code>report_finding</code>.</p>
-    <pre><code>{"ts":"2026-09-03T01:59:29Z","action":"dispatch.tool","tier":"darkmux","handle":"crawler",
- "mission_id":"crawl-1788400556-b1119b","session_id":"crawl-crawl-1788400556-b1119b-u-0001",
- "model":"qwen3.6-35b-a3b-turboquant-mlx","machine_id":"MacBook-Pro",
- "payload":{"tool_name":"report_finding","emit_seq":1,"ok":true,
-   "emitted":{"evidence":"  const playhead = transport.active &amp;&amp; transport.scrubbed...",
-              "file":"darkmux/ui/src/App.tsx","line":206,"pattern":"unnamed-predicate",
-              "why":"The condition combines THREE operands with `&amp;&amp;`..."},
-   "context":{"workspace":"darkmux-ui","source":"darkmux","sha":"20c77504...",
-              "rule":"unnamed-predicate","unit":"u-0001"}}}</code></pre>
-    <p>A hook transform composes a receiver's payload from the two halves: <code>payload.context</code> for provenance, <code>payload.emitted</code> for the model's claim. Trimmed from a real adapter:</p>
-    <pre><code># tracker-item.jq
-def prog: (.payload.context.workspace // "crawl");
-def unit: (.payload.context.unit // "u-0000");
-def blob: (.payload.emitted
-  | if type == "object" then
-      (to_entries | map("\(.key): \(.value | if type == "string" then . else tojson end)") | join("\n"))
-    else tojson end);
-{
-  summary: "\(prog)-\(unit)-\(.payload.emit_seq // 0)",
-  description: ("rule: \(.payload.context.rule // "?")\nmodel: \(.model)  emitted_at: \(.ts)\n\n" + blob),
-  labels: ["kind:finding", "rule:\(.payload.context.rule // "?")", "crawl:\(prog)"]
-}</code></pre>
+    <p>The same call also writes a <code>dispatch.tool</code> record to the flow stream. That record is what a hook matches. Its payload carries:</p>
+    <ul>
+      <li><code>payload.tool_name</code> (<code>create_finding</code>) and <code>payload.ok</code>;</li>
+      <li><code>payload.emitted</code>: the model's object, verbatim, as above;</li>
+      <li><code>payload.context</code>: where it came from (<code>workspace</code>, <code>source</code>, <code>sha</code>, <code>rule</code>, <code>unit</code>);</li>
+      <li><code>payload.emit_seq</code>: its number within the dispatch, from 1. The finding's key is <code>execution_id</code> + <code>"/"</code> + <code>payload.emit_seq</code>.</li>
+    </ul>
 
     <h3>Mods</h3>
-    <p>A <strong>mod</strong> is how a finding could change: a kit (a diff, a sentence, a config value, whatever the proposer chose) that darkmux stores opaquely under its own key at <code>~/.darkmux/mods/&lt;key&gt;/</code>. A mod may name several findings with <code>--for</code>, and a finding may attract several mods; <code>finding show</code> lists the mods that name it. The CLI and the runtime's <code>create_mod</code> tool are both producers.</p>
+    <p>A <strong>mod</strong> is a proposed change for a finding. Its content, the <strong>kit</strong>, is whatever the proposer chose: a diff, a sentence, a config value. darkmux stores it unread at <code>~/.darkmux/mods/&lt;key&gt;/</code>. A mod may name several findings with <code>--for</code>, a finding may attract several mods, and <code>finding show</code> lists them. You record a mod from the CLI; a model records one with the <code>create_mod</code> tool.</p>
     <pre><code>darkmux mod create --by &lt;actor&gt; [--for &lt;finding&gt;]... [--kit &lt;file&gt;|-] [--attach &lt;path&gt;]...
 darkmux mod list [--for &lt;finding&gt;] [--mission &lt;id&gt;] [--json]
 darkmux mod show &lt;key&gt;</code></pre>
     <p><code>darkmux dispatch &lt;role&gt; --finding &lt;key&gt; --mod &lt;key&gt;</code> (both repeatable) appends those stored records to the brief verbatim; a mod's attached files are available read-only at <code>$DARKMUX_MODS/&lt;key&gt;/attachments/</code>.</p>
-    <p><strong>Create mods, off by default.</strong> <code>crawl.json</code> declares a fourth phase whose one task grows a <code>coder</code> dispatch per finding, each handed that finding's record and asked to record its change with <code>create_mod</code>. Copy the config to <code>~/.darkmux/mission-configs/crawl.json</code> and set <code>"enabled": true</code> on that task to turn it on; a key naming no stored record refuses the step rather than dispatching blind.</p>
+    <p><strong>A crawl can also propose the mods; this is off by default.</strong> <code>crawl.json</code> has a fourth phase that dispatches a <code>coder</code> for each finding, to record a change with <code>create_mod</code>. To turn it on, copy the config to <code>~/.darkmux/mission-configs/crawl.json</code> and set <code>"enabled": true</code> on that task.</p>
     <p>Both stores relocate with <code>DARKMUX_FINDINGS_DIR</code> / <code>DARKMUX_MODS_DIR</code>; see <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/ENVIRONMENT.md">ENVIRONMENT.md</a>.</p>
   </div>
 </section>
@@ -241,10 +204,10 @@ darkmux mod show &lt;key&gt;</code></pre>
 <section>
   <div class="wrap">
     <h2>5. Hooks: routing flow records to your own receiver</h2>
-    <p>Hooks are a <code>FlowSink</code>: match a flow record against operator rules and POST the match to a receiver you run. A rule's <code>http</code> target must be loopback (<code>127.0.0.1</code>/<code>[::1]</code>/<code>localhost</code>) or a Tailscale address (<code>100.64.0.0/10</code>, or a host ending in <code>.ts.net</code>), over plain <code>http://</code>; anything else is refused at load and again at every POST. <code>darkmux doctor</code> and <code>flow status</code> show each rule's resolved target kind (<code>loopback</code>/<code>tailnet</code>).</p>
+    <p>A hook matches flow records against your rules and POSTs each match to a receiver you run. A rule's <code>http</code> target must be loopback (<code>127.0.0.1</code>/<code>[::1]</code>/<code>localhost</code>) or a Tailscale address (<code>100.64.0.0/10</code>, or a host ending in <code>.ts.net</code>), over plain <code>http://</code>; anything else is refused at load and again at every POST. <code>darkmux doctor</code> and <code>flow status</code> show each rule's resolved target kind (<code>loopback</code>/<code>tailnet</code>).</p>
 
-    <h3>The config block</h3>
-    <p><code>config.hooks</code>, same visible-defaults shape as <code>redis</code>/<code>audit</code>. A hooks config written before 2026-09-03 that still names <code>report_finding</code> needs updating to <code>create_finding</code>:</p>
+    <h3 id="config-block">The config block</h3>
+    <p>Rules live under <code>hooks</code> in <code>~/.darkmux/config.json</code>:</p>
     <pre><code>{
   "hooks": {
     "enabled": true,
@@ -260,16 +223,23 @@ darkmux mod show &lt;key&gt;</code></pre>
 }</code></pre>
 
     <h3>The match vocabulary</h3>
-    <p>A rule's <code>match</code> ANDs every key it names. Top-level fields: <code>action</code>, <code>session_id</code>, <code>mission_id</code>, <code>machine_id</code>, <code>category</code>, <code>level</code>; a trailing <code>*</code> matches any action with that prefix. A <code>"payload.&lt;dotted.path&gt;"</code> key is an exact scalar match inside the record's payload, which is how you subscribe to one tool call's outcome. A key the payload doesn't carry never matches.</p>
+    <p>A rule's <code>match</code> ANDs every key it names. Top-level fields: <code>action</code>, <code>session_id</code>, <code>mission_id</code>, <code>machine_id</code>, <code>category</code>, <code>level</code>; a trailing <code>*</code> matches any action with that prefix. A <code>"payload.&lt;dotted.path&gt;"</code> key is an exact scalar match inside the record's payload, which is how you subscribe to one tool call's outcome. A key the payload doesn't carry never matches. That includes a rule written before 3.6 for the tool’s old name, <code>report_finding</code>: change it to <code>create_finding</code>.</p>
     <!-- flow-action-guard:allow: the retired spellings this paragraph names -->
     <p>An <code>action</code> is spelled <code>&lt;scope&gt;.&lt;event&gt;</code>. A rule written in a spelling darkmux retired (<code>dispatch complete</code>, <code>step *</code>) still loads but matches nothing: darkmux warns, and <code>darkmux doctor</code> marks the rule <code>CANNOT MATCH</code>.</p>
 
-    <h3><code>hook.fired</code> / <code>hook.failed</code></h3>
-    <p><code>hook.fired</code> is emitted for each 2xx delivery. <code>hook.failed</code> is emitted when darkmux gives up on a line: a 4xx other than 408 or 429 (after 3 such responses for that line), a redirect (at once, never followed), a line that is not valid JSON, or a transform that fails. Both carry <code>delivery_id</code>, the same id the HTTP request carried.</p>
-    <p>Retries have no cap and no <code>hook.failed</code>: a 5xx, a 408, a 429, or a network failure is retried with a wait that starts at 1 second, doubles, and stops growing at 60 seconds, so a receiver that stays down is retried indefinitely and every later record for that rule waits behind the line being retried. The outbox cap is the bound on that wait: once a rule's undelivered bytes pass <code>hooks.max_outbox_mb</code>, new appends are dropped and counted, with a rate-limited <code>hook.failed</code> naming the drop count.</p>
+    <h3>Delivery and retries</h3>
+    <p>Each match is written as one line to its rule's outbox file and delivered from there in the background, so a receiver that is down never holds up a run. Delivery is <strong>at least once</strong>: a line can arrive twice. darkmux writes a <code>hook.fired</code> record for each 2xx response and a <code>hook.failed</code> record when it gives up.</p>
+    <table>
+      <tr><th>What happens</th><th>What darkmux does</th></tr>
+      <tr><td>5xx, 408, 429 or a network failure</td><td>Retries with no limit, waiting 1 second and doubling to 60. Later records for that rule wait behind this one.</td></tr>
+      <tr><td>Any other 4xx</td><td>Gives up on that line after 3 such responses.</td></tr>
+      <tr><td>A redirect</td><td>Gives up at once; it is never followed.</td></tr>
+      <tr><td>A line that is not valid JSON, or a transform that fails</td><td>Gives up at once and sets the line aside in quarantine.</td></tr>
+      <tr><td>A rule's undelivered lines grow past <code>hooks.max_outbox_mb</code></td><td>Drops new matches for that rule and counts them; an occasional <code>hook.failed</code> gives the count.</td></tr>
+    </table>
     <pre><code>{"action":"hook.fired","source":"hook","payload":{"rule_index":1,
    "target_host":"127.0.0.1:8790","delivered_action":"step.start","attempt":1}}</code></pre>
-    <p>A receiver that answers 2xx with <code>{"rejected": N}</code> gets that count stamped on the record as <code>payload.receiver_rejected</code>; the delivery still counts as consumed (at-least-once).</p>
+    <p>A receiver may answer 2xx with <code>{"rejected": N}</code>. The count is stamped on <code>hook.fired</code> as <code>payload.receiver_rejected</code>, and the delivery still counts as done.</p>
 
     <h3>Delivery headers</h3>
     <table>
@@ -295,23 +265,18 @@ darkmux mod show &lt;key&gt;</code></pre>
     <p>On the sending machine: <code>security add-generic-password -a $USER -s darkmux-hook-crawl-tracker -w</code>, then paste the shared secret.</p>
 
     <h3><code>darkmux flow status</code></h3>
-    <p>Captured before the 2026-09-03 rename (rule #0 would now read <code>create_finding</code>), Redis lines trimmed:</p>
-    <pre><code>darkmux flow status — ⚠ warn
-  schema:       1.28.0
-  composition:  Tee([LocalFile, Redis, Hooks])
-  ...
-Hooks
+    <p>The <code>Hooks</code> section shows whether a rule has nothing to send or is stuck:</p>
+    <pre><code>Hooks
   enabled:      true
   outbox_dir:   ~/.darkmux/hooks
-  #0: action=dispatch.tool, payload.ok=true, payload.tool_name="report_finding" -> http://127.0.0.1:8790/events
+  #0: action=dispatch.tool, payload.ok=true, payload.tool_name="create_finding" -&gt; http://127.0.0.1:8790/items
       undelivered: 0
-      last delivery: 2026-08-29T05:04:41Z
-      last drainer heartbeat: 2026-08-29T15:06:14Z
-  #1: action=step.* -> http://127.0.0.1:8790/events
-      undelivered: 0
-  #2: action=mission.* -> http://127.0.0.1:8790/events
-      undelivered: 0</code></pre>
-    <p>Undelivered count, last delivery, and the drainer's heartbeat tell "nothing to send" from "stuck."</p>
+      last delivery: 2026-12-22T20:21:55Z
+      last error:
+        4xx response, skipped after 3 client-error attempts
+      quarantined: 2 (invalid JSON — never redelivered)
+      last drainer heartbeat: 2026-12-26T04:02:16Z</code></pre>
+    <p class="session-caption">Captured 2026-12-26 on the operator's machine: that section only, with the home directory shortened to <code>~</code>.</p>
 
     <h3><code>darkmux flow drain</code></h3>
     <p>Flushes every outbox now instead of waiting for the background drainer:</p>
@@ -335,10 +300,10 @@ http.createServer((req, res) => {
 }).listen(8790, "127.0.0.1", () => {
   console.log("listening on http://127.0.0.1:8790/events");
 });</code></pre>
-    <p><code>node receiver.mjs</code>, point a rule's <code>http</code> at <code>http://127.0.0.1:8790/events</code>, and every match prints as it lands. The <code>{"rejected": N}</code> body is optional.</p>
+    <p>Run it with <code>node receiver.mjs</code>, point a rule's <code>http</code> at <code>http://127.0.0.1:8790/events</code>, and every match prints as it arrives.</p>
 
     <h3>Transforms: reshaping a record for someone else's API</h3>
-    <p>A <code>transform</code> is a <a href="https://jqlang.org/">jq</a> filter run in-process (<a href="https://github.com/01mf02/jaq">jaq</a>) at delivery time: record in, request body out. It has no filesystem, network, or Keychain access; only the destination (<code>http</code> + <code>headers</code>, or <code>file</code>) touches a credential. The value is a bare filename resolved inside <code>~/.darkmux/hooks/adapters/</code>, read once at load. The URL policy is unchanged: a tailnet-reachable tracker works, a public <code>https://</code> endpoint is still refused.</p>
+    <p>A <code>transform</code> is a <a href="https://jqlang.org/">jq</a> filter darkmux runs in-process (with <a href="https://github.com/01mf02/jaq">jaq</a>) before sending. It turns the record into the request body and cannot touch the filesystem, the network or the Keychain. The value is a bare filename inside <code>~/.darkmux/hooks/adapters/</code>, read once at load. A tracker on your tailnet works; a public <code>https://</code> endpoint is still refused.</p>
     <pre><code>{ "match": { "action": "dispatch.tool", "payload.tool_name": "create_finding", "payload.ok": true },
   "http": "http://100.64.1.2:8080/rest/api/3/issue",
   "headers": {
@@ -347,8 +312,8 @@ http.createServer((req, res) => {
     "Authorization": { "keychain_item": "darkmux-hook-jira" }
   },
   "transform": "jira-issue.jq" }</code></pre>
-    <p>A <code>headers</code> value is sent as-is, or <code>{"keychain_item": "..."}</code> resolves a Keychain item holding the complete header value (<code>Basic ...</code>, <code>Bearer ...</code>) at delivery time. Resolved values print as <code>"&lt;redacted&gt;"</code> everywhere else. <code>attribution_headers: false</code> drops the <code>X-Darkmux-*</code> set for a receiver that rejects unknown headers.</p>
-    <p><code>~/.darkmux/hooks/adapters/jira-issue.jq</code>, reading the emission from <code>payload.emitted</code>:</p>
+    <p>A <code>headers</code> value is sent as written. To keep a secret out of the file, use <code>{"keychain_item": "..."}</code>: darkmux reads the complete header value (<code>Basic ...</code>, <code>Bearer ...</code>) from the Keychain at delivery time, and prints it as <code>"&lt;redacted&gt;"</code> everywhere else. Set <code>attribution_headers: false</code> for a receiver that rejects the <code>X-Darkmux-*</code> headers.</p>
+    <p><code>~/.darkmux/hooks/adapters/jira-issue.jq</code>:</p>
     <pre><code>{
   fields: {
     project: { key: "OPS" },
@@ -361,12 +326,14 @@ http.createServer((req, res) => {
     issuetype: { name: "Bug" }
   }
 }</code></pre>
-    <p>A transform must produce exactly one JSON object (the body, compact) or one string (raw bytes). Anything else, including a syntax error, a timeout, an oversize output, or zero or several outputs, is terminal for that line: quarantined, never retried, with an excerpt on <code>hook.failed</code>. Bounds: <code>hooks.jq_timeout_ms</code> (5000) and <code>hooks.jq_max_output_bytes</code> (1048576).</p>
+    <p>A transform must produce exactly one JSON object (the body) or one string (raw bytes). Anything else, including a syntax error, a timeout or an oversize output, quarantines that line, and <code>hook.failed</code> carries an excerpt. The bounds are <code>hooks.jq_timeout_ms</code> (5000) and <code>hooks.jq_max_output_bytes</code> (1048576).</p>
 
-    <h4>Three testing tiers</h4>
+    <h4>Test it before you send anything</h4>
     <ol>
-      <li><strong>Adapter alone.</strong> Fixtures come from the flow log: <code>jq -c 'select(.payload.tool_name=="create_finding")' ~/.darkmux/flows/&lt;date&gt;.jsonl | head -1 | jq -f ~/.darkmux/hooks/adapters/jira-issue.jq</code>.</li>
-      <li><strong><code>file</code> transport, no network.</strong> Name <code>file</code> instead of <code>http</code> (exactly one of the two). Each match writes one JSON file, <code>{delivery_id, target_would_be, headers, body}</code> with secrets redacted, and emits <code>hook.dry_run</code> instead of <code>hook.fired</code>.
+      <li><strong>The filter alone</strong>, on a real record from the flow log:
+        <pre><code>jq -c 'select(.payload.tool_name=="create_finding")' ~/.darkmux/flows/&lt;date&gt;.jsonl | head -1 | jq -f ~/.darkmux/hooks/adapters/jira-issue.jq</code></pre>
+      </li>
+      <li><strong>The rule, with no network.</strong> Name <code>file</code> instead of <code>http</code> (exactly one of the two). Each match writes one JSON file, <code>{delivery_id, target_would_be, headers, body}</code> with secrets redacted, and emits <code>hook.dry_run</code> instead of <code>hook.fired</code>:
         <pre><code>{ "match": { "action": "dispatch.tool", "payload.tool_name": "create_finding" },
   "file": "~/darkmux-hook-dryrun",
   "transform": "jira-issue.jq" }</code></pre>
@@ -375,22 +342,21 @@ http.createServer((req, res) => {
     </ol>
 
     <h4><code>darkmux doctor</code></h4>
-    <p>A rule with a <code>transform</code> shows the adapter name, whether it parses, and its content hash. A missing or unparseable adapter disables that rule only; a bad <code>http</code> URL still refuses the whole sink.</p>
+    <p>A rule with a <code>transform</code> shows its adapter and content hash. A missing or unparseable adapter disables only that rule, but a bad <code>http</code> URL still stops every rule from loading.</p>
     <pre><code>#0: action=dispatch.tool, payload.ok=true, payload.tool_name="create_finding" -> http://100.64.1.2:8080/rest/api/3/issue [tailnet, unsigned], transform: jira-issue.jq (blake3:a1b2c3d4e5f6a7b8) (undelivered: 0) [TAILNET TARGET, UNSIGNED: attribution is unsigned; fine inside the tailnet, required beyond it]</code></pre>
 
     <h4>Limits</h4>
     <ul>
-      <li><strong>At-least-once is not idempotent.</strong> A lost response can duplicate an issue. The adapter can write <code>delivery_id</code> into a searchable field, but check-then-create is a second request, beyond a single jq filter.</li>
-      <li><strong>jaq is not byte-for-byte jq.</strong> Tier 1 uses the system <code>jq</code>; delivery runs jaq. Test against jaq if a filter leans on an obscure builtin.</li>
+      <li><strong>At-least-once is not idempotent.</strong> A lost response can create an issue twice, and a jq filter cannot check first. Every retry carries the same <code>X-Darkmux-Delivery</code> id, so a receiver of your own can skip one it has seen.</li>
+      <li><strong>jaq is not byte-for-byte jq.</strong> The first test above uses your system's <code>jq</code>; delivery runs jaq. Test with jaq if a filter leans on an obscure builtin.</li>
     </ul>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>6. Findings to suggestions: the hook is the frontier seat</h2>
-    <p>The <code>review</code> mission config runs the same blocks against a pull request's diff, and it splits the work at a measured line. <strong>Detection stays local</strong> — a small seat reads one hunk against one rule and calls <code>create_finding</code>. <strong>Proposal does not.</strong> Measured on 2026-09-05, three local coder seats wrote an applying unified diff 1 of 4, 0 of 3 and 1 of 10 times; a clean-context frontier session given the same instructions wrote 4 of 4. So mod creation moved to the frontier — through the hook that already existed, because darkmux itself never calls a frontier model.</p>
-    <p>The loop, end to end:</p>
+    <h2>6. From finding to one-click suggestion</h2>
+    <p>The <a href="missions.html"><code>review</code> mission</a> runs the same blocks against a pull request's diff. A small local model is good enough to find a problem, but not to write a patch that applies: measured on 2026-09-05, three local coder seats managed 1 of 4, 0 of 3 and 1 of 10, and a frontier session (Claude Code, for example) given the same instructions managed 4 of 4. So detection stays local, and a frontier session writes the patch. darkmux never calls that session; the session hears about each finding through a hook:</p>
     <pre><code>unit dispatch --create_finding--&gt; finding store
                             \--&gt; hooks sink --&gt; your receiver / outbox
                                                     |
@@ -401,101 +367,40 @@ http.createServer((req, res) => {
                                           darkmux mod create --for &lt;key&gt;
                                                     |
         create-mods waits --&gt; mods.gate applies + tests --&gt; inline suggestion</code></pre>
+    <p>Use the first rule in <a href="#config-block">the config block</a> above. The bundled <code>darkmux-mod-create</code> skill shows the session how to watch for findings. It should watch the day's flow file under <code>~/.darkmux/flows/</code>, not a rule's <code>.outbox.jsonl</code>: the outbox is a delivery queue, and lines already delivered are removed once they pass 8&nbsp;MiB.</p>
 
-    <h3>The rule to add</h3>
-    <p>Config is operator state — darkmux never writes this for you. Add it to <code>~/.darkmux/config.json</code>:</p>
-    <pre><code>{ "match": { "action": "dispatch.tool", "payload.tool_name": "create_finding", "payload.ok": true },
-  "http": "http://127.0.0.1:8790/events" }</code></pre>
-    <p>The finding key is not a field on the record; it is <code>execution_id</code> + <code>"/"</code> + <code>payload.emit_seq</code>, which is exactly how the store names its directories. The bundled <code>darkmux-mod-create</code> skill carries the monitor recipe, including which file to watch: the day's flow file under <code>~/.darkmux/flows/</code> is the durable source, while a rule's <code>.outbox.jsonl</code> is a delivery queue whose already-delivered prefix is reclaimed once it passes 8&nbsp;MiB.</p>
-
-    <h3>The wait, and why it defaults to zero</h3>
-    <p><code>review</code>'s <code>create-mods</code> phase dispatches nothing. Its first step is a bounded shell poll of <code>darkmux mod list --for &lt;key&gt;</code>, on a ~5s cadence, bounded by the <code>mod_wait_seconds</code> input.</p>
+    <h3>Attended: wait for the mod</h3>
+    <p>Launch <code>review</code> with these, watch the stream, and record each mod as its finding lands:</p>
     <ul>
-      <li><strong>Unattended (a CI runner): detections only, no suggestions.</strong> <code>mod_wait_seconds</code> defaults to <code>0</code>, which means <em>do not wait</em> — a self-hosted runner has no orchestrator session to receive the hook and no frontier seat, so a per-finding wait there would be pure wall-clock. The step completes at once, the gate finds no mod, and every finding delivers as a question.</li>
-      <li><strong>Attended: the monitor and the skill turn detections into suggestions inside the wait.</strong> Launch with <code>--param mod_wait_seconds=&lt;N&gt;</code>, watch the stream, and record each mod as its finding lands. Also pass <code>--param test_command=…</code> (and <code>gate_image</code> under Docker, or <code>gate_on_host=true</code>). Without them no mod is tested, and an untested mod never becomes a suggestion. A gate-passed unified-diff kit renders as a one-click GitHub suggestion; a finding you decline still delivers, as the question it always was.</li>
-      <li><strong>Declining is clean, not a failure.</strong> A wait that ends with no mod exits 0 with <code>{"waited": true, "found": false, …}</code>; the gate records its ordinary no-mod skip and the run stays Clean. Reading a finding and writing nothing is the correct answer for a search-form finding or one that does not hold, so it must not be the thing that marks a run Degraded. Only a non-numeric <code>mod_wait_seconds</code> and a genuine infra failure error the step.</li>
+      <li><code>--param mod_wait_seconds=&lt;N&gt;</code>: how long the run waits for a mod, per finding. The default is <code>0</code>, no wait. Keep <code>N</code> under <code>runtime.step_command_timeout_seconds</code> (default 600), which bounds every step command; otherwise that timeout ends the wait and the step errors.</li>
+      <li><code>--param test_command=…</code>: the command that tests each mod, plus where to run it: <code>gate_image</code> for a container, or <code>gate_on_host=true</code> for this machine, where model-written code then runs as you. Without them no mod is tested, and an untested mod never becomes a suggestion.</li>
     </ul>
-    <p>Keep <code>N</code> under <code>runtime.step_command_timeout_seconds</code> (default 600). That bound governs <em>every</em> step command and is the outer bound here — if it is the smaller of the two it kills the poll first, and the step errors naming it rather than naming your input.</p>
-    <h3>Unattended: a cloud seat</h3>
-    <p>The hook needs a session watching it. A self-hosted runner has none, so the wait above is the wrong instrument there — and the finding that moved this work off the local tier was about the <em>tier</em> of the seat, not about who typed the command. A frontier-class hosted endpoint is a seat a runner <em>can</em> staff. So <code>review</code>'s <code>create-mods</code> phase ships a second template, <code>create-mod-dispatch</code>, off by default: a <code>coder</code> dispatch carrying the same create-mod message <code>crawl.json</code> carries, byte for byte, aimed at an endpoint profile.</p>
-    <p>The opt-in is two fields in your own copy at <code>~/.darkmux/mission-configs/review.json</code> — <code>"enabled": true</code> on <code>create-mod-dispatch</code>, <code>"enabled": false</code> on <code>create-mod</code>. The two <code>excludes</code> each other: enabling both is a validation error naming both, because they staff one slot. The dry-run graph shows whichever is live; the other is pruned at mint, never drawn gray. Disabling one side silences the <em>conflict</em>, not the whole check — an <code>excludes</code> entry naming a task that does not exist stays an error even in a disabled template, because that is the typo that costs nothing until the day you enable it.</p>
+    <p>A unified diff that passes that test (the gate) becomes a one-click GitHub suggestion. A finding with no mod is delivered as a question. If no mod arrives, the wait ends cleanly and the run is not marked degraded.</p>
+
+    <h3 id="cloud-seat">Unattended: a cloud seat</h3>
+    <p>A CI runner has no session watching the hook, so by default it delivers findings with no suggestions. To get suggestions, let a hosted model write the mods. Change two fields in your own copy of the config, <code>~/.darkmux/mission-configs/review.json</code>: <code>"enabled": true</code> on <code>create-mod-dispatch</code> and <code>"enabled": false</code> on <code>create-mod</code>. Enabling both is a validation error. Then name the profile:</p>
     <pre><code>darkmux mission launch review --dry-run \
   --param workspace=ws.json --param diff_file=pr.diff \
-  --param mod_seat_profile=grok-mod-seat</code></pre>
-    <p><code>mod_seat_profile</code> names a profile in <code>~/.darkmux/profiles.json</code>; leave it unset and the dispatch resolves <code>coder</code> through the machine's own <code>role_profiles.coder</code> binding instead, which is the other way to point a runner at a seat. A name that matches no defined profile <strong>refuses the launch</strong> and lists what is defined — it is not resolved to your default profile, because a cloud seat quietly demoted to the local default looks identical in the graph and in every flow record. The dry run is where a runner's typo surfaces. Four endpoint profiles: three OpenAI-compatible, and Claude on Anthropic's native Messages API. Each endpoint is declared once under the registry's top-level <code>endpoints</code> map and named by id from the model. <code>url</code> is the base up to <code>/chat/completions</code>, and <code>auth.keychain</code> names a macOS Keychain item, never a key:</p>
-    <pre><code>{ "endpoints": {
-    "grok":   { "url": "https://api.x.ai/v1",
-                "auth": { "type": "bearer", "keychain": "darkmux-grok" } },
-    "gemini": { "url": "https://generativelanguage.googleapis.com/v1beta/openai",
-                "auth": { "type": "bearer", "keychain": "darkmux-gemini" } },
-    "openai": { "url": "https://api.openai.com/v1",
-                "auth": { "type": "bearer", "keychain": "darkmux-openai" },
-                "limits": { "window": { "period": "1d", "tokens": 2000000 }, "policy": "wait" } },
-    "claude": { "url": "https://api.anthropic.com/v1",
-                "auth": { "type": "bearer", "keychain": "darkmux-anthropic" },
-                "limits": { "window": { "period": "&lt;period&gt;", "tokens": &lt;tokens&gt; },
-                            "policy": "wait", "max_wait": "&lt;period&gt;" } } },
-  "profiles": {
-    "grok-mod-seat":   { "models": [ { "id": "&lt;grok-model-id&gt;",   "n_ctx": 128000, "endpoint": "grok" } ] },
-    "gemini-mod-seat": { "models": [ { "id": "&lt;gemini-model-id&gt;", "n_ctx": 128000, "endpoint": "gemini" } ] },
-    "openai-mod-seat": { "models": [ { "id": "&lt;openai-model-id&gt;", "n_ctx": 128000, "endpoint": "openai" } ] },
-    "claude-mod-seat": { "models": [ { "id": "&lt;claude-model-id&gt;", "n_ctx": 200000, "endpoint": "claude" } ] } } }</code></pre>
-    <p>An endpoint with a <code>url</code> is one darkmux only sends requests to: it never loads or unloads anything there, and it knows the model it asked for and whatever the reply reports, nothing more. A model with no <code>endpoint</code> goes to <code>default_engine</code> when you have set one, otherwise to the LM Studio at <code>lmstudio_url</code>, which darkmux manages (<code>"managed": "lmstudio"</code> says the same thing explicitly; a managed endpoint takes no <code>url</code>, its address is <code>lmstudio_url</code>). The request shape defaults to <code>max_completion_tokens</code>, which hosted reasoning models require; a server that only accepts <code>max_tokens</code> declares <code>"dialect": "chat-completions-max-tokens"</code>. A Claude endpoint (<code>https://api.anthropic.com/v1</code>) is sent Anthropic's native Messages API without declaring anything (its dialect resolves to <code>messages</code>), the only way its prompt caching applies; the agent loop then reads each turn's earlier conversation from the cache. Declaring another dialect there opts out of caching, and <code>darkmux doctor</code> warns about it, since the compatible layer pays full input price for the whole conversation every turn. Its budget numbers are yours to choose, so the example leaves them as placeholders. <code>limits</code> sets a budget on an endpoint named by id: a <code>window</code> with a <code>period</code> such as <code>"1d"</code> and <code>tokens</code> or <code>calls</code>, counted over the last period from now (no calendar reset), and a <code>policy</code> for reaching it: <code>warn</code> (the default once a budget is set: a warning, and the work keeps going), <code>wait</code> (calls to that endpoint pause until the window has room, then resume; the run is never stopped, and <code>darkmux mission abort</code> ends a wait without sending), or <code>off</code>. An optional <code>warn_at</code> (e.g. <code>0.8</code>) warns once earlier. Nothing is counted until you set a number, and <code>darkmux doctor</code> shows each endpoint's limits and what the window has spent. Two more limits sit beside the window, and limits belong to any endpoint, managed or not. <code>tokens_per_dispatch</code> caps what one dispatch (one role execution) may spend there and warns once when it is reached; a whole-run budget is the window. <code>concurrent_calls</code> is for an endpoint darkmux does not manage: how many of its calls run at once, and when you leave it out they run one at a time (darkmux says so once, so you can set it when the endpoint can take more). On a managed endpoint the scheduler owns parallelism and <code>concurrent_calls</code> is refused. An endpoint written inline on a model (<code>"endpoint": { "url": … }</code>, the pre-5.0 spelling) was removed in 5.0: loading such a registry is refused, naming the move to an id.</p>
-    <p>On a runner with no login keychain to unlock, declare <code>"key_env": "&lt;VAR NAME&gt;"</code> instead — only the variable's name lives in the profile, and a present env var wins over the Keychain item.</p>
-    <p><strong>Data boundary.</strong> This seat sends the finding and the source lines it names to a third party. Use it on public repositories only. Work under a client or employer boundary stays on a local seat or on that organization's own endpoint — the attended hook path exists for exactly that case.</p>
-
-    <h3>What the seat costs, in tokens</h3>
-    <p>Every dispatch writes a <code>dispatch.complete</code> flow record carrying <code>prompt_tokens</code>, <code>completion_tokens</code> and, for a remote seat, <code>endpoint</code>. Sum the <code>coder</code> handle for one mission and put it beside the diff you fed in:</p>
-    <pre><code>jq -r 'select(.action == "dispatch.complete" and .handle == "coder"
-              and .mission_id == "&lt;mission-id&gt;")
-       | [.payload.prompt_tokens, .payload.completion_tokens] | @tsv' \
-  ~/.darkmux/flows/*.jsonl \
-| awk '{p+=$1; c+=$2} END {printf "prompt %d  completion %d  total %d\n", p, c, p+c}'
-
-wc -l pr.diff        # the size the run was asked to review</code></pre>
-    <p>Run that on a handful of PRs and you have a tokens-per-diff-line curve for your repository, which is the number to budget against. Tokens only — darkmux never prints a currency figure, because the rate is your contract with the provider and not something a run can know.</p>
-    <p><strong>Set a budget before pointing a runner at an endpoint that bills.</strong> darkmux ships none. An endpoint budget (<code>limits.window</code> above) covers every call darkmux sends to that endpoint, including the agentic-remote container loop a tool-granting role like <code>coder</code> takes (<a href="https://github.com/kstrat2001/darkmux/issues/1187">#1187</a>), which it pauses between turns under <code>wait</code>. The per-dispatch cap, <code>limits.tokens_per_dispatch</code> on the same endpoint, has no default either; a container run settles each model call into it as the call lands, so the warning fires at the crossing. The old <code>remote</code> block in <code>config.json</code> is gone: limits are written on the endpoint, and nothing was carried over. The inactivity budget (<code>DARKMUX_INACTIVITY_TIMEOUT_SECONDS</code>, default 600) and the turn cap (<code>runtime.max_turns</code>, unset means uncapped) still apply as well.</p>
-
-    <p><code>crawl.json</code> is untouched by all of this: a crawl still dispatches its own coder for mods, and ships that task off by default. Crawl walks any corpus; review is diff-scoped and code-only, and neither config knows the other exists.</p>
+  --param mod_seat_profile=claude-seat</code></pre>
+    <p><code>mod_seat_profile</code> names a profile in <code>~/.darkmux/profiles.json</code>. Left unset, darkmux uses whatever <code>role_profiles.coder</code> names. If the name matches no profile, the launch is refused and the error lists the profiles you have, so the dry run catches a typo. The mods need the same <code>test_command</code> and gate settings as above to become suggestions.</p>
+    <div class="callout warn">
+      <strong>Data boundary.</strong> This seat sends the finding and the source it names to a third party. Use it on public repositories only. Work under a client or employer boundary stays on a local seat or on that organization's own endpoint.
+    </div>
+    <p><a href="claude.html">Hosted seats</a> covers declaring the endpoint, giving a runner its key, and <a href="claude.html#limits">setting a budget</a>. Do that first: darkmux ships no budget.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>7. The knobs</h2>
-    <p>Names and defaults from <code>docs/ENVIRONMENT.md</code>:</p>
+    <p>Each <code>config.json</code> key, with its environment variable. The full list is in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/ENVIRONMENT.md">ENVIRONMENT.md</a>.</p>
     <table>
-      <tr><th>Env var</th><th>Default</th><th><code>config.json</code> field</th><th>What it does</th></tr>
-      <tr>
-        <td><code>DARKMUX_TURN_DELAY_MS</code></td>
-        <td><code>0</code></td>
-        <td><code>runtime.turn_delay_ms</code></td>
-        <td>Rest between turns, recorded as <code>rest_ms</code>/<code>rests</code> beside an unchanged <code>wall_ms</code>. Clamped to half of <code>DARKMUX_INACTIVITY_TIMEOUT_SECONDS</code>, with a warning when the clamp fires.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOST_SAMPLER_INTERVAL_MS</code></td>
-        <td><code>5000</code></td>
-        <td><code>runtime.host_sampler_interval_ms</code></td>
-        <td>The serve daemon's host sampler cadence (CPU/memory/thermal/GPU from kernel counters, no model work). <code>0</code> disables it.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOOKS_ENABLED</code></td>
-        <td><code>false</code></td>
-        <td><code>hooks.enabled</code></td>
-        <td>The whole-feature gate. Rules have no env form.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOOKS_MAX_OUTBOX_MB</code></td>
-        <td><code>256</code></td>
-        <td><code>hooks.max_outbox_mb</code></td>
-        <td>Cap on one rule's undelivered bytes; further appends are dropped and counted. <code>0</code> disables the cap.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOOK_SECRET_&lt;rule-index&gt;</code></td>
-        <td>unset</td>
-        <td>— (a secret; never config.json)</td>
-        <td>A rule's HMAC-SHA256 secret, e.g. <code>DARKMUX_HOOK_SECRET_0</code> for <code>rules[0]</code>. Wins over the Keychain item. Never logged.</td>
-      </tr>
+      <tr><th>Setting</th><th>Default</th><th>What it does</th></tr>
+      <tr><td><code>runtime.turn_delay_ms</code><br><code>DARKMUX_TURN_DELAY_MS</code></td><td><code>0</code></td><td>Rest between turns, recorded as <code>rest_ms</code>/<code>rests</code> beside an unchanged <code>wall_ms</code>. Clamped to half of <code>DARKMUX_INACTIVITY_TIMEOUT_SECONDS</code>, with a warning when the clamp fires.</td></tr>
+      <tr><td><code>runtime.host_sampler_interval_ms</code><br><code>DARKMUX_HOST_SAMPLER_INTERVAL_MS</code></td><td><code>5000</code></td><td>The serve daemon's host sampler cadence (CPU/memory/thermal/GPU from kernel counters, no model work). <code>0</code> disables it.</td></tr>
+      <tr><td><code>hooks.enabled</code><br><code>DARKMUX_HOOKS_ENABLED</code></td><td><code>false</code></td><td>The whole-feature gate. Rules have no env form.</td></tr>
+      <tr><td><code>hooks.max_outbox_mb</code><br><code>DARKMUX_HOOKS_MAX_OUTBOX_MB</code></td><td><code>256</code></td><td>Cap on one rule's undelivered bytes; further appends are dropped and counted. <code>0</code> disables the cap.</td></tr>
+      <tr><td><code>DARKMUX_HOOK_SECRET_&lt;rule-index&gt;</code><br>no config key: it is a secret</td><td>unset</td><td>A rule's HMAC-SHA256 secret, e.g. <code>DARKMUX_HOOK_SECRET_0</code> for <code>rules[0]</code>. Wins over the Keychain item. Never logged.</td></tr>
     </table>
   </div>
 </section>
@@ -507,7 +412,7 @@ wc -l pr.diff        # the size the run was asked to review</code></pre>
   </a>
   <a href="claude.html" class="next">
     <span class="dir">Next ›</span>
-    <span class="title">Claude endpoints</span>
+    <span class="title">Hosted seats</span>
   </a>
 </nav>
 
