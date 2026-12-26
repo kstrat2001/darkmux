@@ -112,6 +112,38 @@ a:hover { text-decoration: underline; text-underline-offset: 3px; }
   margin-bottom: 12px;
 }
 .page-head .label .dot { color: var(--accent); padding: 0 4px; }
+/* "Copy page" button (added by copy.js). The label line keeps its room whether
+   or not the script has run, so the header never shifts. */
+.page-head .label {
+  position: relative;
+  display: flow-root;
+  min-height: 28px;
+  line-height: 20px;
+  padding: 4px 112px 4px 0;
+}
+.copy-page {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 96px;
+  height: 28px;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--muted);
+  font: 500 12px/1 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  transition: color .12s, border-color .12s;
+}
+.copy-page > span { grid-area: 1 / 1; }
+.copy-page:hover, .copy-page:focus-visible { color: var(--text); border-color: var(--accent); }
+.copy-page.copied { color: var(--good); border-color: var(--good); }
+.copy-page.failed { color: var(--warn); border-color: var(--warn); }
+.copy-page.copied .copy-page__rest, .copy-page.failed .copy-page__rest { visibility: hidden; }
+@media print { .copy-page { display: none; } }
 .page-head h1 {
   font-family: 'JetBrains Mono', monospace;
   font-size: clamp(36px, 6vw, 56px);
