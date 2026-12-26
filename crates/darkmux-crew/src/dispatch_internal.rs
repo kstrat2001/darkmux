@@ -4038,25 +4038,21 @@ fn join_sampler(
     }
 }
 
-/// (#3972) Docker, Seatbelt and Landlock all exit 125 when the sandbox could not be created or started
-/// (including when the sandbox name is already taken by another dispatch).
-const SANDBOX_NOT_STARTED_EXIT: i32 = 125;
-
-fn sandbox_not_started(status: &std::process::ExitStatus) -> bool {
-    status.code() == Some(SANDBOX_NOT_STARTED_EXIT)
-}
-
-/// Checks whether a child whose stdin write failed already exited 125 (e.g. name taken), waiting briefly
-/// for the exit status to become reapable so we never kill another dispatch's sandbox. Why: #3972.
-fn child_exited_not_started(child: &mut std::process::Child) -> bool {
-    for _ in 0..20 {
+/// The stderr of a child that ends within `grace`, with its status; `None` while it still runs.
+fn ended_within(child: &mut std::process::Child, grace: Duration) -> Option<(std::process::ExitStatus, String)> {
+    let deadline = Instant::now() + grace;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => return sandbox_not_started(&status),
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return false,
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => return None,
         }
+    };
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut stderr);
     }
-    false
+    Some((status, String::from_utf8_lossy(&stderr).into_owned()))
 }
 
 /// (#889, #2131) The tailer needs `stop_flag` on the failed-wait path, where nothing else ends its loop.
@@ -4530,6 +4526,25 @@ impl ContainerKillGuard {
     /// and a SIGKILLed CLI leaves the container `Up`.
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// Disarms when this dispatch has no sandbox left to stop: it exited, or another dispatch holds the name. Why: #3972.
+    fn settle(&mut self, status: &std::process::ExitStatus, stderr: &str) {
+        if status.success() || darkmux_sandbox::refused_for_taken_name(&self.sandbox, status, stderr) {
+            self.disarm();
+        }
+    }
+
+    /// [`Self::settle`] on an early return, where the refusal may still be on its way out.
+    fn settle_early(&mut self, child: &mut std::process::Child) {
+        if let Some((status, stderr)) = ended_within(child, Duration::from_millis(500)) {
+            self.settle(&status, &stderr);
+        }
+    }
+
+    /// The sandbox this dispatch must still stop, if any.
+    fn owned(&self) -> Option<&darkmux_sandbox::SandboxHandle> {
+        self.armed.then_some(&self.sandbox)
     }
 }
 
@@ -5779,8 +5794,8 @@ fn supervise_container(
     let (_observer_guards, threads) = match spawn_observers(opts, execution, run, &launched, &local_stop) {
         Ok(observers) => observers,
         Err(err) => {
-            if launched.child.get_mut().is_some_and(child_exited_not_started) {
-                launched.container_kill_guard.disarm();
+            if let Some(child) = launched.child.get_mut() {
+                launched.container_kill_guard.settle_early(child);
             }
             // (#3236) The sandbox is running and is stopped on the way out,
             // so its workspace is not read now: the record says so.
@@ -5801,7 +5816,7 @@ fn supervise_container(
         Err(e) => {
             // (#889, #2131) A failed wait may leave the container running: tear down the watchdog, sampler and tailer,
             // and kill it by name, before surfacing the error.
-            let trajectory_summary = threads.teardown(&launched.sandbox);
+            let trajectory_summary = threads.teardown(Some(&launched.sandbox));
             let err = anyhow::Error::from(e).context("waiting for darkmux-runtime container");
             close_ended_mid_run(bookend, &err, &trajectory_summary);
             // (#2131) No explicit deregister: the registration's Drop covers this return.
@@ -5812,21 +5827,13 @@ fn supervise_container(
     // (#3559) The sandbox is gone: a look now would read a reaped leader.
     drop(listener_watch);
 
-    // (#2233, #3972) Disarm on success (container exited) or 125 (sandbox never started, e.g. name taken
-    // by another dispatch — killing by name would terminate the live holder).
-    let not_started = sandbox_not_started(&output.status);
-    if output.status.success() || not_started {
-        launched.container_kill_guard.disarm();
-    }
+    // (#2233) `Ok` from the wait means the docker CLI exited, not the container.
+    launched.container_kill_guard.settle(&output.status, &String::from_utf8_lossy(&output.stderr));
 
     // (#2131) Killing the CLI leaves the container running, so it is killed by name too. Gated on a failed status
     // because the interrupt flag is sticky: a clean exit keeps its real result.
     if run_was_killed(&local_stop, output.status.success()) {
-        let trajectory_summary = if not_started {
-            threads.teardown_without_kill()
-        } else {
-            threads.teardown(&launched.sandbox)
-        };
+        let trajectory_summary = threads.teardown(launched.container_kill_guard.owned());
         stop_session_emitter(session_emitter.take());
         // (#2925) A stop scoped to this dispatch is reported as itself, not as a run-wide signal.
         let err = killed_mid_run_error(&launched.sandbox, &local_stop);
@@ -5947,7 +5954,7 @@ fn reap_bounded(child: &mut std::process::Child, grace: Duration, poll: Duration
 
 struct LaunchedContainer {
     // (#2640) Field order is drop order: the kill guard, then the pid registration, then the child.
-    /// (#2233, #3972) Armed from spawn; disarmed on a success exit status or 125 (sandbox never started).
+    /// (#2233) Armed from spawn; disarmed by [`ContainerKillGuard::settle`].
     container_kill_guard: ContainerKillGuard,
     /// (#2131) The child's pid, registered for `kill_all`.
     container_child_registration: PidRegistration,
@@ -6010,17 +6017,15 @@ fn launch_container(
     let container_child_pid = child.id();
     let container_child_registration = PidRegistration::new(container_child_pid);
 
-    // (#2233) Armed the moment the container exists, so an early `?` below never orphans it; disarmed only on
-    // a success status (or 125 when the sandbox was never created, #3972).
+    // (#2233) Armed the moment the container exists, so an early `?` below never orphans it; disarmed only by
+    // `settle`.
     let mut container_kill_guard = ContainerKillGuard::new(sandbox.clone());
 
     // (#1187) The secret goes over stdin at once: the runtime blocks reading it, and it never touches a file or
     // env var. It still lives in the runtime's memory (`auth_header_stdin`).
     if let Some(c) = child.get_mut() {
         if let Err(e) = pipe_auth_headers(c, remote_auth.take(), compactor_auth.take()) {
-            if child_exited_not_started(c) {
-                container_kill_guard.disarm();
-            }
+            container_kill_guard.settle_early(c);
             return Err(e);
         }
     }
@@ -6256,24 +6261,10 @@ struct ContainerThreads {
 }
 
 impl ContainerThreads {
-    fn teardown(self, sandbox: &darkmux_sandbox::SandboxHandle) -> TrajectorySummary {
+    /// `None` when this dispatch has no sandbox to stop. Why: #3972.
+    fn teardown(self, sandbox: Option<&darkmux_sandbox::SandboxHandle>) -> TrajectorySummary {
         teardown_container_threads(
-            Some(sandbox),
-            &self.watchdog_done,
-            self.watchdog_handle,
-            SamplerThread {
-                stop: &self.sampler_stop,
-                handle: self.sampler_handle,
-                bound: sampler_join_bound(),
-            },
-            &self.stop_flag,
-            self.tailer_handle,
-        )
-    }
-
-    fn teardown_without_kill(self) -> TrajectorySummary {
-        teardown_container_threads(
-            None,
+            sandbox,
             &self.watchdog_done,
             self.watchdog_handle,
             SamplerThread {

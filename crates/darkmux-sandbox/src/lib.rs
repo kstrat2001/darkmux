@@ -165,6 +165,25 @@ pub struct SandboxHandle {
     pub id: String,
 }
 
+/// Whether a start was refused because another sandbox holds the name, read from the backend's own message.
+/// Exit 125 alone is no proof: `docker run` also exits 125 when it loses a container still running. Why: #3972.
+pub fn refused_for_taken_name(handle: &SandboxHandle, status: &std::process::ExitStatus, stderr: &str) -> bool {
+    if status.code() != Some(125) {
+        return false;
+    }
+    let id = &handle.id;
+    let refusal = match handle.backend {
+        BackendKind::Docker => {
+            let names = [format!("container name \"/{id}\" is already in use"), format!("container name \"{id}\" is already in use")];
+            return stderr.lines().any(|l| names.iter().any(|n| l.contains(n.as_str())));
+        }
+        BackendKind::Seatbelt => "seatbelt: sandbox ",
+        BackendKind::Landlock => "landlock: sandbox ",
+    };
+    let ends = format!("/{id} exists");
+    stderr.lines().any(|l| l.starts_with(refusal) && l.ends_with(&ends))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Having {
     /// Carrying this label key, whatever its value.
@@ -627,5 +646,35 @@ mod tests {
         let stored = serde_json::to_string(&handle).unwrap();
         assert_eq!(stored, r#"{"backend":"docker","id":"darkmux-gate-1-0"}"#);
         assert_eq!(serde_json::from_str::<SandboxHandle>(&stored).unwrap(), handle);
+    }
+
+    fn ended(backend: BackendKind, code: &str, stderr: &str) -> bool {
+        let status = Command::new("/bin/sh").args(["-c", "exit $1", "sh", code]).status().unwrap();
+        refused_for_taken_name(&SandboxHandle { backend, id: "darkmux-a".into() }, &status, stderr)
+    }
+
+    /// Why: #3972.
+    #[test]
+    fn a_taken_name_is_read_from_dockers_own_refusal_not_from_exit_125() {
+        let conflict = "docker: Error response from daemon: Conflict. The container name \"/darkmux-a\" is already in use by container \"0f\".";
+        assert!(ended(BackendKind::Docker, "125", conflict));
+        assert!(!ended(BackendKind::Docker, "1", conflict), "a program's own output is not a refusal");
+        assert!(!ended(BackendKind::Docker, "125", "error waiting for container: unexpected EOF"));
+        assert!(!ended(BackendKind::Docker, "125", &conflict.replace("darkmux-a", "darkmux-ab")));
+    }
+
+    /// The scripts' own words, so rewording one breaks this. Why: #3972.
+    #[test]
+    fn a_taken_name_is_read_from_each_host_backends_own_script() {
+        let root = tempfile::TempDir::new().unwrap();
+        let d = root.path().join("darkmux-a");
+        std::fs::create_dir(&d).unwrap();
+        for (backend, script) in [(BackendKind::Seatbelt, seatbelt::PREPARE), (BackendKind::Landlock, landlock::PREPARE)] {
+            let out = Command::new("/bin/sh").arg("-c").arg(script).arg("sh").arg(&d).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let handle = |id: &str| SandboxHandle { backend, id: id.into() };
+            assert!(refused_for_taken_name(&handle("darkmux-a"), &out.status, &stderr), "{backend:?}: {stderr}");
+            assert!(!refused_for_taken_name(&handle("mux-a"), &out.status, &stderr), "{backend:?}");
+        }
     }
 }

@@ -5018,7 +5018,7 @@ fn not_added(why: String, left: &[String], path: &str) -> Refused {
         return conflict(why);
     }
     let left = left.join("; ");
-    eprintln!("darkmux client serve: adding {path} failed ({why}), and its changes could not all be put back: {left}");
+    eprintln!("darkmux client serve: changing {path} failed ({why}), and its changes could not all be put back: {left}");
     conflict(format!(
         "{why}; darkmux could not put the work copy back as it was, so it needs attention: {left}"
     ))

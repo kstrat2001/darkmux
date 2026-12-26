@@ -899,23 +899,124 @@ impl MissionTerminal {
     }
 }
 
-/// A recorded worktree/branch is owned only once `mission.worktree` has succeeded;
-/// legacy task-only phases (`Ok(vec![])`) keep their prior behavior, while unreadable step files fail closed. Why: #3743.
-fn phase_owns_worktree(mission_id: &str, phase_id: &str) -> bool {
-    let Ok(steps) = crew::lifecycle::load_steps_for_phase(mission_id, phase_id) else {
-        return false;
-    };
-    let mut worktree_steps = steps
-        .into_iter()
-        .filter(|s| s.kind == "mission.worktree")
-        .peekable();
-    if worktree_steps.peek().is_none() {
-        return true;
-    }
-    worktree_steps.any(|s| s.status == crew::types::NodeStatus::Complete)
+/// What the phase's step records say about its worktree. Why: #3743.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WorktreeRecord {
+    MadeAt(Option<u64>),
+    NotMade,
+    /// A phase from before steps were recorded.
+    NoStep,
 }
 
-/// `root` is used only when the phase's records name no main repo; `None` outside any git repo skips the git teardown. Why: #3457.
+/// Step files that cannot be read count as not made.
+fn worktree_record(mission_id: &str, phase_id: &str) -> WorktreeRecord {
+    let Ok(steps) = crew::lifecycle::load_steps_for_phase(mission_id, phase_id) else {
+        return WorktreeRecord::NotMade;
+    };
+    let mut made = steps.iter().filter(|s| s.kind == "mission.worktree").peekable();
+    if made.peek().is_none() {
+        return WorktreeRecord::NoStep;
+    }
+    made.find(|s| s.status == crew::types::NodeStatus::Complete)
+        .map_or(WorktreeRecord::NotMade, |s| WorktreeRecord::MadeAt(s.completed_ts))
+}
+
+/// Whether the worktree there now is the one this phase made, not a later run's at the same path:
+/// git writes `commondir` once, when it adds a worktree. Why: #3743.
+fn still_the_phases_worktree(root: &Path, wt_path: &Path, made_at: u64) -> bool {
+    let added = worktree_admin_dir(root, wt_path)
+        .ok()
+        .and_then(|admin| std::fs::metadata(admin.join("commondir")).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    added.is_some_and(|t| t.as_secs() <= made_at)
+}
+
+/// `abort --phase` on a finished phase removes only what an abandoned run made and left behind. Why: #3743.
+fn clean_up_finished_phase(root: &Path, mission: &crew::types::Mission, phase: &crew::types::Phase, conv: Option<&crate::conventions::Conventions>) {
+    let left = teardown_target(&mission.id, &phase.id, Some(root)).filter(|(_, wt)| wt.exists());
+    let Some((repo, wt)) = left else {
+        println!("{}", style::dim(&format!("phase {} is already {:?}: nothing to tear down", phase.id, phase.status)));
+        return;
+    };
+    let ours = match worktree_record(&mission.id, &phase.id) {
+        WorktreeRecord::MadeAt(Some(at)) => still_the_phases_worktree(&repo, &wt, at),
+        _ => false,
+    };
+    if ours && phase.status == crew::types::PhaseStatus::Abandoned {
+        teardown_phase_git(Some(root), mission, phase, conv, MissionTerminal::Abort);
+        return;
+    }
+    println!(
+        "{}",
+        style::warn(&format!(
+            "phase {} is already {:?}: left the worktree at {} alone. If nothing needs it: `git -C {} worktree remove {}`",
+            phase.id,
+            phase.status,
+            wt.display(),
+            repo.display(),
+            wt.display()
+        ))
+    );
+}
+
+/// The phase's branch and worktree, both `None` when there was nothing of the phase's to tear down.
+/// `root` is used only when the phase's records name no main repo; `None` outside any git repo skips it. Why: #3457.
+fn teardown_phase_git(
+    root: Option<&Path>,
+    mission: &crew::types::Mission,
+    phase: &crew::types::Phase,
+    conv: Option<&crate::conventions::Conventions>,
+    kind: MissionTerminal,
+) -> (Option<String>, Option<String>) {
+    let mission_id = &mission.id;
+    // The launch's actual worktree and branch; the main repo is the recorded one. Why: #1426, #3457.
+    let Some((root, wt_path)) = teardown_target(mission_id, &phase.id, root) else { return (None, None) };
+    if worktree_record(mission_id, &phase.id) == WorktreeRecord::NotMade {
+        if wt_path.exists() {
+            println!(
+                "{}",
+                style::dim(&format!("phase {}: this mission has no record of making {}, so it was left alone", phase.id, wt_path.display()))
+            );
+        }
+        return (None, None);
+    }
+    let root = root.as_path();
+    let wt_exists = wt_path.exists();
+    // A recorded branch is a real ref, never read from the worktree's HEAD the run could point anywhere. Why: #3457.
+    let admin = wt_exists.then(|| worktree_admin_dir(root, &wt_path));
+    // A name only derived from conventions is never confirmed: it may be an unrelated branch of the operator's.
+    let recorded_branch = resolve_run_branch(mission_id, &phase.id);
+    let confirmed = recorded_branch
+        .or_else(|| admin.as_ref().and_then(|a| a.as_ref().ok()).and_then(|a| checked_out_branch(root, a)));
+    let b = confirmed.clone().unwrap_or_else(|| conventions_branch(phase, mission, conv));
+
+    // Finalize never destroys unsaved work: skip its git teardown, warn, still close. `abort` destroys by intent. Why: #1463, #44.
+    let unsaved = kind == MissionTerminal::Finalize && admin.as_ref().is_some_and(|a| holds_unsaved_work(a, &wt_path));
+
+    if unsaved {
+        eprintln!(
+            "{}",
+            style::warn(&format!(
+                "worktree {} has uncommitted or unpushed work: SKIPPING its git teardown so \
+                 nothing is lost. Push/merge it, then remove it by hand: `git worktree remove \
+                 {}` + `git branch -D {}`. The phase still completes and the mission still \
+                 closes.",
+                wt_path.display(),
+                wt_path.display(),
+                confirmed.as_deref().unwrap_or("<its branch, from `git worktree list`>")
+            ))
+        );
+    } else {
+        match &admin {
+            Some(admin) => remove_phase_worktree(root, &wt_path, admin.as_ref().ok()),
+            None => println!("{}", style::dim(&format!("worktree {} already gone", wt_path.display()))),
+        }
+
+        delete_phase_branch(root, &wt_path, wt_exists, confirmed.as_deref(), &b);
+    }
+    (Some(b), Some(wt_path.display().to_string()))
+}
+
 fn teardown_and_terminate_phase(
     root: Option<&Path>,
     mission: &crew::types::Mission,
@@ -925,50 +1026,7 @@ fn teardown_and_terminate_phase(
 ) {
     use crew::types::PhaseStatus;
     let mission_id = &mission.id;
-
-    let mut branch: Option<String> = None;
-    let mut wt_display: Option<String> = None;
-    // The launch's actual worktree and branch; the main repo is the recorded one. Why: #1426, #3457, #3743.
-    if phase_owns_worktree(mission_id, &phase.id) {
-        if let Some((root, wt_path)) = teardown_target(mission_id, &phase.id, root) {
-        let root = root.as_path();
-        let wt_exists = wt_path.exists();
-        // A recorded branch is a real ref, never read from the worktree's HEAD the run could point anywhere. Why: #3457.
-        let admin = wt_exists.then(|| worktree_admin_dir(root, &wt_path));
-        // A name only derived from conventions is never confirmed: it may be an unrelated branch of the operator's.
-        let recorded_branch = resolve_run_branch(mission_id, &phase.id);
-        let confirmed = recorded_branch
-            .or_else(|| admin.as_ref().and_then(|a| a.as_ref().ok()).and_then(|a| checked_out_branch(root, a)));
-        let b = confirmed.clone().unwrap_or_else(|| conventions_branch(phase, mission, conv));
-
-        // Finalize never destroys unsaved work: skip its git teardown, warn, still close. `abort` destroys by intent. Why: #1463, #44.
-        let unsaved = kind == MissionTerminal::Finalize && admin.as_ref().is_some_and(|a| holds_unsaved_work(a, &wt_path));
-
-        if unsaved {
-            eprintln!(
-                "{}",
-                style::warn(&format!(
-                    "worktree {} has uncommitted or unpushed work: SKIPPING its git teardown so \
-                     nothing is lost. Push/merge it, then remove it by hand: `git worktree remove \
-                     {}` + `git branch -D {}`. The phase still completes and the mission still \
-                     closes.",
-                    wt_path.display(),
-                    wt_path.display(),
-                    confirmed.as_deref().unwrap_or("<its branch, from `git worktree list`>")
-                ))
-            );
-        } else {
-            match &admin {
-                Some(admin) => remove_phase_worktree(root, &wt_path, admin.as_ref().ok()),
-                None => println!("{}", style::dim(&format!("worktree {} already gone", wt_path.display()))),
-            }
-
-            delete_phase_branch(root, &wt_path, wt_exists, confirmed.as_deref(), &b);
-        }
-        wt_display = Some(wt_path.display().to_string());
-        branch = Some(b);
-        }
-    }
+    let (branch, wt_display) = teardown_phase_git(root, mission, phase, conv, kind);
 
     // `phase_start_for_reconcile`: it must succeed on an already-terminal mission. Why: #1507.
     let flip = match kind {
@@ -1150,21 +1208,15 @@ pub fn abort(mission_id: &str, phase_id: Option<&str>) -> Result<i32> {
     let phases = load_phases()?;
     let phase = resolve_phase(&phases, &mission.phase_ids, mission_id, Some(phase_id))?;
 
-    // Already-terminal phases keep their outcome and never trigger git teardown. Why: #3743.
+    let root = repo_root()?;
+    let conv = crate::conventions::load(&root);
+
+    // A finished phase keeps its outcome. Why: #3743.
     if matches!(phase.status, crew::types::PhaseStatus::Complete | crew::types::PhaseStatus::Abandoned) {
-        println!(
-            "{}",
-            style::dim(&format!(
-                "phase {} is already {:?} (terminal): nothing to tear down",
-                phase.id, phase.status
-            ))
-        );
+        clean_up_finished_phase(&root, mission, &phase, conv.as_ref());
         finalize_mission_if_complete(mission_id);
         return Ok(0);
     }
-
-    let root = repo_root()?;
-    let conv = crate::conventions::load(&root);
 
     println!(
         "{}",
