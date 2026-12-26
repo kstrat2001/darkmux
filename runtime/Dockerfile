@@ -69,8 +69,11 @@ FROM alpine:3.22
 #   py3-pip    — for workloads that need third-party Python packages
 #                (pytest, requests, etc.); operators install per-dispatch
 #                or per-sandbox as needed.
+#   coreutils  — GNU `timeout` (exits 124 and signals the group); busybox's
+#                applet leaves bash timeouts reported as exit -1 (#3783).
 RUN apk add --no-cache \
         bash \
+        coreutils \
         jq \
         ripgrep \
         findutils \

@@ -148,7 +148,7 @@ pub fn classify_outcome(tool_name: &str, result: &str) -> ToolOutcome {
             if code == 0 {
                 return ToolOutcome::Ok;
             }
-            if result.contains("(TIMED OUT") {
+            if rest.lines().next().unwrap_or("").contains("(TIMED OUT") {
                 return ToolOutcome::Failed {
                     reason: "the command timed out before completing".to_string(),
                 };
@@ -592,6 +592,13 @@ mod tests {
         // #905: a command's own exit 124 is not a timeout.
         let own = "exit: 124\n--- stdout ---\nmy tool uses 124 for 'nothing to do'\n--- stderr ---\n";
         assert_eq!(classify_outcome("bash", own), ToolOutcome::Reported { exit_code: 124 });
+    }
+
+    /// Only the runner's own first line says a command timed out. Why: #3783.
+    #[test]
+    fn a_failing_command_that_prints_the_timeout_words_is_still_reported() {
+        let red = "exit: 1\n--- stdout ---\njob 4 (TIMED OUT after 30s)\n--- stderr ---\n";
+        assert_eq!(classify_outcome("bash", red), ToolOutcome::Reported { exit_code: 1 });
     }
 
     #[test]
