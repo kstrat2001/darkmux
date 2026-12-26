@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
+use darkmux_profiles::registry_write::{self, WriteError};
 use darkmux_types::config::DarkmuxConfig;
 use darkmux_types::config_enum::{self, EnumSetting};
 use darkmux_types::paths::{ResolveScope, resolve};
@@ -347,7 +348,7 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     let parsed = parse_value(ty, value).map_err(|e| anyhow!("invalid value for `{key}`: {e}"))?;
     check_value(key, value)?;
 
-    update_config_locked(path, |root| {
+    update_config(path, |root| {
         set_path(root, key, parsed.clone());
 
         // The result must still deserialize, so a write never produces a config the loader rejects.
@@ -669,105 +670,35 @@ pub(crate) fn load_object_for_write(path: &Path) -> Result<Value> {
     Ok(root)
 }
 
-/// Resolves a symlink target (refusing dangling links) and locks its sidecar `.lock` file. Why: #3722.
-fn config_target_and_lock(path: &Path) -> Result<(std::path::PathBuf, darkmux_types::flock::FlockGuard)> {
-    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-    let target = match std::fs::canonicalize(path) {
-        Ok(real) => real,
-        Err(_) if is_link => {
-            let points_to = std::fs::read_link(path)
-                .map(|t| t.display().to_string())
-                .unwrap_or_else(|_| "?".into());
-            bail!(
-                "{} is a symlink to {points_to}, which does not exist; restore that file or remove the link",
-                path.display()
-            );
-        }
-        Err(_) => path.to_path_buf(),
-    };
-    create_private_parent(&target)?;
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.json".into());
-    let guard = darkmux_types::flock::lock_exclusive(&target.with_file_name(format!("{name}.lock")))?;
-    Ok((target, guard))
+fn write_failed(path: &Path, e: WriteError) -> anyhow::Error {
+    match e {
+        WriteError::Changed => anyhow!("{} changed since it was read; nothing was written. Run it again", path.display()),
+        WriteError::Failed(why) => anyhow!(why),
+    }
 }
 
-fn write_config_atomic(target: &Path, text: &str) -> Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    if target.exists() {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(target)
-            .with_context(|| format!("writing {}", target.display()))?;
-    }
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config.json".into());
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_file_name(format!(".{name}.{}.{nanos}.{seq}.tmp", std::process::id()));
-    let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        if let Ok(meta) = std::fs::metadata(target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, target)
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("writing {}", target.display()));
-    }
-    Ok(())
+fn config_text(root: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(root).context("serializing config.json")? + "\n")
 }
 
-/// Serializes every `config.json` read-modify-write under one flock and atomic rename. Why: #3722.
-pub(crate) fn update_config_locked<T>(
-    path: &Path,
-    mutate: impl FnOnce(&mut Value) -> Result<Option<T>>,
-) -> Result<Option<T>> {
-    let (target, _guard) = config_target_and_lock(path)?;
-    let mut root = load_object_for_write(&target)?;
-    let Some(out) = mutate(&mut root)? else {
-        return Ok(None);
-    };
-    let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")? + "\n";
-    write_config_atomic(&target, &pretty)?;
+/// One hold of the file's lock from the read to the write; `mutate` returning `None` writes nothing. Why: #3722.
+pub(crate) fn update_config<T>(path: &Path, mutate: impl FnOnce(&mut Value) -> Result<Option<T>>) -> Result<Option<T>> {
+    create_private_parent(path)?;
+    let _held = registry_write::lock(path).map_err(|e| write_failed(path, e))?;
+    let before = registry_write::read_now(path).map_err(|e| write_failed(path, e))?;
+    let mut root = load_object_for_write(path)?;
+    let Some(out) = mutate(&mut root)? else { return Ok(None) };
+    registry_write::replace_locked(path, before.as_deref(), &config_text(&root)?).map_err(|e| write_failed(path, e))?;
     Ok(Some(out))
 }
 
-/// Precondition checked under `config.json.lock` before atomic rename. Why: #3722.
-pub(crate) enum ConfigExpected<'a> {
-    Absent,
-    Bytes(&'a [u8]),
-}
-
-/// Writes `value` atomically under the config lock only when the file matches `expected`. Why: #3722.
-pub(crate) fn write_config_if_unchanged(
-    path: &Path,
-    expected: ConfigExpected<'_>,
-    value: &Value,
-) -> Result<bool> {
-    let (target, _guard) = config_target_and_lock(path)?;
-    let matches = match expected {
-        ConfigExpected::Absent => !target.exists(),
-        ConfigExpected::Bytes(want) => std::fs::read(&target).ok().as_deref() == Some(want),
-    };
-    if !matches {
-        return Ok(false);
+/// `false`, and nothing written, when the file no longer holds `expected` (`None`: no file). Why: #3722.
+pub(crate) fn replace_config(path: &Path, expected: Option<&str>, value: &Value) -> Result<bool> {
+    match registry_write::replace(path, expected, &config_text(value)?) {
+        Ok(()) => Ok(true),
+        Err(WriteError::Changed) => Ok(false),
+        Err(e) => Err(write_failed(path, e)),
     }
-    let pretty = serde_json::to_string_pretty(value).context("serializing config.json")? + "\n";
-    write_config_atomic(&target, &pretty)?;
-    Ok(true)
 }
 
 fn parse_value(ty: Ty, raw: &str) -> Result<Value> {
@@ -1775,6 +1706,43 @@ mod tests {
             assert_eq!(parsed["machine_id"], "box-a", "round {round} lost machine_id: {parsed}");
             assert_eq!(parsed["lmstudio_url"], "http://127.0.0.1:1234", "round {round} lost lmstudio_url: {parsed}");
         }
+    }
+
+    /// The write goes through the link, and the file keeps its mode. Why: #3722.
+    #[test]
+    fn config_set_writes_the_file_a_link_points_at_and_refuses_one_that_points_nowhere() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("dotfiles.json"), dir.path().join("config.json"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refused = set_at(&link, "machine_id", "box").unwrap_err().to_string();
+        assert!(refused.contains("is a symlink to") && refused.contains("dotfiles.json"), "{refused}");
+        assert!(!real.exists(), "nothing is made at the far end");
+
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        set_at(&link, "machine_id", "box").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&real).unwrap()).unwrap()["machine_id"], "box");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// An editor takes no lock, so the write also compares with what it read. Why: #3722.
+    #[test]
+    fn an_edit_made_during_an_update_is_kept_and_the_update_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let by_hand = r#"{"machine_id":"by-hand"}"#;
+        let refused = update_config(&path, |root| {
+            std::fs::write(&path, by_hand)?;
+            set_path(root, "machine_id", Value::from("ours"));
+            Ok(Some(()))
+        });
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("config.json changed since it was read; nothing was written"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
     }
 
     /// Canary for the secret-in-file tests. Not a credential — it exists so an

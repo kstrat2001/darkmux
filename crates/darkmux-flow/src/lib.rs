@@ -671,7 +671,7 @@ fn keychain_hook_secret(_item: &str) -> Option<String> {
     None
 }
 
-/// Three-state hook secret resolution so an unreadable Keychain item never degrades to unsigned: #3986.
+/// Not configured and unreadable are different answers, so a rule set to sign never posts unsigned. Why: #3986.
 #[derive(Debug, Clone)]
 pub enum ResolvedHookSecret {
     NotConfigured,
@@ -679,7 +679,7 @@ pub enum ResolvedHookSecret {
     Unreadable { item: String },
 }
 
-/// Env secret, then the rule's Keychain item (distinguishing unreadable from unconfigured): #2135, #3986.
+/// Env secret, then the rule's Keychain item, then not configured: #2135, #3986.
 pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> ResolvedHookSecret {
     let env_key = format!("DARKMUX_HOOK_SECRET_{rule_index}");
     // Why: #2643.
@@ -691,45 +691,26 @@ pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str
     let Some(item) = keychain_item.map(str::trim).filter(|s| !s.is_empty()) else {
         return ResolvedHookSecret::NotConfigured;
     };
+    keychain_backed(item)
+}
+
+pub(crate) fn keychain_backed(item: &str) -> ResolvedHookSecret {
     match keychain_hook_secret(item) {
         Some(secret) => ResolvedHookSecret::Ready(RawHookSecret::new(secret)),
         None => ResolvedHookSecret::Unreadable { item: item.to_string() },
     }
 }
 
-/// Env secret, then the rule's Keychain item, then unsigned: #2135.
-pub fn hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> Option<RawHookSecret> {
-    match resolve_hook_signing_secret(rule_index, keychain_item) {
-        ResolvedHookSecret::Ready(secret) => Some(secret),
-        ResolvedHookSecret::NotConfigured | ResolvedHookSecret::Unreadable { .. } => None,
-    }
-}
-
 // Why header values reuse `RawHookSecret`, with `is_secret` beside it: #2183.
 
-/// Three-state header resolution so an unreadable Keychain header stalls delivery instead of dropping: #2183, #3986.
+/// `true` for a Keychain value, which no dump may show: #2183, #3986.
 pub fn resolve_hook_header_secret(v: &darkmux_types::config::HeaderValue) -> (bool, ResolvedHookSecret) {
     match v {
         darkmux_types::config::HeaderValue::Literal(s) => {
             (false, ResolvedHookSecret::Ready(RawHookSecret::new(s.clone())))
         }
-        darkmux_types::config::HeaderValue::Keychain { keychain_item } => {
-            match keychain_hook_secret(keychain_item) {
-                Some(secret) => (true, ResolvedHookSecret::Ready(RawHookSecret::new(secret))),
-                None => (true, ResolvedHookSecret::Unreadable { item: keychain_item.clone() }),
-            }
-        }
+        darkmux_types::config::HeaderValue::Keychain { keychain_item } => (true, keychain_backed(keychain_item)),
     }
-}
-
-/// An unreadable Keychain value drops the header at delivery, never sends it empty: #2183.
-pub fn resolve_hook_header_value(v: &darkmux_types::config::HeaderValue) -> (bool, Option<RawHookSecret>) {
-    let (is_secret, resolved) = resolve_hook_header_secret(v);
-    let val = match resolved {
-        ResolvedHookSecret::Ready(s) => Some(s),
-        ResolvedHookSecret::NotConfigured | ResolvedHookSecret::Unreadable { .. } => None,
-    };
-    (is_secret, val)
 }
 
 /// Ephemeral by design (MAXLEN drops old records), never the audit substrate: #162, #163.
@@ -1592,7 +1573,8 @@ pub(crate) fn record_to(sink: &dyn FlowSink, record: FlowRecord) -> Result<()> {
     sink.write(&rec)
 }
 
-/// Why the header and first record go in one `create_new` write, then `sync_all`: #66.
+/// The creator appends the header and its record in one write, then `sync_all`. A racing writer's record can
+/// land first, so the header is not always line 1. Why: #66, #3735.
 pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1605,15 +1587,15 @@ pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
     let header_line = schema_header_line()?;
     let record_line = serde_json::to_string(record)?;
 
-    // Owner-only on the create that wins the race; `.append(true)` ensures a concurrent appender
-    // can never be overwritten at offset 0: #2451, #3735.
+    // Owner-only on the create that wins the race; an existing 0o644 file is not chmod'ed: #2451.
+    // Appending, so it never writes over a racing writer's record: #3735.
     #[cfg(unix)]
     let opened = {
         use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new().create_new(true).write(true).append(true).mode(0o600).open(path)
+        fs::OpenOptions::new().create_new(true).append(true).mode(0o600).open(path)
     };
     #[cfg(not(unix))]
-    let opened = fs::OpenOptions::new().create_new(true).write(true).append(true).open(path);
+    let opened = fs::OpenOptions::new().create_new(true).append(true).open(path);
     match opened {
         Ok(mut file) => {
             file.write_all(format!("{header_line}\n{record_line}\n").as_bytes())
@@ -1685,7 +1667,7 @@ mod tests {
                     let p = path.clone();
                     let b = barrier.clone();
                     std::thread::spawn(move || {
-                        let run = darkmux_types::session_id::RunId::standalone(&format!("s-{round}-{i}")).unwrap();
+                        let run = darkmux_types::session_id::RunId::standalone(format!("s-{round}-{i}")).unwrap();
                         let session = darkmux_types::session_id::SessionId::adhoc(run, "coder", "n");
                         let rec = FlowRecord::for_session(
                             &session,

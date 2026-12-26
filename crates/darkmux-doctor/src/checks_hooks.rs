@@ -2,7 +2,7 @@
 //! status and a row for outbox files no rule owns: #2093.
 
 use crate::{Check, Status};
-use darkmux_flow::hooks::HookRuleSummary;
+use darkmux_flow::hooks::{HookRuleSummary, StallReason};
 use darkmux_flow::{FlowAction, FlowScope};
 use darkmux_types::config::{HookMatch, HookRule};
 use std::collections::HashSet;
@@ -187,14 +187,7 @@ fn dropped_writes_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
 
 /// The rule has stopped attempting deliveries.
 fn stalled_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
-    s.stalled.then(|| {
-        RuleFlag::warn(format!(
-            "STALLED: {} consecutive cursor-write failure(s); the drainer has stopped attempting new \
-             deliveries for this rule until its cursor file becomes writable again",
-            s.cursor_write_failures
-        ))
-        .delivery()
-    })
+    s.stall.map(|why| RuleFlag::warn(format!("STALLED: {}", why.describe(s.index, s.cursor_write_failures))).delivery())
 }
 
 /// Invalid JSON, never redelivered.
@@ -244,7 +237,8 @@ fn receiver_reason_lines(s: &HookRuleSummary) -> Vec<String> {
 /// The current state: a successful delivery clears `last_error`. Its text stays out of the message, since a
 /// refused redirect embeds the receiver's `Location`: see [`receiver_reason_lines`].
 fn giving_up_flag(s: &HookRuleSummary) -> Option<RuleFlag> {
-    s.last_error.as_ref().map(|_| RuleFlag::warn("deliveries are giving up: the last error is below").delivery())
+    // A stalled rule gives up on nothing: its records wait: #3986.
+    s.last_error.as_ref().filter(|_| s.stall.is_none()).map(|_| RuleFlag::warn("deliveries are giving up: the last error is below").delivery())
 }
 
 /// Sanitized and width-bounded: #2694.
@@ -308,6 +302,11 @@ fn target_kind(s: &HookRuleSummary) -> &'static str {
 fn signing(s: &HookRuleSummary) -> &'static str {
     if s.is_file || s.destination_problem.is_some() {
         "n/a"
+    } else if s.signed && s.stall == Some(StallReason::SigningSecretUnreadable) {
+        "signing secret unreadable"
+    } else if s.signed && s.last_delivery_ts.is_none() {
+        // No drainer has read the secret for a delivery yet, and doctor does not: #2135, #3986.
+        "signing configured"
     } else if s.signed {
         "signed"
     } else {
@@ -602,7 +601,7 @@ mod tests {
         let checks = build_hooks_check(true, "config.json", &rules, tmp.path(), std::path::Path::new(TEST_CONFIG_PATH));
         let rule = checks.iter().find(|c| c.name == "hooks.rule.0").unwrap();
         assert_eq!(rule.status, Status::Pass, "{}", rule.message);
-        assert!(rule.message.contains("[tailnet, signed]"), "{}", rule.message);
+        assert!(rule.message.contains("[tailnet, signing configured]"), "{}", rule.message);
     }
 
     /// Why: #2093.
@@ -1137,6 +1136,32 @@ mod tests {
         let row = named(&checks, "hooks.rule.0");
         assert_eq!(row.status, Status::Warn);
         assert!(row.message.contains("[STALLED: 3 consecutive cursor-write failure(s);"), "{}", row.message);
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_rule_waiting_for_its_secret_says_so_and_never_reads_signed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut rule = hook_rule(Some(&live_action()), Some(LOOPBACK));
+        rule.signing_secret_keychain_item = Some("darkmux-hook-0".into());
+        let before = checks_for(std::slice::from_ref(&rule), tmp.path());
+        assert!(named(&before, "hooks.rule.0").message.contains("[loopback, signing configured]"), "nothing has read it yet");
+
+        let sidecar = tmp.path().join(format!("{}.last", key_of(&rule)));
+        let error = "signing secret keychain item `darkmux-hook-0` is unreadable";
+        for (reason, signing) in [("signing_secret_unreadable", "signing secret unreadable"), ("header_unreadable", "signed")] {
+            let status = format!(r#"{{"ts":"2026-01-01T00:00:00Z","ok":false,"error":"{error}","stalled":true,"stall_reason":"{reason}"}}"#);
+            std::fs::write(&sidecar, status).unwrap();
+            let checks = checks_for(std::slice::from_ref(&rule), tmp.path());
+            let row = named(&checks, "hooks.rule.0");
+            assert_eq!(row.status, Status::Warn);
+            assert!(row.message.contains(&format!("[loopback, {signing}]")), "{}", row.message);
+            assert!(row.message.contains("cannot be read, and nothing is sent"), "{}", row.message);
+            for untrue in ["cursor", "giving up"] {
+                assert!(!row.message.contains(untrue), "{untrue}: {}", row.message);
+            }
+            assert!(row.hint.as_deref().is_some_and(|h| h.contains("signing secret keychain item")), "{:?}", row.hint);
+        }
     }
 
     #[test]
