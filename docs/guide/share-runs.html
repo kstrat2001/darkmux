@@ -68,8 +68,8 @@ darkmux doctor</code></pre>
     <p>On Omarchy, darkmux uses neither Homebrew nor LM Studio, so the setup is longer. The <a href="omarchy.html">Omarchy page</a> covers three things:</p>
     <ul>
       <li>darkmux built from the release tag, by its Build and install section, so the build counts as a release;</li>
-      <li>a local model server on the Apple GPU;</li>
-      <li>Docker Engine, with the model server listening on the Docker bridge so the run's container can reach it.</li>
+      <li>a local model server on the Apple GPU, and a darkmux profile that points at it;</li>
+      <li>Docker, only if you choose it: on kernel 6.12 or later with unprivileged user namespaces, runs use darkmux's own Landlock sandbox.</li>
     </ul>
     <p>Its endpoint config includes <code>"hardware": "submitting-machine"</code>, which says this Mac serves the model. Without it, <code>darkmux lab submit</code> refuses the run and asks for <code>--hardware</code>.</p>
     <p>Pick a model that fits your RAM with room to spare. <code>darkmux doctor</code> warns on its macOS-only checks there; that is expected.</p>
@@ -213,11 +213,10 @@ Rules for a run that counts:
   get a pass. A failed run is a result, and it can be shared.
 
 Steps:
-1. Check darkmux --version, that Docker is running and I am in the docker
-   group, and that the model server answers. Fix anything missing by following
-   the Omarchy guide: the server must listen on the Docker bridge and the
-   profile must point at it, so the run's container can reach it. Then run
-   darkmux doctor. Warnings on checks that only apply to macOS are expected.
+1. Check darkmux --version, that the model server answers, and that the
+   profile points at it. Fix anything missing by following the Omarchy guide.
+   Docker is needed only if runtime.sandbox is docker. Then run darkmux
+   doctor. Warnings on checks that only apply to macOS are expected.
 2. If I don't have upload access on darkmux evals yet, ask me to request it now
    on the Tokens tab of https://evals.darkmux.com/account. The maintainer grants
    it, and I get an email either way. The run can go ahead while I wait.
