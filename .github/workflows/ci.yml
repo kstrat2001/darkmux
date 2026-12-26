@@ -786,8 +786,7 @@ jobs:
               # when the thing it guards is renamed or replaced.
               - 'crates/darkmux-serve/assets/**'
               - 'docs/demo/**'
-              - 'tests/fixtures/xss-flow.jsonl'
-              - 'tests/fixtures/lifecycle-flow.jsonl'
+              - 'tests/fixtures/**'
               - 'tests/e2e/**'
               - '.github/workflows/ci.yml'
 
@@ -1166,6 +1165,11 @@ jobs:
         # workflow-path, expiry or name check, or any part of the binding of a
         # record to the tree its run demonstrably tested, turns it red.
         run: python3 scripts/ci-tree-pass.py --self-test
+      - name: Demo world build and export self-tests (#3806)
+        # What a rebuild deletes, and which exports are refused. The live half needs a daemon.
+        run: |
+          python3 scripts/demo-env/build.py --self-test
+          python3 scripts/demo-env/export_static.py --self-test
       - name: No tracked file is one .gitignore says to ignore
         # Self-maintaining: it needs no list of its own, so it cannot drift
         # from `.gitignore` the way a second pattern list would. It catches
@@ -1250,7 +1254,7 @@ jobs:
           predicate-quantifier: 'every'
           filters: |
             ui:
-              - '{ui/**,tests/parity/**,crates/darkmux-serve/assets/**,.github/workflows/ci.yml,scripts/slop-chop/**,scripts/complexity-ratchet.py,scripts/complexity-baseline.json,scripts/complexity-allowlist.json,scripts/ts-function-key.mjs,scripts/ts-function-key.test.mjs}'
+              - '{ui/**,tests/fixtures/**,tests/parity/**,crates/darkmux-serve/assets/**,.github/workflows/ci.yml,scripts/slop-chop/**,scripts/complexity-ratchet.py,scripts/complexity-baseline.json,scripts/complexity-allowlist.json,scripts/ts-function-key.mjs,scripts/ts-function-key.test.mjs}'
               - '!**/CLAUDE.md'
 
       - name: Install bun

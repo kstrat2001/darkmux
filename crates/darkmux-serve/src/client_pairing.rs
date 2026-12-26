@@ -1083,6 +1083,7 @@ pub async fn bind_listener(port: u16) -> std::io::Result<tokio::net::TcpListener
 }
 
 pub fn run(port: u16) -> Result<()> {
+    darkmux_types::config_enum::name_this_process("`darkmux client serve`");
     preflight()?;
     let state = ClientServerState::production()?;
     state.store.read()?;

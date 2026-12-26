@@ -39,82 +39,16 @@ pub(crate) fn emit_step_result(
     ));
 }
 
-/// The first `git worktree list` entry, never `--show-toplevel`: inside a phase worktree that is the phase dir.
-/// Launch and teardown must agree on the repo name. Why: #846.
+/// Never `--show-toplevel`: inside a phase worktree that is the phase dir, and launch and teardown must agree on
+/// the repo name. Why: #846, #3800.
 pub(crate) fn repo_root() -> Result<PathBuf> {
     let here = std::env::current_dir().context("reading the current directory")?;
-    let out = HostGit::trusted(here)
-        .output(&["worktree", "list", "--porcelain"])
-        .context("running `git worktree list --porcelain`")?;
-    if !out.status.success() {
-        bail!(
-            "`darkmux mission` must be invoked from inside a git repository \
-             (git worktree list failed). cd into the engagement's repo first."
-        );
-    }
-    parse_main_worktree(&String::from_utf8_lossy(&out.stdout))
-        .ok_or_else(|| anyhow::anyhow!("git worktree list reported no main working tree"))
-}
-
-fn parse_main_worktree(porcelain: &str) -> Option<PathBuf> {
-    porcelain
-        .lines()
-        .find_map(|l| l.strip_prefix("worktree "))
-        // No `.trim()`: an unquoted path whose name ends in whitespace must round-trip intact.
-        .filter(|p| !p.is_empty())
-        .map(decode_git_path)
-}
-
-/// git C-quotes a path with unusual bytes when `core.quotePath` is on; an unquoted path is verbatim. Why: #907.
-fn decode_git_path(raw: &str) -> PathBuf {
-    if raw.len() < 2 || !raw.starts_with('"') || !raw.ends_with('"') {
-        return PathBuf::from(raw);
-    }
-    let bytes = &raw.as_bytes()[1..raw.len() - 1];
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'n' => { out.push(b'\n'); i += 2; }
-                b't' => { out.push(b'\t'); i += 2; }
-                b'r' => { out.push(b'\r'); i += 2; }
-                b'"' => { out.push(b'"'); i += 2; }
-                b'\\' => { out.push(b'\\'); i += 2; }
-                b'0'..=b'7' => {
-                    let mut val: u32 = 0;
-                    let mut n = 0;
-                    let mut j = i + 1;
-                    while n < 3 && j < bytes.len() && bytes[j].is_ascii_digit() && bytes[j] < b'8' {
-                        val = val * 8 + u32::from(bytes[j] - b'0');
-                        j += 1;
-                        n += 1;
-                    }
-                    out.push(val as u8);
-                    i = j;
-                }
-                _ => { out.push(bytes[i]); i += 1; }
-            }
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    // git octal-escapes raw UTF-8 bytes; anything else falls back to the OS-native byte path.
-    match String::from_utf8(out) {
-        Ok(s) => PathBuf::from(s),
-        Err(e) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStringExt;
-                PathBuf::from(std::ffi::OsString::from_vec(e.into_bytes()))
-            }
-            #[cfg(not(unix))]
-            {
-                PathBuf::from(String::from_utf8_lossy(&e.into_bytes()).into_owned())
-            }
-        }
-    }
+    darkmux_types::checkout::repo_checkout(&here).ok_or_else(|| {
+        anyhow!(
+            "`darkmux mission` must be invoked from inside a checkout of a git repository. cd into the engagement's \
+             repo first."
+        )
+    })
 }
 
 /// Outside the main working tree: git refuses a nested worktree, and teardown recomputes the path.
@@ -1714,11 +1648,11 @@ fn mission_cautions(
 /// Both tiers read straight from SQLite; a missing or locked store reads as no lessons, never an error. Why: #994.
 fn engagement_lessons(intent: &std::collections::HashSet<String>) -> Vec<String> {
     use crew::lessons;
-    let repo_path = lessons::repo_db_path();
+    let repo_path = lessons::repo_db_path().ok();
     let global_path = lessons::global_db_path();
-    let mut entries = lessons::load_entries_best_effort(&repo_path);
-    // `$DARKMUX_HOME` collapses both tiers to one path — don't inject twice.
-    if global_path != repo_path {
+    let mut entries = repo_path.as_deref().map(lessons::load_entries_best_effort).unwrap_or_default();
+    // `$DARKMUX_HOME` collapses both tiers to one path: don't inject twice.
+    if repo_path.as_ref() != Some(&global_path) {
         entries.extend(lessons::load_entries_best_effort(&global_path));
     }
     // File-in-play first; the stable sort keeps the store's order within each group. Why: #1002.

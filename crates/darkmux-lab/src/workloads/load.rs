@@ -1,7 +1,7 @@
 //! Search order: registered evals, user dir, on-disk templates, embedded. No tier reads the shell's cwd.
 //! Why: #3361, #2553, #2590.
 
-use crate::workloads::types::{LoadedWorkload, WorkloadManifest, WorkloadSource};
+use crate::workloads::types::{EvalDocument, LoadedWorkload, WorkloadManifest, WorkloadSource};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeSet;
 use std::env;
@@ -138,7 +138,15 @@ fn load_from_evals(id: &str, homes: &[EvalHome]) -> Result<Option<LoadedWorkload
             several.iter().map(|(h, _)| format!("`{}`", h.name)).collect::<Vec<_>>().join(", ")
         ),
     };
-    let loaded = parse(doc, WorkloadSource::Eval)?;
+    let raw = read_document(doc)?;
+    let mut loaded = parse_read(doc, &raw, WorkloadSource::Eval)?;
+    check_eval_binding(id, home, doc, &loaded)?;
+    loaded.eval_document = Some(eval_document(home, doc, &raw)?);
+    Ok(Some(loaded))
+}
+
+/// The document names the workload asked for and binds the fixture that defines it.
+fn check_eval_binding(id: &str, home: &EvalHome, doc: &Path, loaded: &LoadedWorkload) -> Result<()> {
     if loaded.manifest.workload.id != id {
         bail!(
             "workload document {} declares id \"{}\" but is named for \"{id}\"; \
@@ -158,7 +166,19 @@ fn load_from_evals(id: &str, homes: &[EvalHome]) -> Result<Option<LoadedWorkload
             home.satisfies
         );
     }
-    Ok(Some(loaded))
+    Ok(())
+}
+
+fn eval_document(home: &EvalHome, doc: &Path, raw: &str) -> Result<EvalDocument> {
+    let inside = doc
+        .strip_prefix(&home.fixture_dir)
+        .map_err(|_| anyhow!("{} is not inside the fixture {}", doc.display(), home.fixture_dir.display()))?;
+    let parts: Vec<_> = inside.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    Ok(EvalDocument {
+        eval_dir: home.eval_dir.clone(),
+        workload_path: parts.join("/"),
+        workload_sha256: crate::lab::submit::sha256::hex(raw.as_bytes()),
+    })
 }
 
 pub(crate) fn load(id: &str, user_dir: Option<&Path>) -> Result<LoadedWorkload> {
@@ -317,9 +337,15 @@ fn find_in_dir(dir: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn parse(path: &Path, source: WorkloadSource) -> Result<LoadedWorkload> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("reading workload manifest at {}", path.display()))?;
-    let manifest: WorkloadManifest = serde_json::from_str(&raw)
+    parse_read(path, &read_document(path)?, source)
+}
+
+fn read_document(path: &Path) -> Result<String> {
+    fs::read_to_string(path).with_context(|| format!("reading workload manifest at {}", path.display()))
+}
+
+fn parse_read(path: &Path, raw: &str, source: WorkloadSource) -> Result<LoadedWorkload> {
+    let manifest: WorkloadManifest = serde_json::from_str(raw)
         .with_context(|| format!("parsing workload JSON at {}", path.display()))?;
     let base_dir = path
         .parent()
@@ -332,6 +358,7 @@ fn parse(path: &Path, source: WorkloadSource) -> Result<LoadedWorkload> {
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     })
 }
 
@@ -364,6 +391,7 @@ fn parse_str(raw: &str, id: &str) -> Result<LoadedWorkload> {
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     })
 }
 

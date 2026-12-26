@@ -91,3 +91,26 @@ fn known_fixture_check_accepts_the_real_pair() {
     ];
     assert!(check_known_fixtures_present(&checked).is_ok());
 }
+
+fn reads_fixtures(dir: &Path) -> bool {
+    fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display())).flatten().any(|e| {
+        let path = e.path();
+        match path.is_dir() {
+            true => e.file_name() != "node_modules" && reads_fixtures(&path),
+            false => fs::read_to_string(&path).is_ok_and(|t| t.contains("tests/fixtures/") || t.contains("'fixtures'")),
+        }
+    })
+}
+
+/// A job skipped by its path filter reports green, so its filter names every fixture it reads. Why: #3802.
+#[test]
+fn a_path_filtered_viewer_job_runs_when_a_fixture_it_reads_changes() {
+    let ci = fs::read_to_string(".github/workflows/ci.yml").expect("ci.yml");
+    for (filter, reader) in [("viewer", "tests/e2e"), ("ui", "ui/src")] {
+        assert!(reads_fixtures(Path::new(reader)), "{reader} reads no fixture: drop it from this test");
+        let head = format!("            {filter}:\n");
+        let (_, rest) = ci.split_once(&head).unwrap_or_else(|| panic!("no `{filter}` filter in ci.yml"));
+        let paths = rest.split("\n\n").next().unwrap_or_default();
+        assert!(paths.contains("tests/fixtures/**"), "the `{filter}` filter omits tests/fixtures/**:\n{paths}");
+    }
+}

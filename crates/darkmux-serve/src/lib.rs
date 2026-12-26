@@ -964,6 +964,7 @@ fn wordmark(terminal: bool) -> String {
 }
 
 pub fn run(port: u16, bind: String, flows_dir: PathBuf, lab_dir: Option<PathBuf>) -> Result<()> {
+    darkmux_types::config_enum::name_this_process("`darkmux serve`");
     // A wrong-typed value or retired key would otherwise start on defaults, read auth off. Why: #2988.
     darkmux_types::config_enum::preflight(darkmux_types::config_enum::Scope::Serve)?;
     // Read at startup: `cargo install` replaces the file, so a later read reports a stale daemon fresh. Why: #1461.

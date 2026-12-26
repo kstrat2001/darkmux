@@ -127,6 +127,15 @@ pub(crate) struct WorkloadManifest {
     pub workload: WorkloadSpec,
 }
 
+/// The eval document a workload was parsed from, hashed from the bytes that were parsed. Why: #3361, #3776.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EvalDocument {
+    pub eval_dir: String,
+    /// Inside the fixture, with `/` between the parts.
+    pub workload_path: String,
+    pub workload_sha256: String,
+}
+
 /// `source` lets the run banner name the tier that won. Why: #2553.
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedWorkload {
@@ -140,6 +149,8 @@ pub(crate) struct LoadedWorkload {
     pub image_runtimes: std::collections::BTreeMap<String, String>,
     /// Read once per batch, so every run uses the image the preflight measured. Why: #3832.
     pub placement: Option<crate::providers::coding_task::RunPlacement>,
+    /// Set for [`WorkloadSource::Eval`] only. Why: #3776.
+    pub eval_document: Option<EvalDocument>,
 }
 
 /// The tier that won. `OnDisk` and `Embedded` stay distinct so a surface can report which. Why: #2553.

@@ -25,7 +25,7 @@ Usage:
     ./build.py                      # -> ../../screenshots/{demo-home,fixtures}
     ./build.py --now 2026-08-26T14:30:00Z
 """
-import argparse, json, pathlib, random, subprocess, sys, zlib
+import argparse, json, pathlib, random, shutil, subprocess, sys, tempfile, zlib
 from datetime import datetime, timedelta, timezone
 from lib_demo_env import without_retired_env
 
@@ -683,6 +683,55 @@ def panel_payload(pid, argv, text, now_ms, cols=120):
     }
 
 
+def clear_previous_world(home):
+    """Drop the last build's records, so a rebuild on a new day never publishes a session twice (#3806)."""
+    stale = (home / "flows", home / "missions")
+    # Every check comes before any delete: a link may point at a real darkmux home.
+    for d in (home, *stale):
+        if d.is_symlink():
+            sys.exit(f"{d} is a symlink; refusing to clear what it points at. Remove the link, or pass another --out.")
+    for d in stale:
+        if d.exists():
+            shutil.rmtree(d)
+
+
+def self_test():
+    """A rebuild clears its own world, and never one a link points at."""
+    def world(home):
+        for d in ("flows", "missions"):
+            (home / d).mkdir(parents=True)
+            (home / d / "old").write_text("x")
+
+    def refused(home):
+        try:
+            clear_previous_world(home)
+        except SystemExit as e:
+            return "symlink" in str(e)
+        return False
+
+    with tempfile.TemporaryDirectory() as t:
+        t = pathlib.Path(t)
+        clear_previous_world(t / "never-built")
+        world(t / "home")
+        (t / "home" / "config.json").write_text("{}")
+        clear_previous_world(t / "home")
+        assert [p.name for p in (t / "home").iterdir()] == ["config.json"], "a rebuild clears flows/ and missions/ only"
+
+        world(t / "real")
+        (t / "linked").symlink_to(t / "real")
+        assert refused(t / "linked"), "a symlinked demo-home must be refused"
+        for name in ("flows", "missions"):
+            home = t / f"linked-{name}"
+            world(home)
+            shutil.rmtree(home / name)
+            (home / name).symlink_to(t / "real" / name)
+            assert refused(home), f"a symlinked {name} must be refused"
+            other = "missions" if name == "flows" else "flows"
+            assert (home / other / "old").exists(), f"nothing is deleted before {name} is refused"
+        assert (t / "real" / "flows" / "old").exists() and (t / "real" / "missions" / "old").exists()
+    print("build.py self-test: all checks passed")
+
+
 # --------------------------------------------------------------------- main
 
 def main():
@@ -712,6 +761,7 @@ def main():
 
     out = pathlib.Path(a.out)
     home, fx = out / "demo-home", out / "fixtures"
+    clear_previous_world(home)
     for d in (home / "flows", home / "missions", fx / "machine", fx / "panel"):
         d.mkdir(parents=True, exist_ok=True)
 
@@ -898,4 +948,7 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        self_test()
+        sys.exit(0)
     main()

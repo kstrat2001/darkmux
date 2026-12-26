@@ -57,6 +57,7 @@ pub mod envelope;
 pub mod findings;
 pub mod index;
 pub mod lessons;
+pub mod lessons_stranded;
 // (#2928) The live channel's sampler (which per-chunk events become live samples).
 pub(crate) mod live_gate;
 pub mod lifecycle;
