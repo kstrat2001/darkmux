@@ -1,5 +1,6 @@
 //! darkmux-types: the profile registry schema and the workspace-path resolver, shared by every crate.
 
+pub mod checkout;
 #[cfg(unix)]
 pub mod child_registry;
 pub mod client_capability;

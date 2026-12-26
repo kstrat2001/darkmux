@@ -286,7 +286,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()) };
 
         {
-            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path()).unwrap();
+            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path().unwrap()).unwrap();
             crew::lessons::add(&conn, "American English", "house style across all work", None, None)
                 .unwrap();
             crew::lessons::add(
@@ -326,7 +326,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()) };
         {
-            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path()).unwrap();
+            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path().unwrap()).unwrap();
             crew::lessons::add(&conn, "Target rule", "why", Some("./src/target.rs"), None).unwrap();
             // By recency this would come first: the boost must put the target first.
             crew::lessons::add(&conn, "House style", "applies everywhere", None, None).unwrap();
@@ -373,7 +373,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let prev = std::env::var("DARKMUX_HOME").ok();
         unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()) };
         {
-            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path()).unwrap();
+            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path().unwrap()).unwrap();
             crew::lessons::add(&conn, "American English", "house style across all work", None, None)
                 .unwrap();
         }
@@ -1103,93 +1103,23 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(p, worktree_path(Path::new("/home/k/proj/darkmux-public"), "s1"));
     }
 
+    /// Why: #846.
     #[test]
-    fn parse_main_worktree_picks_first_entry() {
-        // The first `worktree` line is the main working tree. Why: #846.
-        let porcelain = "worktree /home/k/proj/darkmux-public\n\
-                         HEAD 1111111111111111111111111111111111111111\n\
-                         branch refs/heads/main\n\
-                         \n\
-                         worktree /home/k/.darkmux/worktrees/darkmux-public/s2-foo\n\
-                         HEAD 2222222222222222222222222222222222222222\n\
-                         branch refs/heads/darkmux/s2-foo\n";
-        assert_eq!(
-            parse_main_worktree(porcelain),
-            Some(PathBuf::from("/home/k/proj/darkmux-public"))
-        );
-        let root = parse_main_worktree(porcelain).unwrap();
-        assert!(worktree_path(&root, "s2-foo").ends_with("darkmux-public/s2-foo"));
-    }
-
-    #[test]
-    fn parse_main_worktree_handles_empty_and_blank() {
-        assert_eq!(parse_main_worktree(""), None);
-        assert_eq!(parse_main_worktree("worktree \nHEAD abc\n"), None);
-        assert_eq!(parse_main_worktree("HEAD abc\nbranch refs/heads/main\n"), None);
-    }
-
-    #[test]
-    fn parse_main_worktree_unquoted_path_roundtrips_verbatim() {
-        assert_eq!(
-            parse_main_worktree("worktree /home/me/repo \nHEAD abc\n"),
-            Some(PathBuf::from("/home/me/repo "))
-        );
-    }
-
-    #[test]
-    fn parse_main_worktree_decodes_c_quoted_path() {
-        // Why: #907.
-        assert_eq!(
-            parse_main_worktree("worktree \"/home/me/my repo\"\nHEAD abc\n"),
-            Some(PathBuf::from("/home/me/my repo"))
-        );
-        assert_eq!(
-            parse_main_worktree("worktree \"/tmp/a\\tb\\\\c\\\"d\"\n"),
-            Some(PathBuf::from("/tmp/a\tb\\c\"d"))
-        );
-        // Octal-escaped UTF-8 (é = 0xC3 0xA9 = \303\251).
-        assert_eq!(
-            parse_main_worktree("worktree \"/tmp/caf\\303\\251\"\n"),
-            Some(PathBuf::from("/tmp/café"))
-        );
-    }
-
-    #[test]
-    fn git_lists_main_worktree_first_from_inside_a_linked_worktree() {
-        // Against real git: from inside a linked worktree the main tree still lists first. Why: #846.
+    #[serial_test::serial]
+    fn repo_root_inside_a_phase_worktree_is_the_main_checkout() {
+        use darkmux_types::host_git::fixture::git;
         let tmp = tempfile::TempDir::new().unwrap();
-        let main_repo = tmp.path().join("mainrepo");
-        let linked = tmp.path().join("linked-phase");
-        std::fs::create_dir_all(&main_repo).unwrap();
-
-        let git = |dir: &Path, args: &[&str]| {
-            let o = Command::new("git").current_dir(dir).args(args).output().unwrap();
-            assert!(
-                o.status.success(),
-                "git {args:?} failed: {}",
-                String::from_utf8_lossy(&o.stderr)
-            );
-        };
-        git(&main_repo, &["init", "-q"]);
-        git(&main_repo, &["config", "user.email", "t@example.com"]);
-        git(&main_repo, &["config", "user.name", "t"]);
-        git(&main_repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
-        git(&main_repo, &["worktree", "add", "-q", linked.to_str().unwrap(), "-b", "phase-x"]);
-
-        let out = Command::new("git")
-            .current_dir(&linked)
-            .args(["worktree", "list", "--porcelain"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git worktree list failed");
-        let parsed = parse_main_worktree(&String::from_utf8_lossy(&out.stdout))
-            .expect("parse a main worktree from porcelain");
-        assert_eq!(
-            parsed.canonicalize().unwrap(),
-            main_repo.canonicalize().unwrap(),
-            "expected the MAIN tree, got {}",
-            parsed.display()
-        );
+        let root = tmp.path().canonicalize().unwrap();
+        let main = root.join("mainrepo");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&main, &["worktree", "add", "-q", "../phase-x"]);
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(root.join("phase-x")).unwrap();
+        let found = repo_root();
+        std::env::set_current_dir(prev).unwrap();
+        assert_eq!(found.unwrap(), main);
     }
 
     fn mission(id: &str, desc: &str) -> crew::types::Mission {
@@ -1484,7 +1414,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         .unwrap();
 
         {
-            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path()).unwrap();
+            let conn = crew::lessons::open_at(&crew::lessons::repo_db_path().unwrap()).unwrap();
             crew::lessons::add(&conn, "American English", "house style across all work", None, None)
                 .unwrap();
         }

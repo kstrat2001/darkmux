@@ -16,6 +16,7 @@ fn loaded(runtimes: serde_json::Value) -> LoadedWorkload {
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     }
 }
 

@@ -570,16 +570,20 @@ impl RuleSecrets {
     /// Reads only what could not be read before: a secret that was read is kept until the process ends, as one
     /// read at load is. Why: #2135, #3986.
     fn read_missing(&mut self, read: &dyn Fn(&str) -> crate::ResolvedHookSecret) {
-        for secret in std::iter::once(&mut self.signing).chain(self.headers.iter_mut().map(|(_, _, value)| value)) {
-            if let crate::ResolvedHookSecret::Unreadable { item } = secret {
-                *secret = read(item);
+        use crate::ResolvedHookSecret::{InvalidHeader, Unreadable};
+        if let Unreadable { item } = &self.signing {
+            self.signing = read(item).for_signing(item);
+        }
+        for (_, _, value) in &mut self.headers {
+            if let Unreadable { item } | InvalidHeader { item, .. } = value {
+                *value = read(item).for_header(item);
             }
         }
     }
 
-    /// The first secret that cannot be read, and the words for it.
+    /// The first secret that cannot be read or cannot be sent, and the words for it.
     fn unreadable(&self) -> Option<(StallReason, String)> {
-        use crate::ResolvedHookSecret::Unreadable;
+        use crate::ResolvedHookSecret::{InvalidHeader, Unreadable};
         if let Unreadable { item } = &self.signing {
             return Some((StallReason::SigningSecretUnreadable, format!("signing secret keychain item `{item}` is unreadable")));
         }
@@ -587,6 +591,10 @@ impl RuleSecrets {
             Unreadable { item } => {
                 Some((StallReason::HeaderUnreadable, format!("header `{name}` keychain item `{item}` is unreadable")))
             }
+            InvalidHeader { item, why } => Some((
+                StallReason::HeaderInvalid,
+                format!("header `{name}` keychain item `{item}` holds a value no header can carry: {why}"),
+            )),
             _ => None,
         })
     }
@@ -645,6 +653,7 @@ pub enum StallReason {
     TransformBacklog,
     SigningSecretUnreadable,
     HeaderUnreadable,
+    HeaderInvalid,
     // Lenient on read: a newer darkmux's reason must not hide the rest of the sidecar. Nothing writes it.
     #[serde(other)]
     Unknown,
@@ -669,12 +678,18 @@ impl StallReason {
                  minute"
                     .to_string()
             }
+            Self::HeaderInvalid => {
+                "a header's Keychain item holds a value no header can carry, and nothing is sent without it; store \
+                 the complete value again (`security add-generic-password -U -a \"$USER\" -s <item> -w`); it is read again \
+                 about once a minute"
+                    .to_string()
+            }
             Self::Unknown => "for a reason this version of darkmux does not know; a newer one recorded it".to_string(),
         }
     }
 
     fn is_secret(self) -> bool {
-        matches!(self, Self::SigningSecretUnreadable | Self::HeaderUnreadable)
+        matches!(self, Self::SigningSecretUnreadable | Self::HeaderUnreadable | Self::HeaderInvalid)
     }
 
     /// The last error names this stall's cause, so it goes when the stall does.
@@ -1511,7 +1526,9 @@ fn build_delivery_headers(
     for (name, is_secret, value) in &secrets.headers {
         extra_shown.push((name.clone(), header_shown(*is_secret, value)));
         if let crate::ResolvedHookSecret::Ready(v) = value {
-            extra.push((name.clone(), sanitize_header_value(v.expose_for_hmac())));
+            // Checked when it was read, so a secret goes out whole. Why: #3792.
+            let sent = if *is_secret { v.expose_for_hmac().to_string() } else { sanitize_header_value(v.expose_for_hmac()) };
+            extra.push((name.clone(), sent));
         }
     }
     DeliveryHeaders {
@@ -1541,6 +1558,9 @@ fn unreadable_shown(secret: &crate::ResolvedHookSecret) -> Option<String> {
     match secret {
         crate::ResolvedHookSecret::Unreadable { item } => {
             Some(format!("<not sent: keychain item `{}` is unreadable>", sanitize_header_value(item)))
+        }
+        crate::ResolvedHookSecret::InvalidHeader { item, why } => {
+            Some(format!("<not sent: keychain item `{}` holds a value no header can carry: {why}>", sanitize_header_value(item)))
         }
         _ => None,
     }
@@ -7347,6 +7367,144 @@ mod tests {
         assert_eq!(h.extra_shown, [("Authorization".to_string(), "<redacted>".to_string()), ("X-Plain".into(), "plain".into())]);
         assert!(h.signature.as_deref().is_some_and(|s| s.starts_with("sha256=")));
         assert_eq!(h.signature_shown, h.signature);
+    }
+
+    fn header_rule(receiver: &HookReceiver) -> HookRule {
+        HookRule {
+            http: Some(receiver.url("/events")),
+            signing_secret_keychain_item: None,
+            headers: keychain_header("Authorization"),
+            ..rule_signing_with_no_such_item()
+        }
+    }
+
+    /// Why: #3792.
+    #[test]
+    #[serial_test::serial]
+    fn a_secret_header_longer_than_256_characters_arrives_whole() {
+        const LONG: &str = concat!("Bearer ", "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+            "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+            "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789");
+        let receiver = HookReceiver::start();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let keychain = FakeKeychain::default();
+        let rt = runtime_reading(&header_rule(&receiver), tmp.path(), &keychain);
+        enqueue(&rt);
+        drain_now(&rt);
+        *keychain.lock().unwrap() = Some(LONG);
+        drain_through_a_read(&rt);
+        assert_eq!(receiver.headers()[0].get("authorization").map(String::as_str), Some(LONG));
+
+        let plain = RuleSecrets {
+            signing: crate::ResolvedHookSecret::NotConfigured,
+            headers: vec![("X-Plain".into(), false, crate::ResolvedHookSecret::Ready(crate::RawHookSecret::new(LONG.into())))],
+        };
+        assert_eq!(build_delivery_headers("{}", None, "d", &plain, true).extra[0].1.len(), 256, "a plain header is still cut");
+    }
+
+    /// Why: #3792.
+    #[test]
+    #[serial_test::serial]
+    fn a_secret_no_header_can_carry_holds_only_its_rule_and_goes_out_once_it_is_fixed() {
+        let receiver = HookReceiver::start();
+        let rule = header_rule(&receiver);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let keychain = FakeKeychain::default();
+        *keychain.lock().unwrap() = Some("Bearer top\r\nX-Injected: 1");
+        let rt = runtime_reading(&rule, tmp.path(), &keychain);
+        enqueue(&rt);
+        drain_now(&rt);
+        drain_through_a_read(&rt);
+
+        let held = summary_of(&rule, tmp.path());
+        assert_eq!((held.stall, held.undelivered, receiver.request_count()), (Some(StallReason::HeaderInvalid), 1, 0));
+        let error = held.last_error.unwrap();
+        assert!(error.contains("`Authorization`") && error.contains(NO_SUCH_ITEM) && error.contains("line break"), "{error}");
+        let status = fs::read_to_string(&rt.rule.last_status_path).unwrap();
+        assert!(!status.contains("Bearer") && !status.contains("Injected"), "never the value: {status}");
+        assert!(!format!("{:?}", rt.secrets.lock().unwrap().known).contains("Bearer"));
+
+        let healthy = HookRule { headers: None, http: Some(receiver.url("/healthy")), ..rule.clone() };
+        let healthy = RuleRuntime::new(resolve_one_rule(1, &healthy, tmp.path()).unwrap());
+        enqueue(&healthy);
+        drain_now(&healthy);
+        assert_eq!(receiver.request_count(), 1, "the other rule still sends");
+
+        *keychain.lock().unwrap() = Some("Bearer top");
+        drain_through_a_read(&rt);
+        assert_eq!(receiver.headers()[1].get("authorization").map(String::as_str), Some("Bearer top"));
+        let after = summary_of(&rule, tmp.path());
+        assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 0));
+    }
+
+    /// Why: #3792, #2135.
+    #[test]
+    fn a_fixed_header_drops_its_cause_before_a_delivery_and_a_signing_secret_reads_trimmed() {
+        let rule = HookRule { headers: keychain_header("Authorization"), ..waiting_rule_with_no_receiver() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let keychain = FakeKeychain::default();
+        *keychain.lock().unwrap() = Some(" k ");
+        let rt = runtime_reading(&rule, tmp.path(), &keychain);
+        enqueue(&rt);
+        drain_now(&rt);
+        drain_through_a_read(&rt);
+        assert_eq!(summary_of(&rule, tmp.path()).stall, Some(StallReason::HeaderInvalid), "the signing secret is fine");
+        let signing = rt.secrets.lock().unwrap().known.signing.clone();
+        assert!(matches!(signing, crate::ResolvedHookSecret::Ready(s) if s.expose_for_hmac() == "k"));
+
+        *keychain.lock().unwrap() = Some("k");
+        drain_through_a_read(&rt);
+        let after = summary_of(&rule, tmp.path());
+        assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 1));
+    }
+
+    /// At load, through a stand-in `security`; a host with no Keychain cannot read the item at all. Why: #3792.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_bad_header_secret_at_load_stops_neither_its_sink_nor_the_other_rules() {
+        use std::os::unix::fs::PermissionsExt;
+        darkmux_types::run_in_own_process!();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("security");
+        fs::write(&bin, "#!/bin/sh\nprintf ' Bearer top\\n'\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{path}", tmp.path().display()));
+            std::env::set_var("USER", "nobody");
+        }
+        let bad = HookRule { signing_secret_keychain_item: None, headers: keychain_header("Authorization"), ..waiting_rule_with_no_receiver() };
+        let signed = HookRule { headers: None, ..waiting_rule_with_no_receiver() };
+        let rules = [bad.clone(), HookRule { headers: None, ..bad }, signed];
+        let resolved = resolve_isolating_rules(&rules, tmp.path()).unwrap();
+        assert_eq!(resolved.len(), 3);
+        if let crate::ResolvedHookSecret::Ready(s) = &resolved[2].secrets.signing {
+            assert_eq!(s.expose_for_hmac(), "Bearer top", "a signing secret is trimmed");
+        }
+        let (stall, why) = match crate::keychain_backed("any") {
+            crate::ResolvedHookSecret::Ready(_) => (StallReason::HeaderInvalid, "starts or ends with a space"),
+            _ => (StallReason::HeaderUnreadable, "is unreadable"),
+        };
+        let held = resolved[0].secrets.unreadable().unwrap();
+        assert!(held.0 == stall && held.1.contains(why), "{held:?}");
+        assert!(resolved[1].secrets.unreadable().is_none());
+    }
+
+    /// Why: #3792.
+    #[test]
+    fn a_dump_says_why_an_unusable_header_would_not_be_sent() {
+        let secrets = RuleSecrets {
+            signing: crate::ResolvedHookSecret::NotConfigured,
+            headers: vec![(
+                "Authorization".into(),
+                true,
+                crate::ResolvedHookSecret::InvalidHeader { item: "it".into(), why: "it is empty" },
+            )],
+        };
+        let h = build_delivery_headers("{}", None, "d", &secrets, true);
+        assert_eq!(h.extra, []);
+        assert_eq!(h.extra_shown[0].1, "<not sent: keychain item `it` holds a value no header can carry: it is empty>");
     }
 
     /// Why: #3986.

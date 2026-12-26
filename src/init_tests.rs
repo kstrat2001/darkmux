@@ -1019,7 +1019,7 @@ fn the_hook_is_added_once_reported_present_after_and_replaced_not_duplicated_by_
     assert!(!r.hook_already_present, "force re-adds");
     let hooks = session_start(&env);
     assert_eq!(hooks.len(), 1, "not duplicated");
-    assert!(hooks[0]["command"].as_str().unwrap().contains(HOOK_MARKER));
+    assert!(hooks[0]["hooks"][0]["command"].as_str().unwrap().contains(HOOK_MARKER));
 }
 
 // ── CLAUDE.md / AGENTS.md ─────────────────────────────────────────────────

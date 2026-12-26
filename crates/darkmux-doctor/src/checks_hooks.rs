@@ -1181,6 +1181,22 @@ mod tests {
         }
     }
 
+    /// Why: #3792.
+    #[test]
+    fn a_header_value_no_header_can_carry_names_the_header_and_the_item() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rule = hook_rule(Some(&live_action()), Some(LOOPBACK));
+        let error = "header `Authorization` keychain item `my-item` holds a value no header can carry: it is empty";
+        let status = format!(r#"{{"ts":"2026-01-01T00:00:00Z","ok":false,"error":"{error}","stalled":true,"stall_reason":"header_invalid"}}"#);
+        std::fs::write(tmp.path().join(format!("{}.last", key_of(&rule))), status).unwrap();
+        let checks = checks_for(&[rule], tmp.path());
+        let row = named(&checks, "hooks.rule.0");
+        assert_eq!(row.status, Status::Warn);
+        assert!(row.message.contains("STALLED: a header's Keychain item holds a value no header can carry"), "{}", row.message);
+        let hint = row.hint.as_deref().unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(hint.contains("`Authorization`") && hint.contains("`my-item`"), "{hint}");
+    }
+
     #[test]
     fn quarantined_lines_warn_with_their_count() {
         let tmp = tempfile::TempDir::new().unwrap();

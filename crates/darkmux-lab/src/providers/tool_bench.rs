@@ -1834,6 +1834,7 @@ not json — tolerated
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         }
     }
 

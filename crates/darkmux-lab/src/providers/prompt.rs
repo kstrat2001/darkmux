@@ -870,6 +870,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         }
     }
 

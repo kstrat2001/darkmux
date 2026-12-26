@@ -1273,7 +1273,8 @@ pub(crate) enum MemoryCmd {
     /// constraints, and decisions (with the reasoning behind them) that surface
     /// to coder dispatches as a `<lessons>` block. Stored in a durable,
     /// concurrent-safe SQLite `lessons.db`. Per-repo by default
-    /// (`<repo>/.darkmux/lessons.db`, engagement-scoped); `--global` targets
+    /// (`<repo>/.darkmux/lessons.db` in the main checkout, shared by its
+    /// worktrees, engagement-scoped); `--global` targets
     /// the cross-engagement `~/.darkmux/lessons.db`.
     Lesson {
         #[command(subcommand)]
@@ -1395,6 +1396,11 @@ pub(crate) enum LessonCmd {
         /// Path to the JSON envelope (omit to read stdin).
         #[arg(long)]
         file: Option<std::path::PathBuf>,
+        /// Ignore the ids and add every lesson as a new one, skipping any this
+        /// store already holds word for word: for lessons from another store,
+        /// whose ids would overwrite lessons here.
+        #[arg(long)]
+        as_new: bool,
         /// Import into the user-global store instead of this repo's.
         #[arg(long)]
         global: bool,
