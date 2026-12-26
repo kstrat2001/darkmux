@@ -921,35 +921,28 @@ fn worktree_record(mission_id: &str, phase_id: &str) -> WorktreeRecord {
         .map_or(WorktreeRecord::NotMade, |s| WorktreeRecord::MadeAt(s.completed_ts))
 }
 
-/// Whether the worktree there now is the one this phase made, not a later run's at the same path:
-/// git writes `commondir` once, when it adds a worktree. Why: #3743.
-fn still_the_phases_worktree(root: &Path, wt_path: &Path, made_at: u64) -> bool {
-    let added = worktree_admin_dir(root, wt_path)
-        .ok()
-        .and_then(|admin| std::fs::metadata(admin.join("commondir")).ok()?.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    added.is_some_and(|t| t.as_secs() <= made_at)
+/// When git added the worktree now there, in unix seconds: it writes `commondir` once, then. Why: #3743.
+fn worktree_added_at(root: &Path, wt_path: &Path) -> Option<u64> {
+    let admin = worktree_admin_dir(root, wt_path).ok()?;
+    let added = std::fs::metadata(admin.join("commondir")).ok()?.modified().ok()?;
+    added.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
-/// `abort --phase` on a finished phase removes only what an abandoned run made and left behind. Why: #3743.
-fn clean_up_finished_phase(root: &Path, mission: &crew::types::Mission, phase: &crew::types::Phase, conv: Option<&crate::conventions::Conventions>) {
-    let left = teardown_target(&mission.id, &phase.id, Some(root)).filter(|(_, wt)| wt.exists());
-    let Some((repo, wt)) = left else {
-        println!("{}", style::dim(&format!("phase {} is already {:?}: nothing to tear down", phase.id, phase.status)));
-        return;
-    };
-    let ours = match worktree_record(&mission.id, &phase.id) {
-        WorktreeRecord::MadeAt(Some(at)) => still_the_phases_worktree(&repo, &wt, at),
-        _ => false,
-    };
-    if ours && phase.status == crew::types::PhaseStatus::Abandoned {
-        teardown_phase_git(Some(root), mission, phase, conv, MissionTerminal::Abort);
-        return;
+/// Whether the worktree there may be another run's: this phase never made one, or it was added later. Why: #3743.
+fn may_be_another_runs(record: WorktreeRecord, root: &Path, wt_path: &Path) -> bool {
+    match record {
+        WorktreeRecord::NotMade => true,
+        WorktreeRecord::MadeAt(Some(at)) => worktree_added_at(root, wt_path).is_some_and(|added| added > at),
+        WorktreeRecord::MadeAt(None) | WorktreeRecord::NoStep => false,
     }
+}
+
+fn left_alone(phase: &crew::types::Phase, repo: &Path, wt: &Path) {
     println!(
         "{}",
         style::warn(&format!(
-            "phase {} is already {:?}: left the worktree at {} alone. If nothing needs it: `git -C {} worktree remove {}`",
+            "phase {} ({:?}): left the worktree at {} alone, because it may not be this run's. If nothing needs it: \
+             `git -C {} worktree remove {}`",
             phase.id,
             phase.status,
             wt.display(),
@@ -957,6 +950,32 @@ fn clean_up_finished_phase(root: &Path, mission: &crew::types::Mission, phase: &
             wt.display()
         ))
     );
+}
+
+fn nothing_left(phase: &crew::types::Phase, mission_id: &str, root: &Path) {
+    let branch = resolve_run_branch(mission_id, &phase.id)
+        .filter(|b| HostGit::trusted(root).stdout(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_some());
+    let still = branch.map_or(String::new(), |b| {
+        format!(". The branch {b} still exists; if nothing needs it: `git -C {} branch -D {b}`", root.display())
+    });
+    println!("{}", style::dim(&format!("phase {} is already {:?}: no worktree to tear down{still}", phase.id, phase.status)));
+}
+
+/// `abort --phase` on a finished phase removes only what an abandoned run made and left behind. Why: #3743.
+fn clean_up_finished_phase(root: &Path, mission: &crew::types::Mission, phase: &crew::types::Phase, conv: Option<&crate::conventions::Conventions>) {
+    let target = teardown_target(&mission.id, &phase.id, Some(root));
+    let Some((repo, wt)) = target.as_ref().filter(|(_, wt)| wt.exists()) else {
+        return nothing_left(phase, &mission.id, target.as_ref().map_or(root, |(repo, _)| repo));
+    };
+    let ours = match worktree_record(&mission.id, &phase.id) {
+        WorktreeRecord::MadeAt(Some(at)) => worktree_added_at(repo, wt).is_some_and(|added| added <= at),
+        _ => false,
+    };
+    if ours && phase.status == crew::types::PhaseStatus::Abandoned {
+        teardown_phase_git(Some(root), mission, phase, conv, MissionTerminal::Abort);
+    } else {
+        left_alone(phase, repo, wt);
+    }
 }
 
 /// The phase's branch and worktree, both `None` when there was nothing of the phase's to tear down.
@@ -971,12 +990,9 @@ fn teardown_phase_git(
     let mission_id = &mission.id;
     // The launch's actual worktree and branch; the main repo is the recorded one. Why: #1426, #3457.
     let Some((root, wt_path)) = teardown_target(mission_id, &phase.id, root) else { return (None, None) };
-    if worktree_record(mission_id, &phase.id) == WorktreeRecord::NotMade {
+    if may_be_another_runs(worktree_record(mission_id, &phase.id), &root, &wt_path) {
         if wt_path.exists() {
-            println!(
-                "{}",
-                style::dim(&format!("phase {}: this mission has no record of making {}, so it was left alone", phase.id, wt_path.display()))
-            );
+            left_alone(phase, &root, &wt_path);
         }
         return (None, None);
     }

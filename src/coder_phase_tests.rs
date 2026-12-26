@@ -2360,7 +2360,9 @@ edit loop detected on src/widget.rs in an earlier dispatch
             assert!(abort_leaves(phase, Some((Error, FAR_FUTURE))), "{phase:?}: the step failed");
         }
         assert!(abort_leaves(PhaseStatus::Abandoned, None), "no step recorded");
-        assert!(abort_leaves(PhaseStatus::Abandoned, Some((Complete, LONG_AGO))), "a later run made the one there now");
+        for phase in [PhaseStatus::Abandoned, PhaseStatus::Running] {
+            assert!(abort_leaves(phase, Some((Complete, LONG_AGO))), "{phase:?}: a later run made the one there now");
+        }
         assert!(abort_leaves(PhaseStatus::Complete, Some((Complete, FAR_FUTURE))), "a completed phase keeps its worktree");
     }
 
