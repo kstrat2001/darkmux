@@ -599,8 +599,8 @@
   <div class="wrap">
     <h2>Why darkmux exists</h2>
     <h3>Built and optimized for a fleet of Macs.</h3>
-    <p>I bought an M5 Max with 128 GB of unified memory to run AI locally, and every harness I tried was built for someone else's hardware. They assumed a frontier context window, so they handed local models more than they could hold and managed context poorly. They could assign models to agents, but nothing managed what was actually resident in unified memory, so a machine that could hold a whole crew sat mostly idle. And nothing told me whether a model was good at a job before I trusted it with one.</p>
-    <p>So the first thing I built was a lab: run a workload, measure it, compare. The runtime grew out of that, on the fleet I actually own: a laptop that runs the models and a Mac Studio that stays on as the hub, treated as one machine. Once you can measure a model on your own hardware you can staff it, size its context, keep it resident, and put a crew of them to work: <a href="guide/missions.html">missions</a>, <a href="guide/pr-flow.html">PR review</a>, <a href="guide/crawl-and-hooks.html">crawling data and reporting what it finds</a>, or <a href="guide/radio.html">an agent seat in your editor</a>.</p>
+    <p>I bought an M5 Max with 128 GB of unified memory to run AI locally, and every harness I tried was built for someone else's hardware. They assumed a frontier context window. Nothing managed what was actually resident in unified memory, and nothing told me whether a model was good at a job before I trusted it with one.</p>
+    <p>So the first thing I built was a lab: run a workload, measure it, compare. The runtime grew out of that, on the fleet I actually own: a laptop that runs the models and a Mac Studio that stays on as the hub, treated as one machine. On top of that, a crew of local models does the work: <a href="guide/missions.html">missions</a>, <a href="guide/pr-flow.html">PR review</a>, <a href="guide/crawl-and-hooks.html">crawling data and reporting what it finds</a>, or <a href="guide/radio.html">an agent seat in your editor</a>.</p>
     <div class="cmp-wrap">
     <table class="cmp">
       <thead><tr><th></th><th>Other harnesses</th><th>darkmux</th></tr></thead>
@@ -705,10 +705,8 @@ When all of that works, ask me what I want to do next. The full guide is at http
     <div class="install cmds">
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux serve</span><button class="copy-btn" data-copy="darkmux serve" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-desc">Start the daemon in a separate terminal tab.</div>
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux doctor</span><button class="copy-btn" data-copy="darkmux doctor" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">Pre-flight checks, including <code>daemon: reachable</code>.</div>
     </div>
-    <p class="muted" style="margin-top: 24px;">Every <code>dispatch</code> and every mission emits the records the viewer draws from. No install needed to look: the <a href="demo/">demo</a> is the same viewer on recorded fleet data. Full walkthrough in the <a href="guide/observability.html">observability section of the user guide</a>.</p>
+    <p class="muted" style="margin-top: 24px;">No install needed to look: the <a href="demo/">demo</a> is the same viewer on recorded fleet data. The <a href="guide/observability.html">observability guide</a> has the rest.</p>
   </div>
 </section>
 
@@ -722,14 +720,8 @@ When all of that works, ask me what I want to do next. The full guide is at http
       <div class="cmd-desc">Single-turn smoke prompt against the active profile.</div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux lab run pepper-grinder</span><button class="copy-btn" data-copy="darkmux lab run pepper-grinder" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-desc">A real multi-turn coding task: read, write tests, run them, fix, repeat. Clone and register the open <a href="https://github.com/kstrat2001/pepper-grinder">pepper-grinder</a> fixture first.</div>
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux run inspect &lt;run-id&gt;</span><button class="copy-btn" data-copy="darkmux run inspect &lt;run-id&gt;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">Turns, compactions, mode (fast or slow), notes.</div>
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux lab tune pepper-grinder --repeat 6</span><button class="copy-btn" data-copy="darkmux lab tune pepper-grinder --repeat 6" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">Bimodal cluster detection across N dispatches.</div>
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux run compare &lt;run-a&gt; &lt;run-b&gt;</span><button class="copy-btn" data-copy="darkmux run compare &lt;run-a&gt; &lt;run-b&gt;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">Diff two runs for variance or regression.</div>
     </div>
-    <p class="muted" style="margin-top: 24px;">Full walkthrough in the <a href="guide/lab.html">lab section of the user guide</a>.</p>
+    <p class="muted" style="margin-top: 24px;">The <a href="guide/lab.html">lab guide</a> covers inspecting, comparing and tuning runs.</p>
   </div>
 </section>
 
@@ -739,16 +731,12 @@ When all of that works, ask me what I want to do next. The full guide is at http
     <h3>Structured work for a crew of local models, driven from wherever you are.</h3>
     <p>A config-defined task graph worked by a crew of named roles, assembled for the job and dissolved after. Launch from your agent, your editor, the command line, or CI. A coding mission stops at a sign-off gate before anything ships.</p>
     <div class="install cmds">
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux dispatch coder "&lt;task&gt;"</span><button class="copy-btn" data-copy="darkmux dispatch coder &quot;&lt;task&gt;&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">Hand one task to a named role. Emits flow records as it works.</div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux mission config list</span><button class="copy-btn" data-copy="darkmux mission config list" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-desc">The missions you can launch: a code change, a review, a whole-repo crawl, and any you write. A code change gets its own worktree, a coder and a QA review, then stops for you: <a href="guide/missions.html#coder-phase">how to give it a task</a>.</div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux radio &quot;review this branch&quot;</span><button class="copy-btn" data-copy="darkmux radio &quot;review this branch&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">The review graph (plan, review, summarize, create-mods, deliver) against this branch's committed changes. radio makes the diff and workspace inputs and asks before it runs; <code>mission launch review --param diff_file=&lt;diff&gt; --param workspace=&lt;spec&gt;</code> names them yourself.</div>
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux mission status</span><button class="copy-btn" data-copy="darkmux mission status" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">The mission board: every mission by state, phase progress, and the drift that needs attention. <code>finalize</code> and <code>abort</code> end a mission.</div>
+      <div class="cmd-desc">Review this branch's committed changes against a set of rules. radio prepares the inputs and asks before it runs.</div>
     </div>
-    <p class="muted" style="margin-top: 24px;">Full walkthrough in the <a href="guide/missions.html">missions section of the user guide</a>.</p>
+    <p class="muted" style="margin-top: 24px;">The <a href="guide/missions.html">missions guide</a> covers roles, sign-off and writing your own.</p>
   </div>
 </section>
 

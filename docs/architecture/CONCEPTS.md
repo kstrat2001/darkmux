@@ -165,8 +165,10 @@ A phase is one unit of work within a mission. Its fields
 
 - `id`, `mission_id`, `description`
 - `status`: `Planned` / `Running` / `Complete` / `Abandoned` (default `Planned`)
-- `depends_on: Vec<String>`: phase ids this one waits on
 - timestamps: `created_ts`, `started_ts`, `completed_ts`, `abandoned_ts`
+
+A phase has no `depends_on`: phases run in list order, and a task can depend on
+a task in an earlier phase.
 
 There is **no `estimate`, `assignee`, or `burn-down` field** on a phase.
 Burn-down/remaining-work tracking is [planned](#8-planned-not-yet-shipped).
@@ -384,8 +386,8 @@ purpose.
 
 `/flow/:date` aggregates fleet-wide records from Redis (`XRANGE`) with a
 local-file fallback when Redis is unreachable; `/flow/:date/stream` is an SSE
-tail (Redis `XREAD`). See the [observability guide](../guide/observability.html)
-for the full route list.
+tail (Redis `XREAD`). The full route list is in
+`crates/darkmux-serve/route-table.golden`.
 
 ### Lab telemetry transport (today)
 

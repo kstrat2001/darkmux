@@ -1,0 +1,423 @@
+# Eval reference
+
+This page is for people who write an eval for `darkmux lab run`, or a tool that reads what a run records
+or what `darkmux lab submit` sends. To run a workload and read the result, start with
+[the lab guide](https://darkmux.com/guide/lab.html); to share a run, with
+[Run an eval and share it](https://darkmux.com/guide/share-runs.html).
+
+The workload, its grader and its roles ship in the fixture's own eval folder. darkmux loads them from the
+registered fixture, and the model's sandbox never holds that folder.
+[pepper-grinder](https://github.com/kstrat2001/pepper-grinder) is a complete example.
+
+- [The fixture manifest: `.fixture.json`](#the-fixture-manifest-fixturejson)
+- [Roles](#roles)
+- [The verify command](#the-verify-command)
+- [The work gate](#the-work-gate)
+- [The grader: `verify.grade`](#the-grader-verifygrade)
+- [Grading a kept run again](#grading-a-kept-run-again)
+- [What a run records](#what-a-run-records)
+- [The submit bundle](#the-submit-bundle)
+- [`run stats` flags](#run-stats-flags)
+
+## The fixture manifest: `.fixture.json`
+
+A fixture is a self-contained directory with a `.fixture.json` at its root:
+
+```json
+{
+  "schema_version": "1.2",
+  "name": "demo-tiny-py",
+  "version": "1.0",
+  "satisfies": "tiny-python-suite@1.0",
+  "language": "python",
+  "verify_command": "python3 -m unittest discover -s tests",
+  "baseline": { "test_count": 5 },
+  "required_files": ["src/parser.py", "tests/test_parser.py", "eval/roles/coder.json", "eval/roles/coder.md"],
+  "eval_dir": "eval"
+}
+```
+
+Only `name` is required.
+
+| Key | Meaning |
+|---|---|
+| `schema_version` | `1.2` means the eval owns its roles, under `eval_dir` ([Roles](#roles)). Absent or lower means the legacy role rule. A value darkmux cannot read is refused. |
+| `name` | The registry key. No path separators. |
+| `version` | The fixture's version. `darkmux lab doctor` reports when it differs from the registered one. |
+| `satisfies` | The requirement this fixture fills, `<name>@<version>`. A workload binds to it with `requires_fixture`. |
+| `language` | A hint only. |
+| `verify_command` | The command that runs the tests ([The verify command](#the-verify-command)). |
+| `baseline` | `{"test_count": N}` turns on [the work gate](#the-work-gate). `N` must be a plain integer: a mistyped one fails the gate on every run, and `darkmux lab doctor` reports it. |
+| `required_files` | Files `darkmux lab doctor` checks are present. |
+| `eval_dir` | The eval's own folder: one folder name at the top of the fixture. It is never copied into the model's sandbox. A manifest that sets it must also set `satisfies`, and schema 1.2 requires it. |
+
+An unknown key is refused. That includes `hash_include` and `hash_exclude`, which older manifests carry:
+delete them.
+
+`darkmux lab fixture register` computes and records the content hash, so later drift is detectable. The
+hash always leaves out `.git`, `node_modules`, `target`, `__pycache__`, `coverage`, `.coverage`,
+`.darkmux-runtime` and `.darkmux-agent`.
+
+`darkmux lab run` reads the fixture's manifest once, before the first run, and leaves the `eval_dir` it
+read then out of every run's sandbox. When a registered fixture's manifest does not load, for any reason, `lab run`
+of a workload its eval defines names that fixture and the problem instead of "not found".
+
+## Roles
+
+A lab run is a measurement, so its system prompt is built only from pinned inputs: the eval's own role
+files, pinned by the eval's commit, or darkmux's compiled-in role, pinned by the darkmux release. It never
+takes anything from `~/.darkmux/roles/`, the preamble override, `identity.md` or the workspace notes, and
+it always uses darkmux's compiled-in preamble.
+
+Where a workload bound to a fixture finds its role depends on the schema the fixture declares, not on your
+darkmux version.
+
+### Schema 1.2: the eval owns its roles
+
+The role is `<eval_dir>/roles/<id>.json` and `<eval_dir>/roles/<id>.md` (`eval/roles/` when `eval_dir` is
+`eval`), and the manifest must declare `eval_dir`.
+
+If either file is missing, is a symlink, is too large, carries an unknown key, or names another id,
+`lab run` refuses the workload before any model loads, naming the file. Nothing stands in for it: not a
+`roles/` folder at the fixture root, and not darkmux's built-in role of the same id. Because the files sit
+in the eval folder, they never reach the model's sandbox.
+
+darkmux 5.0 through 5.8 refuse a schema 1.2 fixture at `lab run`'s preflight ("written by a newer darkmux
+... Upgrade darkmux"), though `lab fixture register` accepts it, so a 1.2 eval never runs there on the
+home folder's roles.
+
+### Schema below 1.2, or none: the legacy rule
+
+Every eval published before 1.2 keeps running:
+
+- If the fixture carries `roles/<id>.json` and `.md` at its root, the run uses them, with the same checks.
+  That folder is copied into the sandbox, so the model can read it.
+- Otherwise the run uses darkmux's compiled-in role. A role found in neither place is refused, naming it.
+- A legacy fixture that carries `<eval_dir>/roles/<id>.*` is refused too, because those files would never
+  be read: declare `"schema_version": "1.2"`.
+
+### Rules for both
+
+- Names are matched exactly, on every OS: `ROLES/` or `Coder.md` is not `roles/coder.md`, even on macOS,
+  whose filesystem would open it. An `eval_dir` the checkout holds only under another case (`Eval/` for
+  `eval`) is refused.
+- A `schema_version` darkmux cannot read (`" 1.2"`, `"v1.2"`, `"1.2-rc1"`) is never read as the legacy
+  rule: `lab run` and `lab fixture register` refuse it, and `lab doctor` and `darkmux doctor` report it,
+  each naming the file and the value.
+- A workload bound to no fixture runs on darkmux's compiled-in role.
+- `lab run` reads the role once, before the run starts, and every dispatch of that run uses those bytes, so
+  nothing the run writes into its sandbox can change the role it sends.
+- Model selection is not pinned yet: it still reads the skill manifests a role names from
+  `~/.darkmux/skills/`.
+
+## The verify command
+
+The verify command runs the tests the model wrote, so it runs in the sandbox `runtime.sandbox` names, with
+only the run's own folder and no network. Under `docker` that is a container (the workload's `image`, else
+the darkmux runtime image) with the folder at `/workspace`. A fixture whose tests need a tool the runtime
+image lacks names its own `image`.
+
+`${SANDBOX_DIR}` in the command names the folder. The command's shell expands it (and `${SANDBOX}`) from
+its environment, so quote it (`cd "${SANDBOX_DIR}"`) and any path works.
+
+The operator can run the tests on the machine itself, as their own user, with `runtime.tests_on_host true`.
+That is for fixtures and models they trust; `darkmux doctor` warns while it is on.
+
+## The work gate
+
+For a write-the-tests workload, "the suite still passes" says very little on its own: a run that made
+zero edits passes it too. A fixture that declares `baseline.test_count` turns on the work gate (run manifest
+`schema_version` 6), which reports `passed: true` only when:
+
+- the sandbox actually changed;
+- the suite now has more **passing** tests than the declared baseline. More tests is not enough: a model
+  that neuters its own failing test with `.skip` or `.todo` gets no credit for it;
+- the verify command itself is unaltered from the fixture's.
+
+`manifest.verify` then carries a `work_gate` evidence block beside `{passed, details}`: `tests_total`,
+`tests_passed`, `tests_added`, `tests_failed`, `tests_skipped`, `tests_todo`, `sandbox_changed`,
+`coverage_pct`, `coverage_min_pct` and `command_tampered`.
+
+## The grader: `verify.grade`
+
+A workload can declare a grader, and a run then passes only when every check does. Each check quotes the
+prompt sentence it grades, and the grader refuses to run a check whose sentence is not in the prompt word
+for word.
+
+The grader's suite runs execute where the verify command does: in the sandbox `runtime.sandbox` names, on a
+copy of the run's `sandbox/` folder with no network, unless `runtime.tests_on_host` puts them on the
+machine as its user.
+
+### The checks
+
+`run_finished` always runs; each of the others runs when the workload declares it. The examples are
+pepper-grinder's, whose untouched suite already passes (14 tests).
+
+| Check | Passes when |
+|---|---|
+| `run_finished` | The model stopped on its own: the runtime says `stop`. An error, an escalation or a turn limit is not a finish. |
+| `scope` | Only allowed files changed. In pepper-grinder `src/`, `test/portability.test.js` and every other existing file are unchanged, nothing is deleted, and new tests go in new files under `test/`. |
+| `suite` | The grader's own run of the tests on a copy, read from a JUnit report, is green, with more passing tests than the baseline, and every test the untouched fixture passes still passes by name. |
+| `portable` | The suite is green from a second copy at another path. |
+| `style` | New test files contain what the prompt asks for. In pepper-grinder: `node:test`, `node:assert/strict`, `describe` and `it`. |
+| `behaviors` | The run's tests go red for every planted bug and stay green on edits that change no behavior ([below](#planted-bugs-and-harmless-edits)). |
+| `reply_required` | The run ended with a final reply. Its content is not graded. |
+
+**Skipped and `todo` tests.** A test the report marks skipped counts as skipped even when it also reports a
+failure, as a failing `todo` does in Node: it is neither a failure nor a pass, and on its own it does not
+catch a planted bug. One exception: a `todo` that throws after it has returned, from a timer for example,
+makes Node report its whole file as failed, and that counts as a failure.
+
+### Planted bugs and harmless edits
+
+`verify.grade.behaviors.mutants` lists planted bugs. Each is applied to the fixture's own source in a copy,
+and the run's tests must go red for every one. pepper-grinder has six, covering each behavior its baseline
+leaves untested: pepper, row lock, boot guard and expiry parsing.
+
+Edits that change no behavior must leave the tests green, so tests that read the source text instead of
+running it do not count. The grader makes some itself: a blank line at the end of the file, and a space
+added inside each planted bug's span.
+
+Planted bugs are not graded at all when the suite is already red, or not portable, before one is planted.
+
+A test can still read the source with its whitespace removed, so a workload may list its own edits that
+keep behavior (`verify.grade.behaviors.harmless_edits`, workload schema 1.4, #3994), beside `mutants` and
+in the same shape:
+
+```json
+"harmless_edits": [
+  { "description": "adds an unused local", "file": "src/token.js", "find": "const raw = ", "replace": "const unused = 0; const raw = " }
+]
+```
+
+- Each edit is applied to the fixture's own file in a copy and costs one more run of the suite.
+- When the suite goes red on one, `behaviors` fails, saying the tests react to a harmless edit to the
+  source.
+- Before it fails the run, the grader runs the fixture's own suite with the same edit. When that suite's
+  passing tests fail too, the edit is not harmless, and the grade is an error naming the workload, not a result about the
+  model. That catches only what the fixture's own tests cover, so check each edit by hand.
+- An edit whose `find` is not in the fixture's file exactly once is refused, as a planted bug's is.
+- An edit or a planted bug whose `find` and `replace` are the same is refused before any model loads.
+
+### Criteria
+
+A workload may also name what it grades (`verify.grade.criteria`, #3386). Each criterion has:
+
+- `id`: a slug;
+- `name`;
+- `description`: one line;
+- `source`: a `path` to a file in the eval's repo and an `anchor`, text that occurs there exactly once;
+- `tests` (optional): test names, as the suite's report names them.
+
+A criterion is graded:
+
+- by the planted bugs that name it (`"criterion": "<id>"` on a mutant): met when every one turns the suite
+  red;
+- by the tests it lists in `tests`: met when every one passes in the grader's run of the suite.
+
+The grader records each one under `verify.grade.criteria` as met, missed or not graded
+(`"not_graded": true`, with `passed` false). One that depends on planted bugs is not graded when the bugs
+could not be, unless a test it names already failed.
+
+`lab submit` shares the criteria (bundle format 6), and the evals site shows which a run missed, each linked
+to its anchor at the eval's commit. The site cannot say "not graded" yet, so it shows such a criterion as
+missed, and `lab submit` says which.
+
+A criteria list the grader cannot grade (an undeclared or ungraded criterion, an id used twice, an anchor not in
+its file exactly once) is refused before any model loads, naming every problem, and again when a run is
+graded.
+
+To add criteria to runs shared before the eval declared any, grade each kept run again with
+`darkmux lab grade <run> --record` and share it again.
+
+## Grading a kept run again
+
+`darkmux lab grade <run>...` grades kept runs again without re-running them, against the fixture content
+each run started from: the checkout must hash to the run's `baseline_hash`. When it has moved on, pass a
+checkout at the run's commit with `--fixture`.
+
+`--record` writes the result into the run's manifest. It is refused, before anything is graded, when the
+grade could not be shown to be this run's:
+
+- **The run recorded no placement for its tests** (a run from before darkmux 5.11). No grade recorded now
+  could be shown to have run where its tests did, so `lab submit` would refuse it.
+- **The current `runtime.sandbox` and `runtime.tests_on_host` would grade somewhere else** than where the
+  run's tests ran.
+- **Under Docker, the image no longer has the runtime versions** the run measured in it.
+- **The runtimes darkmux supplies for the workload are no longer the ones the run recorded.**
+
+A plain `lab grade` still grades such a run and shows the result, with one exception: when darkmux itself
+would now run the suite on another build of a runtime than the run did, it refuses too. Regrade with the
+darkmux that pins the run's build.
+
+## What a run records
+
+```
+~/.darkmux/lab/<run-id>/
+  sandbox/          the run's isolated copy-on-write clone, where the model works
+  manifest.json     carries fixture.baseline_hash and final_hash (schema_version 6 and later)
+  trajectory.jsonl  per-turn detail
+```
+
+The clone is near-instant where the filesystem supports it (`clonefile` on APFS, `--reflink` on btrfs, xfs
+and zfs) and falls back to a deep copy everywhere else.
+
+**Content hashes** are BLAKE3, formatted `blake3:<hex>`:
+
+- `fixture.baseline_hash`: the source state before the run, captured at clone time, without the `eval_dir`.
+  It proves two runs started from the same place.
+- `final_hash`: the sandbox state after the dispatch, without the same built-in excludes as
+  [the registry's hash](#the-fixture-manifest-fixturejson). Two runs with the same `final_hash` left
+  bitwise-identical output.
+
+**The role.** Each dispatch's `dispatch.start` record carries a `role` block:
+
+- the role's id;
+- its `source`: `eval` for a schema 1.2 eval's `<eval_dir>/roles/`, `legacy_root` for an older eval's root
+  `roles/`, `builtin` for darkmux's compiled-in role;
+- the SHA-256 of the role's `.json`, its `.md` and the preamble (as the release ships it), next to the
+  SHA-256 of the assembled prompt.
+
+**Telemetry.** The internal runtime and dispatch emit it as `category=telemetry` flow records on the flow
+stream, with no flag and no sidecar file (#557). Sources include `lms`, `host`, `tokens`, `context`,
+`compaction`, `detector`, `thermal` and `battery`.
+
+**Derived numbers.** `darkmux run stats <run> --json` prints the full `RunStats` record.
+
+## The submit bundle
+
+`darkmux lab submit <run> --dry-run` writes the bundle and sends nothing. A bundle takes the oldest format
+that carries what its runs recorded, so its `formatVersion` depends on them:
+
+- **Format 6** carries [criteria](#criteria).
+- **Format 7**: a run's hardware is `unknown`, and no run recorded where its work ran.
+- **Format 8**: any run recorded where its work ran. Every run since darkmux 5.11 records its sandbox and
+  tests; runtime versions are recorded since 5.14.
+
+Each run of a format 7 or 8 bundle also names the model the endpoint said answered (so an alias such as a
+model family name resolves to the exact version) and the `reasoning_effort` the dispatch actually sent, or
+null for either when there is none to name. Only a call to a role with no tools sends a
+`reasoning_effort`; the sandboxed runtime never does.
+
+The bundle never carries the endpoint's URL or host.
+
+### Hardware
+
+A run on an endpoint says which machine served it, so its numbers are read against the right hardware:
+
+- A model LM Studio loaded on the submitting machine is that machine's.
+- A host on darkmux's built-in provider registry (Anthropic, OpenAI, Azure OpenAI and Azure AI Foundry, the
+  Gemini API, Google Vertex AI, Amazon Bedrock, OpenRouter, xAI) is the provider's: the run's hardware is
+  `unknown` and its engine is the provider's name.
+- Any other `url` endpoint declares `"hardware"` in `profiles.json`: `"submitting-machine"` or `"unknown"`.
+  A run records the value when it starts.
+
+`lab submit --hardware` corrects a run recorded before darkmux kept the value, or one that recorded the
+wrong one. It never overrides an LM Studio model or a provider's host, it never turns a run recorded as
+`unknown` into the submitting machine's, and it applies to every run of the submit.
+
+Every `dispatch`, `mission launch` and `lab run` refuses an endpoint whose host darkmux cannot read
+unambiguously (a percent-encoded host, a backslash, whitespace, or a non-ASCII character other than IDNA's
+full stops), and one that sets `hardware` where darkmux already knows it.
+
+On macOS, a claim the run's own GPU reading disagrees with gets a note for you to check. The reading is the
+whole machine's, so a hosted run that overlapped a local one can trip it. Your machine's chip, RAM and OS
+are still sent, and the site decides what to show.
+
+### Where each run's work ran: `isolation`
+
+A run records the sandbox its work ran in, where its tests ran, and the exact version of every runtime it
+recorded using. `submit` shares that with each run as `isolation`, so the site keeps a Seatbelt run apart
+from a Docker one and a Node 22 run apart from a Node 24 one.
+
+A version is never a workload's declaration. Under Seatbelt or Landlock it is darkmux's own pinned build;
+under Docker it is what `node --version` (or `python3 --version`) printed in the run's image at `lab run`'s
+preflight, before any model loads. A declared runtime the image does not have (a workload declaring Node 24
+on an image with Node 22) refuses the run there, naming the declared and found versions and the image.
+
+Every run of a format 8 bundle carries `isolation`, null for a run recorded before darkmux kept it. A bundle
+of only such older runs keeps the format it had.
+
+```json
+"isolation": {
+  "sandbox": "docker",
+  "tests": "host",
+  "image": "node:24-bookworm",
+  "runtimes": [
+    { "name": "node", "version": "24.22.3", "series": "24", "from": "darkmux", "used_by": ["tests"] },
+    { "name": "node", "version": "24.11.0", "series": "24", "from": "image",   "used_by": ["model"] }
+  ]
+}
+```
+
+| Key | Value |
+|---|---|
+| `isolation` | The object below, or null when the run recorded none (a run from before darkmux 5.11, run manifest 1.4). |
+| `sandbox` | `docker`, `seatbelt` or `landlock`: the `runtime.sandbox` the run's work ran in. Null when it ran in none (a one-call dispatch) or the setting was refused. |
+| `tests` | `docker`, `seatbelt`, `landlock` or `host` (`runtime.tests_on_host`): where the run's tests and its grader's suite ran. Null for a run with no tests of its own. |
+| `image` | Under Docker only: the image the work ran in, as the eval pins it (its digest included when it pins one), or `darkmux-runtime` when it pins none. Null for any other sandbox. |
+| `runtimes` | A list, each entry one build of one runtime the run used, at most 8. See below for what is left out. |
+| `runtimes[].name` | The runtime, such as `node` or `python`. |
+| `runtimes[].version` | The exact version, always: darkmux's build, or what the image printed. |
+| `runtimes[].series` | The line of releases the site keeps apart: Node's major (`24`), Python's major and minor (`3.13`). Null for a runtime darkmux knows no series for. |
+| `runtimes[].from` | `darkmux` (darkmux's own pinned build) or `image` (measured in a Docker run's image). |
+| `runtimes[].used_by` | Which part of the run it served: `["model"]` (the model's work in its sandbox), `["tests"]` (its tests and grader), or `["model", "tests"]`. |
+
+**What `runtimes` leaves out.** A runtime the workload declares is recorded. Under Seatbelt or Landlock, so
+is darkmux's default managed Node, which it picks from the project's own files with no declaration (#3861). Not
+recorded: under Docker, the image's undeclared runtimes; the host's own tools. A run that got two builds of
+an undeclared runtime (its model on Node 24, its tests on Node 22) names neither, and `submit` says so. So
+an empty list means none was recorded (one of these, or an older run), never that none was used.
+
+**`used_by` in two cases.** A run in which no test command and no grader suite started names no `tests` use.
+Under Docker with `runtime.tests_on_host` a runtime appears twice: the image's for the model and darkmux's
+for the tests.
+
+### Grades that are not shared
+
+A run whose grade cannot be shown to have run where its tests did is refused:
+
+- one whose recorded grade ran elsewhere than its tests, and one whose grade an older darkmux's `--record`
+  rewrote, losing where it ran. The refusal names the fix: grade it again with this darkmux where its tests
+  ran;
+- one with a recorded grade but no recorded placement. This has no fix; this darkmux's `--record` never
+  writes one.
+
+## `run stats` flags
+
+`darkmux run stats` reports both detection gates, the streaming gate and the per-call checkpoint gate: they
+judge different things and print separately.
+
+In the set view (more than one run, or `--baseline`) each run's row ends with flags, short codes for a
+failed check or a notable condition, defined in `stats_set::flags()`. The single-run view spells failed
+checks out as sentences under "not reconciled, so do not quote these figures without saying so".
+
+| Flag | Meaning |
+|---|---|
+| `OVERLAP` | Set view only: this run's window overlaps another run's in the same set. Host telemetry is matched by time window, so two overlapping runs would each claim the whole host's power. GPU-busy time and package energy are left out of the set's ranges and of cost per success for both, rather than apportioned. A run whose host figures are withheld (`ELSEWHERE` or `NO-HW`) counts as overlapping only when its records show model work on this machine (`compactor_calls_here` above 0, or unknown): otherwise its model's work draws nothing on this machine's meter. |
+| `RUNTIME-ERROR`, `ESCALATED` | The runtime's own terminal result. A run can pass verify without doing the task (an untouched fixture can be green from the start), so this is flagged, never reclassified. |
+| `INTERRUPTED` | A signal ended the run. The figures cover what completed before it, and the trajectory's terminal record says `interrupted`. |
+| `VERDICT` | The runtime's recorded degeneracy verdicts don't match what the tail-ratio threshold would derive: a sign the current threshold no longer matches the build that produced the run. |
+| `UNBILLED` | A gate cut a stream before its usage frame arrived, so tokens per second covers only the billed subset. |
+| `STREAMS` | A stream started but never ended. |
+| `REST` | Rest exceeds wall: two counters measuring different windows. |
+| `NO-TELEM` | No host telemetry landed in the run's window. |
+| `TELEM-GAP` | Telemetry doesn't cover the whole run. Busy time and energy are withheld rather than extrapolated from a gap. |
+| `NO-FLOW` | No flow records at all: the run's dispatch bounds are unknown. |
+| `POLICY` | The detection policy the checkpoint records say ran differs from the one the host resolved. |
+| `CHARS` | A turn's reasoning characters per token is outside the plausible band: one of the two counters may not measure what its name says. |
+| `RATCHET` | The thermal ratchet doubled the rest delay mid-run. |
+| `THROTTLE` | A busy sample recorded a CPU speed limit below 100%. |
+| `ELSEWHERE` | Another machine served the run's model (`hardware: unknown`), so its host power, energy and thermal columns are empty: this machine's telemetry does not describe the machine that did the work. |
+| `NO-HW` | The run recorded no hardware (`hardware: null`), so its host power, energy and thermal columns are empty: this machine's readings can't be attributed to it. |
+| `UNGATED` | This run's `verify: pass` predates [the work gate](#the-work-gate) for its fixture: the old "verify command exited 0" signal, which a run that made zero edits also satisfies. It is flagged, never reinterpreted, so a series isn't silently compared across two definitions of success. |
+
+**Host power for a run another machine served.** For a hosted seat or another Mac (`hardware: unknown` in
+the record), host power, energy per token and thermal states are not this run's, so they print as not
+measured; `--json` keeps this machine's own readings apart under `this_machine`. The same holds for a run
+that recorded no hardware (`hardware: null`: a run from before darkmux recorded it, or one on an endpoint
+that declares no `hardware`).
+
+**Reading a comparison.** With `--baseline`, the "read before quoting" block names a mixed set of models, a
+run whose pass came from a runtime error, a run listed in both arms (its ratio is 1.00x by construction, not
+because nothing changed), and a withheld cost figure with the reason.
