@@ -5,6 +5,11 @@
   "schema_version": "4.1",
   "inputs": [
     {
+      "name": "task",
+      "description": "What the coder should do (e.g. \"Fix the failing test in ...\"). Carried onto the mission's `source_input` and into the coder brief. Optional when the config itself supplies `source_input` or a custom phase description.",
+      "required": false
+    },
+    {
       "name": "workdir",
       "description": "The git worktree path (mission_run's wt_path) every task in this phase's dispatches run in. Set on Task.workdir at launch time -- this schema deliberately has no workdir field on TaskConfig (see mission_config.rs's TaskConfig doc): it is genuinely per-launch, not part of the static shape.",
       "required": true

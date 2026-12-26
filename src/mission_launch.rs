@@ -33,8 +33,13 @@ const LAUNCHER_CONSUMED_INPUTS: &[&str] = &[
     "profiles",
     "role",
     "rules",
+    "task",
     "workdir",
 ];
+
+/// Built-in `coder-phase` phase description; a copy with a different description still supplies its own task. Why: #4007.
+const BUILTIN_CODER_PHASE_DESCRIPTION: &str =
+    "prepare the phase worktree, dispatch a specialist role into it, run mechanical verify";
 
 /// Assembled in the binary: only here are the crew, lab and coder-phase kind families all visible. Why: #1530.
 /// `mission_config_cli::show` builds the same registry. Why: #1860.
@@ -316,10 +321,14 @@ pub fn launch(
     };
 
     // A failure here has no `real_phase_ids` to reconcile from, so `reconcile_mint_failure` closes it. Why: #1504.
+    let source_input_override = config_uses_coder_phase_kinds(config)
+        .then(|| coder_phase_task_input(&collected))
+        .flatten();
     let real_phase_ids = match ensure_mission_and_phases_with_provenance_and_start_payload(
         &mission_id,
         config,
         None,
+        source_input_override,
         Some(spec),
         Some(serde_json::json!({ "graph": prune_report })),
     ) {
@@ -1553,7 +1562,7 @@ fn declared_inputs_line(config: &MissionConfig) -> String {
 }
 
 const LAUNCHER_STRING_INPUTS: &[&str] =
-    &["args", "base", "branch", "image", "mod_seat_profile", "profiles", "role", "rules", "workdir"];
+    &["args", "base", "branch", "image", "mod_seat_profile", "profiles", "role", "rules", "task", "workdir"];
 
 /// `as_str()` reads a non-string as `None`, so it is refused, naming the type but never the value. Why: #3635.
 fn refuse_non_string_inputs(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> Result<()> {
@@ -1719,6 +1728,7 @@ pub(crate) fn ensure_mission_and_phases_with_provenance_and_start_payload(
     mission_id: &str,
     config: &MissionConfig,
     description: Option<&str>,
+    source_input_override: Option<&str>,
     spec: Option<MissionSpec>,
     start_payload: Option<serde_json::Value>,
 ) -> Result<BTreeMap<String, String>> {
@@ -1766,7 +1776,9 @@ pub(crate) fn ensure_mission_and_phases_with_provenance_and_start_payload(
         created_ts: now,
         started_ts: None,
         finalized_ts: None,
-        source_input: config.source_input.clone(),
+        source_input: source_input_override
+            .map(String::from)
+            .or_else(|| config.source_input.clone()),
         ticket: config.ticket.clone(),
         spec,
         // Stamped at mint so `/runs` has a machine after the flow join window. Why: #1810.
@@ -2034,6 +2046,14 @@ fn config_uses_coder_phase_kinds(config: &MissionConfig) -> bool {
     })
 }
 
+fn coder_phase_task_input(collected: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
+    collected
+        .get("task")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn precheck_coder_phase_inputs(
     config: &MissionConfig,
     collected: &BTreeMap<String, serde_json::Value>,
@@ -2052,6 +2072,33 @@ fn precheck_coder_phase_inputs(
             config.id,
             missing.join(", ")
         );
+    }
+    // Built-in `coder-phase` has a generic phase description; refuse an empty brief. Why: #4007.
+    let coder_phase = config.phases.iter().find(|p| {
+        p.tasks.iter().any(|t| t.steps.iter().any(|s| s.kind == "mission.coder"))
+    });
+    if let Some(phase) = coder_phase {
+        let has_task = coder_phase_task_input(collected).is_some();
+        let has_source_input = config
+            .source_input
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_custom_description = phase
+            .description
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|d| !d.is_empty() && d != BUILTIN_CODER_PHASE_DESCRIPTION);
+        if !has_task && !has_source_input && !has_custom_description {
+            bail!(
+                "mission launch: config \"{}\" has no task for the coder — neither \
+                 `--param task=\"...\"` nor a `source_input` or custom phase description was \
+                 provided, so the coder would have nothing to do. Nothing was minted — pass \
+                 `--param task=\"<what the coder should do>\"` (or set `source_input` or a \
+                 custom phase `description` in your config).",
+                config.id
+            );
+        }
     }
     Ok(())
 }
@@ -3022,7 +3069,7 @@ pub(crate) fn ensure_mission_and_phases_with_provenance(
     description: Option<&str>,
     spec: Option<MissionSpec>,
 ) -> Result<BTreeMap<String, String>> {
-    ensure_mission_and_phases_with_provenance_and_start_payload(mission_id, config, description, spec, None)
+    ensure_mission_and_phases_with_provenance_and_start_payload(mission_id, config, description, None, spec, None)
 }
 
 /// An unloadable registry is reported as a warning: the gate checked nothing. Why: #2902.
@@ -4250,6 +4297,7 @@ mod tests {
                 "workdir=/tmp/darkmux-dry-run-does-not-need-to-exist".to_string(),
                 "branch=feature/x".to_string(),
                 "base=main".to_string(),
+                "task=fix the failing test".to_string(),
                 "dry_run=true".to_string(),
             ],
             None,
@@ -7128,6 +7176,7 @@ mod tests {
                 format!("workdir={}", workdir.display()),
                 "branch=mission-launch-test-branch".to_string(),
                 "base=mission-launch-tests-definitely-not-a-real-ref".to_string(),
+                "task=fix the failing test".to_string(),
             ],
             None,
         )

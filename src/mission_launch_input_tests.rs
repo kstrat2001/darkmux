@@ -76,6 +76,7 @@ fn coder_phase_dry_run(extra: &[&str]) -> Result<i32> {
         "workdir=/tmp/darkmux-dry-run-only",
         "branch=feature/x",
         "base=main",
+        "task=Fix the failing test in src/lib.rs",
         "dry_run=true",
     ]);
     params.extend(strings(extra));
@@ -304,4 +305,105 @@ fn json_type_phrase_names_every_json_type() {
     ] {
         assert_eq!(json_type_phrase(&value), phrase, "{value}");
     }
+}
+
+#[test]
+fn builtin_coder_phase_description_matches_shipped_config() {
+    let config = shipped("coder-phase.json");
+    assert_eq!(
+        config.phases[0].description.as_deref(),
+        Some(BUILTIN_CODER_PHASE_DESCRIPTION)
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn coder_phase_without_task_or_source_input_is_refused_before_minting() {
+    let env = DryRunEnv::new();
+    let params = strings(&[
+        "workdir=/tmp/darkmux-dry-run-only",
+        "branch=feature/x",
+        "base=main",
+        "dry_run=true",
+    ]);
+    let err = launch("coder-phase", None, &params, None)
+        .expect_err("built-in coder-phase with no task or source_input must be refused")
+        .to_string();
+    assert!(err.contains("--param task="), "must say how to supply a task: {err}");
+    assert!(err.contains("source_input"), "must mention source_input: {err}");
+    assert!(env.minted_nothing());
+
+    let blank = strings(&[
+        "workdir=/tmp/darkmux-dry-run-only",
+        "branch=feature/x",
+        "base=main",
+        "task=   ",
+        "dry_run=true",
+    ]);
+    assert!(
+        launch("coder-phase", None, &blank, None).is_err(),
+        "whitespace-only task must also be refused"
+    );
+    assert!(env.minted_nothing());
+}
+
+#[test]
+#[serial_test::serial]
+fn coder_phase_accepts_task_param_and_carries_it_into_coder_brief() {
+    let _env = DryRunEnv::new();
+    let config = shipped("coder-phase.json");
+    let task_text = "Fix the failing test in src/parser.rs";
+    let mission_id = "coder-phase-task-carry-test";
+    let phase_ids = ensure_mission_and_phases_with_provenance_and_start_payload(
+        mission_id,
+        &config,
+        None,
+        Some(task_text),
+        None,
+        None,
+    )
+    .expect("mints mission with task as source_input");
+
+    let mission: Mission = serde_json::from_str(
+        &std::fs::read_to_string(crew::lifecycle::mission_path(mission_id)).unwrap(),
+    )
+    .unwrap();
+    let phase: Phase = serde_json::from_str(
+        &std::fs::read_to_string(crew::lifecycle::phase_path(mission_id, &phase_ids["build"])).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mission.source_input.as_deref(), Some(task_text));
+    let brief = coder_phase::coder_brief(&phase, &mission, &[], &[], &[]);
+    assert!(brief.contains("<operator-source-input>"), "{brief}");
+    assert!(brief.contains(task_text), "{brief}");
+}
+
+#[test]
+fn coder_phase_copy_with_custom_description_or_source_input_passes_precheck() {
+    let base_collected = BTreeMap::from([
+        ("workdir".to_string(), serde_json::json!("/tmp/wt")),
+        ("branch".to_string(), serde_json::json!("feature/x")),
+        ("base".to_string(), serde_json::json!("main")),
+    ]);
+
+    let builtin = shipped("coder-phase.json");
+    assert!(precheck_coder_phase_inputs(&builtin, &base_collected).is_err());
+
+    let mut with_task = base_collected.clone();
+    with_task.insert("task".to_string(), serde_json::json!("Fix the failing test"));
+    assert!(precheck_coder_phase_inputs(&builtin, &with_task).is_ok());
+
+    let mut custom_desc = shipped("coder-phase.json");
+    custom_desc.phases[0].description = Some("Refactor widget parser to handle empty lines".to_string());
+    assert!(
+        precheck_coder_phase_inputs(&custom_desc, &base_collected).is_ok(),
+        "a copy with a non-built-in phase description supplies its own task"
+    );
+
+    let mut with_source_input = shipped("coder-phase.json");
+    with_source_input.source_input = Some("Implement the new endpoint".to_string());
+    assert!(
+        precheck_coder_phase_inputs(&with_source_input, &base_collected).is_ok(),
+        "a copy with source_input supplies its own task"
+    );
 }

@@ -55,7 +55,7 @@ pub fn list_launchable() -> Result<Vec<LaunchableConfig>> {
         match mission_config::load(&row.id) {
             Ok(loaded) => out.push(LaunchableConfig {
                 summary: config_summary(&loaded.config),
-                accepts_args: mission_config::takes_panel_args(&loaded.config),
+                accepts_args: free_text_input_key(&loaded.config).is_some(),
                 id: row.id,
             }),
             Err(e) => eprintln!("[darkmux-acp] skipping mission config \"{}\" while listing: {e:#}", row.id),
@@ -167,6 +167,17 @@ fn is_declared_input(config: &MissionConfig, name: &str) -> bool {
     config.inputs.iter().any(|i| i.name == name)
 }
 
+/// A config declaring `task` (such as `coder-phase`) takes free text as `task=...`. Why: #4007.
+fn free_text_input_key(config: &MissionConfig) -> Option<&'static str> {
+    if mission_config::takes_panel_args(config) {
+        Some("args")
+    } else if is_declared_input(config, "task") {
+        Some("task")
+    } else {
+        None
+    }
+}
+
 fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     let declared: Vec<&str> =
         config.inputs.iter().filter(|i| !i.is_launcher_supplied()).map(|i| i.name.as_str()).collect();
@@ -236,10 +247,13 @@ pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>
         return Ok(params);
     }
     let text = free.join(" ");
-    if !mission_config::takes_panel_args(config) {
+    let Some(key) = free_text_input_key(config) else {
+        bail!("{}", no_free_text_refusal(config, &text));
+    };
+    if key != "args" && supplies(&params, key) {
         bail!("{}", no_free_text_refusal(config, &text));
     }
-    params.push(format!("args={text}"));
+    params.push(format!("{key}={text}"));
     Ok(params)
 }
 
@@ -1106,6 +1120,23 @@ pub(crate) mod tests {
         let cfg = config_with(&["rules"], false);
         assert_eq!(map_launch_args(&cfg, "rules=a").unwrap(), vec!["rules=a".to_string()]);
         assert!(map_launch_args(&cfg, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn free_text_for_a_config_declaring_task_maps_to_task_param() {
+        let cfg = config_with(&["task", "workdir", "branch", "base"], false);
+        assert_eq!(
+            map_launch_args(&cfg, "fix the failing test in src/lib.rs").unwrap(),
+            vec!["task=fix the failing test in src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            map_launch_args(&cfg, r#"workdir=/tmp/wt task="fix the test""#).unwrap(),
+            vec!["workdir=/tmp/wt".to_string(), "task=fix the test".to_string()]
+        );
+        assert!(
+            map_launch_args(&cfg, r#"task="already set" trailing words"#).is_err(),
+            "extra free text when task= is already supplied must be refused"
+        );
     }
 
 
