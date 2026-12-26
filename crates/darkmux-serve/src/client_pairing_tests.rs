@@ -9156,6 +9156,54 @@ fn a_file_whose_status_git_cannot_read_is_not_edited() {
     assert_eq!(refused.status(), StatusCode::CONFLICT);
 }
 
+#[tokio::test]
+async fn a_failed_hand_edit_with_index_lock_still_restores_the_file() {
+    let h = harness();
+    let token = paired(&h).await;
+    let wt = page_workspace(&h);
+    let lock = crate::client_git::clone_git_dir(&h.base, "site").join("index.lock");
+    let lock_in_hook = lock.clone();
+    on_edit_commit(&wt, move || {
+        std::fs::write(&lock_in_hook, b"held").unwrap();
+    });
+    let (code, v) = edit(&h, &token, "Tea & cake", "Coffee").await;
+    let _ = std::fs::remove_file(&lock);
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("page.html")).unwrap(),
+        PAGE,
+        "replace_regular restores the file without needing git's index lock"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_hand_edit_never_overwrites_a_newer_save() {
+    let h = harness();
+    let token = paired(&h).await;
+    let wt = page_workspace(&h);
+    let page = wt.join("page.html");
+    let lock = crate::client_git::clone_git_dir(&h.base, "site").join("index.lock");
+    let newer = "<p>Newer user save</p>\n";
+    let (page_in_hook, lock_in_hook) = (page.clone(), lock.clone());
+    on_edit_commit(&wt, move || {
+        std::fs::write(&page_in_hook, newer).unwrap();
+        std::fs::write(&lock_in_hook, b"held").unwrap();
+    });
+    let (code, v) = edit(&h, &token, "Tea & cake", "Coffee").await;
+    let _ = std::fs::remove_file(&lock);
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(
+        std::fs::read_to_string(&page).unwrap(),
+        newer,
+        "a failed commit must never overwrite a save made after darkmux wrote"
+    );
+    let err = v["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("could not put the work copy back"),
+        "caller must be told the file was not put back: {v}"
+    );
+}
+
 // ─── Added images (#3545) ────────────────────────────────────────────────
 
 /// The signature is what darkmux checks.
@@ -10068,7 +10116,11 @@ async fn an_image_whose_rollback_fails_says_the_work_copy_needs_attention() {
     let error = v["error"].as_str().unwrap();
     assert!(error.contains("couldn't commit the image"), "{error}");
     assert!(error.contains("needs attention"), "the failed rollback is said: {error}");
-    assert!(error.contains("public/images/a-") && error.contains("page.html"), "what is left is named: {error}");
+    assert!(error.contains("public/images/a-"), "what is left is named: {error}");
+    assert!(
+        std::fs::read_to_string(wt.join("page.html")).unwrap().contains("/hero.jpg"),
+        "page.html is put back without needing git's index lock (#3984)"
+    );
 }
 
 /// Why: #3545.
@@ -10093,13 +10145,18 @@ fn putting_an_image_back_names_only_what_could_not_be_put_back() {
         wrote: true,
         made: vec!["public/held".into(), "public/gone".into(), "public/flat".into()],
         prior: None,
-        edited: Some("never-committed.html".into()),
+        edited: Some(EditedFile {
+            file: "never-committed.html".into(),
+            prior: Vec::new(),
+            original: b"<img src=\"/hero.jpg\">\n".to_vec(),
+            edited: b"<img src=\"/images/a.png\">\n".to_vec(),
+        }),
     };
     let left = put_image_back(&wc, &image, &placed);
     assert_eq!(left.len(), 3, "{left:?}");
     assert!(left[0].starts_with("public/linked/a.png is still in the work copy ("), "{left:?}");
     assert!(left[1].starts_with("the folder public/flat is still there ("), "{left:?}");
-    assert!(left[2].starts_with("never-committed.html still points at the image, not as committed ("), "{left:?}");
+    assert!(left[2].starts_with("never-committed.html was not put back as it was ("), "{left:?}");
     assert!(elsewhere.path().join("a.png").exists(), "a link was followed");
     assert!(w.join("public/held/theirs.txt").exists(), "a folder holding something was emptied");
 
@@ -10108,7 +10165,18 @@ fn putting_an_image_back_names_only_what_could_not_be_put_back() {
     std::fs::write(w.join("site/images/a.png"), PNG).unwrap();
     std::fs::write(w.join("page.html"), "<img src=\"/images/a.png\">\n").unwrap();
     let image = Image { path: "site/images/a.png".into(), bytes: PNG.to_vec() };
-    let placed = Placed { wrote: true, made: vec!["site".into(), "site/images".into()], prior: None, edited: Some("page.html".into()) };
+    let prior_page = index_entries(&wc, "page.html").unwrap();
+    let placed = Placed {
+        wrote: true,
+        made: vec!["site".into(), "site/images".into()],
+        prior: None,
+        edited: Some(EditedFile {
+            file: "page.html".into(),
+            prior: prior_page,
+            original: b"<img src=\"/hero.jpg\">\n".to_vec(),
+            edited: b"<img src=\"/images/a.png\">\n".to_vec(),
+        }),
+    };
     assert_eq!(put_image_back(&wc, &image, &placed), Vec::<String>::new());
     assert!(!w.join("site").exists(), "the folders darkmux made are gone");
     assert_eq!(std::fs::read_to_string(w.join("page.html")).unwrap(), "<img src=\"/hero.jpg\">\n");

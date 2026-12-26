@@ -16524,6 +16524,59 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(recorded.trim(), "kill darkmux-test-container-2233-panic");
     }
 
+    /// What the kill guard asks docker to do after a child that prints `stderr` and exits `code`, settled
+    /// after the wait or on an early return.
+    fn kills_after(stderr: &str, code: i32, early: bool) -> Option<String> {
+        let dir = TempDir::new().unwrap();
+        let (record_path, prev_path) = install_fake_docker(&dir);
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s\n' "$1" >&2; exit "$2""#, "sh", stderr, &code.to_string()])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut guard = ContainerKillGuard::new(docker_sandbox("darkmux-t-3972"));
+            if early {
+                guard.settle_early(&mut child);
+            } else {
+                let out = child.wait_with_output().unwrap();
+                guard.settle(&out.status, &String::from_utf8_lossy(&out.stderr));
+            }
+            assert_eq!(guard.owned().is_some(), guard.armed);
+        }
+        restore_path(prev_path);
+        std::fs::read_to_string(&record_path).ok().map(|s| s.trim().to_string())
+    }
+
+    /// Why: #3972.
+    #[test]
+    #[serial]
+    fn a_dispatch_refused_for_a_taken_name_never_kills_the_sandbox_that_holds_it() {
+        let taken = "docker: Error response from daemon: Conflict. The container name \"/darkmux-t-3972\" is already in \
+                     use by container \"0f1e\". You have to remove (or rename) that container to be able to reuse that name.";
+        for early in [false, true] {
+            assert_eq!(kills_after(taken, 125, early), None, "early return: {early}");
+        }
+    }
+
+    /// `docker run` exits 125 too when it loses a container that is still running. Why: #3972.
+    #[test]
+    #[serial]
+    fn a_container_docker_lost_track_of_is_still_killed() {
+        for early in [false, true] {
+            let killed = kills_after("error waiting for container: unexpected EOF", 125, early);
+            assert_eq!(killed.as_deref(), Some("kill darkmux-t-3972"), "early return: {early}");
+        }
+    }
+
+    // `dispatch()` cannot be driven in-process, so the guard's call sites are pinned in its source.
+    #[test]
+    fn every_end_of_a_dispatch_settles_its_kill_guard() {
+        let src = include_str!("dispatch_internal.rs");
+        assert_eq!(src.matches("container_kill_guard.settle(&output.status,").count(), 1, "after the wait");
+        assert_eq!(src.matches("container_kill_guard.settle_early(").count(), 2, "the two early returns");
+        assert_eq!(src.matches("threads.teardown(launched.container_kill_guard.owned())").count(), 1, "a stop asked for mid-run");
+    }
 
     #[test]
     fn stop_flag_guard_sets_the_flag_on_normal_drop() {
@@ -20845,7 +20898,7 @@ fn teardown_returns_at_the_sampler_bound_when_the_sampler_hangs() {
     let tailer = thread::spawn(TrajectorySummary::default);
     let started = Instant::now();
     teardown_container_threads(
-        &docker_sandbox("darkmux-test-no-such-container"),
+        Some(&docker_sandbox("darkmux-test-no-such-container")),
         &done,
         watchdog,
         SamplerThread { stop: &sampler_stop, handle: sampler, bound: Duration::from_millis(100) },
@@ -20874,7 +20927,7 @@ fn every_sampler_join_in_dispatch_is_the_bounded_one() {
         "the early-exit teardown hands the sampler over with the derived bound"
     );
     assert_eq!(
-        src.matches("let trajectory_summary = threads.teardown(&launched.sandbox);").count(),
+        src.matches("let trajectory_summary = threads.teardown(").count(),
         2,
         "both early exits tear down through that one teardown"
     );
