@@ -119,3 +119,18 @@ fn an_interrupted_look_is_not_a_timeout() {
     assert!(text.contains("was interrupted") && !text.contains("timed out"), "{text}");
     assert!(remedy.hint().contains("run `darkmux doctor` again"));
 }
+
+/// Why: #3781.
+#[test]
+#[serial_test::serial]
+fn a_machine_with_no_keychain_is_told_to_name_a_variable() {
+    let fake = FakeSecurity::new("exit 0");
+    let empty = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("PATH", empty.path()) };
+    let row = credentials_check(&resolved(&["one"]), LONG);
+    drop(fake);
+    assert_eq!(row.status, Status::Warn);
+    assert!(row.message.contains("`one` cannot be on this machine, which has no Keychain"), "{}", row.message);
+    let hint = row.hint.unwrap();
+    assert!(hint.contains("endpoint.auth.key_env") && !hint.contains("unlock"), "{hint}");
+}

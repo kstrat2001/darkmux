@@ -53,6 +53,7 @@ struct Problem {
 enum Remedy {
     AddCredential,
     UnlockKeychain,
+    NameAVariable,
     RunAgain,
 }
 
@@ -69,6 +70,10 @@ impl Remedy {
                 "The Keychain did not answer, so nothing is known to be missing. Unlock it (`security unlock-keychain`), \
                  then run `darkmux doctor` again; a dispatch that needs the item fails until it can be read, unless \
                  the endpoint's auth.key_env variable is set."
+            }
+            Self::NameAVariable => {
+                "This machine has no Keychain: name an environment variable that holds the key in endpoint.auth.key_env, \
+                 and set it where darkmux runs."
             }
             Self::RunAgain => "The check was interrupted: run `darkmux doctor` again.",
         }
@@ -115,6 +120,9 @@ fn presence_problem(item: &str, presence: KeychainPresence) -> Option<(String, R
         KeychainPresence::Unreadable(why) => {
             (format!("Keychain item `{item}` could not be read ({why})"), Remedy::UnlockKeychain)
         }
+        KeychainPresence::NoKeychain => {
+            (format!("Keychain item `{item}` cannot be on this machine, which has no Keychain"), Remedy::NameAVariable)
+        }
         KeychainPresence::Interrupted => {
             (format!("looking for Keychain item `{item}` was interrupted"), Remedy::RunAgain)
         }
@@ -145,6 +153,7 @@ enum KeychainPresence {
     TimedOut,
     Interrupted,
     Unreadable(String),
+    NoKeychain,
     NotAsked,
 }
 
@@ -186,6 +195,7 @@ fn keychain_item_presence(item: &str, timeout: Duration) -> KeychainPresence {
             KeychainPresence::Unreadable(format!("`security` exited with status {code}"))
         }
         Bounded::Finished { code: None, .. } => KeychainPresence::Unreadable("`security` was stopped by a signal".into()),
+        Bounded::SpawnFailed(e) if e.kind() == std::io::ErrorKind::NotFound => KeychainPresence::NoKeychain,
         Bounded::SpawnFailed(e) => KeychainPresence::Unreadable(format!("`security` could not run: {e}")),
         Bounded::TimedOut { .. } => KeychainPresence::TimedOut,
         Bounded::Interrupted => KeychainPresence::Interrupted,

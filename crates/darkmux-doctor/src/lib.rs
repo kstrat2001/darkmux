@@ -13584,9 +13584,8 @@ mod tests {
 
         let check = checks_credentials::check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Warn);
-        assert!(check.message.contains("not found on this machine"));
-        let hint = check.hint.as_deref().unwrap_or("");
-        assert!(hint.contains("security add-generic-password"));
+        assert!(check.message.contains("`darkmux-doctor-test-definitely-nonexistent-item-xyz123`"), "{}", check.message);
+        assert!(check.hint.is_some(), "with or without a Keychain, it says what to do");
     }
 
     #[serial_test::serial]
