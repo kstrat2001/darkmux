@@ -2044,8 +2044,7 @@ fn a_dry_run_says_which_registry_it_would_leave_or_ask_about() {
     env.write_registry(&filled.replace(shipped_utility(), "operator/utility"));
     assert_eq!(left_by(&env), None, "a hand-set utility");
     let binding = format!("\"id\": \"{}\"", shipped_utility());
-    let served_elsewhere = filled.replace(&binding, &format!("{binding}, \"endpoint\": \"azure-openai\""))
-        .replace("https://<your-resource>.cognitiveservices.azure.com/openai/deployments/<your-deployment>", "https://studio.local/v1");
+    let served_elsewhere = filled.replace(&binding, &format!("{binding}, \"endpoint\": \"azure-openai\""));
     assert_ne!(served_elsewhere, filled);
     env.write_registry(&served_elsewhere);
     assert_eq!(left_by(&env), None, "a utility on an endpoint darkmux does not manage");

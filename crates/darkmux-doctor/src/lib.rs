@@ -3431,27 +3431,7 @@ fn endpoints_status(
             )),
         };
     }
-    let mut lines: Vec<String> = Vec::new();
-    for (id, ep) in &registry.endpoints {
-        if ep.unfilled_slot().is_some() {
-            lines.push(format!("`{id}`: a sample, not filled in"));
-            continue;
-        }
-        let kind = endpoint_kind_label(ep);
-        let dialect = ep.resolved_dialect().map(|d| d.as_str()).unwrap_or("?");
-        let credential = match ep.auth.as_ref().map(|a| a.credential_source()) {
-            None | Some(darkmux_types::CredentialSource::NoHeader) => "no auth header".to_string(),
-            Some(darkmux_types::CredentialSource::Env(v)) => format!("credential from env `{v}`"),
-            Some(darkmux_types::CredentialSource::Keychain(k)) => format!("credential from Keychain `{k}`"),
-            Some(darkmux_types::CredentialSource::Missing { .. }) => "credential unresolved".to_string(),
-        };
-        let limits = Some(ep.limits_summary())
-            .filter(|s| !s.is_empty())
-            .map(|s| format!("; limits {s}"))
-            .unwrap_or_default();
-        let budget = endpoint_budget_note(id, ep, spend);
-        lines.push(format!("`{id}`: {kind}, {dialect}, {credential}{limits}{budget}"));
-    }
+    let lines: Vec<String> = registry.endpoints.iter().map(|(id, ep)| endpoint_line(id, ep, spend)).collect();
     let listed = if lines.is_empty() {
         "no `endpoints` declared".to_string()
     } else {
@@ -3459,6 +3439,30 @@ fn endpoints_status(
     };
     let c = uncached_claude_check(&name, &listed, registry, file).unwrap_or(Check { name, status: Status::Pass, message: listed, hint: None });
     with_undeclared_hardware(c, registry, file)
+}
+
+fn endpoint_line(
+    id: &str,
+    ep: &darkmux_types::ModelEndpoint,
+    spend: &mut dyn FnMut(&darkmux_crew::budget::EndpointBudget) -> darkmux_crew::budget::WindowEntries,
+) -> String {
+    if ep.unfilled_slot().is_some() {
+        return format!("`{id}`: a sample, not filled in");
+    }
+    let kind = endpoint_kind_label(ep);
+    let dialect = ep.resolved_dialect().map(|d| d.as_str()).unwrap_or("?");
+    let credential = match ep.auth.as_ref().map(|a| a.credential_source()) {
+        None | Some(darkmux_types::CredentialSource::NoHeader) => "no auth header".to_string(),
+        Some(darkmux_types::CredentialSource::Env(v)) => format!("credential from env `{v}`"),
+        Some(darkmux_types::CredentialSource::Keychain(k)) => format!("credential from Keychain `{k}`"),
+        Some(darkmux_types::CredentialSource::Missing { .. }) => "credential unresolved".to_string(),
+    };
+    let limits = Some(ep.limits_summary())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("; limits {s}"))
+        .unwrap_or_default();
+    let budget = endpoint_budget_note(id, ep, spend);
+    format!("`{id}`: {kind}, {dialect}, {credential}{limits}{budget}")
 }
 
 fn endpoint_kind_label(ep: &darkmux_types::ModelEndpoint) -> String {
