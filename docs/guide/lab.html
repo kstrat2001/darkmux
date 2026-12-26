@@ -30,7 +30,7 @@
 
 <header class="page-head">
   <div class="wrap">
-    <div class="label">03 <span class="dot">·</span> measure</div>
+    <div class="label">04 <span class="dot">·</span> measure</div>
     <h1>The lab harness</h1>
     <p class="lede">A measurement harness, not a config tool dressed up as one. Every <code>darkmux lab run</code> writes a manifest, a trajectory, and per-turn timing under <code>~/.darkmux/lab/&lt;id&gt;/</code>, so wall-clock variance, compaction events, and per-profile behavior are inspectable after the fact, not in your head.</p>
   </div>
@@ -40,21 +40,28 @@
   <div class="wrap">
     <h2>The point of the lab</h2>
     <p>Local AI claims are usually unfalsifiable. <em>"This profile is faster"</em>. Measured how? On which workload? With which compaction settings? With which loaded state at start?</p>
-    <p>The lab harness exists to make those questions answerable on your own hardware:</p>
+    <p>The lab makes those questions answerable on your own hardware:</p>
     <ul>
-      <li><strong>Reproducible workloads</strong>: named JSON manifests under <code>templates/builtin/workloads/</code> (and your own under <code>~/.darkmux/workloads/</code>).</li>
-      <li><strong>On-disk artifacts</strong>: every run writes a manifest, trajectory, and verify outcome to <code>~/.darkmux/lab/&lt;id&gt;/</code>. No "I think I saw 30 seconds" hand-waving. The numbers are on disk, in JSON, comparable.</li>
-      <li><strong>Comparison primitives</strong>: <code>run compare A B</code> diffs two runs by wall-clock, turns and compaction events.</li>
-      <li><strong>Trait-based extension</strong>: add your own workload kinds via the <code>WorkloadProvider</code> trait in <code>crates/darkmux-lab/src/workloads/types.rs</code>.</li>
+      <li><strong>Reproducible workloads</strong>: named JSON manifests, built in under <code>templates/builtin/workloads/</code> and your own under <code>~/.darkmux/workloads/</code>.</li>
+      <li><strong>On-disk artifacts</strong>: every run writes its manifest, its turn-by-turn trajectory and its verify outcome (pass or fail) to <code>~/.darkmux/lab/&lt;id&gt;/</code>.</li>
+      <li><strong>Comparison</strong>: <code>run compare A B</code> diffs two runs by wall-clock, turns and compaction events.</li>
     </ul>
+    <p>This page covers running workloads and reading the results. To write an eval, or a tool that reads what a run records, see the <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/lab/EVAL-REFERENCE.md">eval reference</a>.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Prerequisites for lab</h2>
-    <p><code>darkmux lab run</code> uses the same internal runtime as <code>darkmux dispatch</code>, in the same sandbox (<code>runtime.sandbox</code>): macOS’s own Seatbelt by default on a Mac, Landlock by default on Linux 6.12 or later with unprivileged user namespaces, and Docker elsewhere or when set to <code>docker</code>. Under Docker, workloads dispatch through a per-invocation <code>darkmux-runtime</code> container, and darkmux pulls the image built for your version on first use; to build one yourself instead, run <code>docker build --build-arg DARKMUX_VERSION=&lt;version&gt; -f runtime/Dockerfile -t darkmux-runtime:latest .</code> from the darkmux repo root at that version. An image built for another version, or without the build-arg, is not used.</p>
-    <p>Under <code>runtime.sandbox docker</code> without Docker, the <code>profile</code> / <code>machine</code> / <code>doctor</code> verbs still work; you just can't run lab dispatches until Docker runs, or until you choose a sandbox this machine can run (<code>darkmux doctor</code>’s <code>sandbox</code> row says which).</p>
+    <p><code>darkmux lab run</code> uses the same sandbox as <code>darkmux dispatch</code> (<code>runtime.sandbox</code>):</p>
+    <ul>
+      <li><strong>On a Mac</strong>: macOS’s own Seatbelt, by default.</li>
+      <li><strong>On Linux 6.12 or later with unprivileged user namespaces</strong>: Landlock, by default.</li>
+      <li><strong>Elsewhere, or when set to <code>docker</code></strong>: a <code>darkmux-runtime</code> container per run. darkmux pulls the image built for your version on first use.</li>
+    </ul>
+    <p>To build the Docker image yourself instead, run this from the darkmux repo root at your version. An image built for another version, or without the build-arg, is not used.</p>
+    <pre><code>docker build --build-arg DARKMUX_VERSION=&lt;version&gt; -f runtime/Dockerfile -t darkmux-runtime:latest .</code></pre>
+    <p>With <code>runtime.sandbox docker</code> and no Docker, the <code>profile</code> / <code>machine</code> / <code>doctor</code> verbs still work, but lab runs don't until Docker runs or you choose a sandbox this machine can run. <code>darkmux doctor</code>’s <code>sandbox</code> row says which.</p>
   </div>
 </section>
 
@@ -76,39 +83,46 @@
       <li><strong><code>qa-reply.json</code></strong>: a <code>prompt</code> run's reply. A prompt workload runs no command; it checks the reply's text (<code>quick-q</code> passes when the reply contains "active"), so its pass is a smoke check. The real pass/fail signal is a <code>coding-task</code> workload's verify command.</li>
     </ul>
 
-    <h3>Cross-layer telemetry (always-on)</h3>
-    <p>Cross-layer telemetry is captured automatically (#557): no flag, no sidecar file. The internal runtime and dispatch emit it as <code>category=telemetry</code> flow records on the flow stream (sources include <code>lms</code>, <code>host</code>, <code>tokens</code>, <code>context</code>, <code>compaction</code>, <code>detector</code>, <code>thermal</code> and <code>battery</code>), so you can see what LM Studio had loaded, how hard the machine was working, detector signals, and compaction events. That's useful for diagnosing where wall-clock latency is concentrated.</p>
-    <p>View it in the daemon's observability viewer: run <code>darkmux serve</code> and open <code>http://localhost:8765/</code>. The viewer reads live flow records straight from the daemon. A demo instance lives at <a href="../demo/">darkmux.com/demo</a>.</p>
+    <h3>Telemetry (always on)</h3>
+    <p>Every run also emits <code>category=telemetry</code> flow records, with no flag to set: what LM Studio had loaded, how hard the machine was working, signs of a stuck model and compaction events. They show where wall-clock time went.</p>
+    <p>To see them, run <code>darkmux serve</code> and open <code>http://localhost:8765/</code>.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>The long-agentic workload: pepper-grinder</h2>
-    <p><code>pepper-grinder</code> is the workload darkmux's own development runs on: a real multi-turn coding task. The model reads a refresh-token rotation module and its tests, decides what isn't covered, writes those tests, runs the suite, reads the failures and fixes them until it goes green. It exercises tool calls across several files, iteration against a real signal, and a test suite as the ground truth.</p>
+    <p><code>pepper-grinder</code> is the workload darkmux's own development runs on: a real multi-turn coding task. The model reads a refresh-token rotation module and its tests, decides what isn't covered, writes those tests, runs the suite, reads the failures and fixes them until it goes green.</p>
     <p>The fixture is open source (MIT) and has no dependencies, so the suite runs in well under a second. Clone it once and register it:</p>
     <pre><code>git clone https://github.com/kstrat2001/pepper-grinder
 darkmux lab fixture register ./pepper-grinder
 darkmux lab run pepper-grinder</code></pre>
-    <p>The workload and its grader are not part of darkmux: they ship in the fixture's own <code>eval/</code> folder, and darkmux loads them from the registered fixture. darkmux processes an eval; the eval's repo defines it. The model's sandbox never holds that folder.</p>
-    <p>The untouched suite already passes (14 tests), so a green suite on its own is a weak bar. The workload declares a grader (<code>verify.grade</code>), and a run passes only when every check does. Each check quotes the prompt sentence it grades, and the grader refuses to run one the prompt does not say word for word:</p>
+    <p>The workload and its grader are not part of darkmux: they ship in the fixture's own <code>eval/</code> folder, which the model's sandbox never holds.</p>
+
+    <h3>What a pass means</h3>
+    <p>The untouched suite already passes (14 tests), so a green suite on its own is a weak bar. The run passes only when every one of these checks does:</p>
     <ul>
-      <li><code>run_finished</code>: the model stopped on its own (the runtime says <code>stop</code>; an error, an escalation or a turn limit is not a finish).</li>
-      <li><code>scope</code>: <code>src/</code>, <code>test/portability.test.js</code> and every other existing file unchanged, and nothing deleted; new tests go in new files under <code>test/</code>.</li>
-      <li><code>suite</code>: the grader's own run of the tests on a copy, read from a JUnit report: green, with more passing tests than the baseline, and every test the untouched fixture passes still passing by name. A test the report marks skipped counts as skipped even when it also reports a failure, as a failing <code>todo</code> does in Node: it is neither a failure nor a pass, and on its own it does not catch a planted bug. (One exception: a <code>todo</code> that throws after it has returned, from a timer for example, makes Node report its whole file as failed, and that counts as a failure.)</li>
+      <li><code>run_finished</code>: the model stopped on its own, not on an error, an escalation or a turn limit.</li>
+      <li><code>scope</code>: no existing file changed or deleted; new tests are in new files under <code>test/</code>.</li>
+      <li><code>suite</code>: the grader's own run of the tests is green, with more passing tests than before and every original test still passing.</li>
       <li><code>portable</code>: green from a second copy at another path.</li>
       <li><code>style</code>: new test files use <code>node:test</code>, <code>node:assert/strict</code>, <code>describe</code> and <code>it</code>.</li>
-      <li><code>behaviors</code>: six planted bugs, covering each behavior the baseline leaves untested (pepper, row lock, boot guard, expiry parsing), each applied to the fixture's own source in a copy; the run's tests must go red for every one. Edits that change no behavior (a blank line at the end of the file, a space added inside each planted bug's span) must leave them green, so tests that read the source text instead of running it do not count. Planted bugs are not graded at all when the suite is red, or not portable, without one.</li>
+      <li><code>behaviors</code>: the tests go red for each of six planted bugs, and stay green on edits that change no behavior.</li>
       <li><code>reply_required</code>: the run ended with a final reply. Its content is not graded.</li>
     </ul>
-    <p>A test can still read the source with its whitespace removed, so a workload may list its own edits that keep behavior (<code>verify.grade.behaviors.harmless_edits</code>, workload schema 1.4, #3994), beside <code>mutants</code> and in the same shape:</p>
-    <pre><code>"harmless_edits": [
-  { "description": "adds an unused local", "file": "src/token.js", "find": "const raw = ", "replace": "const unused = 0; const raw = " }
-]</code></pre>
-    <p>Each edit is applied to the fixture's own file in a copy and costs one more run of the suite. When the suite goes red on one, <code>behaviors</code> fails, saying the tests react to a harmless edit to the source. First the grader runs the fixture's own suite with the same edit: when that suite's passing tests fail too, the edit is not harmless, and the grade is an error naming the workload, not a result about the model. That catches only what the fixture's own tests cover, so check each edit by hand. An edit whose <code>find</code> is not in the fixture's file exactly once is refused, as a planted bug's is, and one whose <code>find</code> and <code>replace</code> are the same is refused before any model loads, a planted bug included.</p>
-    <p>The grader's suite runs execute where the verify command does: in the sandbox <code>runtime.sandbox</code> names, on a copy of the run's <code>sandbox/</code> folder with no network, unless <code>runtime.tests_on_host</code> puts them on this machine as you (see "Where the verify command runs" below).</p>
-    <p>The checks and their evidence are recorded under <code>verify.grade</code> in the run's manifest. <code>darkmux lab grade &lt;run&gt;...</code> grades kept runs again without re-running them, against the fixture content each run started from; <code>--record</code> writes the result into the run's manifest; it is refused for a run made before darkmux 5.11, which recorded no placement for its tests (why that matters is in <em>Where each run's work ran</em>, below). <code>--record</code> is refused, before anything is graded, when the run recorded no placement for its tests (a run from before darkmux 5.11): no grade recorded now could be shown to have run where its tests did, so <code>lab submit</code> would refuse it. It is also refused when the current <code>runtime.sandbox</code> and <code>runtime.tests_on_host</code> would grade somewhere other than where the run's tests ran, and, under Docker, when the image no longer has the runtime versions the run measured in it. A plain <code>lab grade</code> still grades such a run and shows the result.</p>
-    <p>A workload may also name what it grades (<code>verify.grade.criteria</code>, #3386): each criterion has an <code>id</code> (a slug), a <code>name</code>, a one-line <code>description</code> and a <code>source</code>, a file in the eval's repo and an <code>anchor</code>, text that occurs there exactly once. A criterion is graded by the planted bugs that name it (<code>"criterion": "&lt;id&gt;"</code> on a mutant: met when every one turns the suite red) and by the tests it lists in <code>tests</code> (met when every one passes in the grader's run of the suite). The grader records each one under <code>verify.grade.criteria</code> as met, missed or not graded (<code>"not_graded": true</code>, with <code>passed</code> false): one that depends on planted bugs is not graded when the bugs could not be, unless a test it names already failed. <code>lab submit</code> shares them (bundle format 6), and the evals site shows which a run missed, each linked to its anchor at the eval's commit. The site cannot say "not graded" yet, so it shows such a criterion as missed, and <code>lab submit</code> says which. A registry the grader cannot grade (an undeclared or ungraded criterion, an id used twice, an anchor not in its file exactly once) is refused before any model loads, naming every problem, and again when a run is graded. To add criteria to runs shared before the eval declared any, grade each kept run again with <code>darkmux lab grade &lt;run&gt; --record</code> and share it again.</p>
+    <p>The checks and their evidence are recorded under <code>verify.grade</code> in the run's manifest. What each check counts, and how to write a grader of your own, is in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/lab/EVAL-REFERENCE.md#the-grader-verifygrade">the eval reference</a>.</p>
+
+    <h3>Grade a kept run again</h3>
+    <pre><code>darkmux lab grade &lt;run&gt; [&lt;run&gt;...]     <span class="comment"># prints each check; the model does not run again</span>
+darkmux lab grade &lt;run&gt; --record       <span class="comment"># also write the result into the run's manifest</span></code></pre>
+    <p>The grade runs against the fixture content the run started from. If the checkout has moved on, <code>lab grade</code> refuses (<code>no longer matches what this run started from</code>): check out the fixture at the run's commit and pass it with <code>--fixture</code>.</p>
+    <p><code>--record</code> is also refused when darkmux can't show that the grade ran where the run's tests did:</p>
+    <ul>
+      <li>the run is from before darkmux 5.11, so it did not record where its tests ran;</li>
+      <li><code>runtime.sandbox</code> or <code>runtime.tests_on_host</code> has changed since the run: set them as they were and grade again;</li>
+      <li>the runtime versions (Node, Python) are no longer the ones the run used.</li>
+    </ul>
+    <p>In the first two cases a plain <code>lab grade</code> still shows the result.</p>
   </div>
 </section>
 
@@ -117,32 +131,26 @@ darkmux lab run pepper-grinder</code></pre>
     <h2>Inspect a run</h2>
     <pre><code>darkmux run inspect quick-q-deep-1778302418-1</code></pre>
     <p>Shows: total wall-clock, turn count, compaction events, and notes from the trajectory.</p>
-
-    <p>When a <code>coding-task</code> workload declares its expected fast and slow ranges (<code>expected</code> in its manifest), inspect also prints the run's mode: the range its total model time fell in. <code>quick-q</code> and <code>pepper-grinder</code> declare no ranges, so they show no mode. The methodology behind this is documented in <a href="https://darklyenergized.substack.com/p/part-2-charting-the-wake">Part 2 of the lab series</a> if you want the full empirical grounding.</p>
+    <p>When a <code>coding-task</code> workload declares its expected fast and slow ranges (<code>expected</code> in its manifest), inspect also prints the run's mode: the range its total model time fell in. <code>quick-q</code> and <code>pepper-grinder</code> declare no ranges, so they show no mode.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Characterize your hardware</h2>
-    <p><code>darkmux lab characterize</code> is the one-command "QA my Mac": it dispatches a representative smoke workload, captures the run, and emits a verdict.</p>
+    <p><code>darkmux lab characterize</code> is the one-command "QA my Mac": it runs a smoke workload (<code>quick-q</code> unless you name another) and prints a short summary with a verdict line.</p>
     <pre><code>darkmux lab characterize</code></pre>
-    <p>Output is a short plain-text summary with a verdict line. Used to:</p>
-    <ul>
-      <li>Compare two operators' machines against the same benchmark.</li>
-      <li>Catch drift after a profile change or LMStudio upgrade.</li>
-      <li>Establish a baseline before tuning (see below).</li>
-    </ul>
+    <p>Use it to compare two machines on the same benchmark, to catch drift after a profile change or an LM Studio upgrade, or to set a baseline before tuning.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Tune: detect bimodal variance</h2>
-    <p>Single runs lie about local-AI behavior. Wall-clock varies enough that one run isn't a reliable signal. <code>lab tune</code> dispatches N runs against the same workload and clusters the results, surfacing the bimodal "fast" vs "slow" mode shape if it's there.</p>
+    <p>Wall-clock varies enough that one run isn't a reliable signal. <code>lab tune</code> dispatches N runs against the same workload and clusters the results, surfacing a "fast" and a "slow" mode if they are there.</p>
     <pre><code>darkmux lab tune pepper-grinder --repeat 6</code></pre>
     <p>Output: a line per run as it goes, then the wall-clock range, mean and total, and either <code>cluster: single</code> or the fast cluster, the slow cluster and the slow rate.</p>
-    <p>Use this after changing a profile setting (context length, compaction mode, compactor model) to see whether the change actually shifted the distribution rather than just luck on a single run.</p>
+    <p>Use this after changing a profile setting (context length, compaction mode, compactor model) to see whether the change shifted the distribution or one run got lucky.</p>
   </div>
 </section>
 
@@ -152,36 +160,36 @@ darkmux lab run pepper-grinder</code></pre>
     <p><code>darkmux run compare A B</code> diffs two runs, typically a "before tuning" baseline vs "after" verification.</p>
     <pre><code>darkmux run compare quick-q-deep-1778302418-1 quick-q-deep-1778466601-1</code></pre>
     <p>Reports: wall-clock delta, turn and compaction counts, each run's mode when the workload declares its ranges, and a note when the two runs used different workloads or profiles.</p>
-    <p>The discipline behind it: <strong>baseline → single-variable change → re-measure → compare → record in notebook</strong>. Each step has a darkmux primitive. Don't skip the baseline. Don't change two variables at once. Without this discipline, the comparison is uninterpretable.</p>
+    <p>The discipline behind it: <strong>baseline → single-variable change → re-measure → compare → record in notebook</strong>. Don't skip the baseline, and don't change two variables at once, or you can't tell what caused the difference.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Derived metrics: <code>run stats</code></h2>
-    <p><code>darkmux run stats &lt;run&gt;</code> derives the numbers a run's raw artifacts don't hand you directly &mdash; tok/s, active time (wall minus rest), energy per token, which gate cut which turn &mdash; and runs a set of reconciliation checks before printing any of it. A figure that fails a check still prints (dropping it would be choosing the answer), but the run's checks are listed underneath, unconditionally, so you never copy a number without the reason it may not be quotable.</p>
+    <p><code>darkmux run stats &lt;run&gt;</code> derives the numbers a run's raw artifacts don't hold: tokens per second, active time (wall minus rest), energy per token, and which of the runtime's detection gates cut a turn short.</p>
     <pre><code>darkmux run stats pepper-grinder-deep-1790239929-1</code></pre>
-    <p>One run prints wall/rest/active time, turns, throughput, both detection gates (the streaming gate and the per-call checkpoint gate &mdash; they judge different things and are never collapsed into one line), and host power/energy when telemetry covers the run and this machine served the run's model. For a run another machine served (a hosted seat, another Mac: <code>hardware: unknown</code> in the record), host power, energy per token and thermal states are not this run's, so they print as not measured; <code>--json</code> keeps this machine's own readings apart under <code>this_machine</code>. The same holds for a run that recorded no hardware (<code>hardware: null</code>: a run from before darkmux recorded it, or one on an endpoint that declares no <code>hardware</code>): this machine's readings can't be attributed to it, so declare <code>hardware</code> on the endpoint for runs whose power you want measured. Pass <code>--json</code> for the full <code>RunStats</code> record instead of the text.</p>
+    <p>It checks the figures against each other first. A figure that fails a check still prints, with the reason listed below it under "not reconciled, so do not quote these figures without saying so".</p>
+    <p>Power, energy and thermal figures print only when this machine served the run's model. A run served elsewhere, or on an endpoint that declares no <code>hardware</code>, shows them as not measured; to have them measured, declare <a href="#hardware"><code>hardware</code> on the endpoint</a> before the run. Pass <code>--json</code> for the full record.</p>
+
     <h3>Comparing a set of runs</h3>
-    <p>Name more than one run, or add <code>--baseline</code>, to get the set view: a table with one row per run, ranges (median with min&ndash;max, never a bare mean) across the set, and <strong>cost per successful run</strong> &mdash; every run's cost divided by only the runs that passed verify, because a failed run still consumed the GPU.</p>
+    <p>Name more than one run, or add <code>--baseline</code>, to get the set view: one row per run, ranges (median with min and max) across the set, and <strong>cost per successful run</strong>: every run's cost divided by only the runs that passed verify, because a failed run still used the GPU.</p>
     <pre><code>darkmux run stats candidate-1 candidate-2 candidate-3 --baseline base-1 base-2 base-3</code></pre>
-    <p>A comparison prints both arms' figures side by side with the ratio that moved between them, plus a "read before quoting" block for anything the set can't vouch for: a mixed set of models, a run whose pass came from a runtime error, a run listed in both arms (its ratio is 1.00x by construction, not because nothing changed), or a withheld cost figure with the reason.</p>
+    <p>A comparison prints both arms (the candidates and the baseline) side by side with the ratio between them, plus a "read before quoting" block for anything the set can't vouch for, such as mixed models or a run listed in both arms.</p>
+
     <h3>Run flags</h3>
-    <p>Each run's table row ends with flags &mdash; short codes for a failed check or a notable condition, defined in <code>stats_set::flags()</code>. A single-run view (<code>darkmux run stats &lt;run&gt;</code>, no <code>--json</code>) spells the same conditions out as full sentences under "not reconciled, so do not quote these figures without saying so".</p>
+    <p>In the set view each run's row ends with short flags for a failed check or a notable condition. The <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/lab/EVAL-REFERENCE.md#run-stats-flags">eval reference</a> has the longer explanations.</p>
     <ul>
-      <li><strong><code>OVERLAP</code></strong> (set view only): this run's window overlaps another run's in the same set. Host telemetry is matched by time window, so two overlapping runs would each claim the whole host's power; GPU-busy time and package energy are excluded from the set's ranges and from cost per success for both, rather than apportioned. A run whose host figures are withheld (<code>ELSEWHERE</code> or <code>NO-HW</code>) counts only when its records show model work on this machine (<code>compactor_calls_here</code> above 0, or unknown): otherwise its model's work draws nothing on this machine's meter.</li>
-      <li><strong><code>RUNTIME-ERROR</code></strong> / <strong><code>ESCALATED</code></strong>: the runtime's own terminal result. A run can pass verify without doing the task (an untouched-tree fixture is green from second zero), so this is flagged, never reclassified.</li>
-      <li><strong><code>INTERRUPTED</code></strong>: a signal ended the run. The figures cover what completed before it, and the trajectory's terminal record says <code>interrupted</code>.</li>
-      <li><strong><code>VERDICT</code></strong>: the runtime's recorded degeneracy verdicts don't match what the tail-ratio threshold would derive &mdash; a sign the constant here no longer matches the build that produced the run.</li>
-      <li><strong><code>UNBILLED</code></strong> / <strong><code>STREAMS</code></strong>: a gate cut a stream before its usage frame arrived (tok/s then covers only the billed subset), or a stream started but never ended.</li>
-      <li><strong><code>REST</code></strong>: rest exceeds wall &mdash; two counters measuring different windows.</li>
-      <li><strong><code>NO-TELEM</code></strong> / <strong><code>TELEM-GAP</code></strong> / <strong><code>NO-FLOW</code></strong>: no host telemetry landed in the run's window, telemetry doesn't cover the whole run (busy time and energy are withheld rather than extrapolated from a gap), or no flow records at all &mdash; the run's dispatch bounds are unknown.</li>
-      <li><strong><code>POLICY</code></strong>: the detection policy the checkpoint records say ran differs from the one the host resolved.</li>
-      <li><strong><code>CHARS</code></strong>: a turn's reasoning-chars-per-token ratio is outside the plausible band &mdash; one of the two counters may not measure what its name says.</li>
-      <li><strong><code>RATCHET</code></strong> / <strong><code>THROTTLE</code></strong>: the thermal ratchet doubled the rest delay mid-run, or a busy sample recorded a CPU speed limit below 100%.</li>
-      <li><strong><code>ELSEWHERE</code></strong>: another machine served the run's model (<code>hardware: unknown</code>), so its host power, energy and thermal columns are empty: this machine's telemetry does not describe the machine that did the work.</li>
-      <li><strong><code>NO-HW</code></strong>: the run recorded no hardware (<code>hardware: null</code>), so its host power, energy and thermal columns are empty: this machine's readings can't be attributed to it.</li>
-      <li><strong><code>UNGATED</code></strong>: this run's <code>verify: pass</code> predates the write-the-tests work gate for its fixture &mdash; the old "verify command exited 0" signal, which a dispatch that made zero edits also satisfies. Never reinterpreted after the fact; flagged so a mixed series isn't silently compared across two different definitions of success.</li>
+      <li><strong><code>OVERLAP</code></strong>: ran at the same time as another run in the set, so its power and energy are left out of the ranges and the cost.</li>
+      <li><strong><code>RUNTIME-ERROR</code></strong> / <strong><code>ESCALATED</code></strong>: the run ended that way. It can still have passed verify without doing the task.</li>
+      <li><strong><code>INTERRUPTED</code></strong>: a signal ended the run; the figures cover what finished before it.</li>
+      <li><strong><code>UNGATED</code></strong>: its pass only means the verify command exited 0, which a run that changed nothing can also do.</li>
+      <li><strong><code>ELSEWHERE</code></strong> / <strong><code>NO-HW</code></strong>: another machine served the model, or the run recorded no hardware, so it has no power, energy or thermal figures.</li>
+      <li><strong><code>NO-TELEM</code></strong> / <strong><code>TELEM-GAP</code></strong>: no host telemetry in the run's window, or not for all of it.</li>
+      <li><strong><code>NO-FLOW</code></strong>: no flow records, so when the dispatch began and ended is unknown.</li>
+      <li><strong><code>RATCHET</code></strong> / <strong><code>THROTTLE</code></strong>: heat slowed the run, through longer rests between turns or a CPU speed limit below 100%.</li>
+      <li><strong><code>UNBILLED</code></strong> / <strong><code>STREAMS</code></strong>: a reply was cut before its token count arrived, so tokens per second covers only the counted part; or a stream started and never ended.</li>
+      <li><strong><code>REST</code></strong>, <strong><code>CHARS</code></strong>, <strong><code>VERDICT</code></strong>, <strong><code>POLICY</code></strong>: two of the run's own counters or records disagree. Read the single-run view before quoting it.</li>
     </ul>
   </div>
 </section>
@@ -189,129 +197,82 @@ darkmux lab run pepper-grinder</code></pre>
 <section>
   <div class="wrap">
     <h2>List your runs</h2>
-    <pre><code>darkmux run list --kind lab --limit 10        <span class="comment"># most recent 10</span>
-darkmux run list --kind lab --limit 50</code></pre>
-    <p>Each row shows the run's kind, status, start time, duration, token count, and id. Quick way to spot which run id to inspect or compare. Drop <code>--kind lab</code> to see mission and dispatch runs in the same list; <code>darkmux run inspect</code>, <code>stats</code> and <code>compare</code> read lab runs only.</p>
+    <pre><code>darkmux run list --kind lab --limit 10        <span class="comment"># most recent 10</span></code></pre>
+    <p>Each row shows the run's kind, status, start time, duration, token count, and id. Drop <code>--kind lab</code> to see mission and dispatch runs in the same list; <code>darkmux run inspect</code>, <code>stats</code> and <code>compare</code> read lab runs only.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Share runs on darkmux evals</h2>
-    <p><a href="https://evals.darkmux.com">darkmux evals</a> collects lab results for public fixtures on Apple Silicon. Sign in there, make an upload token on your account page, and store it once:</p>
+    <p><a href="https://evals.darkmux.com">darkmux evals</a> collects lab results for approved public fixtures on Apple Silicon. <a href="share-runs.html">Run an eval and share it</a> is the whole path, from a fresh Mac to a shared run, with a prompt that hands it to an AI agent. In short, once you have an upload token:</p>
     <pre><code>darkmux lab submit login                      <span class="comment"># paste the token; it is checked with the site</span>
 darkmux lab submit &lt;run&gt; [&lt;run&gt;...]           <span class="comment"># runs of one fixture checkout</span>
 darkmux lab submit &lt;run&gt; --dry-run            <span class="comment"># write the bundle, send nothing</span></code></pre>
-    <p>The fixture must be an eval the site has approved (propose one there). <code>submit</code> sends only what it can vouch for as of the run: your chip, RAM and OS, the engine, runtime and quantization, a hash of the model's weights, which darkmux build ran it, the verdict and the measurements. A fact that may have changed since the run is sent as "not reported", and the command says why. It never sends a path, a machine name or your prompts. The token lives in the login keychain on macOS and in a file only you can read on Omarchy; <code>darkmux lab submit logout</code> forgets it. A token is kept for one site and sent only to it: <code>login --site</code>, <code>logout --site</code> and <code>submit --site</code> each name the site (evals.darkmux.com by default), and a site with no token of its own is refused, never sent another's.</p>
-    <p>A run on an endpoint says which machine served it, so its numbers are read against the right hardware. A model LM Studio loaded here is this machine's. A host on darkmux's built-in provider registry (Anthropic, OpenAI, Azure OpenAI and Azure AI Foundry, the Gemini API, Google Vertex AI, Amazon Bedrock, OpenRouter, xAI) is the provider's: the run's hardware is <code>unknown</code> and its engine is the provider's name. Any other <code>url</code> endpoint declares it in <code>profiles.json</code>, and <code>darkmux doctor</code> warns about one that does not:</p>
+    <p><code>submit</code> sends only what it can vouch for as of the run: your chip, RAM and OS, the engine, runtime and quantization, a hash of the model's weights, the darkmux build, the sandbox and runtime versions, the verdict and the measurements. A fact that may have changed since the run is sent as "not reported", and the command says why. It never sends a path, a machine name, an endpoint's URL or your prompts.</p>
+    <p>The token lives in the login keychain on macOS and in a file only you can read on Omarchy; <code>darkmux lab submit logout</code> forgets it. Each token belongs to one site and is sent only there. <code>login</code>, <code>logout</code> and <code>submit</code> each take <code>--site</code> (evals.darkmux.com by default); a site with no token of its own is refused, never sent another's.</p>
+
+    <h3 id="hardware">Say which machine served the model</h3>
+    <p>A shared run's numbers are read against the hardware that served it. darkmux already knows that for a model LM Studio loaded here and for a hosted provider in its registry, such as Anthropic, OpenAI or OpenRouter. Any other <code>url</code> endpoint declares it in <code>profiles.json</code>, and <code>darkmux doctor</code> warns about one that does not:</p>
     <pre><code>"endpoints": { "flint": { "url": "http://studio.local:8080/v1", "hardware": "unknown" } }</code></pre>
-    <p><code>"submitting-machine"</code> means this machine serves it; <code>"unknown"</code> means another machine does. A run records the value when it starts, so editing the endpoint later does not change it. For a run recorded before darkmux kept it, or one that recorded the wrong value, pass <code>--hardware submitting-machine</code> or <code>--hardware unknown</code>. It never overrides an LM Studio model or a provider's host, it never turns a run recorded as <code>unknown</code> into the submitting machine's, and it applies to every run of the submit, so submit runs that need it apart from those that don't. <code>submit</code> refuses an endpoint run with nothing to go on, and every <code>dispatch</code>, <code>mission launch</code> and <code>lab run</code> refuses an endpoint whose host darkmux cannot read unambiguously (a percent-encoded host, a backslash, whitespace, or a non-ASCII character other than IDNA's full stops), or one that sets <code>hardware</code> where darkmux already knows it. On macOS, a claim the run's own GPU reading disagrees with gets a note for you to check; the reading is the whole machine's, so a hosted run that overlapped a local one can trip it. Your machine's chip, RAM and OS are still sent, and the site decides what to show. The bundle never carries the endpoint's URL or host. A bundle with a run whose hardware is <code>unknown</code>, and no run that recorded where its work ran, is format 7; one with any run that recorded it is format 8 (below). Each run of a format 7 or 8 bundle also names the model the endpoint said answered (so an alias such as a model family name resolves to the exact version) and the <code>reasoning_effort</code> the dispatch actually sent (only a call to a role with no tools sends one; a container's runtime never does), or null for either when there is none to name.</p>
-    <h3>Where each run's work ran (bundle format 8)</h3>
-    <p>A run records the sandbox its work ran in, where its tests ran, and the exact version of every runtime it used, and <code>submit</code> shares that with each run as <code>isolation</code>, so the site keeps a Seatbelt run apart from a Docker one and a Node 22 run apart from a Node 24 one. A version is never a workload's declaration: under Seatbelt or Landlock it is darkmux's own pinned build, and under Docker it is what <code>node --version</code> (or <code>python3 --version</code>) printed in the run's image at <code>lab run</code>'s preflight, before any model loads. A declared runtime the image does not have (a workload declaring Node 24 on an image with Node 22) refuses the run there, naming the declared and found versions and the image. A bundle is format 8 when any of its runs recorded this (every run since darkmux 5.11 records its sandbox and tests; runtime versions since this release); every run of it then carries <code>isolation</code>, null for a run recorded before darkmux kept it. A bundle of only such older runs keeps the format it had.</p>
-    <pre><code>"isolation": {
-  "sandbox": "docker",
-  "tests": "host",
-  "image": "node:24-bookworm",
-  "runtimes": [
-    { "name": "node", "version": "24.22.3", "series": "24", "from": "darkmux", "used_by": ["tests"] },
-    { "name": "node", "version": "24.11.0", "series": "24", "from": "image",   "used_by": ["model"] }
-  ]
-}</code></pre>
-    <table>
-      <tr><th>Key</th><th>Value</th></tr>
-      <tr><td><code>isolation</code></td><td>The object below, or null when the run recorded none (a run from before darkmux 5.11, run manifest 1.4).</td></tr>
-      <tr><td><code>sandbox</code></td><td><code>docker</code>, <code>seatbelt</code> or <code>landlock</code>: the <code>runtime.sandbox</code> the run's work ran in. Null when it ran in none (a one-call dispatch) or the setting was refused.</td></tr>
-      <tr><td><code>tests</code></td><td><code>docker</code>, <code>seatbelt</code>, <code>landlock</code> or <code>host</code> (<code>runtime.tests_on_host</code>): where the run's tests and its grader's suite ran. Null for a run with no tests of its own.</td></tr>
-      <tr><td><code>image</code></td><td>Under Docker only: the image the work ran in, as the eval pins it (its digest included when it pins one), or <code>darkmux-runtime</code> when it pins none. Null for any other sandbox.</td></tr>
-      <tr><td><code>runtimes</code></td><td>A list, each entry one build of one runtime the run used, at most 8. A runtime the workload declares is recorded, and so, under Seatbelt or Landlock, is darkmux's default managed Node, picked from the project's own files, with no declaration (#3861). Not recorded: under Docker, the image's undeclared runtimes; the host's own tools. A run that got two builds of an undeclared runtime (its model on Node 24, its tests on Node 22) names neither, and <code>submit</code> says so. So an empty list means none was recorded (one of these, or an older run), never that none was used.</td></tr>
-      <tr><td><code>runtimes[].name</code></td><td>The runtime: <code>node</code>, <code>python</code>.</td></tr>
-      <tr><td><code>runtimes[].version</code></td><td>The exact version, always: darkmux's build, or what the image printed.</td></tr>
-      <tr><td><code>runtimes[].series</code></td><td>The line of releases the site keeps apart: Node's major (<code>24</code>), Python's major and minor (<code>3.13</code>). Null for a runtime darkmux knows no series for.</td></tr>
-      <tr><td><code>runtimes[].from</code></td><td><code>darkmux</code> (darkmux's own pinned build) or <code>image</code> (measured in a Docker run's image).</td></tr>
-      <tr><td><code>runtimes[].used_by</code></td><td>Which part of the run it served: <code>["model"]</code> (the model's work in its sandbox), <code>["tests"]</code> (its tests and grader), or <code>["model", "tests"]</code>. A run in which no test command and no grader suite started names no <code>tests</code> use. Under Docker with <code>runtime.tests_on_host</code> a runtime appears twice: the image's for the model and darkmux's for the tests.</td></tr>
-    </table>
-    <p>A run whose grade cannot be shown to be where its tests ran is not shared: one whose recorded grade ran elsewhere than its tests, and one whose grade an older darkmux's <code>--record</code> rewrote, losing where it ran. Each of these refusals names the fix: grade it again with this darkmux where its tests ran. A grade recorded for a run that recorded no placement is refused too, and has no fix; this darkmux's <code>--record</code> never writes one.</p>
-    <p>The whole path, from a fresh Mac to a shared run, with a prompt that hands it to an AI agent: <a href="share-runs.html">Run an eval and share it</a>.</p>
+    <ul>
+      <li><code>"submitting-machine"</code> means this machine serves it; <code>"unknown"</code> means another machine does.</li>
+      <li>A run records the value when it starts, so editing the endpoint later does not change it. <code>submit</code> refuses an endpoint run when nothing says which machine served it.</li>
+      <li>For a run that recorded no value, or the wrong one, pass <code>--hardware submitting-machine</code> or <code>--hardware unknown</code> to <code>submit</code>. It applies to every run of that submit, so send runs that need it apart from those that don't. It can't turn a run recorded as <code>unknown</code> into this machine's.</li>
+      <li>Don't set <code>hardware</code> on an endpoint where darkmux already knows it: every <code>dispatch</code>, <code>mission launch</code> and <code>lab run</code> refuses that. They also refuse an endpoint whose host they can't read unambiguously, such as a percent-encoded one.</li>
+    </ul>
+
+    <h3>When a grade is refused</h3>
+    <p><code>submit</code> refuses a run whose recorded grade can't be shown to have run where its tests did. The message names the fix: grade it again with this darkmux where its tests ran (<code>darkmux lab grade &lt;run&gt; --record</code>), then submit it. A recorded grade on a run from before darkmux 5.11 has no fix, because that run did not record where its tests ran.</p>
+    <p>The bundle format, field by field, is in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/lab/EVAL-REFERENCE.md#the-submit-bundle">the eval reference</a>.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Reproducible sandboxes: fixtures</h2>
-    <p>A single number isn't a measurement; a number you can <em>reproduce</em> is. The fixture system makes every <code>coding-task</code> run start from a known state and end with a verifiable one, so "this profile is faster" becomes a claim you can re-run on demand.</p>
+    <p>A fixture gives every <code>coding-task</code> run a known start and a checkable result, so "this profile is faster" becomes a claim you can re-run.</p>
 
-    <h3>Per-run copy-on-write isolation</h3>
-    <p>Every <code>darkmux lab run</code> works in its own sandbox, a copy-on-write clone of the source, not the source itself. The source fixture directory is <strong>never touched</strong>; cross-run contamination is eliminated by construction. The clone is near-instant where the filesystem supports it (<code>clonefile</code> on APFS, <code>--reflink</code> on btrfs/xfs/zfs) and falls back to a deep copy everywhere else.</p>
-    <pre><code>~/.darkmux/lab/&lt;run-id&gt;/
-<span class="comment">  sandbox/          # this run's isolated COW clone, where the model works
-  manifest.json     # now carries baseline_hash + final_hash (schema_version 6 and later)
-  trajectory.jsonl  # per-turn detail</span></code></pre>
-    <p>The manifest gained two content hashes (BLAKE3, formatted <code>blake3:&lt;hex&gt;</code>):</p>
-    <ul>
-      <li><strong><code>fixture.baseline_hash</code></strong>: the source state <em>before</em> the run, captured at clone time. Proves two runs started from the same place.</li>
-      <li><strong><code>final_hash</code></strong>: the sandbox state <em>after</em> dispatch, excluding derived dirs (<code>.git</code>, <code>node_modules</code>, <code>target</code>, <code>__pycache__</code>, <code>.coverage</code>, <code>.darkmux-runtime</code>). Two runs with the same <code>final_hash</code> left bitwise-identical output, the strongest reproducibility signal the lab emits.</li>
-    </ul>
-    <p>When a fixture declares <code>baseline.test_count</code> (below), <code>manifest.verify</code> carries a <code>work_gate</code> evidence block on top of the plain <code>{passed, details}</code> shape: <code>tests_total</code>, <code>tests_passed</code>, <code>tests_added</code>, <code>tests_failed</code>, <code>tests_skipped</code>, <code>tests_todo</code>, <code>sandbox_changed</code>, <code>coverage_pct</code> / <code>coverage_min_pct</code>, and <code>command_tampered</code>. For a write-the-tests workload, "the suite still passes" is close to meaningless on its own — a dispatch that made zero edits passes it too. The gate (schema_version 6) instead requires the sandbox to have actually changed, the suite to now have MORE PASSING tests than the fixture's declared baseline (not merely more <em>tests</em> — a model that neuters its own failing test with <code>.skip</code>/<code>.todo</code> doesn't count), and the verify command itself to be unaltered from the fixture's — before it will report <code>passed: true</code>.</p>
+    <h3>Each run gets its own copy</h3>
+    <p>Every <code>darkmux lab run</code> works in <code>~/.darkmux/lab/&lt;run-id&gt;/sandbox/</code>, a copy-on-write clone of the fixture (a plain copy where the filesystem has no clones). The source directory is <strong>never touched</strong>, so one run cannot affect the next.</p>
+    <p>The manifest records two content hashes: <code>fixture.baseline_hash</code>, the state before the run, and <code>final_hash</code>, the state after it. The same baseline means two runs started from the same place; the same final hash means they left identical files.</p>
+    <p>A fixture that declares its test count (<code>baseline.test_count</code>) is held to more than a green suite: the run passes only if the sandbox changed, more tests <em>pass</em> than before, and the verify command is unaltered.</p>
 
-    <p><strong>Where the verify command runs.</strong> The verify command runs the tests the model wrote, so it runs in the sandbox <code>runtime.sandbox</code> names, with only the run's own folder and no network. Under <code>docker</code> that is a container (the workload's <code>image</code>, else the darkmux runtime image) with the folder at <code>/workspace</code>. <code>${SANDBOX_DIR}</code> in the command names the folder: the command's shell expands it (and <code>${SANDBOX}</code>) from its environment, so quote it (<code>cd "${SANDBOX_DIR}"</code>) and any path works. A fixture whose tests need a tool the runtime image lacks names its own <code>image</code>. To run it on this machine as you instead, for fixtures and models you trust, <code>darkmux config set runtime.tests_on_host true</code>; <code>darkmux doctor</code> warns while that is on.</p>
-    <h3>The fixture manifest</h3>
-    <p>A fixture is a self-contained directory with a <code>.fixture.json</code> manifest at its root. Only <code>name</code> is required:</p>
-    <pre><code>{
-  <span class="comment">"schema_version"</span>: "1.2",          <span class="comment">// 1.2: the eval owns its roles, under eval_dir (below)</span>
-  <span class="comment">"name"</span>: "demo-tiny-py",          <span class="comment">// registry key, no path separators</span>
-  <span class="comment">"version"</span>: "1.0",
-  <span class="comment">"satisfies"</span>: "tiny-python-suite@1.0", <span class="comment">// what abstract requirement this fills</span>
-  <span class="comment">"language"</span>: "python",
-  <span class="comment">"verify_command"</span>: "python3 -m unittest discover -s tests",
-  <span class="comment">"baseline"</span>: { "test_count": 5 },   <span class="comment">// declares the write-the-tests work gate active; must be a plain integer or doctor + the gate fail loudly</span>
-  <span class="comment">"required_files"</span>: ["src/parser.py", "tests/test_parser.py", "eval/roles/coder.json", "eval/roles/coder.md"],
-  <span class="comment">"eval_dir"</span>: "eval",               <span class="comment">// the eval's own folder; never copied into the model's sandbox</span>
-  <span class="comment">"hash_exclude"</span>: ["__pycache__", ".pytest_cache"]
-}</code></pre>
-    <p><code>hash_include</code> / <code>hash_exclude</code> layer on top of the defaults if you need to pull in out-of-tree files or ignore derived ones.</p>
+    <h3>Where the tests run</h3>
+    <p>The verify command and the grader run tests the model wrote, so they run in the sandbox <code>runtime.sandbox</code> names, with only the run's own folder and no network. Under <code>docker</code> that is a container from the workload's <code>image</code>, or the darkmux runtime image when it names none.</p>
+    <div class="callout warn">
+      <strong>Running tests on your machine instead.</strong>
+      <p style="margin: 6px 0 0;"><code>darkmux config set runtime.tests_on_host true</code> runs them on this machine as you, with your files and network. Use it only for fixtures and models you trust; <code>darkmux doctor</code> warns while it is on.</p>
+    </div>
 
-    <h3>Register once, resolve by requirement</h3>
-    <p>The fixture <em>directory</em> stays wherever it lives; the registry (<code>~/.darkmux/lab-registry.json</code>, or under <code>DARKMUX_HOME</code> when it is set) is just a name → path lookup with integrity metadata. Registering computes and records the content hash so later drift is detectable.</p>
+    <h3>Register a fixture</h3>
+    <p>A fixture is a directory with a <code>.fixture.json</code> manifest at its root. It stays wherever it lives; the registry (<code>~/.darkmux/lab-registry.json</code>, or under <code>DARKMUX_HOME</code> when it is set) maps its name to its path and records a content hash.</p>
     <pre><code>darkmux lab fixture register ./my-fixture            <span class="comment"># add by path (reads .fixture.json)</span>
 darkmux lab fixture register ./my-fixture --force    <span class="comment"># replace an existing entry</span>
 darkmux lab fixture list                         <span class="comment"># list registered fixtures</span>
 darkmux lab fixture unregister demo-tiny-py          <span class="comment"># drop the entry (never deletes the dir)</span>
 darkmux lab doctor                           <span class="comment"># offline integrity check (see below)</span></code></pre>
-    <p>A workload opts into a fixture by declaring <code>requires_fixture</code> in its manifest, a <code>&lt;name&gt;@&lt;version&gt;</code> string. At run time the resolver finds a registered fixture whose <code>satisfies</code> matches and uses it as the source; with no <code>requires_fixture</code> set, the run falls back to <code>{sandboxes}/&lt;workload-id&gt;/</code> as before. (This replaces the old <code>DARKMUX_SANDBOX_&lt;ID&gt;</code> env-var binding; the registry is now the only persistent fixture binding.)</p>
-
-    <h3>An eval owns its roles</h3>
-    <p>A lab run is a measurement, so its system prompt is built only from pinned inputs: the eval's own role files, pinned by the eval's commit, or darkmux's compiled-in role, pinned by the darkmux release. It never takes anything from <code>~/.darkmux/roles/</code>, the preamble override, <code>identity.md</code> or the workspace notes, and it always uses darkmux's compiled-in preamble.</p>
-    <p>Where a workload bound to a fixture finds its role depends on the schema the fixture declares in <code>.fixture.json</code>, not on your darkmux version:</p>
-    <ul>
-      <li><strong>Schema 1.2: the eval owns its roles.</strong> The role is <code>&lt;eval_dir&gt;/roles/&lt;id&gt;.json</code> and <code>&lt;eval_dir&gt;/roles/&lt;id&gt;.md</code> (<code>eval/roles/</code> when <code>eval_dir</code> is <code>eval</code>), and a 1.2 manifest must declare <code>eval_dir</code>. If either file is missing, is a symlink, is too large, carries an unknown key, or names another id, <code>lab run</code> refuses the workload before any model loads, naming the file. Nothing stands in for it: not a <code>roles/</code> folder at the fixture root, and not darkmux's built-in role of the same id. Because the files sit in the eval folder, they never reach the model's sandbox.</li>
-      <li><strong>Schema below 1.2 (1.0 or 1.1), or none: the legacy rule.</strong> Every eval published before 1.2 keeps running. If the fixture carries <code>roles/&lt;id&gt;.json</code> and <code>.md</code> at its root, the run uses them, with the same checks; that folder is copied into the sandbox, so the model can read it. Otherwise the run uses darkmux's compiled-in role. A role that is neither is refused, naming it. A legacy fixture that carries <code>&lt;eval_dir&gt;/roles/&lt;id&gt;.*</code> is refused too, because those files would never be read: declare <code>"schema_version": "1.2"</code>.</li>
-    </ul>
-    <p>Names are matched exactly, on every OS: <code>ROLES/</code> or <code>Coder.md</code> is not <code>roles/coder.md</code>, even on macOS, whose filesystem would open it. A <code>schema_version</code> darkmux cannot read (<code>" 1.2"</code>, <code>"v1.2"</code>, <code>"1.2-rc1"</code>) is never read as the legacy rule: <code>lab run</code> and <code>lab fixture register</code> refuse it and <code>lab doctor</code> and <code>darkmux doctor</code> report it, each naming the file and the value. When a registered fixture's manifest does not load, for this or any reason, <code>lab run</code> of a workload its eval defines names that fixture and the problem instead of "not found". An <code>eval_dir</code> the checkout holds only under another case (<code>Eval/</code> for <code>eval</code>) is refused. <code>lab run</code> reads the fixture's manifest once, before the first run, and every run's sandbox leaves out the <code>eval_dir</code> read then.</p>
-    <p>A workload bound to no fixture runs on darkmux's compiled-in role. <code>lab run</code> reads the role once, before the run starts, and every dispatch of that run uses those bytes, so nothing the run writes into its sandbox can change the role it sends.</p>
-    <p><strong>What a run records.</strong> Each dispatch's <code>dispatch.start</code> record carries a <code>role</code> block: the role's id, its <code>source</code> (<code>eval</code> for a schema-1.2 eval's <code>&lt;eval_dir&gt;/roles/</code>, <code>legacy_root</code> for an older eval's root <code>roles/</code>, <code>builtin</code> for darkmux's compiled-in role), and the SHA-256 of the role's <code>.json</code>, its <code>.md</code> and the preamble (as the release ships it), next to the SHA-256 of the assembled prompt. darkmux 5.0 through 5.8 refuse a schema-1.2 fixture at <code>lab run</code>'s preflight ("written by a newer darkmux ... Upgrade darkmux"), though <code>lab fixture register</code> accepts it, so a 1.2 eval never runs there on the home folder's roles. Model selection is not pinned yet: it still reads the skill manifests a role names from <code>~/.darkmux/skills/</code>.</p>
+    <p>A workload names the fixture it needs with <code>requires_fixture</code>, a <code>&lt;name&gt;@&lt;version&gt;</code> string, and the run uses the registered fixture whose <code>satisfies</code> matches. A workload with no <code>requires_fixture</code> runs on a copy of <code>~/.darkmux/sandboxes/&lt;workload-id&gt;/</code>.</p>
+    <p>A lab run's role comes from the eval's own files or from the one built into darkmux, never from <code>~/.darkmux/roles/</code> or <code>identity.md</code>, so your customizations can't change a measurement. If an eval's role file is missing or malformed, <code>lab run</code> refuses before any model loads, naming the file.</p>
+    <p>Writing your own? The manifest's fields and the role rules are in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/lab/EVAL-REFERENCE.md#the-fixture-manifest-fixturejson">the eval reference</a>.</p>
 
     <h3><code>darkmux lab doctor</code></h3>
-    <p>A cheap, offline check that catches a broken fixture <em>before</em> you waste a dispatch on it. For every registered fixture it verifies the path still exists, the manifest still loads, a declared <code>baseline.test_count</code> is a plain non-negative integer (a mistyped one fails the write-the-tests work gate closed on every run until it's fixed), the <code>required_files</code> are present, and the content hash + manifest version haven't drifted since registration. If there's no registry at all, it points you at <code>scripts/lab-init.sh</code>.</p>
+    <p>A cheap, offline check that catches a broken fixture before you spend a run on it. For every registered fixture it checks that the path exists, the manifest loads, <code>baseline.test_count</code> is a plain non-negative integer and the <code>required_files</code> are present.</p>
+    <p>It also reports <code>content drift</code> or <code>manifest version drift</code>: the fixture is not what you registered. Restore it, or accept the new state with <code>darkmux lab fixture register --force &lt;path&gt;</code>. Runs from before and after such a change may not start from the same place; compare their <code>baseline_hash</code>.</p>
 
-    <h3>Bootstrap the built-ins</h3>
-    <p>A built-in <code>demo-tiny-py</code> fixture (a trivial Python module + a 5-test suite) ships in the repo under <code>templates/builtin/lab-fixtures/</code>. Populate your registry with it (and any future built-ins) via the standalone init script (idempotent; safe to re-run after a <code>git pull</code>):</p>
+    <h3>Register the built-in fixture</h3>
+    <p>The repo ships <code>demo-tiny-py</code>, a trivial Python module with a 5-test suite. From a source checkout, this script registers it, and is safe to re-run after a <code>git pull</code>:</p>
     <pre><code>scripts/lab-init.sh          <span class="comment"># register all built-ins</span>
 scripts/lab-init.sh --dry    <span class="comment"># print what would be registered; no writes</span>
 scripts/lab-init.sh --force  <span class="comment"># re-register, accepting upstream drift</span></code></pre>
-    <p>It's a plain script, not a CLI verb: run it once, fork it, or skip it entirely. The discoverability path lives in <code>darkmux lab doctor</code>'s "no registry" hint.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Adding a workload</h2>
-    <p>Built-in workloads live in <code>templates/builtin/workloads/*.json</code> and are embedded into the binary at compile time via <code>include_str!</code>. They work from any directory without the source tree.</p>
-    <p>To add your own:</p>
-    <ol>
-      <li>Drop a JSON manifest at <code>~/.darkmux/workloads/&lt;id&gt;.json</code> (user-local), picked up automatically on next <code>lab run</code>.</li>
-      <li>For deeper extension (new workload <em>kinds</em>, not just new prompts), implement the <code>WorkloadProvider</code> trait in <code>crates/darkmux-lab/src/workloads/types.rs</code> and register it in <code>register_builtins()</code> in <code>crates/darkmux-lab/src/providers/mod.rs</code>. Requires a code change + reinstall.</li>
-    </ol>
-    <p>Three provider kinds ship out of the box: <code>prompt</code> (single prompt → response), <code>coding-task</code> (sandbox + verify-command pattern) and <code>tool-bench</code> (a tool-calling check).</p>
+    <p>Drop a JSON manifest at <code>~/.darkmux/workloads/&lt;id&gt;.json</code>; the next <code>lab run</code> picks it up. The built-in ones in <code>templates/builtin/workloads/*.json</code> are compiled into the binary.</p>
+    <p>Three provider kinds ship: <code>prompt</code> (single prompt → response), <code>coding-task</code> (sandbox + verify command) and <code>tool-bench</code> (a tool-calling check). A new <em>kind</em> needs a code change and a reinstall: implement the <code>WorkloadProvider</code> trait in <code>crates/darkmux-lab/src/workloads/types.rs</code> and register it in <code>register_builtins()</code> in <code>crates/darkmux-lab/src/providers/mod.rs</code>.</p>
   </div>
 </section>
 
@@ -320,7 +281,8 @@ scripts/lab-init.sh --force  <span class="comment"># re-register, accepting upst
     <h2>Notebook entries from runs</h2>
     <p>darkmux does not write the prose. The bundled <code>darkmux-lab-notebook</code> skill (installed by <code>darkmux init</code>) tells your orchestrator how to draft a lab-style entry from a run's derived numbers, observation first, with the verify outcome stated exactly as recorded:</p>
     <pre><code>darkmux run stats quick-q-deep-1778302418-1 --json</code></pre>
-    <p>The entry is written wherever your own instructions say your notebook lives; the skill asks when they say nothing. Set a distinct <code>DARKMUX_MACHINE_ID</code> per machine if you collate entries across several, and the header records which machine each came from; <code>darkmux doctor --verbose</code> shows the resolved id. <code>run stats</code> takes a run id (resolved under <code>~/.darkmux/lab/</code>, or <code>$DARKMUX_LAB_DIR</code> / <code>dirs.lab</code> when set) or the run directory's path.</p>
+    <p>The entry goes wherever your own instructions say your notebook lives; the skill asks when they say nothing. If you collate entries across machines, set a distinct <code>DARKMUX_MACHINE_ID</code> on each, so that each entry's header records where it came from. <code>darkmux doctor --verbose</code> shows the resolved id.</p>
+    <p><code>run stats</code> takes a run id (resolved under <code>~/.darkmux/lab/</code>, or <code>$DARKMUX_LAB_DIR</code> / <code>dirs.lab</code> when set) or the run directory's path.</p>
   </div>
 </section>
 

@@ -72,7 +72,12 @@ Next steps:
   3. A first dispatch, in macOS's own sandbox (no Docker needed): <code>darkmux dispatch code-reviewer "What do you do?"</code></div>
     </div>
     <p class="session-caption">Captured 2026-08-28 on an M5 Max from a home directory with no <code>~/.darkmux</code>, LM Studio installed with a few models downloaded; the next steps are this release’s wording on a Mac. Under <code>runtime.sandbox docker</code> the third step asks for Docker running.</p>
-    <p>If Homebrew refuses the tap as untrusted, run <code>brew trust kstrat2001/tap</code> once and install again. Update later with <code>brew upgrade darkmux</code>. <code>init</code> is safe to re-run: it refreshes a skill it can prove it wrote itself, leaves an edited one alone, and never overwrites a registry or config you have edited. When an existing <code>config.json</code> lacks default settings, <code>init</code> names them and asks at the terminal before adding any; with no terminal it leaves the file alone and says how many are missing. A skill installed before darkmux 3.10 carries no such proof and is reported as kept; <code>darkmux init --force</code> replaces it with the new version and discards any edits.</p>
+    <ul>
+      <li>If Homebrew refuses the tap as untrusted, run <code>brew trust kstrat2001/tap</code> once and reinstall.</li>
+      <li>Update later with <code>brew upgrade darkmux</code>.</li>
+      <li><code>init</code> is safe to re-run. It never overwrites a registry, config or skill you have edited. When your <code>config.json</code> lacks default settings, it names them and asks before adding any; with no terminal, it leaves the file alone and says how many are missing.</li>
+      <li>A skill installed before darkmux 3.10 is kept, because darkmux can't prove it wrote it. <code>darkmux init --force</code> replaces it with the new version and discards any edits.</li>
+    </ul>
   </div>
 </section>
 
@@ -146,7 +151,7 @@ matches no registered profile</div>
 <section>
   <div class="wrap">
     <h2>First dispatch</h2>
-    <p>A dispatch hands one role one message and lets it work with real tools, isolated in the sandbox <code>runtime.sandbox</code> names. On a Mac that is macOS’s own Seatbelt sandbox: the model can read, write, and run things in its workspace and write nothing else on your Mac. Under <code>runtime.sandbox docker</code>, each dispatch runs in a fresh <code>darkmux-runtime</code> container with only its workspace mounted, gone when the dispatch ends; the first such dispatch pulls the image, and after that it is seconds. The workspace itself is the model’s to change, which is why coding missions stop at a sign-off gate before anything ships. <code>darkmux lab run quick-q</code> runs the same path as a recorded, timed run.</p>
+    <p>A dispatch hands one message to one role (here, the code reviewer) and lets it work with real tools, inside a sandbox. On a Mac that is Seatbelt: the model can read, write, and run things in its workspace and write nothing else on your Mac. With <code>runtime.sandbox docker</code>, each dispatch gets a fresh container with only its workspace mounted. The workspace itself is the model’s to change, which is why coding missions stop at a sign-off gate before anything ships.</p>
     <div class="session">
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux dispatch code-reviewer "In two sentences, what do you do and what do you never do?"</span><button class="copy-btn" data-copy="darkmux dispatch code-reviewer &quot;In two sentences, what do you do and what do you never do?&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-out">dispatching to model: qwen3.6-35b-a3b-turboquant-mlx
@@ -177,7 +182,7 @@ wall:              2933ms</div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">brew services start darkmux</span><button class="copy-btn" data-copy="brew services start darkmux" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">open http://127.0.0.1:8765/</span><button class="copy-btn" data-copy="open http://127.0.0.1:8765/" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
     </div>
-    <p class="session-caption">Nothing leaves the machine; the page is served by your own daemon. If the smoke test above ran with the daemon up, it is already on the timeline. The <a href="../demo/">demo</a> is the same viewer on recorded data, and <a href="observability.html">Observability</a> is the deeper tour.</p>
+    <p class="session-caption">Nothing leaves the machine: your own daemon serves the page. If the dispatch above ran with the daemon up, it is already on the timeline. The <a href="../demo/">demo</a> is the same viewer on recorded data, and <a href="observability.html">Observability</a> is the deeper tour.</p>
   </div>
 </section>
 
@@ -202,7 +207,7 @@ wall:              2933ms</div>
 <section>
   <div class="wrap">
     <h2>Upgrading from 3.x</h2>
-    <p>5.0 refuses retired config keys, env vars, and file shapes instead of guessing what they meant, so a 3.x home usually needs a few edits before darkmux starts. <code>darkmux doctor</code> runs on such a home and names every refusal with its fix. When it finds retired state, its last line links an optional, one-time skill an agent (Claude Code, for one) can follow to apply those fixes safely: it backs up the home first, moves with <code>mv -n</code>, never overwrites a key, keeps your own notes, and asks before any judgment call such as the utility model's context window. It is not installed by <code>darkmux init</code>; hand your agent the file, or drop it into its skills directory: <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/upgrade/darkmux-upgrade/SKILL.md">darkmux-upgrade/SKILL.md</a>.</p>
+    <p>5.0 refuses retired config keys, env vars, and file shapes, so a 3.x home usually needs a few edits before darkmux starts. Run <code>darkmux doctor</code>: it still works there and names every refusal with its fix. An agent can apply the fixes: hand it the one-time <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/upgrade/darkmux-upgrade/SKILL.md">darkmux-upgrade skill</a>, which <code>darkmux init</code> does not install. It backs up your home first, never overwrites a key, and asks before any judgment call.</p>
   </div>
 </section>
 

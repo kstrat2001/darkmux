@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Claude endpoints: a cached seat | darkmux user guide</title>
-<meta name="description" content="Staff a darkmux role with Claude through Anthropic's API. darkmux speaks the native Messages API there, so prompt caching covers every turn of the agent loop. Setup, budgets, and reading the cache numbers.">
+<title>Hosted seats: Claude and other endpoints | darkmux user guide</title>
+<meta name="description" content="Staff a darkmux role with Claude, Grok, Gemini, OpenAI or another hosted model. Setup, the data boundary, Claude's prompt caching, limits and budgets, and reading the token numbers.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -31,14 +31,17 @@
 <header class="page-head">
   <div class="wrap">
     <div class="label">10 <span class="dot">·</span> hosted seat</div>
-    <h1>Claude endpoints: a cached seat</h1>
-    <p class="lede">Any role can be staffed by Claude through Anthropic's API. On <code>api.anthropic.com</code> darkmux speaks Anthropic's native Messages API, so when a role has tools, prompt caching covers every turn of its agent loop: each turn reads the conversation before it from the cache instead of sending it again at full price. darkmux reports tokens; the rate is between you and Anthropic.</p>
+    <h1>Hosted seats: Claude and other endpoints</h1>
+    <p class="lede">Any role can run on a hosted model: Claude, Grok, Gemini, OpenAI, or another API that speaks the OpenAI chat format. You declare the endpoint once, point a profile at it, and give a role that profile. A role set up this way is a <strong>hosted seat</strong>. On Claude, darkmux speaks Anthropic's native Messages API, so a role with tools reads its earlier turns from the prompt cache. darkmux reports tokens; the rate is between you and the provider.</p>
   </div>
 </header>
 
 <section>
   <div class="wrap">
     <h2>Set it up</h2>
+    <div class="callout warn">
+      <strong>Data boundary.</strong> A hosted seat sends its prompt to a third party, including the source the role reads. Use it on public repositories, or on code you are willing to send. Work under a client or employer boundary stays on a local seat or on that organization's own endpoint.
+    </div>
     <p>Put the API key in the Keychain. Only the item's name goes in any file.</p>
     <pre><code>security add-generic-password -a "$USER" -s darkmux-anthropic -w</code></pre>
     <p>Declare the endpoint once under <code>endpoints</code> in <code>~/.darkmux/profiles.json</code>, and a profile whose model names it:</p>
@@ -49,41 +52,78 @@
     "claude-seat": { "models": [ { "id": "claude-sonnet-5-5", "n_ctx": 200000, "endpoint": "claude" } ] } } }</code></pre>
     <p>Then point a role at the seat. Any role works; this one makes Claude the reviewer:</p>
     <pre><code>darkmux config set role_profiles.reviewer claude-seat</code></pre>
+    <p>On a machine with no login keychain to unlock, such as a CI runner, add <code>"key_env": "&lt;VAR NAME&gt;"</code> to <code>auth</code>. Only the variable's name lives in the file, and when the variable is set it wins over the Keychain item.</p>
     <p><code>darkmux doctor -v</code> lists the endpoint with the dialect it resolved. Captured on the operator's machine, trimmed to one endpoint:</p>
     <pre><code>✓ endpoints   `claude-sonnet`: unmanaged, api.anthropic.com, messages, credential from
               Keychain `darkmux-anthropic`; limits 100000000 tokens per 30d · waits at most
               30m; calls run one at a time (no limits.concurrent_calls); budget wait, early
               warning at 80%: spent 38492046 tokens in 1613 calls over the last 30d</code></pre>
-    <p><code>messages</code> is the part that matters. You do not declare it: an endpoint on <code>api.anthropic.com</code> with no <code>dialect</code> gets it. Declaring another dialect there sends the OpenAI-compatible layer, which neither caches nor reports caching, and <code>doctor</code> warns with the edit to undo it.</p>
-    <p>darkmux knows the host from its built-in provider registry, the one table that also tells <code>lab submit</code> a run there was served by Anthropic: its hardware is <code>unknown</code> and its engine is <code>Anthropic API</code>. You do not declare <code>hardware</code> on this endpoint, and <code>doctor</code>'s line names the provider beside the host.</p>
   </div>
 </section>
 
-<section>
+<section id="providers">
   <div class="wrap">
-    <h2>What is cached</h2>
-    <p>For a role with tools, two things are cached, both automatically. The system prompt and the tool definitions carry their own cache breakpoint, so every dispatch of a role shares them. The conversation is cached as it grows, so each turn of a dispatch reads everything before it from the cache and pays full input price only for what is new. An agent loop resends its whole conversation every turn, which is why the second part is most of the effect. A role with no tools (such as <code>pr-reviewer</code>) makes one call, and nothing is cached.</p>
-    <p>Anthropic keeps an entry for five minutes after its last use, so turns and dispatches that follow each other closely keep reading it. A long pause starts a fresh entry.</p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <h2>Budgets</h2>
-    <p>A budget sits on the endpoint, beside <code>url</code> and <code>auth</code>. The numbers are yours; darkmux ships none.</p>
-    <pre><code>"limits": { "window": { "period": "30d", "tokens": &lt;tokens&gt; },
-            "policy": "wait", "max_wait": "30m", "warn_at": 0.8 }</code></pre>
+    <h2>Other providers</h2>
+    <p>You declare other providers the same way. <code>url</code> is the base address, up to but not including <code>/chat/completions</code>:</p>
+    <pre><code>{ "endpoints": {
+    "grok":   { "url": "https://api.x.ai/v1",
+                "auth": { "type": "bearer", "keychain": "darkmux-grok" } },
+    "gemini": { "url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "auth": { "type": "bearer", "keychain": "darkmux-gemini" } },
+    "openai": { "url": "https://api.openai.com/v1",
+                "auth": { "type": "bearer", "keychain": "darkmux-openai" } } },
+  "profiles": {
+    "grok-seat":   { "models": [ { "id": "&lt;grok-model-id&gt;",   "n_ctx": 128000, "endpoint": "grok" } ] },
+    "gemini-seat": { "models": [ { "id": "&lt;gemini-model-id&gt;", "n_ctx": 128000, "endpoint": "gemini" } ] },
+    "openai-seat": { "models": [ { "id": "&lt;openai-model-id&gt;", "n_ctx": 128000, "endpoint": "openai" } ] } } }</code></pre>
+    <p>darkmux only sends requests to an endpoint with a <code>url</code>; it never loads or unloads a model there. A model with no <code>endpoint</code> runs on <code>default_engine</code> when you have set one, otherwise on the LM Studio at <code>lmstudio_url</code>. To name LM Studio explicitly, declare an endpoint with <code>"managed": "lmstudio"</code> and no <code>url</code>.</p>
+    <h3>Dialects</h3>
+    <p>The <code>dialect</code> is the request shape. You rarely declare one:</p>
     <ul>
-      <li><code>window</code> counts tokens over the last <code>period</code>, rolling, with no calendar reset.</li>
-      <li><code>wait</code> pauses calls to that endpoint until the window has room, then resumes. <code>max_wait</code> fails a call at once, naming when there would be room, instead of holding it longer than its caller can outlive (a CI job's timeout, say). <code>warn</code> only warns.</li>
-      <li>The window counts every input token, cached or not. Size it in tokens you are willing to process, not as a bill: a cached token is cheaper than an uncached one, and the budget does not know your rates.</li>
+      <li><strong><code>chat-completions</code></strong>: The default for a <code>url</code> endpoint. It sends <code>max_completion_tokens</code>, which hosted reasoning models require.</li>
+      <li><strong><code>chat-completions-max-tokens</code></strong>: Declare it for a server that only accepts <code>max_tokens</code>.</li>
+      <li><strong><code>messages</code></strong>: The default on <code>api.anthropic.com</code>, and the only dialect where darkmux uses prompt caching. If you declare another one there, you pay full input price for the whole conversation every turn, and <code>darkmux doctor</code> warns you and gives the edit that undoes it.</li>
     </ul>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>Reading the numbers</h2>
+    <h2>What Claude caches</h2>
+    <p>For a role with tools, two things are cached, both automatically:</p>
+    <ul>
+      <li><strong>The system prompt and tool definitions</strong>, shared by every dispatch of a role.</li>
+      <li><strong>The conversation as it grows.</strong> An agent loop resends its whole conversation every turn, so most of the saving is here: each turn reads the earlier part from the cache instead of paying full input price for it again.</li>
+    </ul>
+    <p>A role with no tools (such as <code>pr-reviewer</code>) makes one call, and nothing is cached. Anthropic keeps an entry for five minutes after its last use, so a long pause starts a fresh one.</p>
+  </div>
+</section>
+
+<section id="limits">
+  <div class="wrap">
+    <h2>Limits and budgets</h2>
+    <div class="callout warn">
+      <strong>Set a budget before you point a CI runner at an endpoint that bills.</strong> darkmux ships none, and nothing is counted until you set a number.
+    </div>
+    <p><code>limits</code> sits on the endpoint, beside <code>url</code> and <code>auth</code>:</p>
+    <pre><code>"limits": { "window": { "period": "30d", "tokens": &lt;tokens&gt; },
+            "policy": "wait", "max_wait": "30m", "warn_at": 0.8 }</code></pre>
+    <ul>
+      <li><strong><code>window</code></strong>: A budget of <code>tokens</code>, <code>calls</code> or both over the last <code>period</code> (<code>"30m"</code>, <code>"12h"</code>, <code>"1d"</code>), rolling. It covers every call to that endpoint.</li>
+      <li><strong><code>policy</code></strong>: What happens at the limit. <code>warn</code>, the default once a budget is set, warns and keeps going. <code>wait</code> pauses calls to that endpoint until the window has room, then resumes; a role with tools pauses between turns, and <code>darkmux mission abort</code> ends the wait without sending. <code>off</code> counts nothing.</li>
+      <li><strong><code>max_wait</code></strong>: The longest <code>wait</code> may hold a call. A call that would have to wait longer fails at once, and the error says when there would be room. Set it below any outside limit, such as a CI job's timeout. Unset, the wait has no limit.</li>
+      <li><strong><code>warn_at</code></strong>: One earlier warning, at this fraction of the window (<code>0.8</code>).</li>
+      <li><strong><code>tokens_per_dispatch</code></strong>: A warning level for one dispatch, not a cap: reaching it warns once, and the dispatch keeps going. No default.</li>
+      <li><strong><code>concurrent_calls</code></strong>: How many calls run at once. Unset, they run one at a time. You can't set it on an endpoint darkmux manages, because darkmux's scheduler decides there.</li>
+    </ul>
+    <p>The window counts every input token, cached or not. Size it in tokens, not as a bill: a cached token is cheaper than an uncached one, and the budget does not know your rates.</p>
+    <p>The inactivity timeout (<code>DARKMUX_INACTIVITY_TIMEOUT_SECONDS</code>, default 600) and the turn cap (<code>runtime.max_turns</code>, unset means uncapped) apply to a hosted seat too. Every rule and refusal is in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/ENVIRONMENT.md">ENVIRONMENT.md</a>, under "Endpoint limits".</p>
+  </div>
+</section>
+
+<section id="tokens">
+  <div class="wrap">
+    <h2>What a seat costs, in tokens</h2>
     <p>Every model call writes a <code>telemetry.tokens</code> flow record. <code>prompt_tokens</code> is every input token the call sent, <code>cached_tokens</code> the part read from the cache, and <code>cache_write_tokens</code> the part written to it. One dispatch, turn by turn:</p>
     <pre><code>jq -r --arg s review-1791622322-7977d4.adhoc.reviewer.test-gap-u-0001 \
   'select(.action=="telemetry.tokens" and .session_id==$s)
@@ -93,8 +133,17 @@
 2	27260	11471
 3	30783	27258
 4	29455	11471</code></pre>
-    <p class="session-caption">Verbatim, captured 2026-10-10: a Claude Sonnet 5.5 reviewer unit in a PR review.</p>
-    <p>Turn 1 read the shared system prompt and tools. Turns 2 and 3 read everything before them. Turn 4 read only the head, because something earlier in its conversation changed and the cache matches an exact prefix. A dispatch's <code>--json</code> envelope carries <code>cached_tokens</code> summed over its calls, and the fleet view's token readout shows cached tokens beside the rest. Multiply by your own rates to see what that is worth to you.</p>
+    <p class="session-caption">Verbatim, captured 2026-10-10: a Claude Sonnet 5.5 reviewer unit in a PR review. Turn 4 read less because something earlier in its conversation changed, and the cache matches an exact prefix.</p>
+    <p>A dispatch's <code>--json</code> output carries <code>cached_tokens</code> summed over its calls.</p>
+    <p>To size a budget, sum one role over a whole mission and put it beside the diff you fed in:</p>
+    <pre><code>jq -r 'select(.action == "dispatch.complete" and .handle == "coder"
+              and .mission_id == "&lt;mission-id&gt;")
+       | [.payload.prompt_tokens, .payload.completion_tokens] | @tsv' \
+  ~/.darkmux/flows/*.jsonl \
+| awk '{p+=$1; c+=$2} END {printf "prompt %d  completion %d  total %d\n", p, c, p+c}'
+
+wc -l pr.diff        # the size the run was asked to review</code></pre>
+    <p>A handful of PRs gives you the tokens per diff line for your repository. Budget against that number.</p>
   </div>
 </section>
 

@@ -52,7 +52,7 @@ darkmux init</code></pre>
 <section>
   <div class="wrap">
     <h2>A local model without LM Studio</h2>
-    <p><a href="https://github.com/joshuaswarren/omarchy-mlx">omarchy-mlx</a> runs Apple's MLX on the Mac's GPU through Mesa's Honeykrisp Vulkan driver and installs <code>mlx_lm.server</code>, an OpenAI-compatible chat server. darkmux uses it as an OpenAI-compatible engine, the machine's default engine once you set it below: darkmux adopts the server you started, sends it requests, and leaves loading to the server, which loads whichever model a request names. While it reads a prompt, <code>mlx_lm.server</code> reports how far it has got, so the scope shows a bar under the brain and the line says the percentage and the time left, on this machine's viewer and on every other viewer in the fleet. With a prompt cache hit it counts only the part of the prompt the cache didn't hold.</p>
+    <p><a href="https://github.com/joshuaswarren/omarchy-mlx">omarchy-mlx</a> runs Apple's MLX on the Mac's GPU through Mesa's Honeykrisp Vulkan driver and installs <code>mlx_lm.server</code>, an OpenAI-compatible chat server. You start the server, and it loads the model; darkmux only sends it requests. Below, you make it this machine's default engine.</p>
     <h3>Install omarchy-mlx</h3>
     <p>The Omarchy menu's entry (Install &gt; AI) refuses chips it hasn't been tested on; the project's own installer warns instead and carries on. Read the script before running it:</p>
     <pre><code>sudo pacman -S --needed lapack blas openblas
@@ -61,7 +61,8 @@ less mlx-install.sh
 bash mlx-install.sh</code></pre>
     <p>It ends with a smoke test on your GPU. If a download fails partway, run it again.</p>
     <h3>Pick a model that fits</h3>
-    <p>The model shares memory with everything else on the machine, and its KV cache grows with the prompt; darkmux's role prompts alone are about 3,500 tokens. The Asahi Vulkan driver also caps each process's GPU heap at half the RAM, and as the context fills it, generation slows sharply, then fails with <code>VK_ERROR_OUT_OF_DEVICE_MEMORY</code>. Pick a model that fits your RAM with room to spare. The examples below use the small <code>mlx-community/Qwen3-1.7B-4bit</code>; with more memory, go bigger. On an 8 GB machine even that model ran out of GPU memory partway through a 3,000-token prompt at the default heap, and finished 5,800-token prompts with the heap raised to 5 GB (<code>HK_SYSMEM</code>, under "Run it lean" below).</p>
+    <p>The Asahi Vulkan driver caps each process's GPU heap at half the RAM. The model shares that heap with its KV cache (its working memory for the prompt), which grows with the prompt, and darkmux's role prompts alone are about 3,500 tokens. When the heap fills, generation slows sharply, then fails with <code>VK_ERROR_OUT_OF_DEVICE_MEMORY</code>.</p>
+    <p>So pick a model that fits with room to spare. The examples use the small <code>mlx-community/Qwen3-1.7B-4bit</code>; with more memory, go bigger. On an 8 GB machine even that model needs the heap raised (it worked at 5 GB): see <code>HK_SYSMEM</code> under <a href="#lean">Run it lean</a>.</p>
     <h3>Serve it as a user service</h3>
     <pre><code>mkdir -p ~/.config/systemd/user
 cat &gt; ~/.config/systemd/user/mlx-local.service &lt;&lt;'UNIT'
@@ -164,7 +165,7 @@ sudo tailscale set --operator=$USER     <span class="comment"># tailscale status
 sudo tailscale up                       <span class="comment"># prints a login URL</span>
 tailscale ping &lt;hub's tailnet address&gt;</code></pre>
     <h3>Name it for the OS</h3>
-    <p>Asahi installs alongside macOS, and darkmux treats each install as its own machine (macOS by its <code>IOPlatformUUID</code>, Linux by <code>/etc/machine-id</code>). So a dual-boot laptop is two machines in the fleet, never online together. Give the Linux side its own name with <em>omarchy</em> in it, so each card says which OS it is; otherwise Tailscale names it <code>&lt;name&gt;-1</code>. The rest of this page calls it <code>&lt;runner&gt;</code> (for example <code>laptop-omarchy</code>). Showing a dual-boot laptop as one card is planned (<a href="https://github.com/kstrat2001/darkmux/issues/3212">#3212</a>).</p>
+    <p>darkmux treats each install as its own machine, so a laptop that dual-boots macOS and Asahi is two machines in the fleet, never online together. Give the Linux side its own name with <em>omarchy</em> in it, so its card in the viewer says which OS it is; if you don't, Tailscale names it <code>&lt;name&gt;-1</code>. The rest of this page calls it <code>&lt;runner&gt;</code> (for example <code>laptop-omarchy</code>). Showing a dual-boot laptop as one card is planned (<a href="https://github.com/kstrat2001/darkmux/issues/3212">#3212</a>).</p>
     <pre><code>sudo tailscale set --hostname &lt;runner&gt;
 darkmux config set machine_id &lt;runner&gt;</code></pre>
     <h3>Point it at the hub</h3>
@@ -176,7 +177,7 @@ darkmux doctor
 darkmux flow note --text "hello from omarchy"</code></pre>
     <p>The note appears in every fleet viewer, and the machine shows as a card with its name and hardware. In <code>doctor</code>, rows whose probes are macOS-only warn rather than pass, and a password-less, tailnet-only hub warns on <code>redis config</code>; both are expected.</p>
     <h3>The roster and the fleet token</h3>
-    <p>Records reaching the hub isn't the same as this machine knowing the others. Its view lists only the machines in its roster, and it reads each peer's card from that peer's fleet listener, which refuses a request without the shared fleet token. Register the hub, and this machine, by tailnet name:</p>
+    <p>This machine's view lists only the machines in its roster, and it reads each one's card from that machine's fleet listener, which refuses a request without the shared fleet token. Register the hub, and this machine, by tailnet name:</p>
     <pre><code>darkmux machine add &lt;hub's machine_id&gt; --address &lt;hub's tailnet name&gt; --description "fleet hub"
 darkmux machine add &lt;runner&gt; --address &lt;runner&gt;</code></pre>
     <p>Linux has no Keychain, so the token goes in the daemon's environment, in an owner-only systemd drop-in (a Redis password the same way, as <code>DARKMUX_REDIS_URL</code>). Commands you run in a shell don't read the drop-in, so export the same variables there too, from an owner-only file:</p>
@@ -215,7 +216,7 @@ sudo ufw allow in on tailscale0 to any port 8090 proto tcp</code></pre>
 <section id="lean">
   <div class="wrap">
     <h2>Optional: run it lean</h2>
-    <p>None of this is needed on a machine with plenty of RAM. But it's a nice Linux flex. On Apple Silicon the GPU shares memory with everything, including the desktop, and on Linux you can shut the whole desktop off and run the Mac as a lean headless box on your tailnet. You can't do that on macOS.</p>
+    <p>You don't need any of this on a machine with plenty of RAM. On Apple Silicon the GPU shares memory with everything else, including the desktop. On Linux you can turn the desktop off entirely and run the Mac as a headless machine on your tailnet.</p>
 
     <h3>Trim the memory</h3>
     <ul>
@@ -231,7 +232,7 @@ systemctl --user daemon-reload &amp;&amp; systemctl --user restart darkmux-serve
     </div>
 
     <h3>Run it headless</h3>
-    <p>The desktop (the compositor, the bar, every window) comes out of the same memory pool as the model. Lowering the resolution saves little; not running the desktop is what counts. Once the machine is on the fleet, its card and runs show in every other machine's viewer, so it doesn't need its own screen. Run these in order; the first two keep it on the fleet.</p>
+    <p>Once the machine is on the fleet, its card and runs show in the other machines' viewers, so it doesn't need its own screen. Run these in order; the first two keep it on the fleet.</p>
     <pre><code><span class="comment"># 1. Stay awake with the lid closed, on external power (battery still suspends).</span>
 sudo mkdir -p /etc/systemd/logind.conf.d
 printf '[Login]\nHandleLidSwitchExternalPower=ignore\n' | sudo tee /etc/systemd/logind.conf.d/30-headless-lid.conf
@@ -282,7 +283,7 @@ brightnessctl -d apple-panel-bl set 50%</code></pre>
 <nav class="page-nav wrap">
   <a href="claude.html" class="prev">
     <span class="dir">‹ Previous</span>
-    <span class="title">Claude endpoints</span>
+    <span class="title">Hosted seats</span>
   </a>
   <a href="share-runs.html" class="next">
     <span class="dir">Next ›</span>
