@@ -107,10 +107,7 @@ jobs:
       # because workload/role/skill assets are `include_str!`'d into the
       # binary, so editing them changes compiled output and the tests that
       # assert on it. The workflow file itself is included so CI changes
-      # always self-test. `runtime/**` is EXCLUDED — that crate is its own
-      # workspace root (#463) with zero dependency on these sources, and now
-      # runs as its own parallel job below with its own scoped filter, so a
-      # runtime-only PR doesn't also pay for this (heavier) job.
+      # always self-test.
       - name: Which areas changed
         uses: dorny/paths-filter@v3
         id: filter
@@ -149,16 +146,16 @@ jobs:
               - '!**/CLAUDE.md'
 
       # (#3137) Results keyed by TREE, not commit. A squash merge's commit on
-      # main has the same tree as the PR merge ref that already passed this
-      # job, so main's push run used to repeat the whole suite on code it had
+      # main has the same tree as the PR merge ref that already passed
+      # `build-test-lint`, so main's push run used to repeat the whole suite on code it had
       # just tested. `scripts/ci-tree-pass.py` (its docstring has the design
       # and the forgery guard) looks for a record that this tree passed; on a
       # hit the heavy steps skip and the summary names the run that is the
-      # evidence. The job still reports success, so required checks are met.
+      # evidence. That job still reports success, so required checks are met.
       #
       # The leak check keeps its own record in the `leak-check` job: the PR
       # light gate does not run it, so a main push after an unlabeled PR
-      # skips tests and clippy here but still runs the leak check there. The
+      # skips tests and clippy but still runs the leak check. The
       # nightly schedule never skips.
       - name: Has this tree already passed tests + clippy?
         id: tree_tests
@@ -186,11 +183,16 @@ jobs:
           LEAK_HIT: ${{ steps.tree_leak.outputs.hit }}
         run: |
           tests=true; leak=true; runtime=true; msrv=true
-          if [ "$RUST" = "false" ] || [ "$TESTS_HIT" = "true" ]; then tests=false; fi
-          if [ "$RUST" = "false" ] || [ "$LEAK_WANTED" = "false" ] || [ "$LEAK_HIT" = "true" ]; then leak=false; fi
-          if [ "$RUNTIME" = "false" ]; then runtime=false; fi
-          if [ "$MSRV" = "false" ]; then msrv=false; fi
-          printf '%s\n' "tests=$tests" "leak=$leak" "runtime=$runtime" "msrv=$msrv" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          why() { echo "- **$1:** nothing to run, $2" >> "$GITHUB_STEP_SUMMARY"; }
+          passed="this exact tree already passed (the run is linked above)"
+          if [ "$RUST" = "false" ]; then tests=false; why tests "no file here affects the Rust workspace"
+          elif [ "$TESTS_HIT" = "true" ]; then tests=false; why tests "$passed"; fi
+          if [ "$RUST" = "false" ]; then leak=false; why "leak check" "no file here affects the Rust workspace"
+          elif [ "$LEAK_WANTED" = "false" ]; then leak=false; why "leak check" "this PR has no full-ci label; it runs on the push to main"
+          elif [ "$LEAK_HIT" = "true" ]; then leak=false; why "leak check" "$passed"; fi
+          if [ "$RUNTIME" = "false" ]; then runtime=false; why "runtime crate" "no file it is built from changed"; fi
+          if [ "$MSRV" = "false" ]; then msrv=false; why MSRV "no manifest or Rust source changed"; fi
+          printf '%s\n' "tests=$tests" "leak=$leak" "runtime=$runtime" "msrv=$msrv" | tee -a "$GITHUB_OUTPUT"
 
   build-test-lint:
     name: build + test + lint (macos-latest)
@@ -392,7 +394,7 @@ jobs:
         uses: dorny/paths-filter@v3
         id: filter
         with:
-          # `every` + one brace list: see the build-test-lint filter.
+          # `every` + one brace list: see the filter in the `changes` job.
           predicate-quantifier: 'every'
           filters: |
             rust:
@@ -539,7 +541,7 @@ jobs:
       # either not Rust input or embedded as text (`include_str!` of the bundle,
       # two ui/src/lib files, skills' SKILL.md), which compiles the same on
       # every OS and is tested by the macOS jobs. Fail open like the
-      # build-test-lint filter: any other path runs the check. Pushes to main
+      # filter in the `changes` job: any other path runs the check. Pushes to main
       # always run it.
       - name: Detect Linux-relevant changes
         if: github.event_name == 'pull_request'
@@ -1230,7 +1232,7 @@ jobs:
         uses: dorny/paths-filter@v3
         id: filter
         with:
-          # `every` + one brace list: see the build-test-lint filter.
+          # `every` + one brace list: see the filter in the `changes` job.
           # (#2212) the slop-chop survey/oracle scripts resolve `typescript`
           # from ui/node_modules, so they test in this job; the TypeScript
           # half of the complexity ratchet (the complexity-* and
