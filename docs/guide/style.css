@@ -543,3 +543,7 @@ footer a:hover { color: var(--accent); }
 .session .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
 .session-caption { font-size: 13px; color: var(--muted); line-height: 1.5; margin: 0 0 24px; }
 
+/* A name in a table's first column stays whole where there is room for it. */
+@media (min-width: 721px) {
+  td:first-child code { overflow-wrap: normal; }
+}

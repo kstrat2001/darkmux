@@ -393,39 +393,14 @@ http.createServer((req, res) => {
 <section>
   <div class="wrap">
     <h2>7. The knobs</h2>
-    <p>The full list is in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/ENVIRONMENT.md">ENVIRONMENT.md</a>.</p>
+    <p>Each <code>config.json</code> key, with its environment variable. The full list is in <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/ENVIRONMENT.md">ENVIRONMENT.md</a>.</p>
     <table>
-      <tr><th>Env var</th><th>Default</th><th><code>config.json</code> field</th><th>What it does</th></tr>
-      <tr>
-        <td><code>DARKMUX_TURN_DELAY_MS</code></td>
-        <td><code>0</code></td>
-        <td><code>runtime.turn_delay_ms</code></td>
-        <td>Rest between turns, recorded as <code>rest_ms</code>/<code>rests</code> beside an unchanged <code>wall_ms</code>. Clamped to half of <code>DARKMUX_INACTIVITY_TIMEOUT_SECONDS</code>, with a warning when the clamp fires.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOST_SAMPLER_INTERVAL_MS</code></td>
-        <td><code>5000</code></td>
-        <td><code>runtime.host_sampler_interval_ms</code></td>
-        <td>The serve daemon's host sampler cadence (CPU/memory/thermal/GPU from kernel counters, no model work). <code>0</code> disables it.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOOKS_ENABLED</code></td>
-        <td><code>false</code></td>
-        <td><code>hooks.enabled</code></td>
-        <td>The whole-feature gate. Rules have no env form.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOOKS_MAX_OUTBOX_MB</code></td>
-        <td><code>256</code></td>
-        <td><code>hooks.max_outbox_mb</code></td>
-        <td>Cap on one rule's undelivered bytes; further appends are dropped and counted. <code>0</code> disables the cap.</td>
-      </tr>
-      <tr>
-        <td><code>DARKMUX_HOOK_SECRET_&lt;rule-index&gt;</code></td>
-        <td>unset</td>
-        <td>— (a secret; never config.json)</td>
-        <td>A rule's HMAC-SHA256 secret, e.g. <code>DARKMUX_HOOK_SECRET_0</code> for <code>rules[0]</code>. Wins over the Keychain item. Never logged.</td>
-      </tr>
+      <tr><th>Setting</th><th>Default</th><th>What it does</th></tr>
+      <tr><td><code>runtime.turn_delay_ms</code><br><code>DARKMUX_TURN_DELAY_MS</code></td><td><code>0</code></td><td>Rest between turns, recorded as <code>rest_ms</code>/<code>rests</code> beside an unchanged <code>wall_ms</code>. Clamped to half of <code>DARKMUX_INACTIVITY_TIMEOUT_SECONDS</code>, with a warning when the clamp fires.</td></tr>
+      <tr><td><code>runtime.host_sampler_interval_ms</code><br><code>DARKMUX_HOST_SAMPLER_INTERVAL_MS</code></td><td><code>5000</code></td><td>The serve daemon's host sampler cadence (CPU/memory/thermal/GPU from kernel counters, no model work). <code>0</code> disables it.</td></tr>
+      <tr><td><code>hooks.enabled</code><br><code>DARKMUX_HOOKS_ENABLED</code></td><td><code>false</code></td><td>The whole-feature gate. Rules have no env form.</td></tr>
+      <tr><td><code>hooks.max_outbox_mb</code><br><code>DARKMUX_HOOKS_MAX_OUTBOX_MB</code></td><td><code>256</code></td><td>Cap on one rule's undelivered bytes; further appends are dropped and counted. <code>0</code> disables the cap.</td></tr>
+      <tr><td><code>DARKMUX_HOOK_SECRET_&lt;rule-index&gt;</code><br>no config key: it is a secret</td><td>unset</td><td>A rule's HMAC-SHA256 secret, e.g. <code>DARKMUX_HOOK_SECRET_0</code> for <code>rules[0]</code>. Wins over the Keychain item. Never logged.</td></tr>
     </table>
   </div>
 </section>

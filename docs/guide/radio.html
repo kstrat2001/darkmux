@@ -110,12 +110,12 @@ darkmux: no machine utility model is registered, and `radio-router` is a utility
 <section>
   <div class="wrap">
     <h2>Configuration</h2>
-    <p>Two keys under <code>radio</code> in <code>config.json</code>; the environment variable wins when set. The routing seat has no key: its utility model is declared once, as <code>internal.utility</code> in <code>profiles.json</code>.</p>
+    <p>Two keys under <code>radio</code> in <code>config.json</code>; the environment variable, shown under each, wins when set. The routing seat has no key: its utility model is declared once, as <code>internal.utility</code> in <code>profiles.json</code>.</p>
     <table class="cfg">
-      <thead><tr><th>Key</th><th>Env</th><th>Default</th><th>Effect</th></tr></thead>
+      <thead><tr><th>Setting</th><th>Default</th><th>Effect</th></tr></thead>
       <tbody>
-        <tr><td><code>radio.answerer_profile</code></td><td><code>DARKMUX_RADIO_ANSWERER_PROFILE</code></td><td>unset</td><td>Profile for the answering seat. When it is unset, <code>role_profiles.radio-host</code> comes next; the full order is below.</td></tr>
-        <tr><td><code>radio.humor</code></td><td><code>DARKMUX_RADIO_HUMOR</code></td><td><code>50</code></td><td>0 to 100, substituted into the persona. Out-of-range values are clamped when read.</td></tr>
+        <tr><td><code>radio.answerer_profile</code><br><code>DARKMUX_RADIO_ANSWERER_PROFILE</code></td><td>unset</td><td>Profile for the answering seat. When it is unset, <code>role_profiles.radio-host</code> comes next; the full order is below.</td></tr>
+        <tr><td><code>radio.humor</code><br><code>DARKMUX_RADIO_HUMOR</code></td><td><code>50</code></td><td>0 to 100, substituted into the persona. Out-of-range values are clamped when read.</td></tr>
       </tbody>
     </table>
     <div class="session">
