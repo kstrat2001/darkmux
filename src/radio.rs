@@ -830,6 +830,22 @@ mod tests {
         let coder = line("coder-phase");
         assert!(coder.contains("failing test") && coder.contains("code"), "a fix-the-test request must find coder-phase: {coder}");
         assert!(!coder.contains("3-task") && !coder.contains('\u{2026}'), "no graph internals, not clipped: {coder}");
+        assert!(!coder.contains("(no arguments)"), "coder-phase accepts a task via radio args: {coder}");
+        let coder_entry = catalog.iter().find(|c| c.id == "coder-phase").expect("coder-phase in catalog");
+        assert!(coder_entry.accepts_args, "coder-phase must accept args so radio forwards the task");
+        let routed = route("fix the failing test in src/lib.rs", &catalog, &mut |_| {
+            Ok(r#"```json
+{"command": "coder-phase", "args": "fix the failing test in src/lib.rs"}
+```"#
+            .to_string())
+        });
+        assert_eq!(
+            routed,
+            RouteDecision::Route {
+                command: "coder-phase".to_string(),
+                args: "fix the failing test in src/lib.rs".to_string(),
+            }
+        );
         // SAFETY: this test is #[serial_test::serial].
         unsafe {
             match prev {

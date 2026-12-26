@@ -1211,6 +1211,8 @@ pub(crate) fn coder_brief(
              adds constraints, exact strings, or scope limits beyond the summary, THIS \
              text is authoritative.\n\n{src}\n</operator-source-input>",
             desc = phase.description,
+            // Operator text can carry a literal closing tag: neutralized, as below. Why: #4007.
+            src = src.replace("</operator-source-input>", ""),
         ),
         _ => phase.description.clone(),
     };

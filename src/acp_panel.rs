@@ -55,7 +55,7 @@ pub fn list_launchable() -> Result<Vec<LaunchableConfig>> {
         match mission_config::load(&row.id) {
             Ok(loaded) => out.push(LaunchableConfig {
                 summary: config_summary(&loaded.config),
-                accepts_args: mission_config::takes_panel_args(&loaded.config),
+                accepts_args: free_text_input_key(&loaded.config).is_some(),
                 id: row.id,
             }),
             Err(e) => eprintln!("[darkmux-acp] skipping mission config \"{}\" while listing: {e:#}", row.id),
@@ -167,6 +167,17 @@ fn is_declared_input(config: &MissionConfig, name: &str) -> bool {
     config.inputs.iter().any(|i| i.name == name)
 }
 
+/// Free text for a config with a coder is the coder's `task`. Why: #4007.
+fn free_text_input_key(config: &MissionConfig) -> Option<&'static str> {
+    if mission_config::takes_panel_args(config) {
+        Some("args")
+    } else if crate::mission_launch::reads_coder_task(config) && is_declared_input(config, "task") {
+        Some("task")
+    } else {
+        None
+    }
+}
+
 fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     let declared: Vec<&str> =
         config.inputs.iter().filter(|i| !i.is_launcher_supplied()).map(|i| i.name.as_str()).collect();
@@ -236,10 +247,16 @@ pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>
         return Ok(params);
     }
     let text = free.join(" ");
-    if !mission_config::takes_panel_args(config) {
+    let Some(key) = free_text_input_key(config) else {
         bail!("{}", no_free_text_refusal(config, &text));
+    };
+    if key != "args" && supplies(&params, key) {
+        bail!(
+            "`{text}` is outside `{key}=`, so `{}` was not launched. Put the whole value in quotes: `{key}=\"...\"`.",
+            config.id
+        );
     }
-    params.push(format!("args={text}"));
+    params.push(format!("{key}={text}"));
     Ok(params)
 }
 
@@ -1108,6 +1125,41 @@ pub(crate) mod tests {
         assert!(map_launch_args(&cfg, "").unwrap().is_empty());
     }
 
+    fn coder_phase_config() -> MissionConfig {
+        serde_json::from_str(include_str!("../templates/builtin/mission-configs/coder-phase.json")).unwrap()
+    }
+
+    #[test]
+    fn free_text_for_a_coder_config_becomes_its_task() {
+        let cfg = coder_phase_config();
+        assert_eq!(
+            map_launch_args(&cfg, "fix the failing test in src/lib.rs").unwrap(),
+            vec!["task=fix the failing test in src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            map_launch_args(&cfg, r#"workdir=/tmp/wt task="fix the test""#).unwrap(),
+            vec!["workdir=/tmp/wt".to_string(), "task=fix the test".to_string()]
+        );
+    }
+
+    #[test]
+    fn words_left_over_after_task_are_refused_saying_to_quote_the_value() {
+        for text in ["task=fix the parser", r#"task="fix" the parser"#] {
+            let err = map_launch_args(&coder_phase_config(), text).unwrap_err().to_string();
+            assert!(err.contains("`the parser` is outside `task=`"), "{err}");
+            assert!(err.contains("quotes"), "names the fix: {err}");
+            assert!(!err.contains("takes no free text"), "it does take free text: {err}");
+        }
+    }
+
+    #[test]
+    fn free_text_is_not_guessed_into_a_task_input_no_coder_reads() {
+        let err = map_launch_args(&config_with(&["task"], false), "look here").unwrap_err().to_string();
+        assert!(err.contains("takes no free text"), "{err}");
+        let mut undeclared = coder_phase_config();
+        undeclared.inputs.retain(|i| i.name != "task");
+        assert!(map_launch_args(&undeclared, "look here").is_err());
+    }
 
     struct HomeGuard(Option<String>);
 
