@@ -141,15 +141,20 @@ pub(crate) fn role_show_at(path: &Path, role_id: &str, json: bool) -> Result<i32
     Ok(0)
 }
 
+/// `(description, prompt path, escalation tag, tool palette JSON)`
+type RoleRow = (String, Option<String>, String, String);
+
+fn find_role(conn: &rusqlite::Connection, role_id: &str) -> rusqlite::Result<Option<RoleRow>> {
+    conn.query_row(
+        "SELECT description, prompt_path, escalation_contract_tag, tool_palette_json FROM roles WHERE id = ?1",
+        params![role_id],
+        |r| r.try_into(),
+    )
+    .optional()
+}
+
 fn load_role_show(conn: &rusqlite::Connection, role_id: &str) -> Result<RoleShow> {
-    let row: Option<(String, Option<String>, String, String)> = conn
-        .query_row(
-            "SELECT description, prompt_path, escalation_contract_tag, tool_palette_json FROM roles WHERE id = ?1",
-            params![role_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((description, prompt_path, escalation_tag, tool_palette_json)) = row else {
+    let Some((description, prompt_path, escalation_tag, tool_palette_json)) = find_role(conn, role_id)? else {
         bail!(
             "role '{role_id}' not found: no built-in role and no file in {} defines it",
             crate::crew::loader::user_roles_dir().display()

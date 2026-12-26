@@ -407,13 +407,7 @@ fn populate(conn: &mut Connection) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
 
     let tx = conn.transaction()?;
-    tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
-
-    for tbl in REBUILD_TABLES {
-        tx.execute(&format!("DELETE FROM {tbl};"), [])?;
-    }
-    // Belt and braces: the delete trigger already emptied the FTS mirror.
-    tx.execute("DELETE FROM skill_keywords_fts;", [])?;
+    clear_rebuilt_tables(&tx)?;
 
     // Skills first (roles depend on skills via FK).
     insert_skills(&tx, &skills, &mut warnings)?;
@@ -425,14 +419,25 @@ fn populate(conn: &mut Connection) -> Result<Vec<String>> {
     // (#994) The per-day JSONL is the source of truth; this indexes its detector firings.
     derive_cautions(&tx)?;
 
-    let now = now_unix();
-    let darkmux_version = env!("CARGO_PKG_VERSION");
-    upsert_meta(&tx, "last_rebuild_ts", &now.to_string())?;
-    upsert_meta(&tx, "darkmux_version", darkmux_version)?;
-    upsert_meta(&tx, "schema_version", &SCHEMA_VERSION.to_string())?;
+    record_rebuild(&tx)?;
 
     tx.commit()?;
     Ok(warnings)
+}
+
+fn clear_rebuilt_tables(conn: &Connection) -> rusqlite::Result<()> {
+    let deletes: String = REBUILD_TABLES.iter().map(|table| format!("DELETE FROM {table};")).collect();
+    // Belt and braces: the delete trigger already emptied the FTS mirror.
+    conn.execute_batch(&format!("PRAGMA defer_foreign_keys = ON; {deletes} DELETE FROM skill_keywords_fts;"))
+}
+
+fn record_rebuild(conn: &Connection) -> Result<()> {
+    let facts = [
+        ("last_rebuild_ts", now_unix().to_string()),
+        ("darkmux_version", env!("CARGO_PKG_VERSION").to_string()),
+        ("schema_version", SCHEMA_VERSION.to_string()),
+    ];
+    facts.iter().try_for_each(|(key, value)| upsert_meta(conn, key, value))
 }
 
 /// `items` without a repeated `key`: the first is kept, and each repeat goes to `repeat`. Why: #3798.
@@ -980,11 +985,8 @@ fn status_at(path: &Path) -> Result<StatusReport> {
             }
         }
     }
-    for (path, (kind, _, _)) in &recorded_paths {
-        if !seen_on_disk.contains(path) {
-            report.deleted.push((kind.clone(), path.clone()));
-        }
-    }
+    let gone = recorded_paths.iter().filter(|(path, _)| !seen_on_disk.contains(*path));
+    report.deleted.extend(gone.map(|(path, (kind, _, _))| (kind.clone(), path.clone())));
     report.added.sort();
     report.modified.sort();
     report.deleted.sort();
