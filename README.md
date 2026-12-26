@@ -91,21 +91,27 @@ darkmux serve                         # the live view, at http://localhost:8765
 
 ## Where the models run
 
-One machine can mix engines, and each role in your profiles names its own.
+One machine can mix engines, and each role in your profiles names its own. Every engine marked tested has published eval runs made with darkmux, passes and failures both.
 
-| Engine | What darkmux does with it |
-|---|---|
-| [LM Studio](https://lmstudio.ai/) | Loads and unloads models at the context each profile declares, under the machine's memory budget, and starts LM Studio's local server when it is off. |
-| [Tensorfold](https://tensorfold.dev/), Flint (by [Recursive](https://recursive.com/)) | Starts and stops the server itself, on the port the profile names. `darkmux init --add-engine flint` (or `tensorfold`) adds one with a profile running its model. |
-| Any OpenAI-compatible server you run, such as `mlx_lm.server` | Sends it work. `darkmux init --engine-url <url>` records it as the machine's engine, so a machine without LM Studio runs `init` and dispatch with no hand-edited config. |
-| A hosted OpenAI-compatible endpoint | Staffs any seat with cloud weights. |
-| Claude (the Messages API) | Staffs any seat, with prompt caching on every turn ([guide](https://darkmux.com/guide/claude.html)). |
+| Engine | How darkmux uses it | Tested |
+|---|---|---|
+| [LM Studio](https://lmstudio.ai/) | Loads and unloads models at the context each profile declares, within the machine's memory budget, and starts its server when it is off. | ✅ [MLX runs](https://evals.darkmux.com/runs?engine=lm-studio-mlx-on-macos), [llama.cpp runs](https://evals.darkmux.com/runs?engine=lm-studio-llama-cpp-on-macos) |
+| [Tensorfold](https://tensorfold.dev/) | Starts and stops the server. Set it up with `darkmux init --add-engine tensorfold`. | ✅ [runs](https://evals.darkmux.com/runs?engine=tensorfold-metal-on-macos) |
+| Flint, by [Recursive](https://recursive.com/) | Starts and stops the server. Set it up with `darkmux init --add-engine flint`. | ✅ [runs](https://evals.darkmux.com/runs?engine=rec-mlx-on-macos), listed as `rec` |
+| [Genie](https://github.com/gpustack/genie), by GPUStack | You start the server, darkmux sends it work. | ✅ [runs](https://evals.darkmux.com/runs?engine=genie-metal-on-macos) |
+| [Splash](https://github.com/incoai/splash) | You start the server, darkmux sends it work. | ✅ [runs](https://evals.darkmux.com/runs?engine=splash-mlx-on-macos) |
+| [mlx-serve](https://github.com/ddalcu/mlx-serve) | You start the server, darkmux sends it work. | ✅ [runs](https://evals.darkmux.com/runs?engine=mlx-serve-mlx-on-macos) |
+| [`mlx_lm.server`](https://github.com/ml-explore/mlx-lm) | You start the server, darkmux sends it work. | ✅ [runs, on Linux](https://evals.darkmux.com/runs?engine=mlx-lm-honeykrisp-vulkan-mesa) |
+| Claude (the Messages API) | Hosted. Staffs any seat, with prompt caching on every turn ([guide](https://darkmux.com/guide/claude.html)). | ✅ [runs](https://evals.darkmux.com/runs?engine=anthropic-api) |
+| Any other OpenAI-compatible server, local or hosted | Sends it work the same way. | No published runs yet |
+
+For a server you start yourself, `darkmux init --engine-url <url>` records it as the machine's engine, so a machine without LM Studio needs no hand-edited config.
 
 A machine with no local models still runs full reviews on hosted seats. `darkmux doctor` checks that the machine's engine answers and names any installed engine not yet configured. Design and status: [docs/architecture/ENGINES.md](docs/architecture/ENGINES.md).
 
 ## Honest limits
 
-- **Managed engines: LM Studio, Tensorfold and Recursive's Flint.** darkmux loads, starts, stops and budgets memory for those three. Any other OpenAI-compatible local server runs work as an endpoint (verified on `mlx_lm.server`), but darkmux does not load models on it or count what it holds against the machine's memory; Ollama and llama.cpp have no dedicated backend ([#316](https://github.com/kstrat2001/darkmux/issues/316)).
+- **Managed engines: LM Studio, Tensorfold and Recursive's Flint.** darkmux loads, starts, stops and budgets memory for those three. Any other OpenAI-compatible local server runs work as an endpoint ([which ones are tested](#where-the-models-run)), but darkmux does not load models on it or count what it holds against the machine's memory; Ollama and llama.cpp have no dedicated backend ([#316](https://github.com/kstrat2001/darkmux/issues/316)).
 - **Developed and dogfooded on Apple Silicon.** Linux compiles and passes CI's fleet tests, but nobody dogfoods it yet; Intel Mac is untested.
 - **Built to be driven by a frontier orchestrator** (Claude Code or equivalent). Standalone CLI use works for scripting; orchestrator-driven is the design.
 - **One operator, their own machines.** Not team tooling, not multi-tenant: a few Macs on a tailnet you trust. That's a focus, not a fence.
