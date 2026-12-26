@@ -2310,6 +2310,86 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.wt.exists(), "the worktree is still torn down");
     }
 
+    /// A mission `m` whose phase `p1` records `f`'s worktree and branch, with its worktree step if given.
+    fn seed_worktree_phase(f: &PlantedWorktree, phase_status: PhaseStatus, step: Option<(crew::types::NodeStatus, u64)>) {
+        seed_finalize_mission("m", &[("p1", phase_status)]);
+        let mut t = test_task("p1-worktree");
+        t.phase_id = "p1".to_string();
+        t.workdir = Some(f.wt.clone());
+        t.repo_root = Some(f.repo.clone());
+        t.branch = Some("phase".to_string());
+        t.step_ids = step.iter().map(|_| "p1-worktree-step".to_string()).collect();
+        crew::lifecycle::save_task("m", &t).unwrap();
+        if let Some((status, completed)) = step {
+            let step = crew::types::Step {
+                id: "p1-worktree-step".to_string(),
+                task_id: t.id.clone(),
+                kind: "mission.worktree".to_string(),
+                gate: None,
+                status,
+                config: serde_json::Value::Null,
+                started_ts: None,
+                completed_ts: Some(completed),
+                output: None,
+                stop_reason: None,
+            };
+            crew::lifecycle::save_step("m", "p1", &step).unwrap();
+        }
+    }
+
+    const FAR_FUTURE: u64 = 32_503_680_000;
+    const LONG_AGO: u64 = 1;
+
+    /// Whether `abort m --phase p1` left the worktree and its branch, which stand or fall together.
+    fn abort_leaves(phase_status: PhaseStatus, step: Option<(crew::types::NodeStatus, u64)>) -> bool {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let _cwd = CwdGuard::enter(&f.repo);
+        seed_worktree_phase(&f, phase_status, step);
+        assert_eq!(abort("m", Some("p1")).unwrap(), 0);
+        assert_eq!(f.wt.exists(), f.branch_exists("phase"));
+        f.wt.exists()
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn abort_phase_never_removes_a_worktree_its_run_did_not_make() {
+        use crew::types::NodeStatus::{Complete, Error};
+        for phase in [PhaseStatus::Abandoned, PhaseStatus::Running] {
+            assert!(abort_leaves(phase, Some((Error, FAR_FUTURE))), "{phase:?}: the step failed");
+        }
+        assert!(abort_leaves(PhaseStatus::Abandoned, None), "no step recorded");
+        for phase in [PhaseStatus::Abandoned, PhaseStatus::Running] {
+            assert!(abort_leaves(phase, Some((Complete, LONG_AGO))), "{phase:?}: a later run made the one there now");
+        }
+        assert!(abort_leaves(PhaseStatus::Complete, Some((Complete, FAR_FUTURE))), "a completed phase keeps its worktree");
+    }
+
+    /// The error of a failed coder run tells the operator to clean up with this command. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn abort_phase_still_cleans_up_what_a_failed_run_made() {
+        use crew::types::NodeStatus::Complete;
+        for phase in [PhaseStatus::Abandoned, PhaseStatus::Running] {
+            assert!(!abort_leaves(phase, Some((Complete, FAR_FUTURE))), "{phase:?}");
+        }
+        assert!(!abort_leaves(PhaseStatus::Running, None), "a phase from before steps were recorded");
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn unreadable_step_files_count_as_a_worktree_not_made() {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        assert_eq!(worktree_record("m", "p1"), WorktreeRecord::MadeAt(Some(FAR_FUTURE)));
+        let file = crew::lifecycle::step_path("m", "p1", "p1-worktree-step");
+        std::fs::write(&file, "{ not json").unwrap();
+        assert_eq!(worktree_record("m", "p1"), WorktreeRecord::NotMade);
+    }
+
     /// Why: #3457.
     #[test]
     fn checked_out_branch_reads_only_a_real_branch_from_the_admin_record() {

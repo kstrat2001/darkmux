@@ -1482,20 +1482,37 @@ fn claude_settings_path() -> Result<PathBuf> {
     Ok(home.join(".claude").join("settings.json"))
 }
 
-fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<bool> {
-    if !settings_path.exists() {
-        if dry_run {
-            return Ok(true);
+fn claude_settings_error(path: &Path, e: darkmux_profiles::registry_write::WriteError) -> anyhow::Error {
+    use darkmux_profiles::registry_write::WriteError;
+    match e {
+        WriteError::Changed => {
+            anyhow!("{} changed while darkmux was editing it, so nothing was written; run `darkmux init` again", path.display())
         }
-        if let Some(parent) = settings_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(settings_path, "{}\n")?;
+        WriteError::Failed(why) => anyhow!(why),
     }
+}
 
-    let raw = fs::read_to_string(settings_path)
-        .with_context(|| format!("reading {}", settings_path.display()))?;
-    let mut value: Value = serde_json::from_str(&raw).unwrap_or_else(|_| Value::Object(Default::default()));
+/// The file's text and what it says; a missing or blank file holds no settings to lose. Why: #3982.
+fn read_claude_settings(path: &Path) -> Result<(Option<String>, Value)> {
+    let raw = darkmux_profiles::registry_write::read_now(path).map_err(|e| claude_settings_error(path, e))?;
+    let value = match raw.as_deref().filter(|t| !t.trim().is_empty()) {
+        None => Value::Object(Default::default()),
+        Some(text) => serde_json::from_str(text).with_context(|| {
+            format!("{} is not valid JSON, so darkmux left it as it is; fix it, then run `darkmux init` again", path.display())
+        })?,
+    };
+    Ok((raw, value))
+}
+
+fn write_claude_settings(path: &Path, read: Option<&str>, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    darkmux_profiles::registry_write::replace_locked(path, read, text).map_err(|e| claude_settings_error(path, e))
+}
+
+fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<bool> {
+    let (raw, mut value) = read_claude_settings(settings_path)?;
 
     let hooks = value
         .as_object_mut()
@@ -1536,8 +1553,8 @@ fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -
     }));
 
     if !dry_run {
-        let pretty = serde_json::to_string_pretty(&value)?;
-        fs::write(settings_path, pretty + "\n")?;
+        let pretty = serde_json::to_string_pretty(&value)? + "\n";
+        write_claude_settings(settings_path, raw.as_deref(), &pretty)?;
     }
     Ok(true)
 }
@@ -2165,6 +2182,64 @@ mod tests {
         assert_eq!(parsed["theme"], "dark");
         let arr = parsed["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 2); // existing preserved + ours appended
+    }
+
+    #[test]
+    fn ensure_session_start_hook_refuses_invalid_json_and_preserves_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join(".claude/settings.json");
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let invalid = "{\n  \"theme\": \"dark\",\n  // user comment or trailing comma\n}\n";
+        fs::write(&p, invalid).unwrap();
+
+        for dry_run in [true, false] {
+            let err = ensure_session_start_hook(&p, dry_run, false)
+                .expect_err("invalid JSON in settings.json must be refused");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&p.display().to_string()),
+                "error should name the file path: {msg}"
+            );
+            assert_eq!(
+                fs::read_to_string(&p).unwrap(),
+                invalid,
+                "invalid settings.json bytes must remain untouched (dry_run={dry_run})"
+            );
+        }
+    }
+
+    /// Why: #3982.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_session_start_hook_keeps_a_linked_settings_file_and_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let (real, link) = (tmp.path().join("dotfiles.json"), tmp.path().join("settings.json"));
+        fs::write(&real, " \n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(ensure_session_start_hook(&link, false, false).unwrap(), "a blank file holds no settings to lose");
+
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&real).unwrap()).unwrap();
+        assert!(v["hooks"]["SessionStart"].is_array(), "{v}");
+    }
+
+    /// The preflight refuses what the write would. Why: #3982.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_session_start_hook_refuses_a_dangling_link_before_anything_is_written() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("settings.json");
+        std::os::unix::fs::symlink(tmp.path().join("gone.json"), &link).unwrap();
+        for dry_run in [true, false] {
+            let err = ensure_session_start_hook(&link, dry_run, false).unwrap_err().to_string();
+            assert!(err.contains("gone.json"), "dry_run={dry_run}: {err}");
+        }
     }
 
     // ── #2038: init fills the placeholder model from what LM Studio has ──

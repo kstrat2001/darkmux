@@ -44,7 +44,7 @@ pub use crate::seatbelt::STATE_DIR_ENV;
 
 /// `$1` the directory, `$2` the rules, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
 /// The rules first, so `remove` knows a directory whose prepare was killed: #3854.
-const PREPARE: &str = r#"d=$1
+pub(crate) const PREPARE: &str = r#"d=$1
 mkdir -m 700 "$d" 2>/dev/null || { echo "landlock: sandbox $d exists" >&2; exit 125; }
 printf '%s' "$2" > "$d/rules" && mkdir -m 700 "$d/tmp" "$d/root" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
