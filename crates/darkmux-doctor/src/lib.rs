@@ -3196,8 +3196,16 @@ fn check_unmanaged_endpoint_credentials() -> Check {
                 }
                 darkmux_types::CredentialSource::Keychain(keychain) => {
                     checked += 1;
-                    if !keychain_item_present(keychain) {
-                        problems.push(format!("{subject}: Keychain item `{keychain}` not found on this machine"));
+                    match keychain_item_presence(keychain, darkmux_flow::KEYCHAIN_READ_TIMEOUT) {
+                        KeychainPresence::Present => {}
+                        KeychainPresence::Missing => {
+                            problems.push(format!("{subject}: Keychain item `{keychain}` not found on this machine"));
+                        }
+                        KeychainPresence::TimedOut => {
+                            problems.push(format!(
+                                "{subject}: Keychain presence check for `{keychain}` timed out (Keychain may be locked or hung)"
+                            ));
+                        }
                     }
                 }
             }
@@ -3239,13 +3247,28 @@ fn check_unmanaged_endpoint_credentials() -> Check {
     }
 }
 
-/// Never reads the value. Matches `remote_auth_header`'s lookup, which names no account. Why: #1182.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeychainPresence {
+    Present,
+    Missing,
+    TimedOut,
+}
+
+/// Never reads the value; bounded so a hung Keychain never wedges `doctor`. Why: #1182, #3781.
+fn keychain_item_presence(name: &str, timeout: std::time::Duration) -> KeychainPresence {
+    use darkmux_crew::bounded_command::{run_bounded, Bounded};
+    let mut cmd = Command::new("security");
+    cmd.args(["find-generic-password", "-s", name]);
+    match run_bounded(cmd, timeout) {
+        Bounded::Finished { success: true, .. } => KeychainPresence::Present,
+        Bounded::Finished { success: false, .. } | Bounded::SpawnFailed(_) => KeychainPresence::Missing,
+        Bounded::TimedOut { .. } | Bounded::Interrupted => KeychainPresence::TimedOut,
+    }
+}
+
+#[cfg(test)]
 fn keychain_item_present(name: &str) -> bool {
-    Command::new("security")
-        .args(["find-generic-password", "-s", name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    keychain_item_presence(name, darkmux_flow::KEYCHAIN_READ_TIMEOUT) == KeychainPresence::Present
 }
 
 /// Fails on what every dispatching preflight refuses; an unlisted host with no `hardware` only warns.
@@ -13694,6 +13717,36 @@ mod tests {
                 None => std::env::remove_var(var),
             }
         }
+    }
+
+    /// Why: #3781.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn keychain_item_presence_times_out_when_security_hangs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake_sec = dir.path().join("security");
+        std::fs::write(&fake_sec, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&fake_sec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev_path = std::env::var_os("PATH");
+        let new_path = match &prev_path {
+            Some(p) => format!("{}:{}", dir.path().display(), p.to_string_lossy()),
+            None => dir.path().display().to_string(),
+        };
+        unsafe { std::env::set_var("PATH", &new_path) };
+        let start = std::time::Instant::now();
+        let res = keychain_item_presence("any-item", std::time::Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        unsafe {
+            match prev_path {
+                Some(p) => std::env::set_var("PATH", p),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+        assert_eq!(res, KeychainPresence::TimedOut);
+        assert!(elapsed < std::time::Duration::from_secs(2), "must time out promptly, took {elapsed:?}");
     }
 
     #[test]

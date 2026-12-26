@@ -567,16 +567,24 @@ pub fn resolve_one_rule(index: usize, r: &HookRule, outbox_dir: &Path) -> Result
         }
         _ => None,
     };
-    let headers = r
-        .headers
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, v)| {
-            let (is_secret, value) = crate::resolve_hook_header_value(&v);
-            (name, is_secret, value)
-        })
-        .collect();
+    let mut headers = Vec::new();
+    for (name, v) in r.headers.clone().unwrap_or_default() {
+        let (is_secret, value) = crate::resolve_hook_header_value(&v);
+        if is_secret {
+            if let Some(ref secret) = value {
+                if !is_valid_secret_header_value(secret.expose_for_hmac()) {
+                    let item = match &v {
+                        darkmux_types::config::HeaderValue::Keychain { keychain_item } => keychain_item.as_str(),
+                        _ => "<keychain>",
+                    };
+                    anyhow::bail!(
+                        "hook rule #{index}'s header `{name}` (Keychain item `{item}`) contains non-ASCII or control characters"
+                    );
+                }
+            }
+        }
+        headers.push((name, is_secret, value));
+    }
     let attribution_headers = r.attribution_headers.unwrap_or(true);
     Ok(ResolvedRule {
         index,
@@ -1299,6 +1307,16 @@ fn delivery_id_for_line(line: &str) -> String {
     )
 }
 
+/// Secret headers are never silently truncated: invalid chars are refused at rule resolution. Why: #3792.
+fn is_valid_secret_header_value(raw: &str) -> bool {
+    raw.chars().all(|c| {
+        c.is_ascii() && {
+            let b = c as u32;
+            b == 0x09 || b == 0x20 || (0x21..=0x7E).contains(&b)
+        }
+    })
+}
+
 /// Why an unsanitized header would retry the same line forever: #2135.
 fn sanitize_header_value(raw: &str) -> String {
     const MAX_HEADER_VALUE_LEN: usize = 256;
@@ -1345,9 +1363,12 @@ fn build_delivery_headers(
             extra_redacted.push((name.clone(), "<redacted>".to_string()));
         }
         if let Some(v) = value {
-            let sanitized = sanitize_header_value(v.expose_for_hmac());
-            extra.push((name.clone(), sanitized.clone()));
-            if !*is_secret {
+            if *is_secret {
+                // Never truncate secret headers at 256 chars; keep full credential value: #3792.
+                extra.push((name.clone(), v.expose_for_hmac().to_string()));
+            } else {
+                let sanitized = sanitize_header_value(v.expose_for_hmac());
+                extra.push((name.clone(), sanitized.clone()));
                 extra_redacted.push((name.clone(), sanitized));
             }
         }
@@ -6675,6 +6696,23 @@ mod tests {
         let headers = receiver.headers();
         assert!(!headers[0].contains_key("x-darkmux-delivery"), "{:?}", headers[0]);
         assert!(!headers[0].contains_key("x-darkmux-signature"), "{:?}", headers[0]);
+    }
+
+    /// Why: #3792.
+    #[test]
+    fn keychain_secret_header_over_256_chars_is_not_truncated() {
+        let long_token = format!("Bearer {}", "a".repeat(400));
+        assert_eq!(long_token.len(), 407);
+        let extra = vec![(
+            "Authorization".to_string(),
+            true,
+            Some(crate::RawHookSecret::new(long_token.clone())),
+        )];
+        let hdrs = build_delivery_headers(r#"{"action":"dispatch.tool"}"#, None, "d-1", None, &extra, false);
+        assert_eq!(hdrs.extra.len(), 1);
+        assert_eq!(hdrs.extra[0].0, "Authorization");
+        assert_eq!(hdrs.extra[0].1, long_token, "secret header must not be truncated at 256 chars");
+        assert_eq!(hdrs.extra_redacted, vec![("Authorization".to_string(), "<redacted>".to_string())]);
     }
 
     #[test]

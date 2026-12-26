@@ -292,6 +292,8 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     let plan = run_plan(&registry_loaded.registry, loaded_workload.lab_inputs.as_ref(), run_role.as_deref(), &profile_name);
     let planned = crate::lab::profile_check::planned_models(profile, &plan);
 
+    let eval_workload_snapshot = crate::workloads::load::eval_home_of(&loaded_workload)
+        .map(|home| snapshot_eval_workload(&home, &loaded_workload.manifest.workload.id));
     let run = OneRun {
         opts: &opts,
         paths: &paths,
@@ -301,6 +303,7 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
         prune: &prune,
         model_hardware: &model_hardware,
         planned: &planned,
+        eval_workload_snapshot: eval_workload_snapshot.as_ref(),
     };
     let runs = opts.runs.max(1);
     let mut envelope = EnvelopeWarnings::default();
@@ -316,6 +319,7 @@ struct OneRun<'a> {
     prune: &'a Prune,
     model_hardware: &'a [crate::lab::manifest::ModelHardware],
     planned: &'a [crate::lab::profile_check::Planned],
+    eval_workload_snapshot: Option<&'a Result<EvalWorkloadSnapshot>>,
 }
 
 impl OneRun<'_> {
@@ -401,9 +405,14 @@ impl OneRun<'_> {
         if let Err(e) = record_model_hardware(run_dir, self.model_hardware) {
             warn(self.opts.quiet, &format!("recording which machine served the models skipped: {e}"));
         }
-        if let Some(home) = crate::workloads::load::eval_home_of(self.workload) {
-            if let Err(e) = record_eval_workload(run_dir, &home, &self.workload.manifest.workload.id) {
-                warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
+        if let Some(snap) = self.eval_workload_snapshot {
+            match snap {
+                Ok(s) => {
+                    if let Err(e) = write_eval_workload_snapshot(run_dir, s) {
+                        warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
+                    }
+                }
+                Err(e) => warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}")),
             }
         }
         // After the enrichment: the gate compares both hashes on disk. Why: #2833.
@@ -770,8 +779,15 @@ fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::Model
     manifest.write(run_dir)
 }
 
-/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361.
-fn record_eval_workload(run_dir: &Path, home: &crate::workloads::load::EvalHome, id: &str) -> Result<()> {
+/// Pre-run hash of the eval workload document, taken once at load before any run starts. Why: #3361, #3776.
+#[derive(Debug, Clone)]
+struct EvalWorkloadSnapshot {
+    eval_dir: String,
+    workload_path: String,
+    workload_sha256: String,
+}
+
+fn snapshot_eval_workload(home: &crate::workloads::load::EvalHome, id: &str) -> Result<EvalWorkloadSnapshot> {
     let doc = home.document(id).ok_or_else(|| anyhow!("the eval no longer defines workload `{id}`"))?;
     let rel = doc
         .strip_prefix(&home.fixture_dir)
@@ -781,12 +797,27 @@ fn record_eval_workload(run_dir: &Path, home: &crate::workloads::load::EvalHome,
         .collect::<Vec<_>>()
         .join("/");
     let sha = crate::lab::submit::sha256::file_hex(&doc).with_context(|| format!("hashing {}", doc.display()))?;
+    Ok(EvalWorkloadSnapshot {
+        eval_dir: home.eval_dir.clone(),
+        workload_path: rel,
+        workload_sha256: sha,
+    })
+}
+
+fn write_eval_workload_snapshot(run_dir: &Path, snap: &EvalWorkloadSnapshot) -> Result<()> {
     let mut manifest = RunManifest::read(run_dir)?;
     let fixture = manifest.fixture.get_or_insert_with(Default::default);
-    fixture.extras.insert("eval_dir".into(), serde_json::json!(home.eval_dir));
-    fixture.extras.insert("workload_path".into(), serde_json::json!(rel));
-    fixture.extras.insert("workload_sha256".into(), serde_json::json!(sha));
+    fixture.extras.insert("eval_dir".into(), serde_json::json!(snap.eval_dir));
+    fixture.extras.insert("workload_path".into(), serde_json::json!(snap.workload_path));
+    fixture.extras.insert("workload_sha256".into(), serde_json::json!(snap.workload_sha256));
     manifest.write(run_dir)
+}
+
+/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361, #3776.
+#[cfg(test)]
+fn record_eval_workload(run_dir: &Path, home: &crate::workloads::load::EvalHome, id: &str) -> Result<()> {
+    let snap = snapshot_eval_workload(home, id)?;
+    write_eval_workload_snapshot(run_dir, &snap)
 }
 
 /// The registry resolves at the darkmux root, never from `paths` or the cwd. Why: #2613.

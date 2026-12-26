@@ -60,10 +60,31 @@ pub struct ImportStats {
     pub updated: usize,
 }
 
-/// Resolved via the project scope (cwd-relative), never the user root, so lessons cannot bleed across
-/// engagements. Why: #994.
+/// Resolved at the main git worktree's `.darkmux/lessons.db` (matching conventions), falling back to cwd
+/// outside a git repo; `$DARKMUX_HOME` wins when set. Why: #994, #3800.
 pub fn repo_db_path() -> PathBuf {
+    if std::env::var_os("DARKMUX_HOME").is_some_and(|v| !v.is_empty()) {
+        return resolve(ResolveScope::ForceProject).root.join("lessons.db");
+    }
+    if let Some(root) = git_main_worktree_root() {
+        return root.join(".darkmux").join("lessons.db");
+    }
     resolve(ResolveScope::ForceProject).root.join("lessons.db")
+}
+
+fn git_main_worktree_root() -> Option<PathBuf> {
+    let here = std::env::current_dir().ok()?;
+    let out = darkmux_types::host_git::HostGit::trusted(here)
+        .output(&["worktree", "list", "--porcelain", "-z"])
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .find_map(|entry| entry.strip_prefix(b"worktree "))
+        .filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(String::from_utf8_lossy(p).into_owned()))
 }
 
 /// Injected alongside the repo's lessons; a `$DARKMUX_HOME` root collapses both tiers into one. Why: #994.
@@ -566,5 +587,33 @@ mod tests {
         add(&conn, "pre-existing", "b", None, None).unwrap();
         assert!(import_json(&mut conn, "{not json").is_err());
         assert_eq!(list(&conn).unwrap().len(), 1, "store unchanged after a failed import");
+    }
+
+    /// Why: #3800.
+    #[test]
+    #[serial_test::serial]
+    fn repo_db_path_resolves_to_main_worktree_from_subdirectory() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let sub = repo.join("src/nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        darkmux_types::host_git::fixture::git(&repo, &["init", "-q"]);
+
+        let prev_home = std::env::var_os("DARKMUX_HOME");
+        let prev_cwd = std::env::current_dir().unwrap();
+        unsafe { std::env::remove_var("DARKMUX_HOME") };
+        std::env::set_current_dir(&sub).unwrap();
+        let from_sub = repo_db_path();
+        std::env::set_current_dir(&repo).unwrap();
+        let from_root = repo_db_path();
+        std::env::set_current_dir(&prev_cwd).unwrap();
+        unsafe {
+            match prev_home {
+                Some(v) => std::env::set_var("DARKMUX_HOME", v),
+                None => std::env::remove_var("DARKMUX_HOME"),
+            }
+        }
+        assert_eq!(from_sub, repo.join(".darkmux/lessons.db"));
+        assert_eq!(from_sub, from_root);
     }
 }

@@ -1511,6 +1511,25 @@ fn write_claude_settings(path: &Path, read: Option<&str>, text: &str) -> Result<
     darkmux_profiles::registry_write::replace_locked(path, read, text).map_err(|e| claude_settings_error(path, e))
 }
 
+/// Recognizes both Claude Code's nested hook group shape and darkmux's legacy flat shape. Why: #3983.
+fn entry_has_darkmux_hook(entry: &Value) -> bool {
+    let flat = entry
+        .get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(|c| c.contains(HOOK_MARKER));
+    let nested = entry
+        .get("hooks")
+        .and_then(|h| h.as_array())
+        .is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| c.contains(HOOK_MARKER))
+            })
+        });
+    flat || nested
+}
+
 fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<bool> {
     let (raw, mut value) = read_claude_settings(settings_path)?;
 
@@ -1529,27 +1548,19 @@ fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -
         .as_array_mut()
         .ok_or_else(|| anyhow!("{}: `hooks.SessionStart` is not an array", settings_path.display()))?;
 
-    let already_present = arr.iter().any(|h| {
-        h.get("command")
-            .and_then(|c| c.as_str())
-            .map(|c| c.contains(HOOK_MARKER))
-            .unwrap_or(false)
-    });
+    let already_present = arr.iter().any(entry_has_darkmux_hook);
     if already_present && !force {
         return Ok(false);
     }
     if already_present && force {
-        arr.retain(|h| {
-            !h.get("command")
-                .and_then(|c| c.as_str())
-                .map(|c| c.contains(HOOK_MARKER))
-                .unwrap_or(false)
-        });
+        arr.retain(|h| !entry_has_darkmux_hook(h));
     }
 
     arr.push(serde_json::json!({
-        "type": "command",
-        "command": format!("# {HOOK_MARKER}\n/usr/bin/env -S sh -c 'darkmux machine status 2>/dev/null || true'")
+        "hooks": [{
+            "type": "command",
+            "command": format!("# {HOOK_MARKER}\n/usr/bin/env -S sh -c 'darkmux machine status 2>/dev/null || true'")
+        }]
     }));
 
     if !dry_run {
@@ -2085,7 +2096,7 @@ mod tests {
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let arr = parsed["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
-        assert!(arr[0]["command"].as_str().unwrap().contains(HOOK_MARKER));
+        assert!(arr[0]["hooks"][0]["command"].as_str().unwrap().contains(HOOK_MARKER));
     }
 
     #[test]
@@ -2114,6 +2125,36 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(arr.len(), 1); // not duplicated
+        assert!(arr[0]["hooks"][0]["command"].as_str().unwrap().contains(HOOK_MARKER));
+    }
+
+    /// Why: #3983.
+    #[test]
+    fn ensure_session_start_hook_recognizes_and_replaces_legacy_flat_shape() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join(".claude/settings.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(
+            &p,
+            serde_json::json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "type": "command",
+                        "command": format!("# {HOOK_MARKER}\necho old")
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(!ensure_session_start_hook(&p, false, false).unwrap(), "legacy flat entry counts as present");
+        assert!(ensure_session_start_hook(&p, false, true).unwrap(), "--force upgrades legacy flat entry");
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        let arr = parsed["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert!(arr[0].get("command").is_none(), "legacy flat shape must be replaced");
+        assert!(arr[0]["hooks"][0]["command"].as_str().unwrap().contains(HOOK_MARKER));
     }
 
     /// Text-level and case-insensitive: the failure was prose in a `description`. Why: #2055.
