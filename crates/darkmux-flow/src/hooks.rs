@@ -7389,8 +7389,9 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let keychain = FakeKeychain::default();
         let rt = runtime_reading(&header_rule(&receiver), tmp.path(), &keychain);
-        *keychain.lock().unwrap() = Some(LONG);
         enqueue(&rt);
+        drain_now(&rt);
+        *keychain.lock().unwrap() = Some(LONG);
         drain_through_a_read(&rt);
         assert_eq!(receiver.headers()[0].get("authorization").map(String::as_str), Some(LONG));
 
@@ -7412,6 +7413,7 @@ mod tests {
         *keychain.lock().unwrap() = Some("Bearer top\r\nX-Injected: 1");
         let rt = runtime_reading(&rule, tmp.path(), &keychain);
         enqueue(&rt);
+        drain_now(&rt);
         drain_through_a_read(&rt);
 
         let held = summary_of(&rule, tmp.path());
@@ -7444,6 +7446,7 @@ mod tests {
         *keychain.lock().unwrap() = Some(" k ");
         let rt = runtime_reading(&rule, tmp.path(), &keychain);
         enqueue(&rt);
+        drain_now(&rt);
         drain_through_a_read(&rt);
         assert_eq!(summary_of(&rule, tmp.path()).stall, Some(StallReason::HeaderInvalid), "the signing secret is fine");
         let signing = rt.secrets.lock().unwrap().known.signing.clone();
