@@ -16504,6 +16504,48 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
         assert_eq!(recorded.trim(), "kill darkmux-test-container-2233-panic");
     }
 
+    #[test]
+    #[serial]
+    fn sandbox_not_started_exit_125_disarms_kill_guard() {
+        let dir = TempDir::new().unwrap();
+        let (record_path, prev_path) = install_fake_docker(&dir);
+
+        let status_125 = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 125"])
+            .status()
+            .unwrap();
+        assert!(sandbox_not_started(&status_125));
+
+        {
+            let mut guard = ContainerKillGuard::new(docker_sandbox("darkmux-test-container-3972-taken"));
+            if status_125.success() || sandbox_not_started(&status_125) {
+                guard.disarm();
+            }
+        }
+
+        restore_path(prev_path);
+        assert!(
+            !record_path.exists(),
+            "exit 125 (name taken) must disarm the guard and never kill the live holder: {}",
+            std::fs::read_to_string(&record_path).unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn child_exited_not_started_detects_exit_125_and_ignores_other_codes() {
+        let mut c125 = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 125"])
+            .spawn()
+            .unwrap();
+        assert!(child_exited_not_started(&mut c125));
+
+        let mut c1 = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 1"])
+            .spawn()
+            .unwrap();
+        assert!(!child_exited_not_started(&mut c1));
+    }
+
 
     #[test]
     fn stop_flag_guard_sets_the_flag_on_normal_drop() {
@@ -20793,7 +20835,7 @@ fn teardown_returns_at_the_sampler_bound_when_the_sampler_hangs() {
     let tailer = thread::spawn(TrajectorySummary::default);
     let started = Instant::now();
     teardown_container_threads(
-        &docker_sandbox("darkmux-test-no-such-container"),
+        Some(&docker_sandbox("darkmux-test-no-such-container")),
         &done,
         watchdog,
         SamplerThread { stop: &sampler_stop, handle: sampler, bound: Duration::from_millis(100) },

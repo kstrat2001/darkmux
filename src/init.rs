@@ -1122,20 +1122,73 @@ fn claude_settings_path() -> Result<PathBuf> {
     Ok(home.join(".claude").join("settings.json"))
 }
 
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    // Follow an existing symlink so dotfiles managers keep their link intact. Why: #3982.
+    let target = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(path).with_context(|| format!("resolving symlink {}", path.display()))?
+        }
+        _ => path.to_path_buf(),
+    };
+    let existing_perms = match fs::metadata(&target) {
+        Ok(m) => {
+            if m.permissions().readonly() {
+                anyhow::bail!("{} is read-only; refusing to overwrite", target.display());
+            }
+            Some(m.permissions())
+        }
+        Err(_) => None,
+    };
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("{} has no parent directory", target.display()))?;
+    fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("settings.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{nanos}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Some(perms) = existing_perms {
+            fs::set_permissions(&tmp_path, perms)?;
+        }
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp_path, &target)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("writing {}", target.display()));
+    }
+    Ok(())
+}
+
 fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<bool> {
-    if !settings_path.exists() {
+    let mut value: Value = if !settings_path.exists() {
         if dry_run {
             return Ok(true);
         }
-        if let Some(parent) = settings_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(settings_path, "{}\n")?;
-    }
-
-    let raw = fs::read_to_string(settings_path)
-        .with_context(|| format!("reading {}", settings_path.display()))?;
-    let mut value: Value = serde_json::from_str(&raw).unwrap_or_else(|_| Value::Object(Default::default()));
+        Value::Object(Default::default())
+    } else {
+        let raw = fs::read_to_string(settings_path)
+            .with_context(|| format!("reading {}", settings_path.display()))?;
+        serde_json::from_str(&raw).with_context(|| {
+            format!("parsing {} (invalid JSON; refusing to overwrite)", settings_path.display())
+        })?
+    };
 
     let hooks = value
         .as_object_mut()
@@ -1176,8 +1229,8 @@ fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -
     }));
 
     if !dry_run {
-        let pretty = serde_json::to_string_pretty(&value)?;
-        fs::write(settings_path, pretty + "\n")?;
+        let pretty = serde_json::to_string_pretty(&value)? + "\n";
+        write_file_atomic(settings_path, pretty.as_bytes())?;
     }
     Ok(true)
 }
@@ -1742,6 +1795,32 @@ mod tests {
         assert_eq!(parsed["theme"], "dark");
         let arr = parsed["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 2); // existing preserved + ours appended
+    }
+
+    #[test]
+    fn ensure_session_start_hook_refuses_invalid_json_and_preserves_bytes() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join(".claude/settings.json");
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let invalid = "{\n  \"theme\": \"dark\",\n  // user comment or trailing comma\n}\n";
+        fs::write(&p, invalid).unwrap();
+
+        for dry_run in [true, false] {
+            let err = ensure_session_start_hook(&p, dry_run, false)
+                .expect_err("invalid JSON in settings.json must be refused");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&p.display().to_string()),
+                "error should name the file path: {msg}"
+            );
+            assert_eq!(
+                fs::read_to_string(&p).unwrap(),
+                invalid,
+                "invalid settings.json bytes must remain untouched (dry_run={dry_run})"
+            );
+        }
     }
 
     // ── #2038: init fills the placeholder model from what LM Studio has ──

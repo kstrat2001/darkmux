@@ -4643,7 +4643,7 @@ fn refuse_unless_clean(wc: &WorkCopy, file: &str) -> Result<(), Refused> {
     Err(refuse(StatusCode::CONFLICT, ClientCode::Conflict, why))
 }
 
-/// Never through a link; a failed commit puts the file back. Why: #3533.
+/// Never through a link; a failed commit puts the file back without clobbering a newer save. Why: #3533, #3984.
 fn write_and_commit(
     wc: &WorkCopy,
     file: String,
@@ -4654,6 +4654,8 @@ fn write_and_commit(
 ) -> Result<EditDone, Refused> {
     let before = snapshot_tree(wc)
         .map_err(|e| Box::new(internal(anyhow!("reading the work copy failed: {e}"))))?;
+    let prior = index_entries(wc, &file)
+        .map_err(|e| refuse(StatusCode::CONFLICT, ClientCode::Conflict, format!("darkmux didn't edit {file}: {e}")))?;
     let edited = format!("{}{}{}", &text[..start], new, &text[end..]);
     crate::client_preview::at::replace_regular(&wc.work_tree, &file, text.as_bytes(), edited.as_bytes()).map_err(|e| {
         refuse(StatusCode::CONFLICT, ClientCode::Conflict, format!("darkmux didn't edit {file}: {e}"))
@@ -4665,13 +4667,9 @@ fn write_and_commit(
     #[cfg(test)]
     before_edit_commit(wc);
     let (commit, branch) = commit_run(wc, std::slice::from_ref(&file), message).map_err(|e| {
-        // From HEAD: `add` may have staged the edit before the commit failed. Why: #3533.
-        let _ = git_quiet(wc, &["--literal-pathspecs", "checkout", "HEAD", "--", &file]);
-        refuse(
-            StatusCode::CONFLICT,
-            ClientCode::Conflict,
-            format!("couldn't commit the edit: {e}"),
-        )
+        let why = format!("couldn't commit the edit: {e}");
+        let left = put_edit_back(wc, &file, text.as_bytes(), edited.as_bytes(), &prior);
+        not_added(why, &left, &file)
     })?;
     Ok(EditDone {
         result: serde_json::json!({"hand_edit": {"file": file}}),
@@ -4682,6 +4680,22 @@ fn write_and_commit(
         changes,
         changes_error,
     })
+}
+
+/// Puts back darkmux's edit only while the file still holds darkmux's bytes, and restores the index separately. Why: #3984.
+fn put_edit_back(
+    wc: &WorkCopy,
+    file: &str,
+    original: &[u8],
+    edited: &[u8],
+    prior: &[IndexEntry],
+) -> Vec<String> {
+    let mut left = Vec::new();
+    if let Err(e) = crate::client_preview::at::replace_regular(&wc.work_tree, file, edited, original) {
+        left.push(format!("{file} was not put back as it was ({e})"));
+    }
+    left.extend(restore_index(wc, file, prior));
+    left
 }
 
 #[cfg(test)]
@@ -5020,12 +5034,19 @@ fn already_added(wc: &WorkCopy, image: &Image) -> Refused {
     }
 }
 
+struct EditedFile {
+    file: String,
+    prior: Vec<IndexEntry>,
+    original: Vec<u8>,
+    edited: Vec<u8>,
+}
+
 #[derive(Default)]
 struct Placed {
     wrote: bool,
     made: Vec<String>,
     prior: Option<Vec<IndexEntry>>,
-    edited: Option<String>,
+    edited: Option<EditedFile>,
 }
 
 fn place_and_commit(
@@ -5047,10 +5068,17 @@ fn place_and_commit(
     let url = image_url(&path);
     let mut files = vec![path.clone()];
     if let Some((file, (start, end), text)) = hit {
+        let prior = index_entries(wc, file)
+            .map_err(|e| format!("darkmux didn't edit {file}: {e}"))?;
         let edited = format!("{}{}{}", &text[..*start], url, &text[*end..]);
         at::replace_regular(&wc.work_tree, file, text.as_bytes(), edited.as_bytes())
             .map_err(|e| format!("darkmux didn't edit {file}: {e}"))?;
-        placed.edited = Some(file.clone());
+        placed.edited = Some(EditedFile {
+            file: file.clone(),
+            prior,
+            original: text.as_bytes().to_vec(),
+            edited: edited.into_bytes(),
+        });
         files.push(file.clone());
     }
     let (changes, changes_error) = match changes_since(wc, &baseline) {
@@ -5176,10 +5204,8 @@ fn put_image_back(wc: &WorkCopy, image: &Image, placed: &Placed) -> Vec<String> 
             _ => {}
         }
     }
-    if let Some(f) = &placed.edited {
-        if let Err(e) = git_quiet(wc, &["--literal-pathspecs", "checkout", "HEAD", "--", f]) {
-            left.push(format!("{f} still points at the image, not as committed ({e})"));
-        }
+    if let Some(e) = &placed.edited {
+        left.extend(put_edit_back(wc, &e.file, &e.original, &e.edited, &e.prior));
     }
     left
 }

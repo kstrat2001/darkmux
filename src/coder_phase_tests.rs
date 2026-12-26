@@ -2309,6 +2309,69 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!f.wt.exists(), "the worktree is still torn down");
     }
 
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn abort_phase_on_already_abandoned_phase_preserves_worktree_and_branch() {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let _cwd = CwdGuard::enter(&f.repo);
+        let unsaved = f.wt.join("unsaved.txt");
+        std::fs::write(&unsaved, "keep this work\n").unwrap();
+
+        let mid = "already-abandoned-phase";
+        seed_finalize_mission(mid, &[("p1", PhaseStatus::Abandoned)]);
+        let mut t = test_task("p1-worktree");
+        t.phase_id = "p1".to_string();
+        t.workdir = Some(f.wt.clone());
+        t.repo_root = Some(f.repo.clone());
+        t.branch = Some("phase".to_string());
+        crew::lifecycle::save_task(mid, &t).unwrap();
+
+        let code = abort(mid, Some("p1")).unwrap();
+        assert_eq!(code, 0);
+        assert!(f.wt.exists(), "abort --phase on an already-abandoned phase must not delete the worktree");
+        assert_eq!(std::fs::read_to_string(&unsaved).unwrap(), "keep this work\n");
+        assert!(f.branch_exists("phase"), "abort --phase on an already-abandoned phase must not delete the branch");
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn teardown_skips_git_when_worktree_step_never_completed() {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let mid = "worktree-step-failed";
+        seed_finalize_mission(mid, &[("p1", PhaseStatus::Running)]);
+        let mut t = test_task("p1-worktree");
+        t.phase_id = "p1".to_string();
+        t.workdir = Some(f.wt.clone());
+        t.repo_root = Some(f.repo.clone());
+        t.branch = Some("phase".to_string());
+        t.step_ids = vec!["p1-worktree-step".to_string()];
+        crew::lifecycle::save_task(mid, &t).unwrap();
+        let step = crew::types::Step {
+            id: "p1-worktree-step".to_string(),
+            task_id: t.id.clone(),
+            kind: "mission.worktree".to_string(),
+            gate: None,
+            status: crew::types::NodeStatus::Error,
+            config: serde_json::Value::Null,
+            started_ts: None,
+            completed_ts: None,
+            output: Some("branch already exists".to_string()),
+            stop_reason: None,
+        };
+        crew::lifecycle::save_step(mid, "p1", &step).unwrap();
+
+        let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == mid).unwrap();
+        let p = phase("p1", mid, PhaseStatus::Running);
+        teardown_and_terminate_phase(Some(&f.repo), &m, &p, None, MissionTerminal::Abort);
+
+        assert!(f.wt.exists(), "a worktree never created by this mission must not be removed");
+        assert!(f.branch_exists("phase"), "a branch never created by this mission must not be deleted");
+    }
+
     /// Why: #3457.
     #[test]
     fn checked_out_branch_reads_only_a_real_branch_from_the_admin_record() {

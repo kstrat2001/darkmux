@@ -899,6 +899,22 @@ impl MissionTerminal {
     }
 }
 
+/// A recorded worktree/branch is owned only once `mission.worktree` has succeeded;
+/// legacy task-only phases (`Ok(vec![])`) keep their prior behavior, while unreadable step files fail closed. Why: #3743.
+fn phase_owns_worktree(mission_id: &str, phase_id: &str) -> bool {
+    let Ok(steps) = crew::lifecycle::load_steps_for_phase(mission_id, phase_id) else {
+        return false;
+    };
+    let mut worktree_steps = steps
+        .into_iter()
+        .filter(|s| s.kind == "mission.worktree")
+        .peekable();
+    if worktree_steps.peek().is_none() {
+        return true;
+    }
+    worktree_steps.any(|s| s.status == crew::types::NodeStatus::Complete)
+}
+
 /// `root` is used only when the phase's records name no main repo; `None` outside any git repo skips the git teardown. Why: #3457.
 fn teardown_and_terminate_phase(
     root: Option<&Path>,
@@ -912,8 +928,9 @@ fn teardown_and_terminate_phase(
 
     let mut branch: Option<String> = None;
     let mut wt_display: Option<String> = None;
-    // The launch's actual worktree and branch; the main repo is the recorded one. Why: #1426, #3457.
-    if let Some((root, wt_path)) = teardown_target(mission_id, &phase.id, root) {
+    // The launch's actual worktree and branch; the main repo is the recorded one. Why: #1426, #3457, #3743.
+    if phase_owns_worktree(mission_id, &phase.id) {
+        if let Some((root, wt_path)) = teardown_target(mission_id, &phase.id, root) {
         let root = root.as_path();
         let wt_exists = wt_path.exists();
         // A recorded branch is a real ref, never read from the worktree's HEAD the run could point anywhere. Why: #3457.
@@ -950,6 +967,7 @@ fn teardown_and_terminate_phase(
         }
         wt_display = Some(wt_path.display().to_string());
         branch = Some(b);
+        }
     }
 
     // `phase_start_for_reconcile`: it must succeed on an already-terminal mission. Why: #1507.
@@ -1131,6 +1149,19 @@ pub fn abort(mission_id: &str, phase_id: Option<&str>) -> Result<i32> {
         .ok_or_else(|| anyhow::anyhow!("mission `{mission_id}` not found"))?;
     let phases = load_phases()?;
     let phase = resolve_phase(&phases, &mission.phase_ids, mission_id, Some(phase_id))?;
+
+    // Already-terminal phases keep their outcome and never trigger git teardown. Why: #3743.
+    if matches!(phase.status, crew::types::PhaseStatus::Complete | crew::types::PhaseStatus::Abandoned) {
+        println!(
+            "{}",
+            style::dim(&format!(
+                "phase {} is already {:?} (terminal): nothing to tear down",
+                phase.id, phase.status
+            ))
+        );
+        finalize_mission_if_complete(mission_id);
+        return Ok(0);
+    }
 
     let root = repo_root()?;
     let conv = crate::conventions::load(&root);
