@@ -12,16 +12,21 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
+## [Unreleased]
+
+### Fixed
+
+- **`darkmux init --with-hook` no longer erases a Claude `settings.json` it cannot read as JSON.** It refuses, naming the file, and leaves it unchanged (#3982).
+- **`darkmux mission abort --phase` no longer deletes a worktree or branch the mission did not make**, or one kept by a completed phase. It still cleans up after a failed run (#3743).
+- **A failed hand edit no longer overwrites a newer save.** darkmux takes its edit back only while the file still holds it, and says what it could not put back (#3984).
+- **A dispatch refused because its sandbox name is taken no longer stops the dispatch that holds the name** (#3972).
+
 ## [5.15.1] - 2026-12-26
 
 ### Fixed
 
 - **A fresh `darkmux init` can dispatch again.** Since 5.9.0, the sample hosted endpoint in a new `profiles.json` failed the endpoint host check, so every dispatch, mission launch and lab run refused to start until the sample was deleted. An endpoint whose `url` still has a `<your-...>` slot now refuses only the work that uses it, on existing installs too (#4010).
 - **`darkmux init` no longer picks the utility model as the worker** because darkmux had it loaded (#4010).
-- **`darkmux init --with-hook` no longer erases a Claude `settings.json` it cannot read as JSON.** It refuses, naming the file, and leaves it unchanged (#3982).
-- **`darkmux mission abort --phase` no longer deletes a worktree or branch the mission did not make**, or one kept by a completed phase. It still cleans up after a failed run (#3743).
-- **A failed hand edit no longer overwrites a newer save.** darkmux takes its edit back only while the file still holds it, and says what it could not put back (#3984).
-- **A dispatch refused because its sandbox name is taken no longer stops the dispatch that holds the name** (#3972).
 
 [5.15.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.15.1
 
