@@ -41,11 +41,11 @@
     <h2>Build and install</h2>
     <p>There is no Homebrew here, so darkmux builds from a release tag. Omarchy ships <code>mise</code> for the Rust toolchain:</p>
     <pre><code>mise use -g rust@1.97.1
-DARKMUX_RELEASE=1 cargo install --git https://github.com/kstrat2001/darkmux --tag v5.13.2 --locked darkmux
+DARKMUX_RELEASE=1 cargo install --git https://github.com/kstrat2001/darkmux --tag v5.15.0 --locked darkmux
 ln -sf ~/.cargo/bin/darkmux ~/.local/bin/darkmux   <span class="comment"># ~/.cargo/bin is not on Omarchy's PATH</span>
 darkmux --version
 darkmux init</code></pre>
-    <p>To update, re-run the <code>cargo install</code> line with the newest tag from the <a href="https://github.com/kstrat2001/darkmux/releases">releases page</a>. <code>DARKMUX_RELEASE=1</code> marks the build as the tagged release (cargo's checkout carries no tags for the build to read), so <code>darkmux --version</code> reads <code>5.10.0 (release &lt;commit&gt;)</code>. evals.darkmux.com takes runs only from a release build; without the variable, or with a <code>✱</code> after the commit, the build is a development one and <code>lab submit</code> is refused. With no LM Studio, <code>init</code> can't fill in a worker model; the next section adds one.</p>
+    <p>To update, re-run the <code>cargo install</code> line with the newest tag from the <a href="https://github.com/kstrat2001/darkmux/releases">releases page</a>. <code>DARKMUX_RELEASE=1</code> marks the build as the tagged release (cargo's checkout carries no tags for the build to read), so <code>darkmux --version</code> reads <code>5.15.0 (release &lt;commit&gt;)</code>. evals.darkmux.com takes runs only from a release build; without the variable, or with a <code>✱</code> after the commit, the build is a development one and <code>lab submit</code> is refused. With no LM Studio, <code>init</code> can't fill in a worker model; the next section adds one.</p>
   </div>
 </section>
 
@@ -101,17 +101,20 @@ curl -s http://127.0.0.1:8080/v1/models</code></pre>
     <pre><code>"internal": {
   "utility": { "id": "mlx-community/Qwen3-1.7B-4bit", "endpoint": "mlx-local", "n_ctx": 8192 }
 }</code></pre>
-    <p>If you have no LM Studio, remove the profiles <code>init</code> wrote for it (<code>fast</code>, <code>balanced</code>, <code>deep</code>) so <code>darkmux doctor</code> passes <code>lms binary</code>, and make the server this machine's engine, so darkmux stops asking LM Studio what is loaded:</p>
+    <p>If you have no LM Studio, remove the profiles <code>init</code> wrote for it (<code>fast</code>, <code>balanced</code>, <code>deep</code>) and set <code>"default_profile": "mlx-small"</code> so <code>darkmux doctor</code> passes <code>lms binary</code>, and make the server this machine's engine, so darkmux stops asking LM Studio what is loaded:</p>
     <pre><code>darkmux config set default_engine mlx-local</code></pre>
-    <p>A role with no tools now runs on the host against the endpoint, with no Docker and no LM Studio:</p>
+    <p>A role with no tools now runs on the host against the endpoint, with no LM Studio:</p>
     <pre><code>darkmux dispatch pr-reviewer --profile mlx-small "In two sentences: what is one risk of merging a change that adds a new required config field?"</code></pre>
   </div>
 </section>
 
 <section>
   <div class="wrap">
-    <h2>Docker, for roles with tools</h2>
-    <p>Every role with tools (coder, reviewer, lab workloads) runs in the <code>darkmux-runtime</code> container. Docker Desktop on macOS hides two differences that Docker Engine on Linux doesn't, and darkmux handles both:</p>
+    <h2>Roles with tools</h2>
+    <p>Roles with tools (coder, reviewer, lab workloads) run in darkmux's Landlock sandbox on kernel 6.12 or later with unprivileged user namespaces, with no Docker, and the endpoint stays <code>http://127.0.0.1:8080/v1</code>. A role with tools compacts a long conversation to fit the model's context window. An OpenAI-compatible engine doesn't report that window, so declare it: add <code>"n_ctx": 32768</code> (or the model's real window) to the profile's model.</p>
+    <pre><code>darkmux dispatch code-reviewer --profile mlx-small "Use the exec tool to run: echo hello-from-the-sandbox. Then reply with the output in one sentence."</code></pre>
+    <h3>If you use Docker instead</h3>
+    <p>On an older kernel, or after <code>darkmux config set runtime.sandbox docker</code>, those roles run in the <code>darkmux-runtime</code> container. Docker Desktop on macOS hides two differences that Docker Engine on Linux doesn't, and darkmux handles both:</p>
     <ul>
       <li><strong>Reaching the host.</strong> Docker Engine doesn't define <code>host.docker.internal</code>, so darkmux maps it to the bridge gateway. The model server has to listen on the bridge, and the firewall has to let that one port in.</li>
       <li><strong>Who owns the files.</strong> Docker Engine keeps file ownership across mounts, so the container runs as you. Override it with <code>darkmux config set runtime.container_user &lt;uid&gt;:&lt;gid&gt;</code>, or <code>image</code> for the image's own user.</li>
@@ -121,8 +124,7 @@ curl -s http://127.0.0.1:8080/v1/models</code></pre>
 sudo systemctl enable --now docker.service
 sudo ufw allow in on docker0 to any port 8080 proto tcp
 sudo ufw status verbose</code></pre>
-    <p>Then serve the model on the bridge address (<code>--host 172.17.0.1</code>, Omarchy's Docker bridge) instead of <code>127.0.0.1</code>, so only containers reach it, and point the endpoint at <code>http://host.docker.internal:8080/v1</code>. A role with tools compacts against the model's context window, which an OpenAI-compatible engine doesn't report, so the profile declares it: add <code>"n_ctx": 32768</code> (or the model's real window) to the profile's model.</p>
-    <pre><code>darkmux dispatch code-reviewer --profile mlx-small "Use the exec tool to run: echo hello-from-container. Then reply with the output in one sentence."</code></pre>
+    <p>Then serve the model on the bridge address (<code>--host 172.17.0.1</code>, Omarchy's Docker bridge) instead of <code>127.0.0.1</code>, so only containers reach it, and point the endpoint at <code>http://host.docker.internal:8080/v1</code>.</p>
   </div>
 </section>
 
@@ -177,7 +179,7 @@ darkmux flow note --text "hello from omarchy"</code></pre>
     <p>Records reaching the hub isn't the same as this machine knowing the others. Its view lists only the machines in its roster, and it reads each peer's card from that peer's fleet listener, which refuses a request without the shared fleet token. Register the hub, and this machine, by tailnet name:</p>
     <pre><code>darkmux machine add &lt;hub's machine_id&gt; --address &lt;hub's tailnet name&gt; --description "fleet hub"
 darkmux machine add &lt;runner&gt; --address &lt;runner&gt;</code></pre>
-    <p>Linux has no Keychain, so the token goes in the daemon's environment, in an owner-only systemd drop-in (a Redis password the same way, as <code>DARKMUX_REDIS_URL</code>):</p>
+    <p>Linux has no Keychain, so the token goes in the daemon's environment, in an owner-only systemd drop-in (a Redis password the same way, as <code>DARKMUX_REDIS_URL</code>). Commands you run in a shell don't read the drop-in, so export the same variables there too, from an owner-only file:</p>
     <pre><code>mkdir -p ~/.config/systemd/user/darkmux-serve.service.d &amp;&amp; (umask 077; printf '[Service]\nEnvironment=DARKMUX_SERVE_TOKEN=&lt;fleet token&gt;\n' &gt; ~/.config/systemd/user/darkmux-serve.service.d/fleet-token.conf) &amp;&amp; systemctl --user daemon-reload &amp;&amp; systemctl --user restart darkmux-serve
 darkmux machine list</code></pre>
     <p>The hub's row then shows its live card and the HUB badge, and the daemon log has no "token is missing or does not match" refusals. With this machine's own fleet listener off, it reads other machines' cards and takes no work from them; taking work is in the <a href="fleet.html#part-2">fleet guide</a>.</p>
@@ -206,7 +208,7 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now darkmux-viewer-tailnet.socket
 sudo ufw allow in on tailscale0 to any port 8090 proto tcp</code></pre>
-    <p>Then open <code>http://&lt;runner&gt;:8090/</code> on any device with Tailscale connected. <code>FreeBind</code> lets the socket start before Tailscale has its address up. darkmux treats a request through this forward as remote, so its panels withhold this machine's addresses and paths; fleet cards and runs show in full.</p>
+    <p>Then open <code>http://&lt;runner&gt;:8090/</code> on any device with Tailscale connected. <code>FreeBind</code> lets the socket start before Tailscale has its address up. A browser's request through this forward counts as remote, so its panels withhold this machine's addresses and paths; fleet cards and runs show in full. The forward adds no headers of its own, so a tool that sends <code>Host: localhost:8765</code> is treated as this machine. Use the forward only on a tailnet where you trust every device.</p>
   </div>
 </section>
 
@@ -240,7 +242,8 @@ sudo loginctl enable-linger "$USER"
 loginctl show-user "$USER" -p Linger      <span class="comment"># Linger=yes</span>
 
 <span class="comment"># 3. Check every piece starts at boot: each line should say "enabled active".</span>
-for u in tailscaled docker sshd; do echo "$u $(systemctl is-enabled $u) $(systemctl is-active $u)"; done
+<span class="comment">#    Add docker or sshd to the first list if you use them.</span>
+for u in tailscaled; do echo "$u $(systemctl is-enabled $u) $(systemctl is-active $u)"; done
 for u in darkmux-serve mlx-local; do echo "$u $(systemctl --user is-enabled $u) $(systemctl --user is-active $u)"; done
 
 <span class="comment"># 4. Reach it over the tailnet with Tailscale SSH: no keys to copy, works from a phone.</span>
@@ -267,11 +270,11 @@ brightnessctl -d apple-panel-bl set 50%</code></pre>
   <div class="wrap">
     <h2>What does not work yet</h2>
     <ul>
-      <li><strong>Machine telemetry is partial.</strong> CPU, the Performance and Efficiency clusters, memory, battery and cluster MHz read on Linux. Power is next; GPU and thermal state read "not reported". The residency planner sees no memory pools (it only manages LM Studio models).</li>
+      <li><strong>Machine telemetry is partial.</strong> CPU, the Performance and Efficiency clusters, memory, battery and cluster MHz read on Linux, and package power is recorded. GPU use and thermal state read "not reported". The residency planner sees no memory pools (it only manages LM Studio models).</li>
       <li><strong>GPU utilization</strong> has no source: the Asahi GPU driver reports neither a device-wide busy figure nor per-process usage in <code>fdinfo</code>, so the lens shows "—".</li>
       <li><strong>A model on an OpenAI-compatible engine</strong> counts as "other" memory on the Machine tab: darkmux attributes only the models it loads itself, on LM Studio.</li>
-      <li><strong><code>darkmux doctor</code></strong> fails <code>lms binary</code> while <code>profiles.json</code> has LM Studio profiles, and warns on rows whose probes are macOS-only, such as RAM headroom (<a href="https://github.com/kstrat2001/darkmux/issues/3281">#3281</a>).</li>
-      <li><strong>A model server that runs out of GPU memory</strong> mid-request can stop answering without closing the connection. The fleet card reads STALL, but a role with no tools then waits out the full 600-second request timeout before it ends with an error (<a href="https://github.com/kstrat2001/darkmux/issues/3296">#3296</a>). Restart the server (<code>systemctl --user restart mlx-local</code>) after one.</li>
+      <li><strong><code>darkmux doctor</code></strong> fails <code>lms binary</code> while <code>profiles.json</code> has LM Studio profiles, and warns on rows whose probes are macOS-only.</li>
+      <li><strong>A model server that runs out of GPU memory</strong> mid-request can stop answering without closing the connection. The fleet card reads STALL, but a role with no tools then ends with an error after 600 seconds with no data (<code>runtime.inactivity_timeout_seconds</code>). Restart the server (<code>systemctl --user restart mlx-local</code>) after one.</li>
     </ul>
   </div>
 </section>

@@ -91,7 +91,7 @@ fn runtime_findings_on(workload: &crate::workloads::types::WorkloadSpec, sandbox
 fn sandbox_findings(workload: &crate::workloads::types::WorkloadSpec, sandbox: BackendKind) -> Vec<String> {
     // The decision a run's manifest records as `isolation.image_not_used`.
     let unused = crate::providers::coding_task::dispatch_isolation(workload.image.as_deref(), Ok(sandbox)).image_not_used;
-    unused.iter().map(|image| darkmux_crew::contained_command::image_not_used_note(image)).collect()
+    unused.iter().map(|image| darkmux_crew::contained_command::image_not_used_note(image, sandbox)).collect()
 }
 
 fn check_registry(report: &mut DoctorReport) -> Result<()> {
@@ -309,8 +309,8 @@ mod tests {
         register_clean_fixture(&state);
         plant_user_workload(&state, "pins-node", Some("node:22"));
         plant_user_workload(&state, "pins-nothing", None);
-        let note = darkmux_crew::contained_command::image_not_used_note("node:22");
         for host in [BackendKind::Seatbelt, BackendKind::Landlock] {
+            let note = darkmux_crew::contained_command::image_not_used_note("node:22", host);
             let report = lab_doctor_under(Ok(host)).unwrap();
             let hits: Vec<&String> = report.notes.iter().filter(|n| n.contains(&note)).collect();
             assert_eq!(hits.len(), 1, "{host:?}: {:?}", report.notes);

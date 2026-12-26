@@ -623,25 +623,23 @@ impl ProfileRegistry {
     }
 
     pub fn utility_is_unmanaged(&self) -> bool {
-        self.utility_endpoint().is_some_and(|ep| matches!(ep.kind(), Ok(EndpointKind::Unmanaged)))
+        self.utility_endpoint().is_some_and(|ep| ep.is_served_elsewhere())
     }
 
     /// An unresolvable endpoint, and a registry declaring nothing, count as needing LM Studio. Why: #3207.
     pub fn needs_lmstudio(&self) -> bool {
         // Why: #3448, #3453.
-        let elsewhere = |kind: Result<EndpointKind, EndpointError>| {
-            kind.is_ok_and(|k| k == EndpointKind::Unmanaged || k.starts_servers())
-        };
+        let elsewhere = |ep: &ModelEndpoint| ep.is_served_elsewhere() || ep.kind().is_ok_and(EndpointKind::starts_servers);
         let mut declared = false;
         for m in self.profiles.values().flat_map(|p| p.models.iter()) {
             declared = true;
-            if !elsewhere(m.endpoint_kind()) {
+            if !m.endpoint.as_ref().is_some_and(elsewhere) {
                 return true;
             }
         }
         if self.utility_model_id().is_some() {
             declared = true;
-            if !self.utility_endpoint().is_some_and(|ep| elsewhere(ep.kind())) {
+            if !self.utility_endpoint().is_some_and(|ep| elsewhere(&ep)) {
                 return true;
             }
         }
@@ -1195,6 +1193,26 @@ mod tests {
         let mut r: ProfileRegistry = serde_json::from_str(json).unwrap();
         r.materialize_endpoints();
         r
+    }
+
+    /// Why: #4010.
+    #[test]
+    fn an_unfilled_sample_is_still_an_endpoint_lm_studio_does_not_serve() {
+        let mut reg: ProfileRegistry = serde_json::from_value(serde_json::json!({
+            "profiles": {
+                "sample": { "models": [{ "id": "gpt", "endpoint": "hosted" }] },
+                "here": { "models": [{ "id": "m", "endpoint": "local" }] }
+            },
+            "internal": { "utility": { "id": "u", "endpoint": "hosted" } },
+            "endpoints": {
+                "hosted": { "url": "https://<your-resource>.example.com/v1" },
+                "local": { "url": "http://127.0.0.1:9/v1" }
+            }
+        }))
+        .unwrap();
+        reg.materialize_endpoints();
+        assert!(reg.utility_is_unmanaged(), "init must not rebind it to an LM Studio model");
+        assert!(!reg.needs_lmstudio(), "nothing here is served by LM Studio");
     }
 
     /// Why: #3207.

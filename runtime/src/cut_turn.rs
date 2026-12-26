@@ -85,7 +85,7 @@ pub struct LeadingThink<'a> {
 pub fn leading_think(content: &str) -> Option<LeadingThink<'_>> {
     let close = crate::budget_request::THINK_CLOSE.trim();
     let after = without_opener(content)?;
-    let Some(at) = after.find(close) else {
+    let Some(at) = closing_mark(after) else {
         return Some(LeadingThink { reasoning: after, closed: false, rest: "" });
     };
     let inner = &after[..at];
@@ -94,6 +94,73 @@ pub fn leading_think(content: &str) -> Option<LeadingThink<'_>> {
         closed: true,
         rest: after[at + close.len()..].trim_start_matches(['\n', '\r']),
     })
+}
+
+/// How an endpoint marks reasoning: #3965.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkMarks {
+    Field,
+    Inline,
+    /// The chat template wrote the opener, so a thought ends at a bare close.
+    Template,
+}
+
+/// Where the first close that is not a quotation starts: #3965.
+pub fn closing_mark(text: &str) -> Option<usize> {
+    closing_marks(text).next()
+}
+
+/// `closing_mark` for a reply that goes on from `written`, passing over a code block's: #3965.
+pub fn closing_mark_outside_code(written: &str, text: &str) -> Option<usize> {
+    closing_marks(text).find(|&at| {
+        // Why the block must also end after it: a thought can leave one open, #3965.
+        !(in_code_block(&format!("{written}{}", &text[..at])) && in_code_block(&text[at..]))
+    })
+}
+
+fn closing_marks(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let close = crate::budget_request::THINK_CLOSE.trim();
+    text.match_indices(close).map(|(at, _)| at).filter(move |&at| !is_quoted(&text[..at], &text[at + close.len()..]))
+}
+
+fn is_quoted(before: &str, after: &str) -> bool {
+    let line = before.rsplit('\n').next().unwrap_or_default();
+    let in_code = line.matches('`').count() % 2 == 1;
+    let rest_of_line = after.split('\n').next().unwrap_or_default();
+    let in_span = in_code && rest_of_line.matches('`').count() % 2 == 1;
+    match after.chars().next() {
+        Some('`') => in_code,
+        Some(quote @ ('"' | '\'')) => line.ends_with(quote) || in_span,
+        None => in_code && line.ends_with('`'),
+        Some(_) => in_span,
+    }
+}
+
+/// Whether `content` ends a thought whose opener never reached us: #3965.
+pub fn closes_unopened_thought(answer: &str, content: &str) -> bool {
+    let Some(at) = closing_mark(content) else { return false };
+    let written = format!("{answer}{}", &content[..at]);
+    let after = &content[at + crate::budget_request::THINK_CLOSE.trim().len()..];
+    let on_a_line_edge = written.ends_with('\n') || after.starts_with(['\n', '\r']);
+    on_a_line_edge && !in_code_block(&written) && !written.contains(crate::budget_request::THINK_OPEN.trim())
+}
+
+fn in_code_block(text: &str) -> bool {
+    text.matches("```").count() % 2 == 1
+}
+
+/// A think block opened after the thought closed, unless `answer` leads up to a literal one: #3965.
+pub fn reopened_think<'a>(answer: &str, content: &'a str) -> Option<LeadingThink<'a>> {
+    let starts_a_block = content.trim_start().starts_with(crate::budget_request::THINK_OPEN);
+    if !starts_a_block || shows_a_literal_block(answer) {
+        return None;
+    }
+    let before = &content[..closing_mark(content)?];
+    leading_think(content).filter(|t| t.closed && before.ends_with('\n'))
+}
+
+fn shows_a_literal_block(answer: &str) -> bool {
+    in_code_block(answer) || answer.contains("think>") || answer.trim_end().ends_with([':', '`', '"'])
 }
 
 pub fn without_opener(text: &str) -> Option<&str> {
@@ -128,6 +195,17 @@ pub fn mostly_repeats(handed: &str, reply: &str) -> bool {
     2 * runs.filter(|run| known.contains(run)).count() > total && !mostly_new_words(&handed, &reply)
 }
 
+/// Whether `reply` is `thought` over again, whole at least once and the last one cut anywhere: #3960.
+pub fn repeats_whole(thought: &str, reply: &str) -> bool {
+    let thought = thought.trim();
+    let (mut left, mut whole) = (reply.trim(), 0);
+    while let Some(rest) = left.strip_prefix(thought).filter(|_| !thought.is_empty()) {
+        left = rest.trim_start();
+        whole += 1;
+    }
+    whole > 0 && thought.starts_with(left)
+}
+
 /// Why a patterned line about a new item is not a repeat: #3866.
 fn mostly_new_words(handed: &[String], reply: &[String]) -> bool {
     let held: std::collections::HashSet<&String> = handed.iter().collect();
@@ -148,30 +226,111 @@ pub const MIN_OVERLAP_CHARS: usize = 16;
 /// Why three distinct alphabetic words: #3894.
 pub const MIN_OVERLAP_WORDS: usize = 3;
 
-/// A restart that re-quotes more than this keeps the repeat; the bound keeps the search linear.
+/// A re-quote of more than this keeps the repeat, unless it is of the whole banked text: #3857.
 pub const OVERLAP_WINDOW_BYTES: usize = 8192;
 
-/// `reply` without the longest prefix that is also a suffix of `banked`, at word
-/// boundaries and meeting both minimums; `reply` itself when there is none.
+/// Fewer distinct lines of code than this can be a real repeat: #3859.
+const MIN_REQUOTED_CODE_LINES: usize = 3;
+
+/// `reply` without the longest prefix that is also a suffix of `banked`; `reply`
+/// itself when there is none, or when it is a line of code written twice: #3859.
 pub fn trim_overlap<'a>(banked: &str, reply: &'a str) -> &'a str {
+    match seam_overlap(banked, reply) {
+        Some(at) if !repeats_code_lines(&banked[..at], &banked[at..]) => &reply[banked.len() - at..],
+        _ => reply,
+    }
+}
+
+pub fn requotes_tail(banked: &str, reply: &str) -> bool {
+    seam_overlap(banked, reply).is_some()
+}
+
+/// Whether all of a cut `reply` is text `banked` already holds: #3857.
+pub fn requotes_earlier(banked: &str, reply: &str) -> bool {
+    let enough = reply.chars().count() >= MIN_OVERLAP_CHARS && holds_a_clause(reply);
+    enough && banked.match_indices(reply).any(|(at, _)| restates_from(banked, at, reply))
+}
+
+/// Why a phrase from mid-text must run past a sentence: #3857.
+fn restates_from(banked: &str, at: usize, reply: &str) -> bool {
+    let before = &banked[..at];
+    let starts = starts_a_word(before.chars().next_back(), reply.chars().next().unwrap_or(' '));
+    let from_the_top = at == 0;
+    starts && (from_the_top || runs_past_a_sentence(reply)) && !repeats_code_lines(before, reply)
+}
+
+fn runs_past_a_sentence(text: &str) -> bool {
+    [". ", "! ", "? ", "\n"].iter().any(|&end| {
+        text.trim_end().rsplit_once(end).is_some_and(|(one, next)| has_letters(one) && has_letters(next))
+    })
+}
+
+fn has_letters(text: &str) -> bool {
+    text.contains(char::is_alphabetic)
+}
+
+/// Whether `repeat`, found after `before`, is a few whole lines of code: #3859.
+fn repeats_code_lines(before: &str, repeat: &str) -> bool {
+    let Some(lines) = whole_lines(before, repeat) else { return false };
+    let distinct: std::collections::HashSet<&str> = lines.iter().map(|l| l.trim()).filter(|l| has_letters(l)).collect();
+    let is_code = in_code_block(before) || lines.iter().any(|l| looks_like_code(l));
+    is_code && distinct.len() < MIN_REQUOTED_CODE_LINES
+}
+
+/// The lines `repeat` writes again, wherever in a line the cut fell; `None` when
+/// it stops in a line other than the one it starts in: #3859.
+fn whole_lines(before: &str, repeat: &str) -> Option<Vec<String>> {
+    let (head, rest) = repeat.split_once('\n')?;
+    let (middle, last) = rest.rsplit_once('\n').unwrap_or(("", rest));
+    let line_so_far = before.rsplit('\n').next().unwrap_or_default();
+    let is_whole = head.is_empty() || line_so_far == last;
+    is_whole.then(|| middle.lines().map(str::to_string).chain([format!("{last}{head}")]).collect())
+}
+
+/// Leans toward code, since keeping a repeat costs less than losing a line: #3859.
+fn looks_like_code(line: &str) -> bool {
+    const INDENTS: [&str; 2] = ["    ", "\t"];
+    const MARKS: [&str; 8] = ["{", "}", "::", "->", "=>", "==", "+=", " = "];
+    let text = line.trim();
+    INDENTS.iter().any(|&i| line.starts_with(i))
+        || MARKS.iter().any(|&m| text.contains(m))
+        || text.ends_with(';')
+        || text.starts_with("//")
+        || calls_something(text)
+}
+
+fn calls_something(text: &str) -> bool {
+    text.match_indices('(')
+        .any(|(at, _)| text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '!')))
+}
+
+/// Where the longest suffix of `banked` that opens `reply` starts, at word
+/// boundaries and meeting both minimums; only the whole of it may end inside a word: #3857.
+fn seam_overlap(banked: &str, reply: &str) -> Option<usize> {
+    if opens_with(reply, banked, 0) && banked.chars().count() >= MIN_OVERLAP_CHARS {
+        return Some(0);
+    }
     let from = banked.len() - tail(banked, OVERLAP_WINDOW_BYTES).len();
     // Counted down as the start advances, so the scan stays linear.
     let mut remaining = banked[from..].chars().count();
-    for (i, c) in banked[from..].char_indices().map(|(i, c)| (i + from, c)) {
+    for i in banked[from..].char_indices().map(|(i, _)| i + from) {
         if remaining < MIN_OVERLAP_CHARS {
             break;
         }
         remaining -= 1;
-        let overlap = &banked[i..];
-        if starts_a_word(banked[..i].chars().next_back(), c)
-            && reply.starts_with(overlap)
-            && ends_a_word(reply, overlap)
-            && holds_a_clause(overlap)
-        {
-            return &reply[overlap.len()..];
+        if opens_with(reply, banked, i) {
+            return Some(i);
         }
     }
-    reply
+    None
+}
+
+fn opens_with(reply: &str, banked: &str, at: usize) -> bool {
+    let overlap = &banked[at..];
+    reply.starts_with(overlap)
+        && overlap.chars().next().is_some_and(|c| starts_a_word(banked[..at].chars().next_back(), c))
+        && (at == 0 || ends_a_word(reply, overlap))
+        && holds_a_clause(overlap)
 }
 
 /// Words are runs of letters, compared without case.
@@ -253,6 +412,61 @@ mod tests {
         }
     }
 
+    /// Why: #3965.
+    #[test]
+    fn a_quoted_close_is_not_a_mark() {
+        for quoted in ["the `</think>` tag", "say \"</think>\" here", "a '</think>' b", "`<think>x</think>` pair", "cut at `</think>", "`the </think> tag` ends", "`a </think>\" b`"] {
+            assert_eq!(closing_mark(quoted), None, "{quoted}");
+        }
+        for (text, at) in [("done</think>The `x`", 4), ("`x`</think>`y`", 3), ("a `b` c\n</think>\n", 8), ("`</think>` ends\n</think>\n", 16), ("a `b </think>Use `x` now", 5), ("a `b </think> c\nthen `d", 5), ("b </think>Use `x now", 2)] {
+            assert_eq!(closing_mark(text), Some(at), "{text}");
+        }
+    }
+
+    /// Why: #3965.
+    #[test]
+    fn a_close_in_a_code_block_is_passed_over_for_the_first_one_outside() {
+        let fenced = "```\n</think>\n```\n";
+        assert_eq!(closing_mark_outside_code("", fenced), None);
+        assert_eq!(closing_mark_outside_code("", &format!("{fenced}</think>")), Some(fenced.len()));
+        assert_eq!(closing_mark_outside_code("```\nx", "\n```\n</think>"), Some(5));
+        assert_eq!(closing_mark_outside_code("```\nx", "\n</think>\n```\n"), None);
+        assert_eq!(closing_mark_outside_code("```\nx", "\n</think>"), Some(1), "a block the thought left open");
+        assert_eq!(closing_mark_outside_code("```\nx", "\n</think>\n```\ny\n```\n"), Some(1), "then an answer with its own");
+        assert_eq!(closing_mark_outside_code("", "x\n</think>"), Some(2));
+    }
+
+    /// Why: #3965.
+    #[test]
+    fn an_unopened_thought_closes_on_a_line_edge_outside_code() {
+        for (answer, content) in [("", "R\n</think>\n\nAns"), ("", "R</think>\nAns"), ("R one ", "R two\n</think>\nAns")] {
+            assert!(closes_unopened_thought(answer, content), "{answer:?} {content:?}");
+        }
+        for (answer, content) in [
+            ("", "The tag `</think>` closes"),
+            ("", "The tag </think> closes"),
+            ("```\n", "x\n</think>\n"),
+            ("write <think>\n", "x\n</think>\n"),
+            ("", "no close"),
+        ] {
+            assert!(!closes_unopened_thought(answer, content), "{answer:?} {content:?}");
+        }
+    }
+
+    /// Why: #3965.
+    #[test]
+    fn a_reopened_block_is_reasoning_unless_the_answer_leads_up_to_it() {
+        let block = "<think>\nR2\n</think>\n\nand two ";
+        let expected = Some(LeadingThink { reasoning: "R2", closed: true, rest: "and two " });
+        assert_eq!(reopened_think("Ans one ", block), expected);
+        for answer in ["```\n", "The <think> tag ", "An example:\n", "use `", "say \""] {
+            assert_eq!(reopened_think(answer, block), None, "{answer:?}");
+        }
+        for content in ["<think>x</think> goes here", "<think>\nstill open", "<think>\nx</think> y", "plain"] {
+            assert_eq!(reopened_think("Ans one ", content), None, "{content:?}");
+        }
+    }
+
     #[test]
     fn a_repeated_tail_is_trimmed_at_word_boundaries() {
         let banked = "the first part of a long answer that ";
@@ -286,6 +500,16 @@ mod tests {
         );
     }
 
+    /// Why: #3857.
+    #[test]
+    fn only_a_restatement_of_the_whole_banked_text_may_be_cut_inside_a_word() {
+        let banked = "Alpha beta gamma delta. Epsilon ze";
+        assert_eq!(trim_overlap(banked, "Alpha beta gamma delta. Epsilon zeta eta."), "ta eta.");
+        let partial = "beta gamma delta. Epsilon zeta eta.";
+        assert_eq!(trim_overlap(banked, partial), partial);
+        assert_eq!(trim_overlap("Alpha beta ze", "Alpha beta zeta"), "Alpha beta zeta", "under the minimum");
+    }
+
     /// Why a repeat must be of words: #3894.
     #[test]
     fn a_seam_with_fewer_than_three_distinct_words_is_never_trimmed() {
@@ -311,6 +535,69 @@ mod tests {
             trim_overlap("we read the config file ", "read the config file and"),
             "and"
         );
+    }
+
+    /// Why: #3859.
+    #[test]
+    fn a_whole_line_of_code_repeated_at_the_seam_is_kept() {
+        for (banked, reply) in [
+            ("    let b = 1;\n    assert_eq!(a, b);\n", "    assert_eq!(a, b);\n}"),
+            ("    assert_eq!(a, b);\n", "    assert_eq!(a, b);\n"),
+            ("    let b = 1;\n    assert_eq!(a, b);", "\n    assert_eq!(a, b);\n}"),
+            ("x\n    assert_eq!(a, b);\n    ", "assert_eq!(a, b);\n    done();"),
+            ("x\n    assert_eq!(a, b);\n    assert_eq", "!(a, b);\n    assert_eq!(c, d);"),
+            ("x\nself.check(first, second)\n", "self.check(first, second)\ny"),
+            ("```sh\nnpm run build all\n", "npm run build all\n```"),
+            ("let r = step(one);\nassert!(r.ok);\n", "let r = step(one);\nassert!(r.ok);\nend"),
+        ] {
+            assert_eq!(trim_overlap(banked, reply), reply, "{banked:?}");
+        }
+    }
+
+    /// Why: #3859.
+    #[test]
+    fn a_requote_that_is_no_repeated_code_line_is_still_trimmed() {
+        for (banked, reply, new) in [
+            ("One.\nWe read the config file.\n", "We read the config file.\nThen stop.", "Then stop."),
+            ("```\nx y\n```\nWe read the config file.\n", "We read the config file.\nThen stop.", "Then stop."),
+            ("f();\n    assert_eq!(a", "    assert_eq!(a, b);\n", ", b);\n"),
+            ("f();\n    let a = foo(x);\n    let b = ba", "    let a = foo(x);\n    let b = ba(y);", "(y);"),
+            ("f();\nlet a = 1;\nlet b = 2;\nlet c = 3;\n", "let a = 1;\nlet b = 2;\nlet c = 3;\nend", "end"),
+        ] {
+            assert_eq!(trim_overlap(banked, reply), new, "{banked:?}");
+        }
+    }
+
+    /// Why: #3857.
+    #[test]
+    fn a_reply_that_restates_the_whole_banked_text_is_trimmed_at_any_length() {
+        let banked = (0..2_000).map(|n| format!("Item {n} is done. ")).collect::<String>();
+        assert!(banked.len() > 2 * OVERLAP_WINDOW_BYTES);
+        assert_eq!(trim_overlap(&banked, &format!("{banked}The end.")), "The end.");
+    }
+
+    /// Why: #3857.
+    #[test]
+    fn a_requote_from_before_the_seam_is_told_from_a_phrase_used_twice() {
+        let banked = "Alpha beta gamma delta. Epsilon zeta eta theta. Iota kappa lambda. ";
+        for requote in [
+            "Alpha beta gamma delta. Epsilon zeta",
+            "Alpha beta gamma del",
+            "Epsilon zeta eta theta. Iota kap",
+        ] {
+            assert!(requotes_earlier(banked, requote), "{requote}");
+        }
+        for kept in [
+            "Alpha beta gam",
+            "Alpha beta gamma delta. Epsilon new",
+            "Epsilon zeta eta theta. ",
+            "psilon zeta eta theta. Iota kap",
+            "",
+        ] {
+            assert!(!requotes_earlier(banked, kept), "{kept}");
+        }
+        assert!(!requotes_earlier("1, 2, 3, 4, 5, 6, 7, 8, 9", "1, 2, 3, 4, 5, 6, 7, 8"));
+        assert!(!requotes_earlier("    assert_eq!(a, b);\nf();\n", "    assert_eq!(a, b);\n"));
     }
 
     #[test]
@@ -348,6 +635,17 @@ mod tests {
         assert!(!mostly_repeats(handed, "six five four three two one"), "the same words in a new order are new");
         assert!(!mostly_repeats(handed, "one two"), "too short to hold a run");
         assert!(!mostly_repeats("", "one two three"));
+    }
+
+    #[test]
+    fn a_reply_repeats_a_thought_whole_only_when_it_adds_nothing() {
+        for reply in ["a b.", "a b. a b.\na b.", "a b.a b.", "a b. a", "a b. a b. a b"] {
+            assert!(repeats_whole("a b. ", reply), "{reply:?}");
+        }
+        for reply in ["a b. a b. c", "a b. b.", "a", "a\nb.", "c a b.", ""] {
+            assert!(!repeats_whole("a b. ", reply), "{reply:?}");
+        }
+        assert!(!repeats_whole(" ", "a b."));
     }
 
     #[test]

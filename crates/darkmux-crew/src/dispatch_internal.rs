@@ -2747,7 +2747,8 @@ pub(crate) fn remote_chat_completion(
             darkmux_types::interrupt::sleep(std::time::Duration::from_secs(delay));
         }
         if darkmux_types::interrupt::is_set() {
-            anyhow::bail!("{}: the request to {url} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
+            let shown = crate::hosted_proxy::shown_url(url);
+            anyhow::bail!("{}: the request to {shown} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
         }
         let attempt = remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut());
         match attempt.map_err(|e| without_key(e, &key)) {
@@ -2856,6 +2857,18 @@ fn refused_stream_request(err: &anyhow::Error) -> bool {
     matches!(kind, Some(HostedFailure::Rejected)) && names_streaming
 }
 
+/// A 4xx that names the reply's length and quotes the cap sent, which a refusal of the setting itself, or of
+/// its relation to another one, does not. Why: #3994.
+pub(crate) fn refused_reply_cap(err: &anyhow::Error, cap: u32) -> bool {
+    let kind = err.chain().find_map(|c| c.downcast_ref::<HostedFailureError>()).map(|e| e.kind);
+    let text = format!("{err:#}").to_ascii_lowercase().replace(['_', ','], "");
+    let quotes_cap = text.split(|c: char| !c.is_ascii_digit()).any(|n| n == cap.to_string());
+    let names_length = ["maxtokens", "maxcompletiontokens", "maxoutputtokens", "output tokens", "completion tokens"]
+        .iter()
+        .any(|name| text.contains(name));
+    matches!(kind, Some(HostedFailure::Rejected)) && names_length && quotes_cap
+}
+
 /// Well under the 2 s heartbeat coalescing, so the first event shows promptly.
 const STREAM_POLL: Duration = Duration::from_millis(100);
 
@@ -2889,6 +2902,8 @@ fn remote_chat_attempt(
         std::env::temp_dir().join(format!("darkmux-remote-{}-{}.curl", std::process::id(), n));
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", esc(url)));
+    let key_in_clear = crate::hosted_proxy::sends_key_in_clear(url, auth_header.is_some());
+    cfg.push_str(crate::hosted_proxy::noproxy_line(key_in_clear));
     cfg.push_str("request = \"POST\"\n");
     cfg.push_str("header = \"Content-Type: application/json\"\n");
     if let Some((h, v)) = auth_header {
@@ -2963,7 +2978,7 @@ fn remote_chat_attempt(
     let response = std::fs::read(&body_path).unwrap_or_default();
     let _ = std::fs::remove_file(&body_path);
     let out = result.map_err(HostedCallError::Other)?;
-    if let Some(e) = failed_curl_exit(url, &out, silenced) {
+    if let Some(e) = failed_curl_exit(url, &out, silenced, key_in_clear) {
         return Err(e);
     }
     let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok();
@@ -3002,13 +3017,19 @@ fn finish_keyed_reply(
     })
 }
 
-fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Duration>) -> Option<HostedCallError> {
+fn failed_curl_exit(
+    url: &str,
+    out: &std::process::Output,
+    silenced: Option<Duration>,
+    key_in_clear: bool,
+) -> Option<HostedCallError> {
+    let shown = crate::hosted_proxy::shown_url(url);
     // (#2462) Only on a failed exit: a child killed by darkmux's own reap watchdog must not read as the endpoint
     // breaking. A successful reply is never reclassified.
     if darkmux_types::interrupt::is_set() && !out.status.success() {
         return Some(HostedCallError::Other(anyhow!(
             "hosted dispatch {} (SIGINT/SIGTERM/SIGHUP): \
-             the request to {url} was killed mid-flight",
+             the request to {shown} was killed mid-flight",
             darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL
         )));
     }
@@ -3017,12 +3038,15 @@ fn failed_curl_exit(url: &str, out: &std::process::Output, silenced: Option<Dura
     }
     // (#3296) darkmux ended a silent stream itself: say so. A curl that finished cleanly first keeps its reply.
     if let Some(limit) = silenced {
-        return Some(silent_stream_error(url, limit));
+        return Some(silent_stream_error(&shown, limit));
     }
     let exit = out.status.code().unwrap_or(-1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let env = |name: &str| std::env::var(name).ok();
+    let note = crate::hosted_proxy::skipped_note(key_in_clear, exit, &stderr, &env);
     Some(HostedCallError::Other(failure(
         curl_failure_kind(exit),
-        describe_curl_failure(url, exit, &String::from_utf8_lossy(&out.stderr)),
+        format!("{}{note}", describe_curl_failure(&shown, exit, &stderr)),
     )))
 }
 
@@ -3575,6 +3599,7 @@ fn dispatch_unmanaged(
         stdout,
         stderr: String::new(),
         session_id: session.clone(),
+        runtimes: Default::default(),
         execution: Some(execution.clone()),
         out_dir: None,
         trajectory: None,
@@ -3808,6 +3833,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
         stdout: reply.content,
         stderr: String::new(),
         session_id: session.clone(),
+        runtimes: Default::default(),
         execution: Some(execution.clone()),
         out_dir: None,
         trajectory: None,
@@ -4819,6 +4845,8 @@ struct ContainerRun {
     leased_job: Option<String>,
     /// (#3561) Set once `dispatch.start` is written, since a first use fetches it; empty in a container.
     toolchain: darkmux_sandbox::toolchain::Toolchain,
+    /// (#3861) What `toolchain` holds, for the caller to record.
+    runtimes: crate::managed_toolchain::Supplied,
     sandbox: darkmux_sandbox::Selection,
     /// (#3236) The workspace right before the sandbox started, what the run's changes are measured against.
     workspace_baseline: Option<crate::workspace_changes::WorkspaceBaseline>,
@@ -4896,6 +4924,7 @@ fn prepare_container_run(
         lease,
         leased_job,
         toolchain: Default::default(),
+        runtimes: Default::default(),
         sandbox,
         workspace_baseline: None,
     })
@@ -5180,9 +5209,9 @@ pub(crate) fn dispatch_toolchain(
     workspace: &Path,
     declared: &crate::managed_toolchain::Declarations,
     session: &darkmux_types::session_id::SessionId,
-) -> Result<darkmux_sandbox::toolchain::Toolchain> {
+) -> Result<(darkmux_sandbox::toolchain::Toolchain, crate::managed_toolchain::Supplied)> {
     if !kind.on_host() {
-        return Ok(darkmux_sandbox::toolchain::Toolchain::default());
+        return Ok(Default::default());
     }
     let installed = crate::managed_toolchain::for_sandbox(&[workspace], declared, darkmux_flow::payload::ToolchainUse::Dispatch, Some(session), &mut |n| {
         if let Some(line) = crate::managed_toolchain::said(n) {
@@ -5191,7 +5220,8 @@ pub(crate) fn dispatch_toolchain(
     })
     .map_err(|why| anyhow!("darkmux dispatch: {why}"))?;
     let base = darkmux_sandbox::backend_of(kind).default_path().unwrap_or_default();
-    Ok(darkmux_sandbox::toolchain::with_managed(&crate::managed_toolchain::managed(&installed), base))
+    let toolchain = darkmux_sandbox::toolchain::with_managed(&crate::managed_toolchain::managed(&installed), base);
+    Ok((toolchain, crate::managed_toolchain::supplied(&installed)))
 }
 
 /// (#3112) A host sandbox has no image, so `--image` is refused, naming the setting and the way back.
@@ -5594,9 +5624,9 @@ fn container_toolchain(
     ask: ToolchainFor<'_>,
     bookend: &mut DispatchBookendGuard<'_>,
     started: std::time::Instant,
-) -> Result<darkmux_sandbox::toolchain::Toolchain> {
+) -> Result<(darkmux_sandbox::toolchain::Toolchain, crate::managed_toolchain::Supplied)> {
     let refused = match ask.kind.map_err(|why| anyhow!(why)).and_then(|kind| dispatch_toolchain(kind, ask.workspace, &opts.declared_runtimes, &opts.session)) {
-        Ok(toolchain) => return Ok(toolchain),
+        Ok(supplied) => return Ok(supplied),
         Err(e) => e,
     };
     let (mut payload, level) = ended_mid_run_terminal(
@@ -5653,7 +5683,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     let dispatch_start_instant = std::time::Instant::now();
     // (#3561) Settled before the model is made resident.
     let ask = ToolchainFor { kind: Ok(run.image.kind), workspace: &run.workspace, model: &run.model, endpoint: run.unmanaged_endpoint_raw_label.as_deref() };
-    run.toolchain = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
+    (run.toolchain, run.runtimes) = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
     let _engine = container_model_resident(
         opts,
         execution,
@@ -6579,10 +6609,24 @@ fn close_container_run(
         stdout,
         stderr,
         session_id: session.clone(),
+        runtimes: used_builds(&run.runtimes, exit_code, &trajectory_summary.fold),
         execution: Some(execution.clone()),
         out_dir: Some(host_out.clone()),
         trajectory: Some(trajectory_summary.fold),
     })
+}
+
+/// Only the runtime writes a trajectory or exits 0, so neither means its sandbox never started it. Why: #3861.
+fn used_builds(
+    supplied: &crate::managed_toolchain::Supplied,
+    exit_code: i32,
+    trajectory: &darkmux_trajectory::TrajectoryFold,
+) -> crate::managed_toolchain::Supplied {
+    if exit_code == 0 || trajectory.events > 0 {
+        supplied.clone()
+    } else {
+        Default::default()
+    }
 }
 
 /// (#1955) Only a `trajectory_path` under the container mount, in a JSON object; anything else is returned as is.

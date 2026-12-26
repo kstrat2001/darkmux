@@ -64,9 +64,10 @@ const IPC_SEMAPHORE_PREFIXES: &[&str] = &["/mp-"];
 const IPC_SHARED_MEMORY_PREFIXES: &[&str] = &["/psm_"];
 
 /// `$1` the directory, `$2` the profile, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
+/// The profile first, so `remove` knows a directory whose prepare was killed: #3854.
 const PREPARE: &str = r#"d=$1
 mkdir -m 700 "$d" 2>/dev/null || { echo "seatbelt: sandbox $d exists" >&2; exit 125; }
-mkdir -m 700 "$d/tmp" && printf '%s' "$2" > "$d/profile.sb" && printf '%s' "$3" > "$d/labels" || exit 125
+printf '%s' "$2" > "$d/profile.sb" && mkdir -m 700 "$d/tmp" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
 /// The attached launcher: records its pid, outlives the group's SIGTERM; its guard drains the group, then the session.
@@ -75,7 +76,8 @@ const LAUNCH: &str = r#"wd=$1; pids=$2; mem=$3; memtext=$4; shift 4
 echo $$ > "$d/pid" && st=$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p $$) && [ -n "$st" ] && printf 'utc:%s\n' "$st" > "$d/started" || { {RM}; exit 125; }
 {GUARD} "$$" </dev/null >/dev/null 2>&1 &
 guard=$!
-if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d/limit" "$memtext" </dev/null >/dev/null 2>&1 & fi
+watch=
+if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d/limit" "$memtext" </dev/null >/dev/null 2>&1 & watch=$!; fi
 [ ! -f "$d/link" ] || /usr/bin/ipcs -m -s > "$d/ipc-before" 2>/dev/null || { {RM}; exit 125; }
 trap : TERM INT HUP
 [ -z "$wd" ] || cd "$wd" || { {RM}; exit 125; }
@@ -91,14 +93,15 @@ fi
   [ -z "$nproc" ] || ulimit -u "$nproc" || { echo "seatbelt: could not limit the sandbox to $nproc processes" >&2; exit 125; }
   exec /usr/bin/perl -e '{CARRY}' /usr/bin/sandbox-exec -f "$d/profile.sb" "$@" ); } 3>&2 2>"$d/notice"
 rc=$?
+[ -z "$watch" ] || { kill -s TERM "$watch"; wait "$watch"; } 2>/dev/null
 if [ -f "$d/limit" ]; then cat "$d/limit" >&2; else cat "$d/notice" >&2 2>/dev/null; fi
 g=$$
 "#;
 
 /// The memory watch: detection with a window, not a boundary (macOS has no settable ceiling): #3643.
-/// No single quote: it runs inside one.
+/// `SIGTERM` ends it before the launcher cleans up, which it would kill: #3977. No single quote: it runs inside one.
 const WATCH: &str = concat!(
-    r#"/usr/bin/perl -e 'my ($l, $cap, $g, $f, $limit) = @ARGV; my %keep = ($$ => 1, $l => 1, $g => 1); "#,
+    r#"/usr/bin/perl -e '$SIG{TERM} = sub { exit 0 }; my ($l, $cap, $g, $f, $limit) = @ARGV; my %keep = ($$ => 1, $l => 1, $g => 1); "#,
     r#"sub human { my $b = shift; my $t = $b >= 2 ** 30 ? sprintf("%.1f GiB", $b / 2 ** 30) : sprintf("%.1f MiB", $b / 2 ** 20); $t =~ s/\.0 / /; $t } "#,
     r#"sub mine { map { $_->[0] } grep { $_->[0] > 1 && $_->[2] !~ /^Z/ && syscall(310, $_->[0] + 0) == $l } map { [split] } `/bin/ps -A -o pid=,rss=,stat=` } "#,
     r#"sub held { my $sum = 0; for (`/bin/ps -A -o pid=,rss=,stat=`) { my ($p, $r, $s) = split; $sum += $r * 1024 if $p > 1 && $s !~ /^Z/ && syscall(310, $p + 0) == $l; } $sum } "#,
@@ -114,10 +117,31 @@ macro_rules! sweep {
     };
 }
 
-/// Kills group `$g` until it is empty (a fork-hopper is caught where a pid list is not), then sweeps its session.
-/// Why: #3563, #3565.
+/// Perl ending each `postgres` working under the sandbox's `tmp`, both as the kernel says (`proc_info` is system
+/// call 336), never by a pid the sandbox wrote; with a second argument, only those running now. At most 4 s, twice
+/// within the orphan reaper's 10. No single quote: it runs inside one. Why: #3977.
+macro_rules! END {
+    () => {
+        concat!(
+            r#"/usr/bin/perl -e 'use Time::HiRes qw(time); my ($d, $once) = @ARGV; "#,
+            r#"sub ask { my ($p, $flavor, $size, $at) = @_; my $b = "\0" x $size; syscall(336, 2, $p + 0, $flavor, 0, $b, $size) < 0 ? "" : unpack("Z*", substr($b, $at)) } "#,
+            r#"sub servers { my %s; for (`/bin/ps -A -o pid=,ppid=,uid=,stat=`) { my ($p, $parent, $u, $st) = split; next if $u != $< || $st =~ /^Z/; "#,
+            r#"$s{$p} = $parent if ask($p, 11, 4096, 0) =~ m{/postgres$} && index(ask($p, 9, 2352, 152) . "/", "$d/tmp/") == 0 } %s } "#,
+            r#"my ($until, %asked) = (time + 3); my %first = servers(); while (my %s = servers()) { "#,
+            r#"if ($once) { delete @s{grep { !exists $first{$_} } keys %s}; last unless %s } "#,
+            r#"if (time < $until) { kill("QUIT", $_) for grep { !exists $s{$s{$_}} && !$asked{$_}++ } keys %s } else { kill("KILL", keys %s); last if time > $until + 1 } "#,
+            r#"select(undef, undef, undef, 0.02) }'"#
+        )
+    };
+}
+
+/// Asks its own PostgreSQL to end while it still can (`END`), kills group `$g` until it is empty (a fork-hopper
+/// is caught where a pid list is not), then sweeps its session. Why: #3563, #3565, #3977.
 const DRAIN: &str = concat!(
-    r#"n=0
+    r#"[ ! -f "$d/ipc-before" ] || "#,
+    END!(),
+    r#" "$d" once
+n=0
 while [ "$n" -lt 1000 ] && kill -s 0 -- "-$g" 2>/dev/null; do
   kill -s KILL -- "-$g" 2>/dev/null
   n=$((n + 1))
@@ -133,11 +157,13 @@ const LAUNCHED: &str = r#"{RM}
 exit $rc
 "#;
 
-/// (#3834) Removes `$d`: first what its own PostgreSQL declares (`FREE`), then its short link.
+/// (#3834) Removes `$d`: first its own PostgreSQL (`END`), then what that declares (`FREE`), then its short link.
 const RM_DIR: &str = concat!(
-    r#"{ [ ! -f "$d/ipc-before" ] || "#,
+    r#"{ [ ! -f "$d/ipc-before" ] || { "#,
+    END!(),
+    r#" "$d"; "#,
     FREE!(),
-    r#" "$d"; l=$(cat "$d/link" 2>/dev/null) && [ "$(readlink "$l")" = "$d/tmp" ] && rm -f "$l"; rm -rf "$d"; }"#
+    r#" "$d"; }; l=$(cat "$d/link" 2>/dev/null) && [ "$(readlink "$l")" = "$d/tmp" ] && rm -f "$l"; rm -rf "$d"; }"#
 );
 
 /// (#3834) Perl freeing only what each `postmaster.pid` under the sandbox's `tmp` declares, by its
@@ -723,7 +749,7 @@ fi
         let args = vec![dir.to_string_lossy().into_owned(), Self::profile(policy, &dir), Self::labels(policy), start];
         let env = [("PATH".into(), DEFAULT_PATH.into()), (CREATED_ENV.into(), Self::env_file(policy, &dir))];
         let link = Self::link_step(policy, &dir);
-        let cmd = Self::script(&format!("{PREPARE}{link}{WRITE_CREATED}"), &args, &env);
+        let cmd = Self::script(&format!("{PREPARE}{link}{}", write_created(RM_DIR)), &args, &env);
         (cmd, handle)
     }
 
@@ -751,9 +777,14 @@ fi
 /// (#3848) Carries a created sandbox's environment file off every argv; not a [`CARRIED`] name.
 pub(crate) const CREATED_ENV: &str = "DARKMUX_SANDBOX_CREATED_ENV";
 
-/// (#3848) Owner-only `$d/env`, and `$4` to `$d/start.sh`; no environment file is left on a failure.
-pub(crate) const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || { rm -f "$d/env"; exit 125; }
+/// (#3848) Owner-only `$d/env`, and `$4` to `$d/start.sh`; `{RM}` on a failure (#3854).
+const WRITE_CREATED: &str = r#"( umask 077 && printf '%s' "$DARKMUX_SANDBOX_CREATED_ENV" > "$d/env" ) && printf '%s' "$4" > "$d/start.sh" || { {RM}; exit 125; }
 "#;
+
+/// [`WRITE_CREATED`], with `rm` removing the backend's directory.
+pub(crate) fn write_created(rm: &str) -> String {
+    WRITE_CREATED.replace("{RM}", rm)
+}
 
 /// (#3848) Loads and removes `dir`'s environment file; a missing one is refused (125), since a failed `.` ends with 1.
 fn load_created(dir: &Path) -> String {
@@ -830,7 +861,7 @@ fi
     }
 
     fn kill(&self, handle: &SandboxHandle) -> Command {
-        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\nkill -s KILL -- \"-$pid\" || exit 1\ng=$pid\n{DRAIN}{RM_DIR}"), &[])
+        Self::on_dir(handle, &format!("{OURS} || exit 1\n{SETTLE}\n{ALIVE} || exit 1\n[ -f \"$d/ipc-before\" ] || kill -s KILL -- \"-$pid\" || exit 1\ng=$pid\n{DRAIN}{RM_DIR}"), &[])
     }
 
     fn remove(&self, handle: &SandboxHandle) -> Command {

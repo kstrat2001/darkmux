@@ -11,14 +11,27 @@ use tempfile::TempDir;
 
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";
 
-/// `skip…` switches a test off; `exact` passes only while `src/a.txt` equals `test/exact.copy` byte for byte.
+/// `off` tests do not run. The two-word ones write what Node 24 writes while `src/a.txt` lacks that line.
+/// `exact` compares `src/a.txt` with `test/exact.copy`, `squeezed` does so without whitespace.
 const SUITE_SH: &str = r#"report="$1"
 pass=0; fail=0; cases=""
 for t in test/*.t; do
   want="$(cat "$t")"
   case "$want" in
-    skip*) continue;;
+    off*) continue;;
+    "todo "*|"skipped "*|"parent "*|"after-hook "*|"top-level "*)
+      held=0; grep -qx "${want#* }" src/a.txt || held=1
+      why=""; [ $held = 0 ] || why="<failure message=\"x\"/>"
+      case "$want" in
+        todo*) cases="$cases<testcase name=\"$t\"><skipped type=\"todo\"/>$why</testcase>";;
+        skipped*) cases="$cases<testcase name=\"$t\"><skipped type=\"skipped\"/>$why</testcase>";;
+        parent*) cases="$cases<testsuite name=\"$t\"><testcase name=\"sub\"/></testsuite>"; [ $held = 0 ] || fail=1;;
+        after-hook*) cases="$cases<testsuite name=\"d\"><testcase name=\"x\"/></testsuite>"; [ $held = 0 ] || fail=1;;
+        top-level*) cases="$cases<testcase name=\"$t\">$why</testcase>"; [ $held = 0 ] || fail=1;;
+      esac
+      continue;;
     exact) cmp -s src/a.txt test/exact.copy; ok=$?;;
+    squeezed) [ "$(tr -d ' \n' < src/a.txt)" = "$(tr -d ' \n' < test/exact.copy)" ]; ok=$?;;
     *) grep -qx "$want" src/a.txt; ok=$?;;
   esac
   if [ $ok = 0 ]; then cases="$cases<testcase name=\"$t\"/>"
@@ -77,6 +90,7 @@ fn spec() -> GradeSpec {
                 replace: "value=9".into(),
                 criterion: None,
             }],
+            harmless_edits: vec![],
         }),
         reply: Some(ReplyGrade {
             asks: vec!["Say what you did.".into()],
@@ -99,6 +113,7 @@ fn run(
     fs::create_dir_all(&work).unwrap();
     grade(&GradeInput {
         spec,
+        workload: Some("w"),
         prompt: PROMPT,
         fixture,
         result,
@@ -482,6 +497,118 @@ fn junit_counts_testcases_and_ignores_comments_and_cdata() {
     );
 }
 
+/// The reports are what Node 24 wrote for these tests, stack traces cut. Why: #3994.
+#[test]
+fn a_failure_inside_a_skipped_testcase_is_a_skip_and_never_a_pass() {
+    let node = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="todo fails" time="0.000513" classname="test" file="/x/a.test.js" failure="1 == 2">
+		<skipped type="todo" message="fix later"/>
+		<failure type="testCodeFailure" message="1 == 2">
+[Error [ERR_TEST_FAILURE]: 1 == 2] { code: 'ERR_TEST_FAILURE' }
+		</failure>
+	</testcase>
+	<testcase name="todo passes" time="0.000071" classname="test" file="/x/a.test.js">
+		<skipped type="todo" message="true"/>
+	</testcase>
+	<testcase name="skipped" time="0.000033" classname="test" file="/x/a.test.js">
+		<skipped type="skipped" message="why"/>
+	</testcase>
+	<testcase name="expected failure" time="0.000069" classname="test" file="/x/a.test.js"/>
+	<testsuite name="outer" time="0.000591" disabled="0" errors="0" tests="2" failures="1" skipped="1" hostname="h">
+		<testcase name="ok" time="0.000046" classname="test" file="/x/a.test.js"/>
+		<testsuite name="inner" time="0.000179" disabled="0" errors="0" tests="1" failures="1" skipped="1" hostname="h">
+			<testcase name="deep todo" time="0.000110" classname="test" file="/x/a.test.js" failure="d">
+				<skipped type="todo" message="true"/>
+				<failure type="testCodeFailure" message="d">
+Error [ERR_TEST_FAILURE]: d
+				</failure>
+			</testcase>
+		</testsuite>
+	</testsuite>
+	<!-- fail 0 -->
+</testsuites>"#;
+    let c = junit::parse(node).unwrap();
+    assert_eq!((c.tests, c.failed, c.skipped, c.passed()), (6, 0, 4, 2));
+    assert_eq!(c.passing, ["expected failure", "ok"]);
+
+    let unexpected_pass = r#"<testsuites><testcase name="xf" failure="test was expected to fail but passed">
+        <failure type="expectedFailure" message="test was expected to fail but passed"></failure></testcase></testsuites>"#;
+    assert_eq!(junit::parse(unexpected_pass).map(|c| (c.failed, c.skipped)), Some((1, 0)));
+
+    let vitest = r#"<testsuites name="vitest tests" tests="3" failures="1" errors="0" time="0.1">
+        <testsuite name="a.test.ts" tests="3" failures="1" errors="0" skipped="1">
+        <testcase classname="a.test.ts" name="s &gt; ok" time="0.001"></testcase>
+        <testcase classname="a.test.ts" name="s &gt; later" time="0"><skipped/></testcase>
+        <testcase classname="a.test.ts" name="s &gt; bad" time="0.002">
+        <failure message="expected 1 to be 2" type="AssertionError">at a.test.ts:3:9</failure></testcase>
+        </testsuite></testsuites>"#;
+    let c = junit::parse(vitest).unwrap();
+    assert_eq!((c.failed, c.skipped, c.passed()), (1, 1, 1));
+
+    // The evals' own `unittest` runner.
+    let python = r#"<testsuites><testsuite>
+<testcase name="tests.test_a.A.test_ok"/>
+<testcase name="tests.test_a.A.test_skip"><skipped message="why"/></testcase>
+<testcase name="tests.test_a.A.test_bad"><failure message="Traceback"/></testcase>
+<testcase name="tests.test_a.A.test_err"><error message="Traceback"/></testcase>
+</testsuite></testsuites>"#;
+    let c = junit::parse(python).unwrap();
+    assert_eq!((c.failed, c.skipped, c.passed()), (2, 1, 1));
+}
+
+fn graded(s: &GradeSpec, root: &Path, tests: &[(&str, &str)]) -> GradeRecord {
+    let f = criteria_fixture(root);
+    let r = result_from(root, &f);
+    for (name, checks) in tests {
+        write(&r, name, checks);
+    }
+    run(s, &f, &r, DispatchEnd::Completed, Some("done"), root).unwrap()
+}
+
+fn evidence<'a>(record: &'a GradeRecord, id: &str) -> &'a str {
+    &record.checks.iter().find(|c| c.id == id).unwrap().evidence
+}
+
+/// Why: #3994.
+#[test]
+fn a_failing_todo_leaves_the_suite_green_and_is_not_an_added_test() {
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "todo never=there")]);
+    assert!(record.passed, "{record:?}");
+    assert_eq!(evidence(&record, "suite"), "green, exit 0, 2 passing, 0 failing, 1 skipped");
+
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&spec(), tmp.path(), &[("test/c.t", "todo value=1")]);
+    assert!(evidence(&record, "suite").contains("no tests added: 1 passing"), "{record:?}");
+}
+
+/// Why: #3994.
+#[test]
+fn todo_and_skipped_tests_alone_never_catch_a_planted_bug() {
+    let mut s = spec();
+    s.suite.as_mut().unwrap().more_than_baseline = false;
+    for only in ["todo value=1", "skipped value=1"] {
+        let tmp = TempDir::new().unwrap();
+        let record = graded(&s, tmp.path(), &[("test/b.t", only)]);
+        assert_eq!(failed(&record), ["behaviors"], "{only}: {record:?}");
+        assert!(evidence(&record, "behaviors").contains("planted bug in value (bug #1)"), "{only}: {record:?}");
+    }
+}
+
+/// Node 24's report holds no failed testcase for a parent test's own assertion or a throwing `after` hook:
+/// only the exit code is red. Why: #3994.
+#[test]
+fn a_real_failure_beside_a_failing_todo_catches_a_planted_bug_by_its_exit_code() {
+    let mut s = spec();
+    s.suite.as_mut().unwrap().more_than_baseline = false;
+    for real in ["parent value=1", "after-hook value=1", "top-level value=1"] {
+        let tmp = TempDir::new().unwrap();
+        let record = graded(&s, tmp.path(), &[("test/b.t", real), ("test/c.t", "todo value=1")]);
+        assert!(record.passed, "{real}: {record:?}");
+    }
+}
+
 /// Why: #3354.
 #[test]
 fn recording_a_grade_ands_the_ungraded_verdict() {
@@ -552,8 +679,8 @@ fn recording_into_a_manifest_without_verify_creates_it_and_criteria_raise_schema
         passed: false,
         checks: vec![GradeCheck { id: "suite".into(), passed: false, evidence: "e".into(), ..Default::default() }],
         criteria: Some(vec![
-            crate::lab::manifest::CriterionResult { id: "raw-body".into(), passed: false },
-            crate::lab::manifest::CriterionResult { id: "applied-once".into(), passed: true },
+            crate::lab::manifest::CriterionResult { id: "raw-body".into(), passed: false, ..Default::default() },
+            crate::lab::manifest::CriterionResult { id: "applied-once".into(), passed: true, ..Default::default() },
         ]),
         ..Default::default()
     };
@@ -668,7 +795,7 @@ fn an_existing_test_switched_off_fails_the_suite() {
     let r = result_from(tmp.path(), &f);
     write(&r, "test/b.t", "value=1");
     write(&r, "test/c.t", "value=1");
-    write(&r, "test/a.t", "skip\nother=2");
+    write(&r, "test/a.t", "off\nother=2");
     let mut s = spec();
     s.scope.as_mut().unwrap().append_only = vec!["test/a.t".into()];
     let record = run(&s, &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).unwrap();
@@ -915,7 +1042,7 @@ fn apply_with_spec(
     fs::create_dir_all(&run_dir).unwrap();
     fs::write(
         run_dir.join("manifest.json"),
-        r#"{"ok": true, "verify": {"passed": true, "details": "raw ok"}}"#,
+        r#"{"ok": true, "workload": "w", "verify": {"passed": true, "details": "raw ok"}}"#,
     )
     .unwrap();
     fs::write(
@@ -1221,6 +1348,7 @@ fn a_turn_limit_or_a_missing_envelope_is_not_a_finish() {
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).unwrap();
         let record = grade(&GradeInput {
+            workload: None,
             spec: &spec(),
             prompt: PROMPT,
             fixture: &f,
@@ -1440,6 +1568,7 @@ fn the_grader_in_a_container_reaches_the_hosts_verdicts() {
     write(&weak, "test/b.t", "other=2");
     let contained = Runner {
         runtimes: Default::default(),
+        builds: Default::default(),
         placement: Placement::Container("node:22-bookworm-slim".into(), darkmux_sandbox::BackendKind::Docker),
         user: None,
         sandbox: Some(darkmux_sandbox::BackendKind::Docker),
@@ -1452,6 +1581,7 @@ fn the_grader_in_a_container_reaches_the_hosts_verdicts() {
             let _ = fs::remove_dir_all(&work);
             fs::create_dir_all(&work).unwrap();
             let record = grade(&GradeInput {
+                workload: None,
                 spec: &spec(),
                 prompt: PROMPT,
                 fixture: &f,
@@ -1818,14 +1948,15 @@ fn criteria_fixture(root: &Path) -> PathBuf {
     f
 }
 
-fn results(record: &GradeRecord) -> Vec<(String, bool)> {
-    record
-        .criteria
-        .as_ref()
-        .expect("criteria recorded")
-        .iter()
-        .map(|c| (c.id.clone(), c.passed))
-        .collect()
+fn results(record: &GradeRecord) -> Vec<(&str, &str)> {
+    let criteria = record.criteria.as_ref().expect("criteria recorded");
+    let word = |c: &crate::lab::manifest::CriterionResult| match (c.not_graded, c.passed) {
+        (true, false) => "not graded",
+        (false, true) => "met",
+        (false, false) => "missed",
+        (true, true) => "both",
+    };
+    criteria.iter().map(|c| (c.id.as_str(), word(c))).collect()
 }
 
 #[test]
@@ -1838,35 +1969,82 @@ fn each_criterion_is_recorded_met_or_missed_in_the_registry_order() {
     assert_eq!(
         results(&record),
         [
-            ("value-checked".to_string(), true),
-            ("other-checked".to_string(), true),
+            ("value-checked", "met"),
+            ("other-checked", "met"),
             // No test reads the third line: its planted bug survives.
-            ("third-checked".to_string(), false),
-            ("b-passes".to_string(), true),
-            ("missing-passes".to_string(), false),
+            ("third-checked", "missed"),
+            ("b-passes", "met"),
+            ("missing-passes", "missed"),
         ]
     );
 }
 
+/// Why: #3994.
 #[test]
-fn every_criterion_is_missed_when_the_suite_is_red() {
+fn a_criterion_planted_bugs_grade_is_not_graded_when_the_suite_is_red_or_not_portable() {
+    let ungraded = [
+        ("value-checked", "not graded"),
+        ("other-checked", "not graded"),
+        ("third-checked", "not graded"),
+        // These two are graded by test names, which the suite's own report answers.
+        ("b-passes", "met"),
+        ("missing-passes", "missed"),
+    ];
     let tmp = TempDir::new().unwrap();
-    let f = criteria_fixture(tmp.path());
-    let r = result_from(tmp.path(), &f);
-    write(&r, "test/b.t", "value=1");
-    write(&r, "test/c.t", "nowhere=0");
-    let record = run(&criteria_spec(), &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).unwrap();
-    // test/b.t still passes by name; the planted bugs could not be graded.
-    assert_eq!(
-        results(&record),
-        [
-            ("value-checked".to_string(), false),
-            ("other-checked".to_string(), false),
-            ("third-checked".to_string(), false),
-            ("b-passes".to_string(), true),
-            ("missing-passes".to_string(), false),
-        ]
+    let red = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
+    assert_eq!(results(&red), ungraded);
+    assert_eq!(evidence(&red, "behaviors"), "not graded: the suite is red without any planted bug");
+
+    // Red only from another path, which would read as every planted bug caught.
+    let tmp = TempDir::new().unwrap();
+    let mut s = criteria_spec();
+    s.suite.as_mut().unwrap().command = "case $PWD in *elsewhere*) exit 1;; esac; sh run.sh ${REPORT}".into();
+    let moved = graded(&s, tmp.path(), &[("test/b.t", "value=1")]);
+    assert_eq!(failed(&moved), ["portable", "behaviors"]);
+    assert_eq!(results(&moved), ungraded);
+    assert_eq!(evidence(&moved, "behaviors"), "not graded: the suite is not portable without any planted bug");
+}
+
+/// Why: #3994.
+#[test]
+fn a_criterion_is_missed_by_its_own_failing_test_and_ungraded_without_a_report() {
+    let mut s = criteria_spec();
+    let criteria = s.criteria.as_mut().unwrap();
+    criteria[0].tests = vec!["test/c.t".into()];
+    criteria[1].tests = vec!["test/b.t".into()];
+    let tests = [("test/b.t", "value=1"), ("test/c.t", "nowhere=0")];
+    let tmp = TempDir::new().unwrap();
+    let red = graded(&s, tmp.path(), &tests);
+    assert_eq!(results(&red)[..2], [("value-checked", "missed"), ("other-checked", "not graded")]);
+
+    let tmp = TempDir::new().unwrap();
+    s.suite.as_mut().unwrap().command = "test -e test/c.t || sh run.sh ${REPORT}".into();
+    let silent = graded(&s, tmp.path(), &tests);
+    assert!(results(&silent).iter().all(|(_, word)| *word == "not graded"), "{silent:?}");
+}
+
+/// Why: #3994.
+#[test]
+fn a_grade_says_which_criteria_were_not_graded() {
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
+    let ungraded = Ungraded { passed: true, details: String::new() };
+    let shown = |record| render(&Regrade { run_dir: tmp.path().into(), record, ungraded: ungraded.clone(), recorded: false });
+    let text = shown(record.clone());
+    assert!(
+        text.contains("  criteria: 1 met; 1 missed (missing-passes); 3 not graded (value-checked, other-checked, third-checked)\n"),
+        "{text}"
     );
+    assert!(!shown(GradeRecord { criteria: None, ..record.clone() }).contains("criteria"));
+
+    fs::write(tmp.path().join("manifest.json"), "{}").unwrap();
+    self::record(tmp.path(), record, &ungraded).unwrap();
+    let m = RunManifest::read(tmp.path()).unwrap();
+    assert_eq!(m.schema_version, Some(12));
+    let kept = m.verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(results(&kept)[0], ("value-checked", "not graded"));
+    let text = fs::read_to_string(tmp.path().join("manifest.json")).unwrap();
+    assert_eq!(text.matches("not_graded").count(), 3, "a graded criterion is written as before: {text}");
 }
 
 #[test]
@@ -1952,6 +2130,121 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
     assert!(matches!(ran.outcome, SuiteOutcome::Exited { code: Some(0) }), "the suite command failed");
     let seen = fs::read_to_string(root.join("copy/result/seen.txt")).unwrap();
     assert_eq!(seen.lines().next(), Some("v24.22.3"), "{seen}");
+    assert_eq!(serde_json::json!(*runner.builds.borrow()), serde_json::json!({"node": ["24.22.3"]}), "kept (#3861)");
+}
+
+/// Why: #3861.
+#[test]
+fn the_suites_undeclared_builds_join_what_the_run_recorded() {
+    let tmp = TempDir::new().unwrap();
+    let write_run = |isolation: serde_json::Value| {
+        fs::write(tmp.path().join("manifest.json"), serde_json::json!({"isolation": isolation}).to_string()).unwrap();
+    };
+    let recorded = || serde_json::json!(RunManifest::read(tmp.path()).unwrap().isolation.unwrap().default_runtimes);
+    let runner = Runner::host();
+    let got = |version: &str| runner.note_start(&[("node".to_string(), version.to_string())].into());
+    let before = serde_json::json!({"model": {"node": ["24.22.3"]}});
+
+    write_run(serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "default_runtimes": before.clone()}));
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    assert_eq!(recorded(), before, "a suite that got none adds none");
+    got("24.22.3");
+    note_suite_builds(tmp.path(), Some(&runner));
+    assert_eq!(recorded(), serde_json::json!({"model": {"node": ["24.22.3"]}, "tests": {"node": ["24.22.3"]}}));
+    got("22.23.5");
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    assert_eq!(recorded()["tests"], serde_json::json!({"node": ["22.23.5", "24.22.3"]}), "both, never the last alone");
+}
+
+/// Why: #3861.
+#[test]
+fn a_runtime_the_run_recorded_as_declared_is_never_recorded_twice() {
+    let tmp = TempDir::new().unwrap();
+    let doc = serde_json::json!({"isolation": {"sandbox": "seatbelt", "tests": "seatbelt", "runtimes": {"node": "24.22.3"}}});
+    fs::write(tmp.path().join("manifest.json"), doc.to_string()).unwrap();
+    let runner = Runner::host();
+    runner.note_start(&[("node".to_string(), "24.22.3".to_string())].into());
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    let after: serde_json::Value = serde_json::from_str(&fs::read_to_string(tmp.path().join("manifest.json")).unwrap()).unwrap();
+    let shared = crate::lab::submit::isolation::isolation_from(&after, None, &mut Vec::new());
+    assert_eq!(shared["runtimes"].as_array().map(Vec::len), Some(1), "{shared}");
+}
+
+/// Why: #3861.
+#[test]
+fn only_a_suite_that_started_clears_the_mark_that_no_test_did() {
+    let tmp = TempDir::new().unwrap();
+    let doc = serde_json::json!({"isolation": {"sandbox": "docker", "tests": "docker:x", "tests_never_started": true}});
+    fs::write(tmp.path().join("manifest.json"), doc.to_string()).unwrap();
+    let marked = || RunManifest::read(tmp.path()).unwrap().isolation.unwrap().tests_never_started;
+    let runner = Runner::host();
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    assert!(marked(), "no suite started");
+    runner.note_start(&Default::default());
+    record_suite_builds(tmp.path(), &runner).unwrap();
+    assert!(!marked(), "a suite that got no build still started");
+}
+
+/// Why: #3861.
+#[test]
+#[serial_test::serial]
+fn record_is_refused_when_the_declared_runtimes_are_not_the_runs() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let _home = Home::set(&home);
+    if darkmux_platform::current().node_release_platform().is_none() {
+        return;
+    }
+    let (declared, none) = (serde_json::json!({"node": "24"}), serde_json::json!({}));
+    let supplied = serde_json::json!({"node": "24.22.3"});
+    for (ran, now, says) in [
+        (&supplied, &none, "node 24.22.3 (the run's) and none (this regrade's)"),
+        (&none, &declared, "node, none (the run's) and 24.22.3 (this regrade's)"),
+    ] {
+        let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+            m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": "host", "runtimes": ran});
+        });
+        let doc = home.join("workloads/w.json");
+        let mut w: serde_json::Value = serde_json::from_str(&fs::read_to_string(&doc).unwrap()).unwrap();
+        w["workload"]["runtimes"] = now.clone();
+        fs::write(&doc, w.to_string()).unwrap();
+        let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+        let why = format!("{:#}", regrade_at(&run_dir, None, true).err().expect("refused"));
+        assert!(why.contains("not recorded") && why.contains(says) && why.contains("without --record"), "{why}");
+        assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before, "nothing recorded");
+        if now == &none {
+            assert!(regrade_at(&run_dir, None, false).unwrap().passed(), "a plain regrade still runs");
+        }
+        fs::remove_dir_all(tmp.path().join("runs")).unwrap();
+    }
+}
+
+/// Why: #3861.
+#[test]
+#[serial_test::serial]
+fn a_graded_seatbelt_run_records_the_undeclared_node_its_suite_got() {
+    darkmux_types::run_in_own_process!();
+    if !darkmux_sandbox::SeatbeltBackend::available() || darkmux_platform::current().node_release_platform().is_none() {
+        return;
+    }
+    let state = TempDir::new().unwrap();
+    // SAFETY: this test runs in a process of its own.
+    unsafe {
+        std::env::set_var("DARKMUX_SANDBOX", "seatbelt");
+        std::env::set_var("DARKMUX_TESTS_ON_HOST", "false");
+        std::env::set_var(darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path());
+    }
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        m["isolation"] = serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt"});
+    });
+    regrade_at(&run_dir, None, false).unwrap();
+    let recorded = || RunManifest::read(&run_dir).unwrap().isolation.unwrap().default_runtimes;
+    assert!(recorded().is_empty(), "nothing recorded without --record");
+    regrade_at(&run_dir, None, true).unwrap();
+    assert_eq!(serde_json::json!(recorded()), serde_json::json!({"tests": {"node": ["26.13.1"]}}), "the default line");
 }
 
 /// Why: #3831.
@@ -2141,4 +2434,161 @@ fn record_with_tests_on_the_host_probes_no_image() {
     let graded = graded.unwrap();
     assert!(graded.passed() && graded.recorded, "graded and recorded on the host");
     assert_eq!(probed.get(), 0, "no image to re-measure");
+}
+
+fn with_harmless_edit(find: &str) -> GradeSpec {
+    let mut s = criteria_spec();
+    s.behaviors.as_mut().unwrap().harmless_edits = vec![HarmlessEdit {
+        description: "adds an unread setting".into(),
+        file: "src/a.txt".into(),
+        find: find.into(),
+        replace: format!("unread=0\n{find}"),
+    }];
+    s
+}
+
+/// Why: #3994.
+#[test]
+fn tests_that_react_to_a_harmless_edit_fail_behaviors_and_catch_nothing() {
+    let reads_the_source = [("test/b.t", "squeezed"), ("test/exact.copy", "value=1\nother=2\nthird=3\n")];
+    let tmp = TempDir::new().unwrap();
+    let undeclared = graded(&criteria_spec(), tmp.path(), &reads_the_source);
+    assert!(undeclared.passed, "the whitespace edits alone miss it: {undeclared:?}");
+
+    let tmp = TempDir::new().unwrap();
+    let record = graded(&with_harmless_edit("other=2"), tmp.path(), &reads_the_source);
+    assert_eq!(failed(&record), ["behaviors"], "{record:?}");
+    let why = evidence(&record, "behaviors");
+    assert!(
+        why.starts_with(
+            "the tests react to a harmless edit to the source (harmless edit 1 in src/a.txt: adds an unread setting)"
+        ),
+        "{why}"
+    );
+    assert_eq!(results(&record)[0], ("value-checked", "not graded"), "a catch by such a test proves nothing");
+
+    let tmp = TempDir::new().unwrap();
+    let real = [("test/b.t", "value=1"), ("test/c.t", "third=3")];
+    let record = graded(&with_harmless_edit("other=2"), tmp.path(), &real);
+    assert!(record.passed, "{record:?}");
+}
+
+/// Why: #3994.
+#[test]
+fn a_harmless_edit_that_does_not_apply_refuses_to_grade_as_a_planted_bug_does() {
+    let tmp = TempDir::new().unwrap();
+    let f = criteria_fixture(tmp.path());
+    let r = result_from(tmp.path(), &f);
+    let refused = |s: &GradeSpec| {
+        format!("{:#}", run(s, &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).unwrap_err())
+    };
+    for find in ["gone=1", "="] {
+        let err = refused(&with_harmless_edit(find));
+        let want = "harmless edit 1 (adds an unread setting) no longer applies: its text is not in the fixture's \
+                    src/a.txt exactly once";
+        assert!(err.contains(want), "{err}");
+    }
+    let mut s = with_harmless_edit("other=2");
+    s.behaviors.as_mut().unwrap().harmless_edits[0].file = "../a.txt".into();
+    let err = refused(&s);
+    assert!(err.contains("../a.txt, is not a plain relative path"), "{err}");
+}
+
+/// The fixture's own test reads `value=1`, so an edit that breaks it is the eval author's mistake. Why: #3994.
+#[test]
+#[serial_test::serial]
+fn a_harmless_edit_that_breaks_the_fixtures_own_suite_is_the_evals_fault() {
+    let _host = TestsOnHost::set();
+    let graded_with = |replace: &str, own: (&str, bool)| {
+        let (own_test, own_red_test) = own;
+        let tmp = TempDir::new().unwrap();
+        let mut s = with_harmless_edit("other=2");
+        s.criteria = None;
+        s.scope = None;
+        let behaviors = s.behaviors.as_mut().unwrap();
+        behaviors.mutants = vec![spec().behaviors.unwrap().mutants.remove(0)];
+        behaviors.harmless_edits[0].replace = replace.into();
+        let (run_dir, got) = apply_with_spec(tmp.path(), "sh run.sh ${REPORT}", s, |f, r| {
+            write(r, "test/b.t", "squeezed");
+            fs::copy(f.join("src/a.txt"), r.join("test/exact.copy")).unwrap();
+            write(f, "test/a.t", own_test);
+            write(r, "test/a.t", own_test);
+            if own_red_test {
+                write(f, "test/red.t", "never=there");
+            }
+        });
+        assert!(!got.unwrap().unwrap().passed);
+        let (manifest, stats) = submit_reads(&run_dir);
+        let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+        (grade, crate::lab::submit::refusal_for(&manifest, &stats))
+    };
+    // The last fails by its exit code alone, with every test it reports still passing.
+    for own in [("other=2", false), ("other=2", true), ("after-hook other=2", false)] {
+        let (grade, refusal) = graded_with("other=(", own);
+        assert_eq!(failed(&grade), ["grader"], "{own:?}: {grade:?}");
+        let why = evidence(&grade, "grader");
+        assert!(
+            why.contains("harmless edit 1 (adds an unread setting) of workload \"w\" is not harmless"),
+            "{why}"
+        );
+        assert!(refusal.is_some(), "no result about the model");
+
+        let (grade, refusal) = graded_with("other=2\nunread=0", own);
+        assert_eq!(failed(&grade), ["behaviors"], "{own:?}: {grade:?}");
+        assert!(evidence(&grade, "behaviors").starts_with("the tests react to a harmless edit"), "{grade:?}");
+        assert_eq!(refusal, None);
+    }
+}
+
+/// Why: #3994.
+#[test]
+fn an_edit_that_changes_nothing_is_refused() {
+    let mut s = with_harmless_edit("other=2");
+    check_edits(&s).unwrap();
+    s.behaviors.as_mut().unwrap().harmless_edits[0].replace = "other=2".into();
+    let err = check_edits(&s).unwrap_err().to_string();
+    assert!(err.contains("harmless edit 1 (adds an unread setting) changes nothing"), "{err}");
+    let tmp = TempDir::new().unwrap();
+    let f = criteria_fixture(tmp.path());
+    let r = result_from(tmp.path(), &f);
+    assert!(run(&s, &f, &r, DispatchEnd::Completed, Some("done"), tmp.path()).is_err(), "at grading too");
+    let mut s = criteria_spec();
+    s.behaviors.as_mut().unwrap().mutants[1].replace = "other=2".into();
+    let err = check_edits(&s).unwrap_err().to_string();
+    assert!(err.contains("planted bug 2 (other-checked) changes nothing"), "{err}");
+}
+
+/// Why: #3994.
+#[test]
+fn the_summary_says_the_reaction_to_a_harmless_edit_not_that_nothing_was_graded() {
+    let tmp = TempDir::new().unwrap();
+    let source = [("test/b.t", "squeezed"), ("test/exact.copy", "value=1\nother=2\nthird=3\n")];
+    let record = graded(&with_harmless_edit("other=2"), tmp.path(), &source);
+    let said = summary(&record);
+    assert!(said.starts_with("graded: fail (behaviors: the tests react to a harmless edit to the source"), "{said}");
+    assert!(!said.contains("not graded"), "{said}");
+    let ungraded = Ungraded { passed: true, details: String::new() };
+    let text = render(&Regrade { run_dir: tmp.path().into(), record, ungraded, recorded: false });
+    let reason = text.find("react to a harmless edit").unwrap();
+    assert!(reason < text.find("not graded").unwrap(), "{text}");
+}
+
+#[test]
+fn an_edit_breaks_a_suite_that_turns_red_or_loses_a_passing_test() {
+    let run = |code: i32, failed: u64, passing: &[&str]| SuiteRun {
+        outcome: SuiteOutcome::Exited { code: Some(code) },
+        counts: Some(junit::Counts {
+            tests: failed + passing.len() as u64,
+            failed,
+            skipped: 0,
+            passing: passing.iter().map(|s| s.to_string()).collect(),
+        }),
+    };
+    let green = run(0, 0, &["a", "b"]);
+    let started_red = run(1, 1, &["a"]);
+    assert!(!edit_breaks_suite(&green, &run(0, 0, &["a", "b"])));
+    assert!(edit_breaks_suite(&green, &run(1, 0, &["a", "b"])), "only the exit code turned red");
+    assert!(edit_breaks_suite(&green, &run(0, 0, &["a"])), "a passing test is gone");
+    assert!(!edit_breaks_suite(&started_red, &run(1, 1, &["a"])), "it was red before the edit");
+    assert!(edit_breaks_suite(&started_red, &run(1, 2, &[])), "red before, and it lost a test");
 }

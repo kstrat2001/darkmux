@@ -554,6 +554,19 @@ impl ModelEndpoint {
             .unwrap_or_else(|| "(unnamed endpoint)".to_string())
     }
 
+    /// The `<your-...>` slot a shipped sample's `url` still holds: refused at use, never at preflight. Why: #4010.
+    pub fn unfilled_slot(&self) -> Option<&str> {
+        let url = self.url.as_deref().filter(|_| self.managed.is_none())?;
+        let rest = url.split_once("://")?.1;
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        authority.split(['.', ':', '@']).find(|part| is_slot(part)).or_else(|| slot_in(path))
+    }
+
+    /// Whether darkmux only sends requests here, answered for an unfilled sample too. Why: #4010.
+    pub fn is_served_elsewhere(&self) -> bool {
+        self.unfilled_slot().is_some() || self.kind() == Ok(EndpointKind::Unmanaged)
+    }
+
     /// THE classification. An unresolved reference is an error: a dangling id read as managed would send
     /// the request to LM Studio unannounced.
     pub fn kind(&self) -> Result<EndpointKind, EndpointError> {
@@ -585,6 +598,12 @@ impl ModelEndpoint {
             }
             (None, Some(_)) => EndpointKind::Unmanaged,
         };
+        if let Some(slot) = self.unfilled_slot() {
+            return Err(EndpointError(format!(
+                "darkmux: this endpoint's `url` still has the sample's `{slot}` in it. Fill it in, or delete the \
+                 endpoint and the profiles that name it, in profiles.json. (#4010)"
+            )));
+        }
         self.port_applies(kind)?;
         // A managed endpoint's address and request shape are the backend's; declaring others is refused.
         // Why: #2902.
@@ -832,6 +851,13 @@ impl ModelEndpoint {
 
     /// Coherence as written, with no I/O (credential presence is doctor's live check).
     pub fn validate(&self) -> Result<(), String> {
+        if self.unfilled_slot().is_some() {
+            return Ok(());
+        }
+        self.validate_filled()
+    }
+
+    fn validate_filled(&self) -> Result<(), String> {
         let kind = self.kind().map_err(|e| e.0)?;
         let dialect = self.resolved_dialect().map_err(|e| e.0)?;
         if let Some(u) = &self.url {
@@ -843,19 +869,22 @@ impl ModelEndpoint {
             return Err("`api_version` applies to an unmanaged endpoint's URL; a managed endpoint never sends it".to_string());
         }
         self.fields_the_dialect_sends(dialect)?;
-        if let Some(auth) = &self.auth {
-            // Why: #1312.
-            if auth.auth_type.is_some()
-                && auth.keychain.as_deref().unwrap_or("").is_empty()
-                && auth.key_env.as_deref().unwrap_or("").is_empty()
-            {
-                return Err("endpoint.auth.type is set but no credential source is declared: set \
+        self.auth_names_a_credential()?;
+        self.declarations_apply()
+    }
+
+    /// Why: #1312.
+    fn auth_names_a_credential(&self) -> Result<(), String> {
+        let blank = |s: &Option<String>| s.as_deref().unwrap_or("").is_empty();
+        match &self.auth {
+            Some(auth) if auth.auth_type.is_some() && blank(&auth.keychain) && blank(&auth.key_env) => {
+                Err("endpoint.auth.type is set but no credential source is declared: set \
                      endpoint.auth.keychain (a macOS Keychain item name) or endpoint.auth.key_env \
                      (the NAME of an env var holding the key)"
-                    .to_string());
+                    .to_string())
             }
+            _ => Ok(()),
         }
-        self.declarations_apply()
     }
 
     fn declarations_apply(&self) -> Result<(), String> {
@@ -954,6 +983,19 @@ pub fn url_host(url: &str) -> Option<String> {
     let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     is_hostport(hostport).then(|| hostport.to_string())
+}
+
+fn slot_in(path: &str) -> Option<&str> {
+    path.match_indices('<').find_map(|(at, _)| {
+        let end = at + path[at..].find('>')? + 1;
+        Some(&path[at..end]).filter(|part| is_slot(part))
+    })
+}
+
+fn is_slot(part: &str) -> bool {
+    part.strip_prefix('<')
+        .and_then(|p| p.strip_suffix('>'))
+        .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
 /// Why: #3399.
@@ -1825,6 +1867,29 @@ mod tests {
         assert_eq!(readable_host("https://tok@[::1]:/v1").as_deref(), Ok("[::1]"));
         assert_eq!(readable_host("http://studio.local:8080/v1").as_deref(), Ok("studio.local:8080"));
         assert_eq!(ModelEndpoint::managed_lmstudio().host_problem(), None);
+    }
+
+    /// Why: #4010.
+    #[test]
+    fn an_unfilled_sample_url_refuses_only_the_work_that_uses_it() {
+        let ep = |url: &str| ModelEndpoint { url: Some(url.into()), ..Default::default() };
+        for url in [
+            "https://<your-resource>.cognitiveservices.azure.com/openai/deployments/<your-deployment>",
+            "https://real.cognitiveservices.azure.com/openai/deployments/<your-deployment>",
+            "https://real.cognitiveservices.azure.com/openai/deployments/prod-<your-deployment>-2",
+        ] {
+            let sample = ep(url);
+            assert_eq!(sample.host_problem(), None, "{url}: no preflight refusal");
+            assert_eq!(sample.validate(), Ok(()), "{url}: no warning on every load");
+            assert_eq!(sample.hardware_basis(), HardwareBasis::Unusable, "{url}: vouches for no machine");
+            for err in [sample.kind().unwrap_err(), sample.chat_url().unwrap_err()] {
+                assert!(err.0.contains("`<your-") && err.0.contains("Fill it in"), "{url}: {err}");
+            }
+        }
+        for url in ["https://a>b<c.example/v1", "https://<.example/v1", "https://tok<x@api%2eanthropic.com/v1"] {
+            assert!(ep(url).host_problem().is_some(), "{url}: not a placeholder, so still refused outright");
+        }
+        assert!(ep("https://studio.local/v1").kind().is_ok());
     }
 
     /// Why: #3448.

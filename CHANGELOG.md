@@ -14,6 +14,68 @@ darkmux release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fresh `darkmux init` can dispatch again.** Since 5.9.0, the sample hosted endpoint in a new `profiles.json` failed the endpoint host check, so every dispatch, mission launch and lab run refused to start until the sample was deleted. An endpoint whose `url` still has a `<your-...>` slot now refuses only the work that uses it, on existing installs too (#4010).
+- **`darkmux init` no longer picks the utility model as the worker** because darkmux had it loaded (#4010).
+
+## [5.15.0] - 2026-12-24
+
+`lab grade` and `lab run` judge a model's tests more fairly. A test marked as a known failure no longer
+fails a green suite, a check that could not be graded is no longer called missed, and an eval can catch
+tests that only read the source code.
+
+A workload at schema 1.4 needs this version. darkmux 5.0 to 5.14 refuse one, and while a fixture that
+holds one is registered they refuse to start any lab run, naming the file. Upgrade before you register
+the newest versions of the darkmux evals.
+
+### Added
+
+- **A workload can list edits that keep behavior (#3994).** `verify.grade.behaviors.harmless_edits`,
+  beside `mutants`, takes `{description, file, find, replace}` entries, such as a renamed local. The
+  grader applies each to a copy, and when the suite goes red on one the `behaviors` check fails,
+  saying the tests react to a harmless edit to the source: a test that reads the source with its
+  whitespace removed passed before. A `find` that is not in the fixture's file exactly once is
+  refused, as a mutant's is, and an edit or mutant that changes nothing is refused before any model
+  loads. When the fixture's own passing tests fail on the edit too, the grade is an error naming the
+  workload, not a fail for the model. Each edit costs one more run of the suite. Workload schema 1.4
+  (additive); darkmux 5.0 to 5.14 refuse a workload that declares it.
+
+### Fixed
+
+- **A failing `todo` test no longer turns a green suite red (#3994).** Node's JUnit report marks such
+  a test both skipped and failed, and the grader counted the failure. It now counts as skipped, never
+  as a pass, and on its own a skipped or `todo` test does not catch a planted bug (a `todo` that throws
+  after it returned still can: Node fails its whole file). Before, a suite
+  whose only tests of a behavior were `todo` passed the `behaviors` check. A kept run's verdict can
+  change either way when it is graded again.
+- **A criterion that could not be graded is no longer recorded as missed (#3994).** When the suite is
+  red, or not portable, without any planted bug, or its tests react to an edit that keeps behavior, the
+  criteria that planted bugs decide are recorded with `not_graded: true` (coding-task schema 12), and
+  `lab grade` lists them apart from the missed ones. `passed` stays false for them, so an older reader
+  fails closed. A suite that is green in place and red from another path no longer has its planted
+  bugs graded: each would have read as caught. The evals site takes only passed or not passed for
+  each declared criterion, so `lab submit` still shares these as not passed and says which they are.
+- **A refused reply cap names the setting that lowers it (#3994).** When an endpoint refuses a one-call
+  run whose workload sets `replyRoom: "context"` because the reply cap is above the model's output
+  limit, the error keeps the endpoint's words and names the profile key to set,
+  `profiles.<name>.models[<i>].max_output_tokens`, and its file.
+
+## [5.14.0] - 2026-12-22
+
+Evals run without Docker on a Mac, and local servers other than LM Studio can finish long runs. A
+workload declares the Node, Python or PostgreSQL it needs and darkmux supplies its own pinned build.
+A reply cut off at its output limit, or a tool call the server refuses, no longer ends a run on a
+server such as Genie. The Seatbelt sandbox reaches much less of your Mac.
+
+Behavior change: a mission config whose task ids hold characters outside `[a-z0-9_-]` is now refused
+(#3741).
+
+Known limit: on a server that restarts a cut-off turn (Genie, `mlx_lm.server`, vLLM), a reply cap far
+below what the answer needs still gives poor results. With Qwen3.8-27B on Genie, a cap of 4,000
+tokens answered cleanly in 3 of 3 runs, 700 gave missing or repeated text in 3 of 3, and 300 never
+finished. The default cap, 32,000, is not affected in the runs made so far (#3975).
+
 ### Added
 
 - **A workload declares its runtimes, and darkmux supplies them (#3831).** A workload document
@@ -38,6 +100,17 @@ darkmux release.
   A run from before run manifest 1.4 carries `isolation: null`. The bundle is format 8 when any
   run recorded its isolation; a bundle of older runs only is the format it was, byte for byte. A
   site that reads up to 7 refuses an 8.
+- **A lab run records the Node darkmux picked for it (#3861).** Under Seatbelt or Landlock a workload
+  that declares no Node still runs darkmux's default managed Node, chosen from the project's own
+  `.nvmrc`, `.node-version` or `engines.node`. The run's manifest now records the exact build each
+  part got, as `isolation.default_runtimes` (`model` for the dispatch, `tests` for the verify command
+  and the grader's suite, a recorded regrade included), and `lab submit` shares it in `runtimes`, so
+  a Node 22 run and a Node 24 run no longer land in the same unknown bucket. A run that got two
+  builds of it shares neither, and `lab submit` says so. A build is named for the model or the tests
+  only when a process that got it started: a run in which no test command and no suite started is
+  marked `isolation.tests_never_started`, and `lab submit` shares no `tests` use for it. `lab grade
+  --record` refuses, before grading, a workload whose declared runtimes are no longer the run's,
+  naming the difference.
 - **A Docker lab run measures its declared runtimes in its image (#3832).** At `lab run`'s
   preflight, before any model loads, each runtime the workload declares is read in the image the
   run's work runs in (`node --version`, `python3 --version`, in a contained run). A version the
@@ -73,10 +146,14 @@ darkmux release.
   a sandbox can read any System V object whose mode lets its user in, and remove it, which
   crash-restarts a host PostgreSQL whose semaphores it removes; PostgreSQL cannot run without the
   grant (its macOS build uses System V semaphores, and its shared memory makes a System V interlock
-  segment). When such a sandbox ends, however it ends, the objects its own PostgreSQL declares (its
+  segment). When such a sandbox ends, however it ends, a PostgreSQL whose data folder is in
+  the sandbox's tmp is shut down first, though `pg_ctl` starts it in a session of its own (#3977; one
+  whose data folder is in the workspace keeps running); then the objects that server declares (its
   `postmaster.pid` under the sandbox's tmp: the segment it created, and the sets after its data
   folder's inode whose magic semaphore its postmaster set) are freed, a killed server's included, and nothing that
-  existed when the sandbox started; whatever else a sandbox leaves stays in the kernel (#3867).
+  existed when the sandbox started; whatever else a sandbox leaves stays in the kernel (#3867), such as
+  the dynamic shared memory of a server that was killed instead of asked to stop, unless its `initdb` was given
+  `-c dynamic_shared_memory_type=mmap`.
   Landlock
   cannot give it a short enough path yet: `lab run` refuses such a workload under Landlock at its
   preflight, and `lab doctor` warns. Under Docker a declared PostgreSQL is measured in the image as
@@ -84,6 +161,36 @@ darkmux release.
 
 ### Fixed
 
+- **A sandbox that fails while it is being made leaves nothing behind (#3854).** Under Seatbelt and
+  Landlock, a write that failed partway (a full disk, a quota) could leave a state directory that
+  darkmux neither listed nor removed, and the name was refused as "exists" until it was deleted by
+  hand. The directory is now removed on such a failure, and under Landlock also when the sandbox
+  cannot record its start, as under Seatbelt.
+- **Sandbox messages name the sandbox and machine they are about (#3849).** The note that a workload's
+  pinned image is not used named Seatbelt under Landlock too, and a preview stopped for listening
+  beyond the loopback said "this Mac" on every machine.
+- **`darkmux init` asks before it changes an existing `config.json` (#3962).** Since 5.12 a re-run
+  added every default setting the file lacked and said so afterwards. It now names them and asks on
+  the terminal; a no, or an empty answer, leaves the file byte-identical. With no terminal to ask on
+  (a script, an agent, a pipe) the file is left alone, and the output says how many settings are
+  missing and how to add them. `--dry-run` says what it would ask, and `--force` is not a yes. The
+  engine `init` finds answering is likewise recorded in an existing `config.json` only after a yes,
+  to a question that names everything it writes; `--engine-url` still records without one. With
+  several engines answering, Enter at the menu now records none instead of the first. A first `init` still writes the full file, and
+  skills refresh whatever the answer.
+  An existing `profiles.json` is asked about too: on a re-run, `init` names the worker and utility
+  model changes it would make and writes them only after a yes. With no terminal it leaves the file
+  and lists them. A registry `init` creates in the same run is still filled without a question.
+  Each file has its own consent: when `config.json` is missing but `profiles.json` exists, `init`
+  creates the config and still asks before it adds an engine or models to `profiles.json`.
+  `--dry-run` also says a real run would ask before any change to the models when only the shipped
+  utility model binding is left for `init` to change.
+- **`darkmux init` says exactly what it writes to `profiles.json` (#3962).** `--dry-run --engine-url`
+  names the model changes the run makes without a question, instead of saying it would ask. A question
+  names the profiles that still hold `<your-worker-model-id>`, and only those are filled; the file's
+  `_comment` stays as it is. A profile named `utility` is no longer taken for the utility model binding,
+  which could leave the file invalid. An edit that would not parse, or would change anything else, is
+  refused. The engine menu promises no write that `init` would then refuse.
 - **A server that ends a stream over a malformed tool call ends the turn, not the dispatch
   (#3839).** Genie 0.4.0 parses tool calls itself and, on a malformed one, sends an error
   event and ends the stream ("The model called 'read_file' which is not among the offered
@@ -113,8 +220,9 @@ darkmux release.
   the stall budget as an empty one does, so a model re-emitting its last output escalates
   (`escalation_intra_turn_stall_exhausted`) instead of spinning. The
   request LM Studio is sent for a cut-off turn is unchanged (pinned by a golden taken before this
-  change). What is proven: every request and stitch above against scripted endpoints in the test
-  suite; no run against a server that restarts has been made yet. An unregistered value is
+  change). It is proven against scripted endpoints in the test suite and by a full
+  pepper-grinder run on Genie with Qwen3.8-27B, which recovered from a call cut at 32,000 tokens.
+  An unregistered value is
   refused at preflight and failed in `darkmux doctor`, and so is one on an endpoint written inline
   in a mission step's `config.endpoint` (with an unregistered `hardware` there, which nothing
   checked before). `profile list --json`'s `ModelEndpoint` gains an optional `assistant_prefill`
@@ -134,11 +242,39 @@ darkmux release.
   inside the reply's own think block was banked twice and sent back twice, on LM Studio too. On an
   endpoint that restarts a turn, a thought from a separate reasoning field no longer appears in the
   final answer, and text with no think markup after such a thought is the answer.
+- **A cut-off thought is no longer delivered with the answer (#3966).** On an endpoint that
+  continues a cut-off turn, the reasoning came out in front of an answer that followed it, and on
+  any endpoint a last reply holding only reasoning was added to an answer already begun. A turn that
+  never answered still hands over its reasoning, and the runtime's log now says that is what it is.
+- **A cut-off thought repeated several times in one reply stays out of the answer (#3960).** On an
+  endpoint that restarts a cut-off turn, a reply that was only the thought three or more times over
+  could be delivered as answer text.
+- **A quoted `</think>` in a cut-off reply is text, not markup (#3965).** An answer or a thought that
+  quotes the tag is no longer split there, and a think block opened after the thought closed stays
+  out of the answer on an endpoint that continues the turn.
+- **A literal `</think>` in a code block or a code span no longer splits a cut-off turn (#3965).** The
+  part of the answer in front of the tag was dropped as reasoning.
+- **A limit that stops a turn mid-answer hands over the answer without the reasoning (#3966).** On an
+  endpoint that continues a cut-off turn, the cumulative token cap and the context-window limit
+  delivered the reasoning in front of the answer text.
+- **A cut-off turn on an endpoint that reports no `usage` now reaches its limits (#3074).** Its calls
+  counted as zero tokens, so reasoning that kept being cut off could go on without end. Such a call
+  now counts at the runtime's estimate, four bytes of returned text to a token, toward the
+  context-window limit and the cumulative token cap.
 - **An LM Studio reached by `url` now gets the note, not the prefill (#3833).** Only a managed LM
   Studio defaults to `continues`; an endpoint darkmux reaches by `url` defaults to `restarts`,
   whatever serves it, so an LM Studio on another machine declared that way gets the note. That
   works, but loses the mid-sentence continuation. Declare it in `profiles.json`:
   `"endpoints": { "<id>": { "url": "http://<host>:1234/v1", "assistant_prefill": "continues" } }`.
+- **A restarted reply that re-quotes the answer no longer duplicates it (#3857).** Where the endpoint
+  restarts a cut-off turn, a reply cut off again before its re-quote reached the end of the banked
+  answer was kept as new text. It now adds nothing and spends the stall budget, and a reply that
+  restates the whole banked answer is trimmed at any length, even when the cut fell inside a word.
+- **A line of code repeated across a cut is kept (#3859).** One or two whole lines of code that repeat
+  where a turn was cut were dropped as a re-quote. A repeated clause of prose still is.
+- **An empty call no longer adds a second instruction to the cut-off-turn note (#3858).** The stall
+  nudge asked for a final answer in the message that asked the model to continue. Where the note
+  carries the turn, it now goes alone.
 - **Runtime notes go in ahead of a live cut-off turn (#3833).** A note added between a cut and its
   continuation was appended after the handed-back turn, which ended it, so the model restarted
   even on LM Studio: a drained feedback note (the soft inactivity warning, a reasoning-loop
@@ -165,6 +301,12 @@ darkmux release.
 
 ### Security
 
+- **A hosted call never sends its API key through a proxy in clear (#3963).** With `http_proxy` or
+  `ALL_PROXY` set, a call to an `http://` endpoint with `auth` (or with a user and password in its
+  URL) went through that proxy, which could read the key. Such a call now goes straight to the
+  endpoint. https calls and calls with no key still use the proxy. If the endpoint is reachable only
+  through the proxy, the call now fails to connect, and the error says why no proxy was used and
+  that an `https://` URL uses it. Errors for a failed call no longer show a user and password from the URL.
 - **Behavior change: mission ids are held to `[a-z0-9_-]`, at most 128 characters (#3741).** A grown
   task's id comes from a step's output, and one holding `/` and `..` wrote its records outside the
   mission directory. A mission config's own id and its phase, task and step ids, the ids a `grow`
@@ -200,10 +342,14 @@ darkmux release.
   (installed JDKs), kept as runtime code with none installed to measure; a JDK elsewhere under
   `/Library/Java` is no longer readable. A side effect: the `xcrun` shims (`/usr/bin/git`,
   `python3`) keep their cache in the sandbox's own `TMPDIR`, so five `git` calls in a new sandbox
-  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: `launchctl kickstart`
-  starts any loaded agent of the user's that is not running, outside the sandbox (running what
-  its plist says; `kickstart -k`, a restart, is refused), and
-  the Python IPC names are the user's (a `/psm_` name's random part is 8 hex digits).
+  take about 2.5 s instead of 13.5 s. What Seatbelt still cannot hold: the
+  Python IPC names are the user's (a `/psm_` name's random part is 8 hex digits).
+- **A Seatbelt sandbox cannot run `launchctl` (#3870).** `launchctl kickstart` could start a loaded
+  agent of the user's outside the sandbox. The sandbox may neither run `/bin/launchctl` nor read it
+  to make a copy.
+- **A Seatbelt sandbox without a local server cannot create System V objects (#3867).** Message
+  queues are refused in every Seatbelt sandbox; shared memory and semaphores are refused unless the
+  workload declares PostgreSQL. Objects left behind stayed in the kernel until a restart.
 
 ## [5.13.2] - 2026-12-20
 
@@ -5865,6 +6011,8 @@ hand are in the one-time upgrade skill (`docs/upgrade/darkmux-upgrade/SKILL.md`)
   does. `FLOW_SCHEMA_VERSION` unchanged at 1.52.0; `RULES_SCHEMA_VERSION`
   unchanged at 3.0.0.
 
+[5.15.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.15.0
+[5.14.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.14.0
 [5.13.2]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.2
 [5.13.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.1
 [5.13.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.13.0

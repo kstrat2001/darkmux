@@ -52,9 +52,21 @@ pub(crate) struct Dispatched {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// What the dispatch's host sandbox got. Why: #3861.
+    pub runtimes: darkmux_crew::managed_toolchain::Supplied,
 }
 
 impl Dispatched {
+    pub(crate) fn of(result: darkmux_crew::dispatch::DispatchResult) -> (Self, Option<std::path::PathBuf>) {
+        let dispatched = Self {
+            exit_code: result.exit_code,
+            stdout: result.stdout,
+            stderr: result.stderr,
+            runtimes: result.runtimes,
+        };
+        (dispatched, result.out_dir)
+    }
+
     pub(crate) fn end(&self) -> DispatchEnd {
         DispatchEnd::from_dispatch(self.exit_code, &self.stdout)
     }
@@ -68,6 +80,26 @@ impl Dispatched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: #3861.
+    #[test]
+    fn a_dispatchs_facts_carry_the_builds_its_sandbox_got() {
+        use darkmux_types::session_id::{RunId, SessionId};
+        let node: darkmux_crew::managed_toolchain::Supplied = [("node".to_string(), "22.23.5".to_string())].into();
+        let (d, out) = Dispatched::of(darkmux_crew::dispatch::DispatchResult {
+            exit_code: 3,
+            stdout: "out".into(),
+            stderr: "err".into(),
+            session_id: SessionId::adhoc(RunId::lab("r").unwrap(), "coder", "s"),
+            execution: None,
+            runtimes: node.clone(),
+            out_dir: Some("/o".into()),
+            trajectory: None,
+        });
+        assert_eq!((d.exit_code, d.stdout.as_str(), d.stderr.as_str()), (3, "out", "err"));
+        assert_eq!(d.runtimes, node);
+        assert_eq!(out, Some("/o".into()));
+    }
     use crate::lab::manifest::RunManifest;
 
     const ESCALATED: &str = r#"{"result":"escalation_compaction_reread_loop","final_assistant":"x"}"#;

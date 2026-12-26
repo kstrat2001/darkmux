@@ -114,7 +114,7 @@ docker build --build-arg DARKMUX_VERSION="$(darkmux --version | awk '{print $2}'
 darkmux init                # writes ~/.darkmux/config.json + ~/.darkmux/profiles.json,
                             # installs agent skills (incl. /darkmux-bootstrap, a guided
                             # first-time setup workflow you run in your Claude Code
-                            # session after install). Never overwrites existing files.
+                            # session after install). Never overwrites a value you set.
 ```
 
 If `cargo` is already on your PATH, skip Step 1. The `source "$HOME/.cargo/env"` line is the one most often missed by first-time-Rust users. Without it, a fresh `cargo install` fails with `command not found: cargo` in the same shell that just ran the rustup installer.
@@ -138,7 +138,7 @@ Or edit `~/.darkmux/profiles.json` directly and replace each `<your-worker-model
 
 ### Configuration
 
-`darkmux init` also writes **`~/.darkmux/config.json`**, your one place to configure darkmux. It's self-documenting: every common setting is written with its default visible, so you tune the file instead of hunting through docs.
+`darkmux init` also writes **`~/.darkmux/config.json`**, your one place to configure darkmux. It's self-documenting: every common setting is written with its default visible, so you tune the file instead of hunting through docs. `init` never changes an existing `config.json` without asking, unless you pass `--engine-url`, which sets `default_engine` in it: when the file lacks default settings (a newer release added some, or `darkmux config set` wrote it first), it names them and asks on the terminal before adding them. With no terminal to ask on (a script, an agent, a pipe), the file stays as it is, and `init` says how many settings are missing and how to add them (`darkmux init --dry-run` lists them). `--force` is not a yes. Refreshing the skills works the same whatever you answer.
 
 ```json
 {
@@ -294,6 +294,7 @@ Under `seatbelt` or `landlock` there is no image: a dispatch runs this machine's
 
 - **Your home's toolchains are not there.** A dispatch's `PATH` is the system's (under Seatbelt, Homebrew's `/opt/homebrew/bin` and `/usr/local/bin` too), with darkmux's own toolchains first. Nothing else under your home is readable, so a toolchain installed there (`~/.nvm`, rustup's `~/.cargo/bin`, `~/.local/bin`, pyenv or rbenv shims) does not run in a dispatch or a contained command (a lab run's verify command or grader suite, the mods gate). A client preview under Seatbelt is different: its recipe's programs are found on the `PATH` `darkmux client serve` runs with and their folders granted read-only, but a version manager's shim is refused (put the real install's `bin` on `PATH`).
 - **darkmux supplies Node.js itself.** On first need, darkmux downloads a pinned Node.js release from `nodejs.org` with `curl` (so that first run needs `curl` and access to `nodejs.org`), checks it against its pinned SHA-256 and installs it atomically under `~/.darkmux/toolchains/<runtime>-<version>-<platform>/`; later runs reuse it. The version is the one the workspace declares (`.nvmrc`, then `.node-version`, then `package.json`'s `engines.node`), else the default LTS line (26). Builds are pinned for macOS and glibc Linux, on arm64 and x64. A version the project declares must be had: when it cannot be (offline, a version or machine with no pinned build, musl Linux included, a checksum that does not match), the sandbox is refused. One the project does not declare is best effort: when it cannot be had, the sandbox runs without Node, with a warning. A host or unverified binary is never used in its place. Python is supplied only where a lab workload declares it (`workload.runtimes`), from a pinned `python-build-standalone` build. Each fetch writes `toolchain.fetch`, then `toolchain.ready` or `toolchain.error`, to the flow records.
+- **Under Seatbelt, `diff <(...)` fails with Apple's `diff`.** `/usr/bin/diff` copies a pipe to a temporary file at a fixed `/tmp` path, whatever `TMPDIR` says, and the sandbox does not let it write there. The error names the input instead: `diff: /dev/fd/63: Operation not permitted`. Piping into `diff -` fails the same way. Write the two inputs to files in `$TMPDIR` and compare those, or install Homebrew's `diffutils` (`brew install diffutils`), whose `diff` comes first on a dispatch's `PATH`. Process substitution itself works: `cat <(...)` and `comm <(...) <(...)` are fine (#3868).
 - **`--image` is refused.** Such a sandbox runs this machine's programs, not an image; the refusal names the way back to Docker (`darkmux config set runtime.sandbox docker`).
 - **Restart a long-running darkmux after an upgrade.** A dispatch runs the runtime of the executable its process started from, and only while that same file is still there. A process whose executable was replaced since it started (an upgrade, a reinstall, `brew cleanup`), most often the `darkmux serve` daemon, refuses to dispatch until it restarts.
 

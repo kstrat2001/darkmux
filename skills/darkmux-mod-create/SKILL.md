@@ -219,14 +219,14 @@ operator's own hook files on 2026-09-05:
 jq -c 'select(.action == "dispatch.tool"
               and .payload.tool_name == "create_finding"
               and .payload.ok == true)
-       | {key: (.session_id + "/" + (.payload.emit_seq|tostring)),
+       | {key: (.execution_id + "/" + (.payload.emit_seq|tostring)),
           mission: .mission_id, file: .payload.emitted.file, why: .payload.emitted.why}' \
   ~/.darkmux/flows/$(date +%F).jsonl
 ```
 
 **The finding key is not a field on the record** — it is composed:
-`session_id + "/" + payload.emit_seq`. Confirmed against the live store, whose
-directories are named by `session_id` with one numbered subdirectory per
+`execution_id + "/" + payload.emit_seq`. Confirmed against the live store, whose
+directories are named by `execution_id` with one numbered subdirectory per
 `emit_seq`.
 
 The same filter works on an outbox file (the lines are the same records), which

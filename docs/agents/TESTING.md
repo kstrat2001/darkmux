@@ -121,6 +121,11 @@ lint and both `release-verify.yml` jobs record the tree they passed
 squash, a re-dispatch) skips its heavy steps, and its summary names the run that
 is the evidence. Read that run, not the skip, when you need the test output.
 
+In `ci.yml` the `what changed` job makes that decision on Linux, along with the
+paths filters (#4004). A "(macos-latest)" job with nothing to do then runs on
+Linux and reports green under its usual name; its evidence is in the `what
+changed` summary. If that job fails or gives no answer, every Mac job runs.
+
 ## Releasing — the gate, and where the steps live
 
 **Cutting a release? Invoke the `darkmux-point-release` skill and follow it.

@@ -234,23 +234,27 @@ fn a_claim_skips_every_existing_dir_and_surfaces_other_errors() {
 
 
 fn ack_endpoint() -> u16 {
+    endpoint_answering("200 OK", serde_json::json!({
+        "choices": [{ "message": { "content": "ack" } }],
+        "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+    }))
+}
+
+fn endpoint_answering(status: &'static str, reply: serde_json::Value) -> u16 {
+    let body = reply.to_string();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let body = body.clone();
             std::thread::spawn(move || {
                 use std::io::{Read, Write};
                 let mut buf = [0u8; 16384];
                 let _ = stream.read(&mut buf);
-                let body = serde_json::json!({
-                    "choices": [{ "message": { "content": "ack" } }],
-                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
-                })
-                .to_string();
                 let _ = stream.write_all(
                     format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     )
@@ -260,6 +264,45 @@ fn ack_endpoint() -> u16 {
         }
     });
     port
+}
+
+/// Why: #3994.
+#[test]
+#[serial_test::serial]
+fn a_refused_reply_cap_names_the_profile_key_that_lowers_it() {
+    let said = |message: &str, reply_room: bool| {
+        let port = endpoint_answering("400 Bad Request", serde_json::json!({"error": {"message": message}}));
+        let mut w = serde_json::json!({"id": "p3994", "provider": "prompt", "role": "pr-reviewer", "prompt": "say ack"});
+        if reply_room {
+            w["replyRoom"] = serde_json::json!("context");
+        }
+        let lab = Lab::new(
+            &format!(
+                r#"{{"default_profile":"stub","profiles":{{"stub":{{"default_model":"stub-model","models":[
+                    {{"id":"other","n_ctx":8000,"endpoint":"stub"}},
+                    {{"id":"stub-model","n_ctx":200000,"max_output_tokens":190000,"endpoint":"stub"}},
+                    {{"id":"stub-model","n_ctx":200000,"max_output_tokens":64000,"endpoint":"stub"}}]}}}},
+                    "endpoints":{{"stub":{{"url":"http://127.0.0.1:{port}"}}}}}}"#
+            ),
+            &[w],
+        );
+        let o = lab.run("p3994", 1).unwrap().remove(0);
+        assert!(!o.ok);
+        (o.notes.join(" "), lab.profiles.clone())
+    };
+    let refusal = "max_tokens: 190000 > 64000, which is the maximum allowed number of output tokens for stub-model";
+    let (notes, file) = said(refusal, true);
+    assert!(notes.contains(&format!("HTTP 400: {refusal}")), "the endpoint's own words are kept: {notes}");
+    assert!(notes.contains("`profiles.stub.models[1].max_output_tokens`") && notes.contains(&file), "{notes}");
+
+    for other in ["Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead", "max_tokens must be greater than thinking.budget_tokens"] {
+        let (notes, _) = said(other, true);
+        assert!(notes.contains(other) && !notes.contains("max_output_tokens"), "{notes}");
+    }
+    let (notes, _) = said("messages: at least one message is required", true);
+    assert!(notes.contains("at least one message") && !notes.contains("max_output_tokens"), "{notes}");
+    let (notes, _) = said(refusal, false);
+    assert!(notes.contains(refusal) && !notes.contains("max_output_tokens"), "the key sets no other cap: {notes}");
 }
 
 /// Why: #2982.

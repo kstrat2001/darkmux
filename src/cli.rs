@@ -446,7 +446,10 @@ pub(crate) enum Cmd {
     /// One-command setup: install skills, optionally add session-start hook
     /// and CLAUDE.md integration so Claude Code knows about darkmux. Safe to
     /// re-run; refreshes the bundled skills after a darkmux upgrade (`darkmux doctor`
-    /// flags stale darkmux-* skills and points here).
+    /// flags stale darkmux-* skills and points here). Never changes an existing
+    /// config.json without asking, unless you pass --engine-url: when it lacks
+    /// default settings, `init` names them and asks on the terminal before
+    /// adding them; with no terminal it adds none and says how many are missing.
     Init {
         /// Add a SessionStart hook to ~/.claude/settings.json that runs
         /// `darkmux machine status` so Claude sees the current stack at
@@ -464,16 +467,19 @@ pub(crate) enum Cmd {
         /// Overwrite existing skills / hook entries, including a locally
         /// edited darkmux-* skill. Without --force, an edited (or
         /// unrecognized-provenance) darkmux-* skill is left alone even on a
-        /// refresh: only an unmodified one refreshes silently.
+        /// refresh: only an unmodified one refreshes silently. It does not
+        /// answer yes for config.json: `init` still asks before changing it.
         #[arg(long, short = 'f')]
         force: bool,
-        /// Show what would be installed without writing.
+        /// Show what would be installed, and what would be asked, without
+        /// writing or asking.
         #[arg(long, short = 'n')]
         dry_run: bool,
         /// Record the OpenAI-compatible server at this URL (its `/v1` root;
         /// `/v1` is added to a bare host) as this machine's engine, when it
         /// answers `GET /v1/models`. Without it, `init` records the engine it
-        /// finds answering in a config it creates, and keeps an existing one.
+        /// finds answering in a config it creates, asks before recording it
+        /// in an existing one, and keeps an engine already chosen.
         #[arg(long, value_name = "URL")]
         engine_url: Option<String>,
         /// Add an installed engine darkmux starts servers for (`tensorfold`

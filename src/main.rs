@@ -29,6 +29,7 @@ pub use darkmux_hardware as hardware;
 pub use darkmux_heuristics as heuristics;
 mod init;
 mod init_engine;
+mod init_registry_text;
 mod init_detect;
 pub use darkmux_lab::lab;
 mod lab_cli;
@@ -1609,17 +1610,6 @@ fn print_init_detected(report: &init::InitReport) -> bool {
     matches!(outcome, init_detect::AddOutcome::Refused(_))
 }
 
-fn print_init_config(report: &init::InitReport, dry_run: bool) {
-    let Some(p) = report.config_path.as_ref() else { return };
-    if !report.config_completed.is_empty() {
-        println!("{}", init::config_completed_line(p, &report.config_completed, dry_run));
-    } else if report.config_already_present {
-        println!("config: already present at {}", p.display());
-    } else if report.config_created {
-        println!("config: created at {} (machine_id seeded — edit to set Redis, dirs, runtime knobs)", p.display());
-    }
-}
-
 fn print_init_skills(report: &init::InitReport) {
     println!(
         "skills targets: {}",
@@ -1708,7 +1698,8 @@ fn print_init_registry(report: &init::InitReport) {
     init::registry_lines(p, report).iter().for_each(|l| println!("{l}"));
     let has_it = report.models_engine.as_deref().map_or("LM Studio has it".to_string(), |n| format!("`{n}` lists it"));
     if let Some(id) = report.worker_model_filled.as_deref() {
-        println!("worker model: `{id}` ({has_it}; every worker profile now names it, edit {} to change)", p.display());
+        let profiles = init::named_profiles(&report.worker_profiles_filled);
+        println!("worker model: `{id}` ({has_it}; now set in {profiles}, edit {} to change)", p.display());
     } else if let Some(reason) = report.worker_model_unfilled_reason.as_deref() {
         println!("worker model: not set. {reason}");
     }
@@ -1721,8 +1712,11 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
     print_init_engine(&report, dry_run);
     let add_refused = print_init_detected(&report);
     print_init_registry(&report);
-    print_init_config(&report, dry_run);
+    if let Some(line) = init::config_line(&report) {
+        println!("{line}");
+    }
     print_init_skills(&report);
+    let first_fix = init::first_fix(&report);
     if let Some(p) = report.hook_added {
         if report.hook_already_present {
             println!("hook: already present in {}", p.display());
@@ -1755,14 +1749,8 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
             n += 1;
             println!("  {n}. {text}");
         };
-        // Names the registry this run used: DARKMUX_HOME moves it. Why: #3143.
-        if report.worker_model_unfilled_reason.is_some() {
-            let path = report
-                .profile_registry_path
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "the profile registry".to_string());
-            step(&format!("Edit {path} to point at a downloaded model (`lms ls` lists them)"));
+        if let Some(fix) = first_fix.as_deref() {
+            step(fix);
         }
         first_steps(
             darkmux_types::config_access::sandbox_with_source().ok().map(|(v, _)| v),
@@ -1883,6 +1871,9 @@ fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
 }
 
 fn endpoint_label(ep: &darkmux_types::ModelEndpoint) -> String {
+    if ep.unfilled_slot().is_some() {
+        return "a sample, not filled in".to_string();
+    }
     match ep.kind() {
         // The backend's own token, so a Tensorfold endpoint never reads as LM Studio. Why: #3448.
         Ok(darkmux_types::EndpointKind::Managed(backend)) => {
@@ -2030,6 +2021,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             session_id: test_session("s"),
+            runtimes: Default::default(),
             execution: Some(execution.clone()),
             out_dir: None,
             trajectory: None,

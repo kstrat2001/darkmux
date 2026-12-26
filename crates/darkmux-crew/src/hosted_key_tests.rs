@@ -158,3 +158,87 @@ fn a_line_break_in_the_key_cannot_add_a_curl_option() {
     let request = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(!request.lines().any(|l| l.to_ascii_lowercase().starts_with("x-injected")), "{request}");
 }
+
+/// Only these proxy variables are set. The caller runs in its own process, and serial.
+fn set_proxy_env(vars: &[(&str, &str)]) {
+    // SAFETY: the caller's own process, and serial.
+    unsafe {
+        for name in ["http_proxy", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"] {
+            std::env::remove_var(name);
+        }
+        for (name, value) in vars {
+            std::env::set_var(name, value);
+        }
+    }
+}
+
+/// A server whose reply says `who` answered, and the requests it got.
+fn named_server(who: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = serve(move |r| {
+        let _ = tx.send(r.to_string());
+        answer(200, &serde_json::json!({"choices": [{"message": {"content": who}}]}).to_string())
+    });
+    (url, rx)
+}
+
+fn answered_by(url: &str, auth: Option<&(String, String)>) -> String {
+    let body = serde_json::json!({"model": "m", "messages": []});
+    let reply = remote_chat_completion(url, auth, &body, 10, None).unwrap();
+    reply.pointer("/choices/0/message/content").and_then(|c| c.as_str()).unwrap().to_string()
+}
+
+fn origin(url: &str) -> &str {
+    url.trim_end_matches("/v1/chat/completions")
+}
+
+/// Why: #3963.
+#[test]
+#[serial_test::serial]
+fn only_a_keyed_plain_http_call_skips_the_environments_proxy() {
+    darkmux_types::run_in_own_process!();
+    let (proxy, at_proxy) = named_server("proxy");
+    let (endpoint, _at_endpoint) = named_server("endpoint");
+    for var in ["http_proxy", "all_proxy", "ALL_PROXY"] {
+        set_proxy_env(&[(var, origin(&proxy))]);
+        for (header, value) in [("api-key", KEY.to_string()), ("Authorization", format!("Bearer {KEY}"))] {
+            assert_eq!(answered_by(&endpoint, Some(&(header.to_string(), value))), "endpoint", "{var} {header}");
+        }
+        let with_userinfo = endpoint.replacen("http://", &format!("http://user:{KEY}@"), 1);
+        assert_eq!(answered_by(&with_userinfo, None), "endpoint", "{var} userinfo");
+        assert!(at_proxy.try_recv().is_err(), "{var}: the proxy saw a keyed request");
+        assert_eq!(answered_by(&endpoint, None), "proxy", "{var}: a keyless request keeps the proxy");
+        assert!(at_proxy.try_recv().is_ok(), "{var}");
+    }
+}
+
+/// Why: #3963.
+#[test]
+#[serial_test::serial]
+fn a_keyed_https_call_keeps_the_proxy_which_sees_only_connect() {
+    darkmux_types::run_in_own_process!();
+    let (proxy, at_proxy) = named_server("proxy");
+    set_proxy_env(&[("https_proxy", origin(&proxy))]);
+    let text = format!("{:#}", call("https://endpoint.invalid/v1/chat/completions", "api-key", KEY));
+    let request = at_proxy.recv_timeout(Duration::from_secs(10)).expect("the proxy was asked");
+    assert!(request.starts_with("CONNECT endpoint.invalid:443") && !request.contains(KEY), "{request}");
+    assert!(!text.contains("no key over plain http"), "{text}");
+}
+
+/// Why: #3963.
+#[test]
+#[serial_test::serial]
+fn a_keyed_call_that_cannot_connect_says_why_no_proxy_was_used() {
+    darkmux_types::run_in_own_process!();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let proxy = "http://proxyuser:proxypass@127.0.0.1:9";
+    set_proxy_env(&[("http_proxy", proxy)]);
+    let err = call(&format!("http://user:userpass@{closed}/v1/chat/completions"), "api-key", KEY);
+    let text = format!("{err:#}");
+    assert!(text.contains(&format!("could not connect to http://{closed}/")), "{text}");
+    assert!(text.contains("`http_proxy` is set") && text.contains("`https://`"), "{text}");
+    for secret in [KEY, "userpass", "proxyuser", "proxypass"] {
+        assert!(!text.contains(secret), "{secret}: {text}");
+    }
+    assert!(!call_may_have_spent(&err), "nothing was sent");
+}

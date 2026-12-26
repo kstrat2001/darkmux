@@ -40,7 +40,7 @@
   <div class="wrap">
     <h2>Why this exists</h2>
     <p>The rest of a coding workflow is already automated through frontier sessions: a bot account authors PRs, a darkmux review posts CI-shaped findings, and the only thing left is the daily context switch to actually decide. <code>darkmux acp</code>'s agent panel is where the review lands, so the deciding step belongs there too, not in a browser tab.</p>
-    <p>The architecture keeps one line firm: <strong>GitHub never enters darkmux core.</strong> The binary has no GitHub credential, sends no GitHub API calls, and knows nothing about pull requests as a concept. Every verb below is a plain shell command that invokes the OPERATOR's own <code>gh</code> (the same posture as the existing <code>lms</code> shell-out), assembled into the standard <code>procedural.shell</code> step kind (see the <a href="missions.html">missions guide</a> for that graph model). What darkmux contributes is generic, reusable structure around that shell-out:</p>
+    <p>The architecture keeps one line firm: <strong>GitHub never enters darkmux core.</strong> The binary holds no GitHub credential and never posts, approves or merges anything on GitHub. Every verb below is a plain shell command that invokes the OPERATOR's own <code>gh</code> (the same posture as the existing <code>lms</code> shell-out), assembled into the standard <code>procedural.shell</code> step kind (see the <a href="missions.html">missions guide</a> for that graph model). What darkmux contributes is generic, reusable structure around that shell-out:</p>
     <ul>
       <li>a per-verb allowlist, so a config can't run at all until the operator names it explicitly;</li>
       <li>a permission dialog on state-changing verbs, rendered from facts your own config gathers;</li>
@@ -55,12 +55,12 @@
     <h3>1. The allowlist (<code>cmd.enabled</code> / <code>cmd.allowed</code>)</h3>
     <p>darkmux ships an <code>enabled</code>-gated config block, same shape as <code>redis</code>/<code>audit</code>/every other feature block: <code>darkmux init</code> writes it visible and off.</p>
     <pre><code>{
-  "gh": {
+  "cmd": {
     "enabled": false,
     "allowed": []
   }
 }</code></pre>
-    <p>A config opts into the gate by declaring a <code>cmd</code> name at its top level (schema 2.3): <code>"cmd": "pr-merge"</code>. Before darkmux runs a SINGLE step of that config's graph, on EITHER entry point (the panel's <code>/mission launch</code>, or a bare <code>darkmux mission launch pr-merge</code> from the terminal), it checks <code>cmd.enabled == true</code> and that <code>"pr-merge"</code> is listed in <code>cmd.allowed</code>. Fails closed on both: the block off refuses everything regardless of the list; a verb absent from the list refuses even with the block on.</p>
+    <p>A config opts into the gate by declaring a <code>cmd</code> name at its top level: <code>"cmd": "pr-merge"</code>. Before darkmux runs a SINGLE step of that config's graph, on EITHER entry point (the panel's <code>/mission launch</code>, or a bare <code>darkmux mission launch pr-merge</code> from the terminal), it checks <code>cmd.enabled == true</code> and that <code>"pr-merge"</code> is listed in <code>cmd.allowed</code>. Fails closed on both: the block off refuses everything regardless of the list; a verb absent from the list refuses even with the block on.</p>
     <pre><code>darkmux config set cmd.enabled true
 darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
     <p>The second command REPLACES the whole list (there is no incremental add today), so name every verb you want live. <code>darkmux doctor</code> shows the resolved state:</p>
@@ -86,8 +86,8 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
     <p>In Zed this renders as a native <code>session/request_permission</code> dialog whose body is <code>gather</code>'s own output, verbatim. The example <code>pr-approve</code>/<code>pr-merge</code> verbs below gather exactly the facts the operator needs to decide without leaving the panel:</p>
     <ul>
       <li><strong>CI by conclusion, not completion.</strong> A check can be <code>status: COMPLETED</code> with <code>conclusion: FAILURE</code>; the gather step counts failed/pending checks separately and reports <code>FAILURE</code>/<code>PENDING</code>/<code>SUCCESS</code> accordingly, never conflating "finished" with "passed."</li>
-      <li><strong>The review verdict.</strong> The most recent posted comment matching darkmux's own review footer ("Automated review"), or "none" if the crew never reviewed this PR.</li>
-      <li><strong>The adjudication state.</strong> Whether that review carried the default advisory tagline ("Advisory, not a merge gate") or a custom attribution an operator might use to mark a higher-tier confirmation.</li>
+      <li><strong>The review verdict.</strong> The most recent pull request review headed <code>### darkmux review</code>, or "none" if darkmux never reviewed this PR.</li>
+      <li><strong>The adjudication state.</strong> Whether that review carries an "Advisory, not a merge gate" line. darkmux doesn't add that line itself: launch the review with <code>--param attribution="Advisory, not a merge gate."</code> to get one, or adjust this check to your own convention.</li>
       <li><strong>PR/branch provenance.</strong> Number, head branch, base branch, URL.</li>
     </ul>
   </div>
@@ -96,7 +96,7 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
 <section>
   <div class="wrap">
     <h2>3. The audit record</h2>
-    <p>Every EXECUTED command command (a config that reached the allowlist gate and actually ran, whatever its outcome) emits one flow record: <code>category: audit</code>, <code>action: "gh.verb.executed"</code>, with the verb name, a best-effort PR number (the first token typed after the slash command), the worktree it ran from, whether the operator confirmed a gate, and success/failure, all in <code>payload</code>. This is the same audit-trail convention <code>darkmux flow note --source adjudication</code> already uses, not a parallel channel; it reads through the ordinary <code>/flow</code> viewer.</p>
+    <p>Every executed command (a config that reached the allowlist gate and actually ran, whatever its outcome) emits one flow record: <code>category: audit</code>, <code>action: "gh.verb.executed"</code>, with the verb name, a best-effort PR number (the first token typed after the slash command), the worktree it ran from, whether the operator confirmed a gate, and success/failure, all in <code>payload</code>. This is the same audit-trail convention <code>darkmux flow note --source adjudication</code> already uses, not a parallel channel; it shows in the ordinary viewer.</p>
   </div>
 </section>
 
@@ -116,7 +116,7 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
     <pre><code>{
   "id": "pr-list",
   "name": "PR List",
-  "schema_version": "2.3",
+  "schema_version": "4.1",
   "cmd": "pr-list",
   "phases": [
     {
@@ -134,7 +134,7 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
     }
   ]
 }</code></pre>
-    <p>No gate, no <code>reads</code>: listing is not a consequential act, so it only needs the allowlist. <code>accepts_args: false</code> says the command takes no text after its name, and radio enforces it: trailing words the routing model carried over are dropped rather than handed to a command with nowhere to put them. Leave the field out (the default) for any verb that does read an argument. Live output looks like:</p>
+    <p>No gate, no <code>reads</code>: listing is not a consequential act, so it only needs the allowlist. No task here reads <code>__panel_args__</code>, so the command takes no text after its name, and radio drops any trailing words. A verb that does take an argument adds <code>"reads": ["__panel_args__"]</code> to its task, as the next one does. Live output looks like:</p>
     <pre><code>#1777  feat(acp): cancellation, session pruning, and the chunk-noise filter  [acp/1684-remainder]  @kstrat2001
 #1757  docs(guide): radio — full v2.6 surface  [docs/radio-guide] (draft)  @kstrat2001</code></pre>
 
@@ -143,7 +143,7 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
     <pre><code>{
   "id": "pr-info",
   "name": "PR Info",
-  "schema_version": "2.3",
+  "schema_version": "4.1",
   "cmd": "pr-info",
   "inputs": [
     { "name": "args", "required": false,
@@ -159,7 +159,7 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
           "id": "show-pr-step",
           "kind": "procedural.shell",
           "config": {
-            "command": "PR=\"$DARKMUX_STEP_INPUT___PANEL_ARGS__\"\nif [ -z \"$PR\" ]; then PR=$(gh pr view --json number -q .number); fi\ngh pr view \"$PR\" --json number,title,headRefName,baseRefName,url,statusCheckRollup,comments -q '\n  . as $pr\n  | ($pr.statusCheckRollup // []) as $checks\n  | ($checks | map(select(.status==\"COMPLETED\" and (.conclusion==\"SUCCESS\" or .conclusion==\"SKIPPED\" or .conclusion==\"NEUTRAL\" | not))) | length) as $failed\n  | ($checks | map(select(.status!=\"COMPLETED\")) | length) as $pending\n  | (if ($checks|length)==0 then \"NO CHECKS REPORTED\"\n     elif $failed>0 then \"FAILURE (\\($failed) check(s) failed)\"\n     elif $pending>0 then \"PENDING (\\($pending) check(s) still running)\"\n     else \"SUCCESS (\\($checks|length) checks, all conclusion==SUCCESS/SKIPPED/NEUTRAL)\" end) as $ci\n  | ([$pr.comments[]? | select(.body|test(\"Automated review\"))] | last) as $review\n  | (if $review == null then \"no darkmux review posted on this PR\"\n     elif ($review.body|test(\"Advisory, not a merge gate\")) then \"advisory only, no higher-tier adjudication recorded\"\n     else \"custom attribution present, read the comment before treating this as a higher-tier sign-off\" end) as $adjudication\n  | \"ci: \\($ci)\\nreview: \\(if $review==null then \"none\" else ($review.body|split(\"\\n\")[0]) end)\\nadjudication: \\($adjudication)\\npr: #\\($pr.number) \\($pr.headRefName) -> \\($pr.baseRefName)\\nurl: \\($pr.url)\"\n'\n"
+            "command": "PR=\"$DARKMUX_STEP_INPUT___PANEL_ARGS__\"\nif [ -z \"$PR\" ]; then PR=$(gh pr view --json number -q .number); fi\ngh pr view \"$PR\" --json number,title,headRefName,baseRefName,url,statusCheckRollup,reviews -q '\n  . as $pr\n  | ($pr.statusCheckRollup // []) as $checks\n  | ($checks | map(select(.status==\"COMPLETED\" and (.conclusion==\"SUCCESS\" or .conclusion==\"SKIPPED\" or .conclusion==\"NEUTRAL\" | not))) | length) as $failed\n  | ($checks | map(select(.status!=\"COMPLETED\")) | length) as $pending\n  | (if ($checks|length)==0 then \"NO CHECKS REPORTED\"\n     elif $failed>0 then \"FAILURE (\\($failed) check(s) failed)\"\n     elif $pending>0 then \"PENDING (\\($pending) check(s) still running)\"\n     else \"SUCCESS (\\($checks|length) checks, all conclusion==SUCCESS/SKIPPED/NEUTRAL)\" end) as $ci\n  | ([$pr.reviews[]? | select(.body|test(\"### darkmux review\"))] | last) as $review\n  | (if $review == null then \"no darkmux review posted on this PR\"\n     elif ($review.body|test(\"Advisory, not a merge gate\")) then \"advisory only, no higher-tier adjudication recorded\"\n     else \"no advisory line, read the review before treating it as a sign-off\" end) as $adjudication\n  | \"ci: \\($ci)\\nreview: \\(if $review==null then \"none\" else ($review.body|split(\"\\n\")[0]) end)\\nadjudication: \\($adjudication)\\npr: #\\($pr.number) \\($pr.headRefName) -> \\($pr.baseRefName)\\nurl: \\($pr.url)\"\n'\n"
           }
         }]
       }]
@@ -181,7 +181,7 @@ pr: #1749 formula-2.5.1 -> main
 url: https://github.com/kstrat2001/darkmux/pull/1749</code></pre>
 
     <h3><code>pr-approve.json</code> and <code>pr-merge.json</code>: gather, then a gated act</h3>
-    <p><code>/approve</code>'s real use is a colleague's PR: GitHub itself forbids self-approval, so this verb is for reviewing OTHER sessions' work. Both configs share the exact <code>gather</code> task above; only the second task differs. <code>pr-approve.json</code>'s executor:</p>
+    <p><code>/approve</code>'s real use is a colleague's PR: GitHub itself forbids self-approval, so this verb is for reviewing OTHER sessions' work. Both configs reuse the <code>pr-info</code> task above with its <code>id</code> changed from <code>show-pr</code> to <code>gather</code>; only the second task differs. <code>pr-approve.json</code>'s executor:</p>
     <pre><code>{
   "id": "post-approval",
   "depends_on": ["gather"],
@@ -207,7 +207,7 @@ url: https://github.com/kstrat2001/darkmux/pull/1749</code></pre>
     }
   }]
 }</code></pre>
-    <p>Both extract the PR number back out of <code>gather</code>'s OWN already-fetched output, read from its file in <code>$DARKMUX_STEP_INPUTS_DIR</code>, which holds it whole at any size (the <code>$DARKMUX_STEP_INPUT_GATHER</code> variable is unset for an output too large for the environment; see <a href="missions.html#shell-step-inputs">the missions guide</a>) (a single source of truth: no second <code>gh pr view</code> call, and the number the executor acts on is provably the same one the dialog just showed) rather than re-reading the raw panel args. The full configs (<code>id</code>, <code>schema_version</code>, <code>cmd</code>, <code>inputs</code>, <code>panel</code>) wrap around these two tasks the exact same way <code>pr-info.json</code> does above.</p>
+    <p>Both extract the PR number back out of <code>gather</code>'s OWN already-fetched output, read from its file in <code>$DARKMUX_STEP_INPUTS_DIR</code>, which holds it whole at any size (the <code>$DARKMUX_STEP_INPUT_GATHER</code> variable is unset for an output too large for the environment; see <a href="missions.html#shell-step-inputs">the missions guide</a>) (a single source of truth: no second <code>gh pr view</code> call, and the number the executor acts on is provably the same one the dialog just showed) rather than re-reading the raw panel args. The full configs (<code>id</code>, <code>schema_version</code>, <code>cmd</code>, <code>inputs</code>, <code>phases</code>) wrap around these two tasks the exact same way <code>pr-info.json</code> does above.</p>
     <p>The <code>[ -n "$PR" ] || exit 1</code> line guards against an empty extraction: <code>gh pr view ""</code> and <code>gh pr merge "" --squash</code> both silently fall back to resolving the CURRENT branch's PR rather than erroring, so if you tune <code>gather</code>'s output format and the <code>grep</code>/<code>sed</code> pattern above stops matching, this line is what stands between "nothing happened" and "the session branch's own PR got merged instead of the one the dialog showed."</p>
   </div>
 </section>

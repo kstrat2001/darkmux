@@ -856,6 +856,7 @@ impl WorkloadProvider for ToolBenchProvider {
         let mut owned_trials: Vec<(usize, u32, TaskScore, TrajStats, Option<u64>)> = Vec::new();
         let mut refused_artifacts: Vec<crate::providers::coding_task::RefusedArtifact> = Vec::new();
         let mut envelope_model: Option<String> = None;
+        let mut builds = crate::lab::manifest::Builds::new();
 
         for (ti, task) in tasks.iter().enumerate() {
             for trial in 0..trials_per_task {
@@ -864,7 +865,7 @@ impl WorkloadProvider for ToolBenchProvider {
 
                 let session_id = SessionId::adhoc(run.clone(), &role, format!("{}-t{trial}", task.id));
                 eprintln!("darkmux: tool-bench dispatch {} (trial {trial})", task.id);
-                let (stdout, stderr, exit_code, out_dir) = dispatch_task(
+                let (dispatched, out_dir) = dispatch_task(
                     &role,
                     &task.prompt,
                     &session_id,
@@ -880,19 +881,20 @@ impl WorkloadProvider for ToolBenchProvider {
                     &sandbox,
                 )?;
 
+                crate::lab::runtimes::keep(&mut builds, &dispatched.runtimes);
                 let trial_rel = format!("tasks/{}-t{trial}", task.id);
                 let trial_dir = run_dir.join(&trial_rel);
-                keep_trial_reply(&trial_dir, &stdout, &stderr)?;
+                keep_trial_reply(&trial_dir, &dispatched.stdout, &dispatched.stderr)?;
                 let traj_text = out_dir
                     .as_deref()
                     .map(|out| keep_trial_trajectory(out, &trial_dir, &trial_rel, &mut refused_artifacts))
                     .unwrap_or_default();
 
-                let meta = envelope_meta_with_exit(&stdout, exit_code);
+                let meta = envelope_meta_with_exit(&dispatched.stdout, dispatched.exit_code);
                 if envelope_model.is_none() {
                     envelope_model.clone_from(&meta.model);
                 }
-                let reply = extract_reply(&stdout);
+                let reply = extract_reply(&dispatched.stdout);
                 let stats = analyze_trajectory(&traj_text);
                 let score = score_task(task, &meta, &reply, &stats);
                 eprintln!("darkmux:   {} → {}", task.axis, score_words(&score));
@@ -942,8 +944,11 @@ impl WorkloadProvider for ToolBenchProvider {
         let summary = render_summary(&trial_refs, trials_per_task, &scores_path);
         println!("{summary}");
 
-        let isolation = trials_isolation(loaded, sandbox.clone().map(|s| s.kind));
-        crate::providers::coding_task::announce_image_not_used(&isolation);
+        let isolation = crate::lab::manifest::RunIsolation {
+            default_runtimes: crate::lab::runtimes::undeclared(&wl.runtimes, &builds, &Default::default()),
+            ..trials_isolation(loaded, sandbox.clone().map(|s| s.kind))
+        };
+        crate::providers::coding_task::announce_image_not_used(&isolation, sandbox.as_ref().ok().map(|s| s.kind));
         RunManifest {
             // v3: a trial keeps no `metrics.json`; its counts are in its `trajectory.jsonl`.
             schema_version: Some(3),
@@ -1079,7 +1084,7 @@ fn dispatch_task(
     dispatch_fn: &ToolBenchDispatchFn,
     sandbox: &std::result::Result<darkmux_sandbox::Selection, String>,
     // The raw exit code, which the infra rule needs. Why: #2685.
-) -> Result<(String, String, i32, Option<PathBuf>)> {
+) -> Result<(crate::lab::dispatch_end::Dispatched, Option<PathBuf>)> {
     use darkmux_crew::dispatch::DispatchOpts;
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
     let opts = DispatchOpts {
@@ -1121,7 +1126,7 @@ fn dispatch_task(
         lab_inputs: Some(lab_inputs),
     };
     let result = (dispatch_fn)(opts).context("internal-runtime dispatch via tool-bench")?;
-    Ok((result.stdout, result.stderr, result.exit_code, result.out_dir))
+    Ok(crate::lab::dispatch_end::Dispatched::of(result))
 }
 
 /// The image's runtimes only where the trials ran in it; darkmux's builds only on the host. Why: #3112, #3832.
@@ -1845,6 +1850,7 @@ not json — tolerated
             .to_string(),
             stderr: String::new(),
             session_id: darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::lab("r").unwrap(), "coder", "s"),
+            runtimes: Default::default(),
             execution: None,
             // With no out dir the trajectory copy is skipped, so the mock needs no runtime files.
             out_dir: None,
@@ -1868,8 +1874,11 @@ not json — tolerated
         let kinds: Arc<Mutex<Vec<Option<BackendKind>>>> = Arc::new(Mutex::new(Vec::new()));
         let captured = kinds.clone();
         let provider = ToolBenchProvider::with_dispatch(Arc::new(move |opts: DispatchOpts| {
-            captured.lock().unwrap().push(opts.sandbox.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.kind));
-            mock_ok_result()
+            let mut kinds = captured.lock().unwrap();
+            kinds.push(opts.sandbox.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.kind));
+            let version = if kinds.len() == 1 { "22.23.5" } else { "24.22.3" };
+            let runtimes = [("node".to_string(), version.to_string())].into();
+            mock_ok_result().map(|r| DispatchResult { runtimes, ..r })
         }));
         provider
             .run(&loaded, run_dir.path(), sandbox_dir.path(), &Profile::default(), "default", None, None,
@@ -1878,7 +1887,14 @@ not json — tolerated
         let kinds = kinds.lock().unwrap().clone();
         assert!(!kinds.is_empty() && kinds.iter().all(|k| *k == Some(BackendKind::Seatbelt)), "{kinds:?}");
         let manifest = RunManifest::read(run_dir.path()).unwrap();
-        assert_eq!(manifest.isolation.and_then(|i| i.sandbox).as_deref(), Some("seatbelt"));
+        let isolation = manifest.isolation.unwrap();
+        assert_eq!(isolation.sandbox.as_deref(), Some("seatbelt"));
+        assert!(kinds.len() > 1, "more than one trial");
+        assert_eq!(
+            serde_json::json!(isolation.default_runtimes),
+            serde_json::json!({"model": {"node": ["22.23.5", "24.22.3"]}}),
+            "every trial's build (#3861)"
+        );
     }
 
     /// Why: #3832.
@@ -2067,6 +2083,7 @@ not json — tolerated
                 stdout: String::new(),
                 stderr: "container exited".into(),
                 session_id: darkmux_types::session_id::SessionId::adhoc(darkmux_types::session_id::RunId::lab("r").unwrap(), "coder", "s"),
+                runtimes: Default::default(),
                 execution: None,
                 out_dir: None,
                 trajectory: None,

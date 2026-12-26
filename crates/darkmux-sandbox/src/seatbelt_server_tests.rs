@@ -331,6 +331,211 @@ fn a_tmpdir_too_long_for_a_socket_is_refused_by_name() {
     );
 }
 
+/// A daemon in a session of its own, as `pg_ctl start` leaves one: `<cwd> <deaf>`, its pid on stdout.
+/// Asked to quit (`SIGQUIT`), it leaves `<its program>.asked`. `<deaf>` 2 stays in the foreground, ignores
+/// `SIGTERM` and leaves `<its program>.ready`.
+const DAEMON: &str = r#"#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+static char asked[2048];
+static void quit(int s) { creat(asked, 0600); _exit(0); }
+int main(int c, char **v) {
+  snprintf(asked, sizeof asked, "%s.asked", v[0]);
+  if (chdir(v[1])) return 1;
+  signal(SIGQUIT, v[2][0] == '1' ? SIG_IGN : quit);
+  if (v[2][0] == '2') {
+    char ready[2048]; snprintf(ready, sizeof ready, "%s.ready", v[0]);
+    signal(SIGTERM, SIG_IGN); creat(ready, 0600); alarm(60);
+    for (;;) pause();
+  }
+  pid_t p = fork();
+  if (p) { printf("daemon %d\n", p); return 0; }
+  setsid(); close(0); close(1); close(2); alarm(60);
+  for (;;) pause();
+}
+"#;
+
+/// [`DAEMON`] built as `<dir>/<name>`: what the kernel calls a process's program is its file.
+fn daemon_named(dir: &Path, name: &str) -> PathBuf {
+    let (source, program) = (dir.join("daemon.c"), dir.join(name));
+    std::fs::write(&source, DAEMON).unwrap();
+    let built = Command::new("/usr/bin/cc").arg(&source).arg("-o").arg(&program).status().unwrap();
+    assert!(built.success(), "cc could not build the test's daemon");
+    program
+}
+
+fn daemon_in(said: &str) -> Daemon {
+    let pid = said.lines().find_map(|l| l.strip_prefix("daemon "));
+    Daemon(pid.unwrap_or_else(|| panic!("no daemon started: {said}")).to_string())
+}
+
+/// A [`DAEMON`]'s pid, killed when dropped.
+struct Daemon(String);
+
+impl Daemon {
+    fn outside(program: &Path, cwd: &Path) -> Self {
+        let out = Command::new(program).arg(cwd).arg("0").output().unwrap();
+        daemon_in(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn alive(&self) -> bool {
+        Command::new("/bin/kill").args(["-0", &self.0]).stderr(Stdio::null()).status().unwrap().success()
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = Command::new("/bin/kill").args(["-KILL", &self.0]).stderr(Stdio::null()).status();
+    }
+}
+
+/// (#3977) A server in a session of its own ends with its sandbox: asked, made to when it is deaf,
+/// and when the sandbox deleted its data folder.
+#[test]
+#[serial_test::serial]
+fn a_postgres_in_a_session_of_its_own_ends_with_its_sandbox() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let _state = StateDir::new();
+    let built = tempfile::TempDir::new().unwrap();
+    let program = daemon_named(built.path(), "postgres");
+    for (case, deaf, after) in [("asked", "0", "true"), ("deaf", "1", "true"), ("deleted", "0", "rm -rf \"$TMPDIR/pg\"")] {
+        let mut p = server(&format!("darkmux-server-own-session-{case}"), true);
+        p.mounts.push(crate::Mount { host: built.path().into(), at: "/unused".into(), access: crate::Access::ReadOnly });
+        p.entrypoint = Some("/bin/sh".into());
+        let program = canonical(&program);
+        p.command = vec!["-c".into(), format!("mkdir -p \"$TMPDIR/pg/data\"; '{}' \"$TMPDIR/pg/data\" {deaf}; {after}", program.display())];
+        let daemon = daemon_in(&ran(&p));
+        assert!(!daemon.alive(), "{case}: PostgreSQL outlived its sandbox");
+    }
+}
+
+/// (#3977) darkmux ending a running sandbox asks a server in its own process group too, before killing the group.
+#[test]
+#[serial_test::serial]
+fn ending_a_running_sandbox_asks_its_postgres_before_killing_it() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    type End = fn(&SandboxHandle) -> Command;
+    let ends: [(&str, End); 3] = [
+        ("stop", |h| SeatbeltBackend.stop(h, std::time::Duration::from_secs(1))),
+        ("kill", |h| SeatbeltBackend.kill(h)),
+        ("remove", |h| SeatbeltBackend.remove(h)),
+    ];
+    for (how, end) in ends {
+        let _state = StateDir::new();
+        let built = tempfile::TempDir::new().unwrap();
+        let program = canonical(&daemon_named(built.path(), "postgres"));
+        let mut p = server(&format!("darkmux-server-asked-by-{how}"), true);
+        p.mounts.push(crate::Mount { host: built.path().into(), at: "/unused".into(), access: crate::Access::ReadWrite });
+        p.entrypoint = Some("/bin/sh".into());
+        p.command = vec!["-c".into(), format!("'{}' \"$TMPDIR\" 2; true", program.display())];
+        let (mut create, handle) = SeatbeltBackend.create(&p);
+        assert!(create.status().unwrap().success(), "{how}");
+        let mut started = SeatbeltBackend.start(&handle).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !built.path().join("postgres.ready").exists() {
+            assert!(std::time::Instant::now() < until, "{how}: the server never started");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(end(&handle).status().unwrap().success(), "{how} failed against a running sandbox");
+        let _ = started.wait();
+        assert!(built.path().join("postgres.asked").exists(), "{how} killed the server unasked");
+        assert!(!dir_of(&p.name).unwrap().exists(), "{how} left its directory");
+    }
+}
+
+/// (#3977) A program that starts its server again each time it ends does not hold the kill up: the orphan
+/// reaper gives one 10 s (`DOCKER_CALL_BOUND`).
+#[test]
+#[serial_test::serial]
+fn a_sandbox_that_restarts_its_postgres_is_killed_in_time() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let _state = StateDir::new();
+    let built = tempfile::TempDir::new().unwrap();
+    let program = canonical(&daemon_named(built.path(), "postgres"));
+    let mut p = server("darkmux-server-restarted", true);
+    p.mounts.push(crate::Mount { host: built.path().into(), at: "/unused".into(), access: crate::Access::ReadWrite });
+    p.entrypoint = Some("/bin/sh".into());
+    p.command = vec!["-c".into(), format!("while :; do '{}' \"$TMPDIR\" 2; done", program.display())];
+    let (mut create, handle) = SeatbeltBackend.create(&p);
+    assert!(create.status().unwrap().success());
+    let mut started = SeatbeltBackend.start(&handle).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    while !built.path().join("postgres.ready").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let asked = std::time::Instant::now();
+    assert!(SeatbeltBackend.kill(&handle).status().unwrap().success());
+    let took = asked.elapsed();
+    let _ = started.wait();
+    assert!(took < std::time::Duration::from_secs(8), "the kill took {took:?}");
+    assert!(!dir_of(&p.name).unwrap().exists());
+}
+
+/// (#3977) The memory watch stops the program, never the launcher's own cleanup after it.
+fn a_local_server_over_its_memory_limit_is_cleaned_up() {
+    for round in 0..3 {
+        let _state = StateDir::new();
+        let mut p = server(&format!("darkmux-server-over-memory-{round}"), true);
+        p.limits.memory = Some("60m".into());
+        let hog = "if (!fork) { my $x = q(x) x 300_000_000; sleep 30; exit }";
+        p.command = vec!["-e".into(), FAKE_POSTGRES.replace("else { sleep 30 }", &format!("else {{ {hog} sleep 30 }}")), "serve".into()];
+        let (mut cmd, _) = SeatbeltBackend.run(&p);
+        let out = cmd.output().unwrap();
+        let fixture = fixture_in(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|| panic!("{out:?}"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(137), "{stderr}");
+        assert!(stderr.lines().last().is_some_and(|l| l.contains("over the 60 MiB")), "not the last line: {stderr}");
+        assert!(!dir_of(&p.name).unwrap().exists(), "its directory was left");
+        assert!(freed(&[fixture]), "its System V objects were left");
+    }
+}
+
+/// (#3977) Only a `postgres` working in the sandbox's own `tmp` is ended: never another program there,
+/// nor a `postgres` elsewhere, whatever pid the sandbox wrote in a `postmaster.pid`.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_ends_no_process_but_its_own_postgres() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let root = tempfile::TempDir::new().unwrap();
+    let postgres = daemon_named(root.path(), "postgres");
+    let other = daemon_named(root.path(), "postgres_exporter");
+    let d = canonical(root.path()).join("box");
+    let data = d.join("tmp/pg/data");
+    let beside = d.join("tmp-of-another");
+    for dir in [&data, &beside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(d.join("ipc-before"), "").unwrap();
+    let own = Daemon::outside(&postgres, &data);
+    let elsewhere = Daemon::outside(&postgres, root.path());
+    let beside = Daemon::outside(&postgres, &beside);
+    let person = Daemon::outside(&other, &data);
+    std::fs::write(data.join("postmaster.pid"), format!("{}\n", elsewhere.0)).unwrap();
+    let rm = Command::new("/bin/sh")
+        .args(["-c", &format!("d=$1\n{RM_DIR}"), "sh", &d.to_string_lossy()])
+        .env("PATH", DEFAULT_PATH)
+        .status()
+        .unwrap();
+    assert!(rm.success() && !d.exists());
+    assert!(!own.alive(), "the sandbox's own postgres was left running");
+    assert!(root.path().join("postgres.asked").exists(), "it was killed unasked: only a clean shutdown frees all it made");
+    assert!(elsewhere.alive(), "a postgres named by a forged postmaster.pid was killed");
+    assert!(beside.alive(), "a postgres beside the sandbox's tmp was killed");
+    assert!(person.alive(), "another program in the sandbox's tmp was killed");
+}
+
 /// (#3834) A real PostgreSQL 16 (Homebrew) runs and is SIGKILLed in a local server's sandbox;
 /// its objects are freed. Opt-in: `--run-ignored only`.
 #[test]
@@ -1055,6 +1260,7 @@ fn the_system_v_cases_one_at_a_time() {
     nothing_made_outside_the_sandbox_is_freed();
     a_forged_pid_file_frees_nothing_that_existed_when_the_sandbox_started();
     the_free_step_goes_by_pid_start_time_and_snapshot();
+    a_local_server_over_its_memory_limit_is_cleaned_up();
 }
 
 /// (#3834) Frees what the cases' own fixtures left, never another process's.

@@ -14,8 +14,8 @@ pub const SKILL_SCHEMA_VERSION: &str = "1.0";
 pub const CREW_SCHEMA_VERSION: &str = "1.0";
 /// Rule file (`rules/<id>.json`).
 pub const RULE_SCHEMA_VERSION: &str = "1.0";
-/// Workload manifest (`workloads/<id>.json`). Why: #3353, #3831.
-pub const WORKLOAD_SCHEMA_VERSION: &str = "1.3";
+/// Workload manifest (`workloads/<id>.json`). Why: #3353, #3831, #3994.
+pub const WORKLOAD_SCHEMA_VERSION: &str = "1.4";
 /// Lab fixture manifest (`.fixture.json`); 1.2 means the eval owns its roles. Why: #3361, #3363.
 pub const LAB_FIXTURE_SCHEMA_VERSION: &str = "1.2";
 /// The first lab fixture schema whose eval owns its roles. Why: #3363.
@@ -33,7 +33,7 @@ pub const STEP_SCHEMA_VERSION: &str = "1.0";
 /// The `resume_origin` sidecar a resumed run writes. Why: #3112.
 pub const RESUME_ORIGIN_SCHEMA_VERSION: &str = "1.1";
 /// A lab run's `manifest.json`, beside each provider's own `schema_version`.
-/// Why: #3112, #3397, #3831, #3832.
+/// Why: #3112, #3397, #3831, #3832, #3861.
 pub const RUN_MANIFEST_SCHEMA_VERSION: &str = "1.5";
 /// The key the lab run manifest's shared marker lives under.
 pub const RUN_MANIFEST_KEY: &str = "manifest_schema_version";

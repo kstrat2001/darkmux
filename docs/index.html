@@ -422,6 +422,8 @@
   .copy-btn.copied .copy-btn__ok { display: block; }
   .copy-btn:hover { color: var(--text); border-color: var(--accent); }
   .copy-btn.copied { color: var(--accent); border-color: var(--accent); }
+  .agent-start { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; margin: 0 0 20px; color: var(--muted); }
+  .copy-btn--text { align-items: center; gap: 8px; padding: 6px 12px; color: var(--accent); font: 500 13px/1.3 'JetBrains Mono', ui-monospace, Menlo, monospace; white-space: nowrap; }
 
   /* buttons */
   .btns { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
@@ -613,8 +615,8 @@
     </table>
     </div>
     <figure class="shot"><button type="button" class="shot-open" aria-label="Enlarge this screenshot">
-      <img src="media/fleet.png" alt="The darkmux dashboard, fleet view: 6,029,666 tokens run locally against zero cloud tokens over 24 hours, broken into 269k generated, 364k fresh input and 5.7M re-read input across 10 dispatches on a three-Mac fleet" loading="lazy"></button>
-      <figcaption>The darkmux viewer, fleet lens: one day on three Macs, 6M tokens, all local. About 90% of the input is context re-read on every turn, which is why context sizing and compaction are the first things darkmux got right, not the last. The <a href="demo/">demo</a> is this same viewer, on recorded data.</figcaption>
+      <img src="media/fleet.png" alt="The darkmux viewer, fleet view, on the demo fleet: 1,743,918 tokens in 24 hours across 12 dispatches, with three Macs, one of them processing a prompt" loading="lazy"></button>
+      <figcaption>The darkmux viewer, fleet lens, on the demo fleet: three Macs, 12 dispatches and 1.7M tokens in a day. The <a href="demo/">demo</a> is this same viewer, on recorded data.</figcaption>
     </figure>
   </div>
 </section>
@@ -623,6 +625,24 @@
   <div class="wrap">
     <h2>Get going</h2>
     <h3>Installed to first inference in a few minutes.</h3>
+    <p class="agent-start"><span>Rather have your AI agent set it up?</span><button class="copy-btn copy-btn--text" data-copy="Help me set up darkmux on this Mac. darkmux is a command-line tool for running work on local AI models. Follow its getting-started guide: https://darkmux.com/guide/getting-started.html
+
+Rules:
+- Ask me before you install, download or change anything. That includes the steps below.
+- If you can run commands on this Mac, run them one at a time and show me what each one printed. If you can&#x27;t, give me one command at a time and wait for me to paste back what it printed.
+- I choose the model. If a model looks too big for this Mac&#x27;s memory, tell me, but don&#x27;t switch to another one yourself.
+- If darkmux refuses to do something, show me its message. Don&#x27;t work around it.
+
+Steps:
+1. Check that this Mac has Apple Silicon, Homebrew, and LM Studio with at least one model downloaded and its command-line tool enabled. The command that enables that tool is `~/.lmstudio/bin/lms bootstrap`. Tell me what is missing. If I use another engine instead of LM Studio, install darkmux first, then read `darkmux init --help`.
+2. Install darkmux: `brew install kstrat2001/tap/darkmux`. If Homebrew refuses the tap as untrusted, ask me before you run `brew trust kstrat2001/tap`, then install again.
+3. Set it up: `darkmux init`. Tell me which worker model it picked and ask whether I want a different one.
+4. Check the setup: `darkmux doctor`. Show me each failure and its fix. On a fresh install, warnings about missing flow files, the audit log, the utility model and the daemon are normal, so leave those alone. Step 7 starts the daemon.
+5. Get a first answer: `darkmux radio &quot;do you have a brain?&quot;`
+6. Run a first dispatch (one task for one role): `darkmux dispatch code-reviewer &quot;What do you do?&quot;`
+7. Start the daemon, which serves the viewer: `brew services start darkmux`. Then have me open http://127.0.0.1:8765/ in a browser.
+
+When all of that works, ask me what I want to do next. The full guide is at https://darkmux.com/guide/" aria-label="Copy setup prompt" title="Copy a setup prompt to paste into your AI agent"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Copy setup prompt</button></p>
     <!-- One session, top to bottom. The two radio answers are real,
          captured 2026-08-28 on the author's M5 Max from the exact commands
          shown (qwen3.6-35b-a3b answering, qwen3-4b routing), the first at
@@ -639,7 +659,25 @@
       <div class="cmd-out">radio: Negative. I'm a local-AI console interface running on your hardware, backed by LMStudio and whatever models you've got loaded. No neurons required—just silicon, a config file, and a healthy respect for thermodynamics. If you need me to route commands or check the flow substrate, I'm on frequency.</div>
     </div>
     <p class="transcript__caption">Verbatim, captured 2026-08-28 on an M5 Max: qwen3.6-35b-a3b answering, qwen3-4b routing, at the shipped default (humor 50) and then at 100.</p>
-    <p>You need one local engine: <a href="https://lmstudio.ai">LM Studio</a>, <a href="https://tensorfold.dev/">Tensorfold</a>, Flint (by <a href="https://recursive.com/">Recursive</a>), or an OpenAI-compatible server you run, with a model on it. Hosted seats such as <a href="guide/claude.html">Claude</a> can staff any role beside it. <code>init</code> finds the engines installed and writes your config. <code>radio</code> is darkmux in plain text: ask it anything about darkmux, or say what you want done, and a local model answers from the command index and the mission board, or routes you to the right command. It ships objective; the humor dial is yours. The <a href="guide/getting-started.html">getting-started guide</a> takes it from there.</p>
+    <p>You need one local engine: <a href="https://lmstudio.ai">LM Studio</a>, <a href="https://tensorfold.dev/">Tensorfold</a>, Flint (by <a href="https://recursive.com/">Recursive</a>), or an OpenAI-compatible server you run, with a model on it. Hosted seats such as <a href="guide/claude.html">Claude</a> can staff any role beside it. <code>init</code> writes your config and lists the engines it finds; add Tensorfold or Flint with <code>darkmux init --add-engine</code>. <code>radio</code> is darkmux in plain text: ask it anything about darkmux, or say what you want done, and a local model answers from the command index and the mission board, or routes you to the right command. It ships objective; the humor dial is yours. The <a href="guide/getting-started.html">getting-started guide</a> takes it from there.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Three ways in</h2>
+    <h3>One engine, whoever you are.</h3>
+    <p>darkmux is the engine. darkmux evals is for the people who build models and engines, and Mux Bot is for everyone who just wants to use AI.</p>
+    <div class="cmp-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>You want to</th><th>What you get</th></tr></thead>
+      <tbody>
+        <tr><th>darkmux</th><td>Put local models to work on your code</td><td>Missions, a crew of roles, a lab and a live view of your fleet. The <a href="guide/getting-started.html">getting-started guide</a> sets it up.</td></tr>
+        <tr><th><a href="https://evals.darkmux.com">darkmux evals</a></th><td>Show how your model or engine performs</td><td>Real tasks with public graders. Run them on your Mac, <a href="guide/share-runs.html">submit the results for review</a>, and compare pass rate and speed by model, engine, quant and chip.</td></tr>
+        <tr><th><a href="https://muxbot.darkmux.com">Mux Bot</a></th><td>Make something with AI, with no terminal</td><td>Build a website or a book by chatting with a bot. The AI runs on your Mac, and nothing changes until you tap Approve. Coming soon to the App Store.</td></tr>
+      </tbody>
+    </table>
+    </div>
   </div>
 </section>
 
@@ -703,8 +741,8 @@
     <div class="install cmds">
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux dispatch coder "&lt;task&gt;"</span><button class="copy-btn" data-copy="darkmux dispatch coder &quot;&lt;task&gt;&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-desc">Hand one task to a named role. Emits flow records as it works.</div>
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux mission launch coder-phase --param workdir=&lt;path&gt; --param branch=&lt;name&gt; --param base=main</span><button class="copy-btn" data-copy="darkmux mission launch coder-phase --param workdir=&lt;path&gt; --param branch=&lt;name&gt; --param base=main" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
-      <div class="cmd-desc">The automated loop: worktree, coder, QA review, then a stop at the sign-off gate. You ship the git work; <code>mission finalize</code> closes it out.</div>
+      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux mission config list</span><button class="copy-btn" data-copy="darkmux mission config list" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
+      <div class="cmd-desc">The missions you can launch: a code change, a review, a whole-repo crawl, and any you write. A code change gets its own worktree, a coder and a QA review, then stops for you: <a href="guide/missions.html#coder-phase">how to give it a task</a>.</div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux radio &quot;review this branch&quot;</span><button class="copy-btn" data-copy="darkmux radio &quot;review this branch&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-desc">The review graph (plan, review, summarize, create-mods, deliver) against this branch's committed changes. radio makes the diff and workspace inputs and asks before it runs; <code>mission launch review --param diff_file=&lt;diff&gt; --param workspace=&lt;spec&gt;</code> names them yourself.</div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux mission status</span><button class="copy-btn" data-copy="darkmux mission status" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
@@ -722,9 +760,8 @@
     </div>
 
     <div class="warn">
-      <strong>Safety note.</strong> darkmux orchestrates AI tools that execute on your machine. It modifies your local config files and, in lab mode, runs AI-generated code in a working directory that is not a security sandbox. Read the <a href="https://github.com/kstrat2001/darkmux/blob/main/DISCLAIMER.md">DISCLAIMER</a> before running.
+      <strong>Safety note.</strong> darkmux orchestrates AI tools that execute on your machine. It modifies your local config files and runs AI-generated commands in a sandbox that limits what they can change, but is not a security guarantee. Read the <a href="https://github.com/kstrat2001/darkmux/blob/main/DISCLAIMER.md">DISCLAIMER</a> before running.
     </div>
-  </div>
   </div>
 </section>
 
@@ -732,6 +769,8 @@
   <div class="wrap row">
     <div>
       <a href="https://github.com/kstrat2001/darkmux">GitHub</a> ·
+      <a href="https://evals.darkmux.com">Evals</a> ·
+      <a href="https://muxbot.darkmux.com">Mux Bot</a> ·
       <a href="https://github.com/kstrat2001/darkmux/blob/main/DISCLAIMER.md">Disclaimer</a> ·
       <a href="https://github.com/kstrat2001/darkmux/blob/main/LICENSE">MIT</a>
     </div>
@@ -769,13 +808,14 @@
     var btn = e.target.closest(".copy-btn");
     if (!btn) return;
     var cmd = btn.getAttribute("data-copy") || "";
+    var restLabel = btn.classList.contains("copy-btn--text") ? "Copy setup prompt" : "Copy command";
     var done = function (ok) {
       if (ok) {
         btn.classList.add("copied");
         btn.setAttribute("aria-label", "Copied");
         setTimeout(function () {
           btn.classList.remove("copied");
-          btn.setAttribute("aria-label", "Copy command");
+          btn.setAttribute("aria-label", restLabel);
         }, 1200);
         return;
       }

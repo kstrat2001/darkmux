@@ -72,7 +72,7 @@ pub(crate) fn exposure_reason(kind: BackendKind, exposed: &[(u16, PortListener)]
         })
         .collect();
     format!(
-        "stopped the preview: it listened beyond this Mac's loopback, on {}. A preview in {} runs on this \
+        "stopped the preview: it listened beyond this machine's loopback, on {}. A preview in {} runs on this \
          machine, whose sandbox can hold it to its two ports but not to the loopback (#3559), so darkmux stops one \
          that reaches past it. Bind the dev server to 127.0.0.1 (the recipe's HOST `{{host}}` or `0.0.0.0` is \
          given as 127.0.0.1 here; a `--host 0.0.0.0` in its command is not), and a Vite HMR port too \
