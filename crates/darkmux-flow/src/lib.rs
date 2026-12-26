@@ -500,10 +500,13 @@ fn trimmed_secret(stored: String) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Option<String> {
     let user = std::env::var("USER").ok()?;
-    darkmux_types::dispatch_liveness::liveness_case(
-        &format!("credential-read:{item}"),
-        "flow-sink-init",
-    );
+    let mark = |detail: &str| {
+        // This crate's own tests look up items that do not exist, on threads that can outlive them. Why: #2717.
+        if !cfg!(test) {
+            darkmux_types::dispatch_liveness::liveness_detail(&format!("credential-read:{item}"), "flow-sink-init", detail);
+        }
+    };
+    mark("");
     let start = std::time::Instant::now();
     let outcome = read_keychain_bounded(item, Some(&user), KEYCHAIN_READ_TIMEOUT);
     let ms = start.elapsed().as_millis();
@@ -513,11 +516,7 @@ fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Optio
         KeychainRead::TimedOut => "timeout",
         KeychainRead::Unavailable => "unavailable",
     };
-    darkmux_types::dispatch_liveness::liveness_detail(
-        &format!("credential-read:{item}"),
-        "flow-sink-init",
-        &format!("done tier=keychain outcome={tag} elapsed_ms={ms}"),
-    );
+    mark(&format!("done tier=keychain outcome={tag} elapsed_ms={ms}"));
     match outcome {
         // `security -w` ends what it prints with one newline.
         KeychainRead::Found(v) => Some(v.strip_suffix('\n').map(str::to_string).unwrap_or(v)),
