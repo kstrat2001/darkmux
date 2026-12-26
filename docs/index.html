@@ -613,8 +613,8 @@
     </table>
     </div>
     <figure class="shot"><button type="button" class="shot-open" aria-label="Enlarge this screenshot">
-      <img src="media/fleet.png" alt="The darkmux dashboard, fleet view: 6,029,666 tokens run locally against zero cloud tokens over 24 hours, broken into 269k generated, 364k fresh input and 5.7M re-read input across 10 dispatches on a three-Mac fleet" loading="lazy"></button>
-      <figcaption>The darkmux viewer, fleet lens: one day on three Macs, 6M tokens, all local. About 90% of the input is context re-read on every turn, which is why context sizing and compaction are the first things darkmux got right, not the last. The <a href="demo/">demo</a> is this same viewer, on recorded data.</figcaption>
+      <img src="media/fleet.png" alt="The darkmux viewer, fleet view, on the demo fleet: 1,743,918 tokens in 24 hours across 12 dispatches, with three Macs, one of them processing a prompt" loading="lazy"></button>
+      <figcaption>The darkmux viewer, fleet lens, on the demo fleet: three Macs, 12 dispatches and 1.7M tokens in a day. The <a href="demo/">demo</a> is this same viewer, on recorded data.</figcaption>
     </figure>
   </div>
 </section>
@@ -640,6 +640,24 @@
     </div>
     <p class="transcript__caption">Verbatim, captured 2026-08-28 on an M5 Max: qwen3.6-35b-a3b answering, qwen3-4b routing, at the shipped default (humor 50) and then at 100.</p>
     <p>You need one local engine: <a href="https://lmstudio.ai">LM Studio</a>, <a href="https://tensorfold.dev/">Tensorfold</a>, Flint (by <a href="https://recursive.com/">Recursive</a>), or an OpenAI-compatible server you run, with a model on it. Hosted seats such as <a href="guide/claude.html">Claude</a> can staff any role beside it. <code>init</code> finds the engines installed and writes your config. <code>radio</code> is darkmux in plain text: ask it anything about darkmux, or say what you want done, and a local model answers from the command index and the mission board, or routes you to the right command. It ships objective; the humor dial is yours. The <a href="guide/getting-started.html">getting-started guide</a> takes it from there.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <h2>Three ways in</h2>
+    <h3>One engine, whoever you are.</h3>
+    <p>darkmux is the engine. darkmux evals is for the people who build models and engines, and Mux Bot is for everyone who just wants to use AI.</p>
+    <div class="cmp-wrap">
+    <table class="cmp">
+      <thead><tr><th></th><th>You want to</th><th>What you get</th></tr></thead>
+      <tbody>
+        <tr><th>darkmux</th><td>Put local models to work on your code</td><td>Missions, a crew of roles, a lab and a live view of your fleet. The <a href="guide/getting-started.html">getting-started guide</a> sets it up.</td></tr>
+        <tr><th><a href="https://evals.darkmux.com">darkmux evals</a></th><td>Show how your model or engine performs</td><td>Real tasks with public graders. Run them on your Mac, <a href="guide/share-runs.html">submit the results</a>, and compare pass rate and speed by model, engine, quant and chip.</td></tr>
+        <tr><th><a href="https://muxbot.darkmux.com">Mux Bot</a></th><td>Make something with AI, with no terminal</td><td>Build a website or a book by chatting with bots on your Mac, iPhone or iPad. Nothing changes until you tap Approve. Coming soon to the App Store.</td></tr>
+      </tbody>
+    </table>
+    </div>
   </div>
 </section>
 
@@ -732,6 +750,8 @@
   <div class="wrap row">
     <div>
       <a href="https://github.com/kstrat2001/darkmux">GitHub</a> ·
+      <a href="https://evals.darkmux.com">Evals</a> ·
+      <a href="https://muxbot.darkmux.com">Mux Bot</a> ·
       <a href="https://github.com/kstrat2001/darkmux/blob/main/DISCLAIMER.md">Disclaimer</a> ·
       <a href="https://github.com/kstrat2001/darkmux/blob/main/LICENSE">MIT</a>
     </div>
