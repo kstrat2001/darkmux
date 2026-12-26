@@ -195,10 +195,16 @@ fn keychain_item_presence(item: &str, timeout: Duration) -> KeychainPresence {
             KeychainPresence::Unreadable(format!("`security` exited with status {code}"))
         }
         Bounded::Finished { code: None, .. } => KeychainPresence::Unreadable("`security` was stopped by a signal".into()),
-        Bounded::SpawnFailed(e) if e.kind() == std::io::ErrorKind::NotFound => KeychainPresence::NoKeychain,
-        Bounded::SpawnFailed(e) => KeychainPresence::Unreadable(format!("`security` could not run: {e}")),
+        Bounded::SpawnFailed(e) => did_not_start(&e),
         Bounded::TimedOut { .. } => KeychainPresence::TimedOut,
         Bounded::Interrupted => KeychainPresence::Interrupted,
+    }
+}
+
+fn did_not_start(e: &std::io::Error) -> KeychainPresence {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => KeychainPresence::NoKeychain,
+        _ => KeychainPresence::Unreadable(format!("`security` could not run: {e}")),
     }
 }
 

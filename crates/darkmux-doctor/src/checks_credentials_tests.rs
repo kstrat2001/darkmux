@@ -134,3 +134,10 @@ fn a_machine_with_no_keychain_is_told_to_name_a_variable() {
     let hint = row.hint.unwrap();
     assert!(hint.contains("endpoint.auth.key_env") && !hint.contains("unlock"), "{hint}");
 }
+
+/// Why: #3781.
+#[test]
+fn a_security_tool_that_cannot_start_is_not_a_missing_keychain() {
+    assert_eq!(did_not_start(&std::io::ErrorKind::NotFound.into()), KeychainPresence::NoKeychain);
+    assert!(matches!(did_not_start(&std::io::ErrorKind::PermissionDenied.into()), KeychainPresence::Unreadable(why) if why.contains("could not run")));
+}
