@@ -292,8 +292,6 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     let plan = run_plan(&registry_loaded.registry, loaded_workload.lab_inputs.as_ref(), run_role.as_deref(), &profile_name);
     let planned = crate::lab::profile_check::planned_models(profile, &plan);
 
-    let eval_workload_snapshot = crate::workloads::load::eval_home_of(&loaded_workload)
-        .map(|home| snapshot_eval_workload(&home, &loaded_workload.manifest.workload.id));
     let run = OneRun {
         opts: &opts,
         paths: &paths,
@@ -303,7 +301,6 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
         prune: &prune,
         model_hardware: &model_hardware,
         planned: &planned,
-        eval_workload_snapshot: eval_workload_snapshot.as_ref(),
     };
     let runs = opts.runs.max(1);
     let mut envelope = EnvelopeWarnings::default();
@@ -319,7 +316,6 @@ struct OneRun<'a> {
     prune: &'a Prune,
     model_hardware: &'a [crate::lab::manifest::ModelHardware],
     planned: &'a [crate::lab::profile_check::Planned],
-    eval_workload_snapshot: Option<&'a Result<EvalWorkloadSnapshot>>,
 }
 
 impl OneRun<'_> {
@@ -405,15 +401,8 @@ impl OneRun<'_> {
         if let Err(e) = record_model_hardware(run_dir, self.model_hardware) {
             warn(self.opts.quiet, &format!("recording which machine served the models skipped: {e}"));
         }
-        if let Some(snap) = self.eval_workload_snapshot {
-            match snap {
-                Ok(s) => {
-                    if let Err(e) = write_eval_workload_snapshot(run_dir, s) {
-                        warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
-                    }
-                }
-                Err(e) => warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}")),
-            }
+        if let Err(e) = record_eval_workload(run_dir, self.workload) {
+            warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
         }
         // After the enrichment: the gate compares both hashes on disk. Why: #2833.
         let coverage_min_pct = self.workload.manifest.workload.verify.as_ref().and_then(|v| v.coverage_min_pct);
@@ -779,45 +768,15 @@ fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::Model
     manifest.write(run_dir)
 }
 
-/// Pre-run hash of the eval workload document, taken once at load before any run starts. Why: #3361, #3776.
-#[derive(Debug, Clone)]
-struct EvalWorkloadSnapshot {
-    eval_dir: String,
-    workload_path: String,
-    workload_sha256: String,
-}
-
-fn snapshot_eval_workload(home: &crate::workloads::load::EvalHome, id: &str) -> Result<EvalWorkloadSnapshot> {
-    let doc = home.document(id).ok_or_else(|| anyhow!("the eval no longer defines workload `{id}`"))?;
-    let rel = doc
-        .strip_prefix(&home.fixture_dir)
-        .map_err(|_| anyhow!("{} is not inside the fixture {}", doc.display(), home.fixture_dir.display()))?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/");
-    let sha = crate::lab::submit::sha256::file_hex(&doc).with_context(|| format!("hashing {}", doc.display()))?;
-    Ok(EvalWorkloadSnapshot {
-        eval_dir: home.eval_dir.clone(),
-        workload_path: rel,
-        workload_sha256: sha,
-    })
-}
-
-fn write_eval_workload_snapshot(run_dir: &Path, snap: &EvalWorkloadSnapshot) -> Result<()> {
+/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361, #3776.
+fn record_eval_workload(run_dir: &Path, loaded: &crate::workloads::types::LoadedWorkload) -> Result<()> {
+    let Some(doc) = &loaded.eval_document else { return Ok(()) };
     let mut manifest = RunManifest::read(run_dir)?;
     let fixture = manifest.fixture.get_or_insert_with(Default::default);
-    fixture.extras.insert("eval_dir".into(), serde_json::json!(snap.eval_dir));
-    fixture.extras.insert("workload_path".into(), serde_json::json!(snap.workload_path));
-    fixture.extras.insert("workload_sha256".into(), serde_json::json!(snap.workload_sha256));
+    fixture.extras.insert("eval_dir".into(), serde_json::json!(doc.eval_dir));
+    fixture.extras.insert("workload_path".into(), serde_json::json!(doc.workload_path));
+    fixture.extras.insert("workload_sha256".into(), serde_json::json!(doc.workload_sha256));
     manifest.write(run_dir)
-}
-
-/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361, #3776.
-#[cfg(test)]
-fn record_eval_workload(run_dir: &Path, home: &crate::workloads::load::EvalHome, id: &str) -> Result<()> {
-    let snap = snapshot_eval_workload(home, id)?;
-    write_eval_workload_snapshot(run_dir, &snap)
 }
 
 /// The registry resolves at the darkmux root, never from `paths` or the cwd. Why: #2613.
@@ -1009,6 +968,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         assert_eq!(super::workload_role(&loaded).as_deref(), Some("provider-role"));
     }
@@ -1277,6 +1237,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
         assert_eq!(resolved, paths.sandboxes.join("demo"));
@@ -1320,6 +1281,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths)
             .expect_err("a semver range operator should be rejected");
@@ -1397,6 +1359,7 @@ mod tests {
                     lab_inputs: None,
                     image_runtimes: Default::default(),
                     placement: None,
+                    eval_document: None,
                 },
                 None,
             )
@@ -1721,8 +1684,7 @@ mod tests {
 
         let run_dir = tmp.path().join("run");
         std::fs::write(run_dir.join(MANIFEST_FILE), r#"{"run_id": "r", "fixture": {"baseline_hash": "h"}}"#).unwrap();
-        let home = crate::workloads::load::eval_homes().pop().unwrap();
-        record_eval_workload(&run_dir, &home, "pg").unwrap();
+        record_eval_workload(&run_dir, &load("pg", None).unwrap()).unwrap();
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(run_dir.join(MANIFEST_FILE)).unwrap()).unwrap();
         let doc = std::fs::read(eval.join("eval/workloads/pg.json")).unwrap();
@@ -1866,6 +1828,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
 
         let resolved = resolve_source_sandbox(&loaded, &paths).unwrap();
@@ -1927,6 +1890,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -1975,6 +1939,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2035,6 +2000,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let err = resolve_source_sandbox(&loaded, &auto_paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2115,6 +2081,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
 
         let resolved = resolve_source_sandbox(&loaded, &auto_paths).unwrap();
@@ -2174,6 +2141,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let err = resolve_source_sandbox(&loaded, &paths).unwrap_err();
         let msg = format!("{err:#}");
@@ -2470,6 +2438,66 @@ mod tests {
         );
     }
 
+    /// The provider edits the document while the run goes on, and the next run of the batch loads nothing again.
+    /// Why: #3776.
+    #[test]
+    #[serial_test::serial]
+    fn every_run_of_a_batch_names_the_eval_document_that_was_loaded_not_one_edited_since() {
+        use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, WorkloadProvider};
+
+        struct EditsTheEval3776;
+        impl WorkloadProvider for EditsTheEval3776 {
+            fn id(&self) -> &'static str {
+                "stub-3776-edits"
+            }
+            fn setup(&self, _: &LoadedWorkload, _: &Path, _: &Path) -> Result<()> {
+                Ok(())
+            }
+            fn run(
+                &self,
+                loaded: &LoadedWorkload,
+                run_dir: &Path,
+                _: &Path,
+                _: &darkmux_types::Profile,
+                _: &str,
+                _: Option<&str>,
+                _: Option<&crate::lab::loop_report::LoopCompactionOverride>,
+                _: &darkmux_types::session_id::RunId,
+                _: &mut dyn FnMut(&darkmux_types::session_id::SessionId),
+            ) -> Result<RunResult> {
+                fs::write(run_dir.join(MANIFEST_FILE), r#"{"run_id": "r"}"#)?;
+                fs::write(loaded.base_dir.join("pg.json"), "edited while the run went on")?;
+                Ok(RunResult { escalation: None, ok: true, duration_ms: 1, verify: None, error: None, placement: None })
+            }
+            fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
+                Ok(InspectionReport::default())
+            }
+        }
+        // Registration is process-global and refuses a second call.
+        let _ = crate::workloads::registry::register(Box::new(EditsTheEval3776));
+
+        let tmp = TempDir::new().unwrap();
+        let _home_guard = HomeGuard::set(tmp.path());
+        let eval = tmp.path().join("eval-fx");
+        eval_fixture(&eval, "pg@2.1", "pg", None);
+        let doc = eval.join("eval/workloads/pg.json");
+        let loaded = fs::read_to_string(&doc).unwrap().replace(r#""prompt","prompt""#, r#""stub-3776-edits","prompt""#);
+        fs::write(&doc, &loaded).unwrap();
+        register_all(tmp.path(), &[("eval-fx", &eval)]);
+        let cfg = tmp.path().join("profiles.json");
+        fs::write(&cfg, r#"{"default_profile":"fast","profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
+
+        let outcomes =
+            lab_run(RunOpts { runs: 2, config_path: Some(cfg.to_str().unwrap().into()), ..one_run("pg") }).unwrap();
+
+        assert_eq!(outcomes.len(), 2);
+        for o in &outcomes {
+            let written = RunManifest::read(&o.run_dir).unwrap().fixture.unwrap().extras;
+            assert_eq!(written["workload_sha256"], crate::lab::submit::sha256::hex(loaded.as_bytes()), "{}", o.run_id);
+            assert_eq!(written["workload_path"], "eval/workloads/pg.json");
+        }
+    }
+
     /// Each `setup` flips the setting under the batch, so a fresh read would show here. Why: #3832.
     #[test]
     #[serial_test::serial]
@@ -2733,6 +2761,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
 
         let mut w = mk();
@@ -2763,6 +2792,7 @@ mod tests {
                 lab_inputs: None,
                 image_runtimes: Default::default(),
                 placement: None,
+                eval_document: None,
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("prompt")).is_ok());
@@ -2784,6 +2814,7 @@ mod tests {
                 lab_inputs: None,
                 image_runtimes: Default::default(),
                 placement: None,
+                eval_document: None,
             }
         };
         assert!(refuse_keys_another_provider_ignores(&doc("coding-task")).is_ok());
@@ -2809,6 +2840,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         apply_inject_context(&mut w, Some("CTX"), &fixture);
         assert_eq!(w.manifest.workload.prompt.as_deref(), Some("CTX\n\nfrom the fixture"));
@@ -2831,6 +2863,7 @@ mod tests {
             lab_inputs: None,
             image_runtimes: Default::default(),
             placement: None,
+            eval_document: None,
         };
         let mut coding = load("coding-task");
         prepare_workload(&mut coding, Some("CTX")).unwrap();

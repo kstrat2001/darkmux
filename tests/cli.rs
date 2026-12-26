@@ -12007,6 +12007,61 @@ fn a_lessons_store_from_a_newer_darkmux_is_refused_not_read_as_empty() {
     }
 }
 
+/// The printed command is run as printed, with lessons of the same ids on both sides. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn lessons_left_in_a_linked_worktree_are_named_and_the_printed_command_carries_them_over() {
+    use darkmux_types::host_git::fixture::git;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (main, linked) = (root.join("main"), root.join("it's linked"));
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let run = |dir: &std::path::Path, home: Option<std::path::PathBuf>, args: &[&str]| {
+        let mut cmd = darkmux_cmd();
+        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &root).args(["memory", "lesson"]).args(args);
+        if let Some(home) = home {
+            cmd.env("DARKMUX_HOME", home);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    // What an older darkmux recorded from the linked worktree.
+    run(&linked, Some(linked.join(".darkmux")), &["add", "--title", "old one", "--body", "b"]);
+    run(&main, None, &["add", "--title", "main one", "--body", "b"]);
+
+    let (json, note) = run(&linked, None, &["list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&json).expect("stdout stays JSON");
+    assert_eq!(listed["repo"][0]["title"], "main one");
+    assert!(note.contains(&format!("{} holds 1 lesson(s)", linked.join(".darkmux/lessons.db").display())), "{note}");
+
+    let printed = note.lines().find_map(|l| l.trim().strip_prefix("to copy them here: ")).expect("a command to run");
+    let bin = std::path::PathBuf::from(darkmux_cmd().get_program());
+    let mut path = bin.parent().unwrap().as_os_str().to_owned();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let sh = std::process::Command::new("sh")
+        .args(["-c", printed])
+        .current_dir(&linked)
+        .env_remove("DARKMUX_HOME")
+        .env("HOME", &root)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(sh.status.success(), "{printed}: {}", String::from_utf8_lossy(&sh.stderr));
+
+    let (json, note) = run(&main, None, &["list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let titles: std::collections::BTreeSet<&str> =
+        listed["repo"].as_array().unwrap().iter().map(|l| l["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["main one", "old one"].into(), "copied, and nothing overwritten");
+    assert!(!note.contains("no longer reads"), "the notice ends: {note}");
+    assert!(linked.join(".darkmux/lessons.db").is_file(), "the old store is left alone");
+}
+
 #[cfg(unix)]
 fn stderr_on_a_pty(mut cmd: std::process::Command) -> String {
     use std::io::Read;
@@ -12370,6 +12425,23 @@ fn init_under_a_sandbox_that_cannot_run_here_offers_no_dispatch_in_it() {
     let want = format!("  3. No first dispatch yet: `runtime.sandbox` `{refused}` cannot run here (`darkmux doctor` says why); `darkmux config set runtime.sandbox docker` uses Docker");
     assert!(steps.contains(&want), "{steps}");
     assert!(!steps.contains("own sandbox"), "{steps}");
+}
+
+/// Why: #3983.
+#[cfg(unix)]
+#[test]
+fn init_says_it_repaired_an_entry_claude_code_skips() {
+    let (home, dm) = isolated_roots();
+    let lms = init_lms_stub(&home.join("stub"), r#"[{"modelKey":"only-llm","sizeBytes":2000000000,"type":"llm"}]"#);
+    let settings = home.join(".claude").join("settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let old = serde_json::json!({ "type": "command", "command": "# darkmux:session-start\necho old" });
+    fs::write(&settings, serde_json::json!({ "hooks": { "SessionStart": [old] } }).to_string()).unwrap();
+
+    let first = stdout_of(&init_in(&home, &dm, &lms, &["--with-hook"]));
+    assert!(first.contains(&format!("hook: repaired in {}: Claude Code was skipping", settings.display())), "{first}");
+    let second = stdout_of(&init_in(&home, &dm, &lms, &["--with-hook"]));
+    assert!(second.contains(&format!("hook: already present in {}\n", settings.display())), "{second}");
 }
 
 #[cfg(unix)]

@@ -2,12 +2,12 @@
 //! per-repo ([`repo_db_path`]) and user-global ([`global_db_path`]): a dispatch in repo X never sees repo Y's.
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use darkmux_types::paths::{resolve, ResolveScope};
+use darkmux_types::paths::{resolve, ResolveScope, Scope};
 
 /// Independent of darkmux's version: bump it and add a migration when the table shape changes. Why: #3035.
 pub const LESSONS_SCHEMA_VERSION: i32 = 1;
@@ -60,31 +60,24 @@ pub struct ImportStats {
     pub updated: usize,
 }
 
-/// Resolved at the main git worktree's `.darkmux/lessons.db` (matching conventions), falling back to cwd
-/// outside a git repo; `$DARKMUX_HOME` wins when set. Why: #994, #3800.
-pub fn repo_db_path() -> PathBuf {
-    if std::env::var_os("DARKMUX_HOME").is_some_and(|v| !v.is_empty()) {
-        return resolve(ResolveScope::ForceProject).root.join("lessons.db");
+/// In the repository's one checkout, so every folder and worktree of it shares a store; the working directory
+/// outside a repository. `$DARKMUX_HOME` wins. Why: #994, #3800.
+pub fn repo_db_path() -> Result<PathBuf> {
+    let project = resolve(ResolveScope::ForceProject);
+    if project.scope == Scope::User {
+        return Ok(project.root.join("lessons.db"));
     }
-    if let Some(root) = git_main_worktree_root() {
-        return root.join(".darkmux").join("lessons.db");
+    let here = std::env::current_dir().context("reading the current directory")?;
+    if let Some(root) = darkmux_types::checkout::repo_checkout(&here) {
+        return Ok(root.join(".darkmux").join("lessons.db"));
     }
-    resolve(ResolveScope::ForceProject).root.join("lessons.db")
-}
-
-fn git_main_worktree_root() -> Option<PathBuf> {
-    let here = std::env::current_dir().ok()?;
-    let out = darkmux_types::host_git::HostGit::trusted(here)
-        .output(&["worktree", "list", "--porcelain", "-z"])
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    if darkmux_types::checkout::inside_git_dir(&here) {
+        anyhow::bail!(
+            "{} is inside a git directory, which holds no lessons: run this from a checkout of the repository",
+            here.display()
+        );
     }
-    out.stdout
-        .split(|&b| b == 0)
-        .find_map(|entry| entry.strip_prefix(b"worktree "))
-        .filter(|p| !p.is_empty())
-        .map(|p| PathBuf::from(String::from_utf8_lossy(p).into_owned()))
+    Ok(project.root.join("lessons.db"))
 }
 
 /// Injected alongside the repo's lessons; a `$DARKMUX_HOME` root collapses both tiers into one. Why: #994.
@@ -270,57 +263,80 @@ fn parse_export(data: &str) -> Result<LessonsExport> {
     Ok(env)
 }
 
+/// The id names a row only in the store that gave it out, so two stores' lessons are told apart by what they say.
+/// Why: #3800.
+pub fn same_lesson(a: &Lesson, b: &Lesson) -> bool {
+    (&a.title, &a.body, &a.file) == (&b.title, &b.body, &b.file)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AddedAsNew {
+    pub inserted: usize,
+    pub already_here: usize,
+}
+
+/// Another store's ids are ignored, so nothing here is overwritten and a second import adds nothing. Why: #3800.
+pub fn import_as_new(conn: &mut Connection, data: &str) -> Result<AddedAsNew> {
+    let mut here = list(conn)?;
+    let mut fresh = Vec::new();
+    let mut stats = AddedAsNew::default();
+    // An export is newest first; the oldest goes in first so ids keep that order.
+    for lesson in parse_export(data)?.lessons.into_iter().rev() {
+        if here.iter().any(|l| same_lesson(l, &lesson)) {
+            stats.already_here += 1;
+            continue;
+        }
+        here.push(lesson.clone());
+        fresh.push(Lesson { id: None, ..lesson });
+    }
+    stats.inserted = insert_all(conn, fresh)?.inserted;
+    Ok(stats)
+}
+
 pub fn import_json(conn: &mut Connection, data: &str) -> Result<ImportStats> {
-    let env = parse_export(data)?;
+    insert_all(conn, parse_export(data)?.lessons)
+}
+
+fn insert_all(conn: &mut Connection, lessons: Vec<Lesson>) -> Result<ImportStats> {
     let now = now_unix();
     let mut stats = ImportStats::default();
     let tx = conn.transaction().context("opening import transaction")?;
     // Explicit-id entries go first, so a no-id entry's AUTOINCREMENT lands above every preserved id.
     // Import is one transaction, upserts by id and never deletes. Why: #1003.
     let (with_id, without_id): (Vec<_>, Vec<_>) =
-        env.lessons.into_iter().partition(|l| l.id.is_some());
+        lessons.into_iter().partition(|l| l.id.is_some());
     for l in with_id.into_iter().chain(without_id) {
-        let created = if l.created_ts > 0 { l.created_ts } else { now };
-        let updated = if l.updated_ts > 0 { l.updated_ts } else { now };
-        let existing_id = match l.id {
-            Some(id) => tx
-                .query_row("SELECT 1 FROM lessons WHERE id = ?1", params![id], |_| Ok(()))
-                .optional()
-                .context("probing lesson id")?
-                .map(|_| id),
-            None => None,
-        };
-        let source = l.source.unwrap_or_else(|| "operator".to_string());
-        match existing_id {
-            Some(id) => {
-                tx.execute(
-                    "UPDATE lessons SET title=?1, body=?2, file=?3, source=?4, \
-                     created_ts=?5, updated_ts=?6 WHERE id=?7",
-                    params![l.title, l.body, l.file, source, created, updated, id],
-                )
-                .context("import-updating lesson")?;
-                stats.updated += 1;
-            }
-            None => {
-                match l.id {
-                    Some(id) => tx.execute(
-                        "INSERT INTO lessons (id, title, body, file, source, created_ts, updated_ts) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![id, l.title, l.body, l.file, source, created, updated],
-                    ),
-                    None => tx.execute(
-                        "INSERT INTO lessons (title, body, file, source, created_ts, updated_ts) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                        params![l.title, l.body, l.file, source, created, updated],
-                    ),
-                }
-                .context("import-inserting lesson")?;
-                stats.inserted += 1;
-            }
+        if import_one(&tx, l, now)? {
+            stats.inserted += 1;
+        } else {
+            stats.updated += 1;
         }
     }
     tx.commit().context("committing import")?;
     Ok(stats)
+}
+
+/// Whether it was added: `false` when it replaced the lesson that had its id.
+fn import_one(tx: &Connection, l: Lesson, now: i64) -> Result<bool> {
+    let given = |ts: i64| if ts > 0 { ts } else { now };
+    let (created, updated) = (given(l.created_ts), given(l.updated_ts));
+    let source = l.source.unwrap_or_else(|| "operator".to_string());
+    let replaced = tx
+        .execute(
+            "UPDATE lessons SET title=?1, body=?2, file=?3, source=?4, created_ts=?5, updated_ts=?6 WHERE id=?7",
+            params![l.title, l.body, l.file, source, created, updated, l.id],
+        )
+        .context("import-updating lesson")?;
+    if replaced > 0 {
+        return Ok(false);
+    }
+    // SQLite picks the id for a NULL one.
+    tx.execute(
+        "INSERT INTO lessons (id, title, body, file, source, created_ts, updated_ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![l.id, l.title, l.body, l.file, source, created, updated],
+    )
+    .context("import-inserting lesson")?;
+    Ok(true)
 }
 
 /// A missing db reads as empty and is not created, but one that cannot be read is an error: reading a newer
@@ -591,29 +607,22 @@ mod tests {
 
     /// Why: #3800.
     #[test]
-    #[serial_test::serial]
-    fn repo_db_path_resolves_to_main_worktree_from_subdirectory() {
-        let dir = TempDir::new().unwrap();
-        let repo = dir.path().canonicalize().unwrap().join("repo");
-        let sub = repo.join("src/nested");
-        std::fs::create_dir_all(&sub).unwrap();
-        darkmux_types::host_git::fixture::git(&repo, &["init", "-q"]);
+    fn importing_as_new_overwrites_nothing_and_adds_nothing_twice() {
+        let tmp = TempDir::new().unwrap();
+        let other = open_at(&tmp.path().join("other.db")).unwrap();
+        add(&other, "theirs", "first", None, Some("orchestrator")).unwrap();
+        add(&other, "shared", "same words", Some("a.rs"), None).unwrap();
+        let export = export_json(&other).unwrap();
 
-        let prev_home = std::env::var_os("DARKMUX_HOME");
-        let prev_cwd = std::env::current_dir().unwrap();
-        unsafe { std::env::remove_var("DARKMUX_HOME") };
-        std::env::set_current_dir(&sub).unwrap();
-        let from_sub = repo_db_path();
-        std::env::set_current_dir(&repo).unwrap();
-        let from_root = repo_db_path();
-        std::env::set_current_dir(&prev_cwd).unwrap();
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("DARKMUX_HOME", v),
-                None => std::env::remove_var("DARKMUX_HOME"),
-            }
-        }
-        assert_eq!(from_sub, repo.join(".darkmux/lessons.db"));
-        assert_eq!(from_sub, from_root);
+        let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
+        add(&conn, "mine", "id 1 here too", None, None).unwrap();
+        add(&conn, "shared", "same words", Some("a.rs"), None).unwrap();
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 1, already_here: 1 });
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 0, already_here: 2 });
+
+        let all = list(&conn).unwrap();
+        let titles: std::collections::BTreeSet<&str> = all.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!((all.len(), titles), (3, ["mine", "shared", "theirs"].into()));
+        assert_eq!(all.iter().find(|l| l.title == "theirs").unwrap().source.as_deref(), Some("orchestrator"));
     }
 }

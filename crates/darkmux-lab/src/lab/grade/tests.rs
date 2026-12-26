@@ -876,6 +876,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     };
     let mut s = spec();
     s.suite.as_mut().unwrap().more_than_baseline = false;
@@ -963,6 +964,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     };
     let got = apply(
         &run_dir,
@@ -1062,6 +1064,7 @@ fn apply_with_spec(
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     };
     let raw = crate::workloads::types::VerifyOutcome {
         passed: true,
@@ -2105,6 +2108,7 @@ fn the_graders_suite_under_seatbelt_runs_the_node_its_workload_declares() {
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
+        eval_document: None,
     };
     let placement = crate::providers::coding_task::RunPlacement { sandbox: Ok(darkmux_sandbox::BackendKind::Seatbelt), tests_on_host: false, read: None };
     let runner = Runner::for_workload(&loaded, &placement).unwrap();

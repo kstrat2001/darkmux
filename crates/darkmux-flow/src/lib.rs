@@ -490,7 +490,12 @@ pub fn keychain_timeout_warning(item: &str, elapsed_ms: u128, without_it: Withou
     )
 }
 
-/// Marks liveness before the read, warns loudly and degrades to `None` on a timeout;
+/// Surrounding whitespace is dropped, and an empty item reads as none.
+fn trimmed_secret(stored: String) -> Option<String> {
+    Some(stored.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// As stored. Marks liveness before the read, warns loudly and degrades to `None` on a timeout;
 /// never logs the value: #1311, #563.
 #[cfg(target_os = "macos")]
 fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Option<String> {
@@ -514,14 +519,8 @@ fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Optio
         &format!("done tier=keychain outcome={tag} elapsed_ms={ms}"),
     );
     match outcome {
-        KeychainRead::Found(v) => {
-            let v = v.trim().to_string();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v)
-            }
-        }
+        // `security -w` ends what it prints with one newline.
+        KeychainRead::Found(v) => Some(v.strip_suffix('\n').map(str::to_string).unwrap_or(v)),
         KeychainRead::Absent | KeychainRead::Unavailable => None,
         KeychainRead::TimedOut => {
             eprintln!("{}", keychain_timeout_warning(item, ms, without_it));
@@ -534,7 +533,7 @@ fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Optio
 #[cfg(target_os = "macos")]
 fn keychain_redis_password() -> Option<String> {
     static PW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PW.get_or_init(|| read_optional_keychain_secret("darkmux-redis", WithoutSecret::FeatureOff)).clone()
+    PW.get_or_init(|| read_optional_keychain_secret("darkmux-redis", WithoutSecret::FeatureOff).and_then(trimmed_secret)).clone()
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_redis_password() -> Option<String> {
@@ -625,7 +624,7 @@ impl RawServeToken {
 #[cfg(target_os = "macos")]
 fn keychain_serve_token() -> Option<String> {
     static TOK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    TOK.get_or_init(|| read_optional_keychain_secret("darkmux-serve-token", WithoutSecret::FeatureOff)).clone()
+    TOK.get_or_init(|| read_optional_keychain_secret("darkmux-serve-token", WithoutSecret::FeatureOff).and_then(trimmed_secret)).clone()
 }
 #[cfg(not(target_os = "macos"))]
 fn keychain_serve_token() -> Option<String> {
@@ -696,6 +695,46 @@ pub enum ResolvedHookSecret {
     NotConfigured,
     Ready(RawHookSecret),
     Unreadable { item: String },
+    /// Read, but no header can carry it; `why` never quotes the value. Why: #3792.
+    InvalidHeader { item: String, why: &'static str },
+}
+
+impl ResolvedHookSecret {
+    /// A signing secret as #2135 defined it: surrounding whitespace is dropped, and an empty one is unreadable.
+    fn for_signing(self, item: &str) -> Self {
+        match self {
+            Self::Ready(secret) => trimmed_secret(secret.0)
+                .map_or_else(|| Self::Unreadable { item: item.to_string() }, |v| Self::Ready(RawHookSecret::new(v))),
+            other => other,
+        }
+    }
+
+    /// Checked, never changed: a cut or rewritten credential reaches its receiver as a wrong one. Why: #3792.
+    fn for_header(self, item: &str) -> Self {
+        match self {
+            Self::Ready(secret) => match header_value_fault(&secret.0) {
+                Some(why) => Self::InvalidHeader { item: item.to_string(), why },
+                None => Self::Ready(secret),
+            },
+            other => other,
+        }
+    }
+}
+
+/// Why an HTTP header cannot carry `value`: visible ASCII, with spaces and tabs only inside. Why: #3792.
+fn header_value_fault(value: &str) -> Option<&'static str> {
+    let edge = |c: Option<char>| matches!(c, Some(' ' | '\t'));
+    if value.is_empty() {
+        Some("it is empty")
+    } else if value.contains(['\r', '\n']) {
+        Some("it has a line break")
+    } else if !value.chars().all(|c| matches!(c, ' '..='~' | '\t')) {
+        Some("it has a character that is not visible ASCII")
+    } else if edge(value.chars().next()) || edge(value.chars().next_back()) {
+        Some("it starts or ends with a space or a tab")
+    } else {
+        None
+    }
 }
 
 /// Env secret, then the rule's Keychain item, then not configured: #2135, #3986.
@@ -710,9 +749,10 @@ pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str
     let Some(item) = keychain_item.map(str::trim).filter(|s| !s.is_empty()) else {
         return ResolvedHookSecret::NotConfigured;
     };
-    keychain_backed(item)
+    keychain_backed(item).for_signing(item)
 }
 
+/// As stored: the caller takes it [`ResolvedHookSecret::for_signing`] or [`ResolvedHookSecret::for_header`].
 pub(crate) fn keychain_backed(item: &str) -> ResolvedHookSecret {
     match keychain_hook_secret(item) {
         Some(secret) => ResolvedHookSecret::Ready(RawHookSecret::new(secret)),
@@ -728,7 +768,9 @@ pub fn resolve_hook_header_secret(v: &darkmux_types::config::HeaderValue) -> (bo
         darkmux_types::config::HeaderValue::Literal(s) => {
             (false, ResolvedHookSecret::Ready(RawHookSecret::new(s.clone())))
         }
-        darkmux_types::config::HeaderValue::Keychain { keychain_item } => (true, keychain_backed(keychain_item)),
+        darkmux_types::config::HeaderValue::Keychain { keychain_item } => {
+            (true, keychain_backed(keychain_item).for_header(keychain_item))
+        }
     }
 }
 
@@ -1729,6 +1771,37 @@ mod tests {
             }
             assert_eq!(seen.len(), 8, "round {round} lost record(s): {seen:?}\n{content}");
         }
+    }
+
+    /// Why: #3792.
+    #[test]
+    fn a_header_secret_is_refused_for_what_a_header_cannot_carry_and_never_changed() {
+        let ready = |v: &str| ResolvedHookSecret::Ready(RawHookSecret::new(v.to_string()));
+        for good in ["Bearer a.b-c_d~!", "Basic\tdXNlcg==", "x"] {
+            assert!(matches!(ready(good).for_header("i"), ResolvedHookSecret::Ready(s) if s.expose_for_hmac() == good), "{good:?}");
+        }
+        for (bad, says) in [
+            ("", "empty"),
+            ("a\nb", "line break"),
+            ("a\r", "line break"),
+            ("a\0b", "not visible ASCII"),
+            ("a\u{7f}", "not visible ASCII"),
+            ("caf\u{e9}", "not visible ASCII"),
+            (" a", "space or a tab"),
+            ("a\t", "space or a tab"),
+        ] {
+            let got = ready(bad).for_header("i");
+            assert!(matches!(&got, ResolvedHookSecret::InvalidHeader { item, why } if item == "i" && why.contains(says)), "{bad:?}: {got:?}");
+        }
+        assert!(matches!(ResolvedHookSecret::NotConfigured.for_header("i"), ResolvedHookSecret::NotConfigured));
+    }
+
+    /// Why: #2135.
+    #[test]
+    fn a_signing_secret_still_loses_its_surrounding_whitespace() {
+        let ready = |v: &str| ResolvedHookSecret::Ready(RawHookSecret::new(v.to_string()));
+        assert!(matches!(ready(" k\n").for_signing("i"), ResolvedHookSecret::Ready(s) if s.expose_for_hmac() == "k"));
+        assert!(matches!(ready(" \n").for_signing("i"), ResolvedHookSecret::Unreadable { item } if item == "i"));
     }
 
     #[test]

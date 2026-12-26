@@ -241,7 +241,7 @@ fn cmd_lessons(sub: LessonCmd) -> Result<i32> {
         }
         LessonCmd::Remove { id, global } => lessons_remove(id, global),
         LessonCmd::Export { global } => lessons_export(global),
-        LessonCmd::Import { file, global } => lessons_import(file, global),
+        LessonCmd::Import { file, as_new, global } => lessons_import(file, as_new, global),
         LessonCmd::Recall { term, file, json: cli::JsonFlagPlain { json } } => {
             lessons_recall(term.as_deref(), file.as_deref(), json)
         }
@@ -253,7 +253,7 @@ fn lessons_add(title: &str, body: &str, file: Option<&str>, global: bool) -> Res
         let (path, tier) = if global {
             (lessons::global_db_path(), "global")
         } else {
-            (lessons::repo_db_path(), "repo")
+            (lessons::repo_db_path()?, "repo")
         };
         let conn = lessons::open_at(&path)?;
         lessons::add(&conn, title, body, file, None)?;
@@ -267,18 +267,10 @@ fn lessons_add(title: &str, body: &str, file: Option<&str>, global: bool) -> Res
 
 fn lessons_list(json: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let repo_path = lessons::repo_db_path();
-        let global_path = lessons::global_db_path();
         // Strict: a store this build cannot read (one a newer darkmux wrote)
         // is an error here, never "no lessons recorded yet".
-        let repo = lessons::load_entries(&repo_path)?;
-        // When `$DARKMUX_HOME` collapses both tiers to one root the paths are
-        // identical — read once, don't double-display the same entries.
-        let global = if global_path == repo_path {
-            Vec::new()
-        } else {
-            lessons::load_entries(&global_path)?
-        };
+        let (repo, global) = lessons_by_tier(lessons::load_entries)?;
+        warn_stranded_lessons();
 
         if json {
             cli_json::emit(&cli_json::LessonTiers { repo, global })?;
@@ -298,6 +290,25 @@ fn lessons_list(json: bool) -> Result<i32> {
         Ok(0)
 }
 
+/// The repo's lessons, then the global ones. When `$DARKMUX_HOME` collapses both tiers to one root the paths are
+/// identical: read once, don't double-display the same entries.
+fn lessons_by_tier(
+    read: impl Fn(&std::path::Path) -> Result<Vec<darkmux_crew::lessons::Lesson>>,
+) -> Result<(Vec<darkmux_crew::lessons::Lesson>, Vec<darkmux_crew::lessons::Lesson>)> {
+    let (repo, global) = (darkmux_crew::lessons::repo_db_path()?, darkmux_crew::lessons::global_db_path());
+    Ok((read(&repo)?, if global == repo { Vec::new() } else { read(&global)? }))
+}
+
+/// On stderr, so `--json` stays JSON. Why: #3800.
+fn warn_stranded_lessons() {
+    for store in darkmux_crew::lessons_stranded::stranded_stores() {
+        eprintln!("{}", darkmux_types::style::warn(&store.describe()));
+        if let Some(copy) = store.copy_command() {
+            eprintln!("  to copy them here: {copy}");
+        }
+    }
+}
+
 fn lessons_edit(
     id: i64,
     title: Option<&str>,
@@ -307,7 +318,7 @@ fn lessons_edit(
     global: bool,
 ) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, tier) = lessons_tier(global);
+        let (path, tier) = lessons_tier(global)?;
         // tri-state: --clear-file wins (Some(None)); else --file (Some(Some));
         // else leave unchanged (None).
         let file_update: Option<Option<&str>> = if clear_file {
@@ -352,7 +363,7 @@ fn lessons_edit(
 
 fn lessons_remove(id: i64, global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, tier) = lessons_tier(global);
+        let (path, tier) = lessons_tier(global)?;
         let conn = lessons::open_at(&path)?;
         if lessons::remove(&conn, id)? {
             println!(
@@ -373,7 +384,7 @@ fn lessons_remove(id: i64, global: bool) -> Result<i32> {
 
 fn lessons_export(global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, _) = lessons_tier(global);
+        let (path, _) = lessons_tier(global)?;
         // A read must not create the db; built through `LessonsExport` so the shape matches `import_json`.
         let env = lessons::LessonsExport {
             schema_version: lessons::LESSONS_SCHEMA_VERSION,
@@ -383,9 +394,9 @@ fn lessons_export(global: bool) -> Result<i32> {
         Ok(0)
 }
 
-fn lessons_import(file: Option<std::path::PathBuf>, global: bool) -> Result<i32> {
+fn lessons_import(file: Option<std::path::PathBuf>, as_new: bool, global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, tier) = lessons_tier(global);
+        let (path, tier) = lessons_tier(global)?;
         let data = match file {
             Some(p) => std::fs::read_to_string(&p)
                 .with_context(|| format!("reading {}", p.display()))?,
@@ -399,33 +410,25 @@ fn lessons_import(file: Option<std::path::PathBuf>, global: bool) -> Result<i32>
             }
         };
         let mut conn = lessons::open_at(&path)?;
-        let stats = lessons::import_json(&mut conn, &data)?;
-        println!(
-            "{}",
-            darkmux_types::style::success(&format!(
-                "imported into {tier}: {} inserted, {} updated",
-                stats.inserted, stats.updated
-            ))
-        );
+        let done = if as_new {
+            let added = lessons::import_as_new(&mut conn, &data)?;
+            format!("{} inserted, {} already there", added.inserted, added.already_here)
+        } else {
+            let stats = lessons::import_json(&mut conn, &data)?;
+            format!("{} inserted, {} updated", stats.inserted, stats.updated)
+        };
+        println!("{}", darkmux_types::style::success(&format!("imported into {tier}: {done}")));
         Ok(0)
 }
 
 fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let repo_path = lessons::repo_db_path();
-        let global_path = lessons::global_db_path();
-        let recall_tier = |path: &std::path::Path| -> Result<Vec<lessons::Lesson>> {
+        let (repo, global) = lessons_by_tier(|path| {
             if !path.exists() {
                 return Ok(Vec::new());
             }
             lessons::recall(&lessons::open_at(path)?, term, file)
-        };
-        let repo = recall_tier(&repo_path)?;
-        let global = if global_path == repo_path {
-            Vec::new()
-        } else {
-            recall_tier(&global_path)?
-        };
+        })?;
         if json {
             cli_json::emit(&cli_json::LessonTiers { repo, global })?;
             return Ok(0);
@@ -439,13 +442,9 @@ fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<
         Ok(0)
 }
 
-fn lessons_tier(global: bool) -> (std::path::PathBuf, &'static str) {
+fn lessons_tier(global: bool) -> Result<(std::path::PathBuf, &'static str)> {
     use darkmux_crew::lessons;
-    if global {
-        (lessons::global_db_path(), "global")
-    } else {
-        (lessons::repo_db_path(), "repo")
-    }
+    Ok(if global { (lessons::global_db_path(), "global") } else { (lessons::repo_db_path()?, "repo") })
 }
 
 fn correction_phase_sessions(mid: &str) -> Result<crew::corrections::PhaseSessions> {
@@ -1588,6 +1587,17 @@ fn print_init_utility_model(report: &init::InitReport, p: &std::path::Path) {
     }
 }
 
+fn hook_line(settings: &std::path::Path, already_present: bool, repaired: bool) -> String {
+    let at = settings.display();
+    if already_present {
+        format!("hook: already present in {at}")
+    } else if repaired {
+        format!("hook: repaired in {at}: Claude Code was skipping the entry an older darkmux wrote")
+    } else {
+        format!("hook: added to {at}")
+    }
+}
+
 /// Printed first: the models below were planned from that engine. Why: #316.
 fn print_init_engine(report: &init::InitReport, dry_run: bool) {
     if let Some(engine) = report.engine.as_ref() {
@@ -1718,11 +1728,7 @@ fn cmd_init(opts: init::InitOptions) -> Result<i32> {
     print_init_skills(&report);
     let first_fix = init::first_fix(&report);
     if let Some(p) = report.hook_added {
-        if report.hook_already_present {
-            println!("hook: already present in {}", p.display());
-        } else {
-            println!("hook: added to {}", p.display());
-        }
+        println!("{}", hook_line(&p, report.hook_already_present, report.hook_repaired));
     }
     if let Some(p) = report.claude_md_path {
         if report.claude_md_already_present {
