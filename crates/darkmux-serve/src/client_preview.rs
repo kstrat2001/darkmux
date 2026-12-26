@@ -910,6 +910,32 @@ pub struct Docker {
 const DOCKER_CALL_BOUND: Duration = Duration::from_secs(30);
 const DOCKER_CREATE_BOUND: Duration = Duration::from_secs(120);
 
+impl Docker {
+    fn create_within(&self, spec: &ContainerSpec, bound: Duration) -> Result<(), String> {
+        let (cmd, made) = DockerBackend.create(&preview_policy(spec));
+        let ran = darkmux_crew::bounded_command::run_bounded(cmd, bound);
+        settle_create(ran, "docker create", &made, || self.remove(&spec.name))
+    }
+}
+
+/// A create that failed or was cut short may leave a sandbox holding the preview's environment, so it is removed,
+/// unless another sandbox holds the name. Why: #3971.
+fn settle_create(ran: darkmux_crew::bounded_command::Bounded, making: &str, made: &SandboxHandle, remove: impl FnOnce()) -> Result<(), String> {
+    use darkmux_crew::bounded_command::Bounded;
+    let (taken, why) = match ran {
+        Bounded::Finished { success: true, .. } => return Ok(()),
+        Bounded::Finished { stderr, .. } => {
+            let said = String::from_utf8_lossy(&stderr);
+            (darkmux_sandbox::says_name_taken(made, &said), format!("{making}: {}", said.trim()))
+        }
+        other => (false, format!("{making} did not finish: {other:?}")),
+    };
+    if !taken {
+        remove();
+    }
+    Err(why)
+}
+
 impl PreviewContainers for Docker {
     fn image_and_user(&self) -> Result<(String, Option<String>), String> {
         let image = match &self.image {
@@ -929,16 +955,7 @@ impl PreviewContainers for Docker {
     }
 
     fn create(&self, spec: &ContainerSpec) -> Result<(), String> {
-        use darkmux_crew::bounded_command::{run_bounded, Bounded};
-        let (cmd, _) = DockerBackend.create(&preview_policy(spec));
-        match run_bounded(cmd, DOCKER_CREATE_BOUND) {
-            Bounded::Finished { success: true, .. } => Ok(()),
-            Bounded::Finished { stderr, .. } => Err(format!(
-                "docker create: {}",
-                String::from_utf8_lossy(&stderr).trim()
-            )),
-            other => Err(format!("docker create did not finish: {other:?}")),
-        }
+        self.create_within(spec, DOCKER_CREATE_BOUND)
     }
 
     fn listeners(&self, name: &str) -> Option<String> {
@@ -2524,7 +2541,9 @@ mod tests {
         let calls = dir.path().join("calls");
         let script = format!(
             "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in\n\
-             create) case \"$*\" in *fail*) echo 'no such image' >&2; exit 1;; esac;;\n\
+             create) case \"$*\" in *fail*) echo 'no such image' >&2; exit 1;; *taken*) echo 'Error response from daemon: \
+             Conflict. The container name \"/darkmux-preview-taken\" is already in use by container \"0f\".' >&2; exit 1;; \
+             *slow*) sleep 30;; esac;;\n\
              exec) case \"$2\" in *quiet*) exit 0;; esac; echo '0: 00000000:1004 00000000:0000 0A';;\n\
              start) echo \"attached to $3\";;\n\
              version) echo 'Cannot connect to the Docker daemon' >&2; exit 1;;\n\
@@ -2558,6 +2577,14 @@ mod tests {
             spec.name = "darkmux-preview-fail".into();
             let err = docker.create(&spec).unwrap_err();
             assert!(err.contains("docker create") && err.contains("no such image"), "{err}");
+            let ended = |name: &str| std::fs::read_to_string(calls).unwrap().contains(&format!("rm -f {name}"));
+            assert!(ended("darkmux-preview-fail"), "a failed create is cleaned up (#3971)");
+            spec.name = "darkmux-preview-taken".into();
+            assert!(docker.create(&spec).unwrap_err().contains("already in use"));
+            assert!(!ended("darkmux-preview-taken"), "the name's holder is left alone (#3971)");
+            spec.name = "darkmux-preview-slow".into();
+            assert!(docker.create_within(&spec, Duration::from_millis(300)).unwrap_err().contains("docker create did not finish"));
+            assert!(ended("darkmux-preview-slow"), "a create cut short is cleaned up (#3971)");
             assert_eq!(docker.listeners("darkmux-preview-site").as_deref(), Some("0: 00000000:1004 00000000:0000 0A\n"));
             assert_eq!(docker.listeners("darkmux-preview-quiet"), None, "nothing printed");
             docker.start("darkmux-preview-site", log.path()).unwrap().wait().unwrap();

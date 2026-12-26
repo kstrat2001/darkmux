@@ -666,10 +666,15 @@ pub fn dropped_audit_writes() -> Vec<DroppedAuditWrites> {
 }
 
 fn audit_write_failures_in(path: &Path) -> u64 {
-    let Ok(text) = fs::read_to_string(path) else { return 0 };
     let wire = crate::FlowAction::AuditWriteFailed.as_str();
-    let breadcrumbs = text.lines().filter(|line| line.contains(wire));
-    breadcrumbs.filter(|line| crate::reader::action_field(line).as_deref() == Some(wire)).count() as u64
+    let mut count = 0u64;
+    let _ = crate::reader::for_each_utf8_line(path, |line| {
+        if line.contains(wire) && crate::reader::action_field(line).as_deref() == Some(wire) {
+            count += 1;
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    count
 }
 
 pub fn integrity_check_all() -> Result<Vec<IntegrityReport>> {

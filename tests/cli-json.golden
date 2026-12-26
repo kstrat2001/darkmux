@@ -503,6 +503,7 @@ HookRuleStatus
   dropped_appends: uint64
   cursor_write_failures: uint64
   stalled: boolean
+  stall_reason?: StallReason | null
   last_drainer_heartbeat?: string | null
   quarantined_lines: uint
   receiver_rejected_total: uint64
@@ -1211,6 +1212,7 @@ SinkSummary
   active_kinds: string[]
   composition: string
 SourceState = { state: "ok" } | { age_ms: uint64; detail: string; state: "stale" } | { detail: string; state: "unavailable" } | { state: "off" }
+StallReason = "cursor_write" | "transform_backlog" | "signing_secret_unreadable" | "header_unreadable" | "header_invalid" | "unknown"
 StepJson
   id: string
   kind: string

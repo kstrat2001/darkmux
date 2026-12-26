@@ -251,7 +251,7 @@ darkmux mod show &lt;key&gt;</code></pre>
       <tr><td><code>X-Darkmux-Timestamp</code></td><td>Unix milliseconds at send time.</td></tr>
       <tr><td><code>X-Darkmux-Signature</code></td><td>Only when the rule names a <code>signing_secret_keychain_item</code>: <code>sha256=&lt;hex HMAC-SHA256&gt;</code> over <code>"&lt;timestamp&gt;.&lt;raw body bytes&gt;"</code>.</td></tr>
     </table>
-    <p>The secret never sits in <code>config.json</code>; the rule names a macOS Keychain item, or <code>DARKMUX_HOOK_SECRET_&lt;rule-index&gt;</code> carries it on any platform and wins when set. <code>darkmux doctor</code> warns when a tailnet target has no secret.</p>
+    <p>The secret never sits in <code>config.json</code>; the rule names a macOS Keychain item, or <code>DARKMUX_HOOK_SECRET_&lt;rule-index&gt;</code> carries it on any platform and wins when set. <code>darkmux doctor</code> warns when a tailnet target has no secret. When the named item cannot be read (always so off macOS, unless the variable is set), the rule waits instead of posting unsigned, and <code>darkmux flow status</code> says why.</p>
     <pre><code>{
   "hooks": {
     "enabled": true,
@@ -312,7 +312,7 @@ http.createServer((req, res) => {
     "Authorization": { "keychain_item": "darkmux-hook-jira" }
   },
   "transform": "jira-issue.jq" }</code></pre>
-    <p>A <code>headers</code> value is sent as written. To keep a secret out of the file, use <code>{"keychain_item": "..."}</code>: darkmux reads the complete header value (<code>Basic ...</code>, <code>Bearer ...</code>) from the Keychain at delivery time, and prints it as <code>"&lt;redacted&gt;"</code> everywhere else. Set <code>attribution_headers: false</code> for a receiver that rejects the <code>X-Darkmux-*</code> headers.</p>
+    <p>A <code>headers</code> value is sent as written. To keep a secret out of the file, use <code>{"keychain_item": "..."}</code>: darkmux reads the complete header value (<code>Basic ...</code>, <code>Bearer ...</code>) from the Keychain, sends it whole, waits instead of sending without it when it cannot be read or holds something no header can carry (a line break, a character that is not visible ASCII, a space at either end), and prints it as <code>"&lt;redacted&gt;"</code> everywhere else. Set <code>attribution_headers: false</code> for a receiver that rejects the <code>X-Darkmux-*</code> headers.</p>
     <p><code>~/.darkmux/hooks/adapters/jira-issue.jq</code>:</p>
     <pre><code>{
   fields: {

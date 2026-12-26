@@ -911,7 +911,7 @@ fn backfill_step_finals_bounded(
     mission_created_ts: u64,
     max_records: usize,
 ) -> BTreeMap<String, StepFinals> {
-    use std::io::BufRead;
+    use std::ops::ControlFlow;
     if step_ids.is_empty() || max_records == 0 {
         return BTreeMap::new();
     }
@@ -934,22 +934,13 @@ fn backfill_step_finals_bounded(
         .collect();
     day_files.sort();
     let mut records: Vec<serde_json::Value> = Vec::new();
-    'files: for path in day_files {
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        for line in std::io::BufReader::new(file).lines() {
-            let Ok(line) = line else { continue };
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(v) = darkmux_flow::reader::parse_value(line) {
-                records.push(v);
-                if records.len() >= max_records {
-                    break 'files;
-                }
-            }
+    for path in day_files {
+        let walked = darkmux_flow::reader::for_each_utf8_line(&path, |line| {
+            records.extend(darkmux_flow::reader::parse_value(line));
+            if records.len() >= max_records { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        if matches!(walked, Ok(ControlFlow::Break(()))) {
+            break;
         }
     }
     fold_step_finals(records, step_ids, mission_id)
@@ -1667,6 +1658,12 @@ mod tests {
         .unwrap();
         let out = backfill_step_finals(tmp.path(), &step_ids, "m-this", created_ts);
         assert_eq!(out["s1"].tokens, Some(4200), "malformed lines skip; the good record folds");
+
+        // Why: #3988.
+        std::fs::write(tmp.path().join("2026-07-17.jsonl"), [b"\xff\xfe\n", good.to_string().as_bytes()].concat()).unwrap();
+        std::fs::create_dir(tmp.path().join("2026-07-18.jsonl")).unwrap();
+        let out = backfill_step_finals(tmp.path(), &step_ids, "m-this", created_ts);
+        assert_eq!(out["s1"].tokens, Some(4200), "an undecodable line and an unreadable day are skipped");
     }
 
     #[test]

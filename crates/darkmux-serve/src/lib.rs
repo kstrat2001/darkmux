@@ -964,6 +964,7 @@ fn wordmark(terminal: bool) -> String {
 }
 
 pub fn run(port: u16, bind: String, flows_dir: PathBuf, lab_dir: Option<PathBuf>) -> Result<()> {
+    darkmux_types::config_enum::name_this_process("`darkmux serve`");
     // A wrong-typed value or retired key would otherwise start on defaults, read auth off. Why: #2988.
     darkmux_types::config_enum::preflight(darkmux_types::config_enum::Scope::Serve)?;
     // Read at startup: `cargo install` replaces the file, so a later read reports a stale daemon fresh. Why: #1461.
@@ -2544,26 +2545,13 @@ fn flow_day_files(flows_dir: &std::path::Path) -> Vec<(String, std::path::PathBu
     day_files
 }
 
+/// `false` when the file cannot be read to its end.
 fn for_each_record_in_day_file(path: &std::path::Path, mut visit: impl FnMut(&serde_json::Value)) -> bool {
-    use std::io::BufRead;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    for line in std::io::BufReader::new(file).lines() {
-        let Ok(line) = line else { return false };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Some(v) = darkmux_flow::reader::parse_value(line) else {
-            continue;
-        };
-        if v.get("_type").and_then(|t| t.as_str()) == Some("schema") {
-            continue;
-        }
-        visit(&v);
-    }
-    true
+    let walked = darkmux_flow::reader::for_each_record(path, |v| {
+        visit(v);
+        std::ops::ControlFlow::Continue(())
+    });
+    walked.is_ok()
 }
 
 /// Only the run's own days: scanning every file (108 files, 181 MB) pinned the daemon on a 5s poll. Why: #2436.
@@ -2573,7 +2561,6 @@ pub(crate) fn for_each_flow_record_in_day_range(
     to_day: &str,
     mut visit: impl FnMut(&str, &serde_json::Value) -> std::ops::ControlFlow<()>,
 ) -> usize {
-    use std::io::BufRead;
     let Ok(entries) = std::fs::read_dir(flows_dir) else {
         return 0;
     };
@@ -2595,24 +2582,8 @@ pub(crate) fn for_each_flow_record_in_day_range(
     day_files.sort_by(|a, b| a.0.cmp(&b.0));
     let files_scanned = day_files.len();
     for (date, path) in day_files {
-        let Ok(file) = std::fs::File::open(&path) else {
-            continue;
-        };
-        for line in std::io::BufReader::new(file).lines() {
-            let Ok(line) = line else { break };
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let Some(v) = darkmux_flow::reader::parse_value(line) else {
-                continue;
-            };
-            if v.get("_type").and_then(|t| t.as_str()) == Some("schema") {
-                continue;
-            }
-            if visit(&date, &v).is_break() {
-                return files_scanned;
-            }
+        if matches!(darkmux_flow::reader::for_each_record(&path, |v| visit(&date, v)), Ok(std::ops::ControlFlow::Break(()))) {
+            return files_scanned;
         }
     }
     files_scanned

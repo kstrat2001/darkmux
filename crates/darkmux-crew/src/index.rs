@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Bump on every derived-table shape change: the bump is the read path's staleness signal ([`ensure_fresh_index`]),
-/// and each rebuild recreates `REBUILD_TABLES` (#914). Per-version history: #448, #914, #999, #2142, #2954.
-const SCHEMA_VERSION: i32 = 9;
+/// and each rebuild recreates `REBUILD_TABLES` (#914). Per-version history: #448, #914, #999, #2142, #2954, #3796.
+const SCHEMA_VERSION: i32 = 10;
 
 /// (#2142) The one list of `missions.status` wire values the CHECK is generated from; a test keeps it in step with
 /// `mission_status_str`.
@@ -34,7 +34,7 @@ fn rendered_schema_sql() -> String {
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS source_files (
     path          TEXT PRIMARY KEY,
-    kind          TEXT NOT NULL CHECK (kind IN ('role','skill','crew','mission','phase')),
+    kind          TEXT NOT NULL CHECK (kind IN ('role','role-prompt','skill','crew','mission','phase')),
     mtime         INTEGER NOT NULL,
     content_hash  TEXT NOT NULL
 );
@@ -320,43 +320,41 @@ fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Every kind of operator file the index is built from, and its extension.
+const SOURCE_KINDS: &[(&str, &str)] =
+    &[("role", ".json"), (ROLE_PROMPT, ".md"), ("skill", ".json"), ("crew", ".json"), ("mission", ".json"), ("phase", ".json")];
+
+/// Only its path is indexed, so an edit to one is no drift. Why: #3796.
+const ROLE_PROMPT: &str = "role-prompt";
+
 /// User-side files only: builtins are excluded so drift detection covers operator-owned state.
-fn enumerate_user_files(dir: &Path) -> Result<Vec<(PathBuf, String, Vec<u8>)>> {
+fn source_files(kind: &str, ext: &str) -> Result<Vec<(PathBuf, String)>> {
+    let dir = kind_to_dir(kind);
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-    {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n,
-            None => continue,
-        };
-        if !name.ends_with(".json") {
-            continue;
-        }
-        // (#892) Strip exactly one `.json` suffix; `trim_end_matches` would strip repeats.
-        let id = name.strip_suffix(".json").unwrap_or(name).to_string();
-        let bytes = fs::read(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        out.push((path, id, bytes));
+    let entries = fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?;
+    let named = |p: &PathBuf| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(ext));
+    let files = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(named);
+    let hashed = |path: PathBuf| {
+        let hash = source_hash(kind, &path);
+        (path, hash)
+    };
+    Ok(files.map(hashed).collect())
+}
+
+/// An unreadable file has a state of its own: the loader warns and skips it, and becoming readable is a change.
+fn source_hash(kind: &str, path: &Path) -> String {
+    if kind == ROLE_PROMPT {
+        return "present".to_string();
     }
-    Ok(out)
+    fs::read(path).map_or_else(|_| "unreadable".to_string(), |bytes| content_hash_hex(&bytes))
 }
 
 /// Through the loader's helpers, so `populate` and `status_at` read exactly the loader's directories.
 fn kind_to_dir(kind: &str) -> PathBuf {
     match kind {
-        "role" => loader::roles_dir(),
+        "role" | ROLE_PROMPT => loader::roles_dir(),
         "skill" => loader::skills_dir(),
         "crew" => loader::crews_dir(),
         "mission" => loader::missions_dir(),
@@ -399,12 +397,14 @@ pub fn dangling_skill_refs() -> Result<Vec<DanglingSkillRef>> {
         .collect())
 }
 
-fn populate(conn: &mut Connection) -> Result<()> {
+/// Refills every derived table, and returns the warnings about what it left out.
+fn populate(conn: &mut Connection) -> Result<Vec<String>> {
     let roles = loader::load_roles()?;
     let skills = loader::load_skills()?;
     let crews = loader::load_crews()?;
     let missions = loader::load_missions()?;
     let phases = loader::load_phases()?;
+    let mut warnings = Vec::new();
 
     let tx = conn.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
@@ -415,27 +415,66 @@ fn populate(conn: &mut Connection) -> Result<()> {
     // Belt and braces: the delete trigger already emptied the FTS mirror.
     tx.execute("DELETE FROM skill_keywords_fts;", [])?;
 
-    // Insert skills + keywords first (roles depend on skills via FK).
-    for skill in &skills {
+    // Skills first (roles depend on skills via FK).
+    insert_skills(&tx, &skills, &mut warnings)?;
+    insert_roles(&tx, &roles, &skills, &mut warnings)?;
+    insert_crews(&tx, &crews, &roles, &mut warnings)?;
+    insert_missions(&tx, &missions, &phases)?;
+    insert_source_files(&tx)?;
+
+    // (#994) The per-day JSONL is the source of truth; this indexes its detector firings.
+    derive_cautions(&tx)?;
+
+    let now = now_unix();
+    let darkmux_version = env!("CARGO_PKG_VERSION");
+    upsert_meta(&tx, "last_rebuild_ts", &now.to_string())?;
+    upsert_meta(&tx, "darkmux_version", darkmux_version)?;
+    upsert_meta(&tx, "schema_version", &SCHEMA_VERSION.to_string())?;
+
+    tx.commit()?;
+    Ok(warnings)
+}
+
+/// `items` without a repeated `key`: the first is kept, and each repeat goes to `repeat`. Why: #3798.
+fn without_repeats<'a, T>(items: impl IntoIterator<Item = &'a T>, key: impl Fn(&'a T) -> &'a str, mut repeat: impl FnMut(&'a T)) -> Vec<&'a T> {
+    let mut seen = std::collections::HashSet::new();
+    let (first, repeats): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| seen.insert(key(item)));
+    repeats.into_iter().for_each(&mut repeat);
+    first
+}
+
+/// Where the operator edits it, for a warning; a builtin has no file of theirs.
+fn in_file(path: Option<PathBuf>) -> String {
+    path.map_or_else(|| "a built-in manifest".to_string(), |p| p.display().to_string())
+}
+
+fn insert_skills(tx: &Connection, skills: &[Skill], warnings: &mut Vec<String>) -> Result<()> {
+    for skill in skills {
         tx.execute(
             "INSERT INTO skills (id, description) VALUES (?1, ?2)",
             params![skill.id, skill.description],
         )?;
-        for kw in &skill.keywords {
+        let keywords = without_repeats(&skill.keywords, |kw| &kw.keyword, |kw| {
+            let file = in_file(loader::user_skill_manifest_path(&skill.id));
+            warnings.push(format!("warning: {file}: keyword '{}' is listed twice: the first is used (#3798)", kw.keyword));
+        });
+        for kw in keywords {
             tx.execute(
                 "INSERT INTO skill_keywords (skill_id, keyword, weight) VALUES (?1, ?2, ?3)",
                 params![skill.id, kw.keyword, kw.weight as f64],
             )?;
         }
     }
+    Ok(())
+}
 
-    // (#906) Checked before inserting, so a dangling `HandOffTo` fails naming the role, not as an opaque deferred-FK
-    // abort. Checked against the full role set, so forward references work.
-    let known_role_ids: std::collections::HashSet<&str> =
-        roles.iter().map(|r| r.id.as_str()).collect();
-    for role in &roles {
+/// (#906) Checked before inserting, so a dangling `HandOffTo` fails naming the role, not as an opaque deferred-FK
+/// abort. Checked against the full role set, so forward references work.
+fn check_hand_offs(roles: &[Role]) -> Result<()> {
+    let known: std::collections::HashSet<&str> = roles.iter().map(|r| r.id.as_str()).collect();
+    for role in roles {
         if let EscalationContract::HandOffTo(target) = &role.escalation_contract {
-            if !known_role_ids.contains(target.as_str()) {
+            if !known.contains(target.as_str()) {
                 anyhow::bail!(
                     "role `{}` declares an escalation hand-off to `{}`, but no role with \
                      that id exists — fix the `escalation_contract` hand-off target or add \
@@ -446,64 +485,86 @@ fn populate(conn: &mut Connection) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
 
+fn insert_roles(tx: &Connection, roles: &[Role], skills: &[Skill], warnings: &mut Vec<String>) -> Result<()> {
+    check_hand_offs(roles)?;
     // (#2912) A dangling skill link would fail the deferred FK and roll back the whole rebuild: skip the link, keep the
     // role, warn; doctor names the fix (contract 7).
-    let dangling: std::collections::HashSet<(&str, &str)> =
-        dangling_pairs(&roles, &skills).into_iter().collect();
-    for (role_id, skill_id) in &dangling_pairs(&roles, &skills) {
-        eprintln!(
-            "warning: role '{role_id}' names skill '{skill_id}', which no skill manifest defines: \
-             link skipped; `darkmux doctor` names the file to fix"
-        );
+    let dangling = dangling_pairs(roles, skills);
+    for (role_id, skill_id) in &dangling {
+        let file = in_file(loader::user_role_manifest_path(role_id));
+        warnings.push(format!(
+            "warning: {file}: role '{role_id}' names skill '{skill_id}', which no skill manifest defines: link skipped (#2912)"
+        ));
     }
+    let dangling: std::collections::HashSet<(&str, &str)> = dangling.into_iter().collect();
+    for role in roles {
+        insert_role(tx, role)?;
+        let linked = role.skills.iter().filter(|s| !dangling.contains(&(role.id.as_str(), s.as_str())));
+        let linked = without_repeats(linked, |s| s, |s| {
+            let file = in_file(loader::user_role_manifest_path(&role.id));
+            warnings.push(format!("warning: {file}: skill '{s}' is listed twice: the repeat is ignored (#3798)"));
+        });
+        for skill_id in linked {
+            tx.execute("INSERT INTO role_skills (role_id, skill_id) VALUES (?1, ?2)", params![role.id, skill_id])?;
+        }
+    }
+    Ok(())
+}
 
-    for role in &roles {
-        let tool_palette_json = serde_json::to_string(&role.tool_palette)?;
-        let tag = escalation_tag(&role.escalation_contract);
-        let prompt_path = role
-            .prompt_path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
+fn insert_role(tx: &Connection, role: &Role) -> Result<()> {
+    let tool_palette_json = serde_json::to_string(&role.tool_palette)?;
+    let tag = escalation_tag(&role.escalation_contract);
+    let prompt_path = role.prompt_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    tx.execute(
+        "INSERT INTO roles (id, description, prompt_path, tool_palette_json, escalation_contract_tag)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![role.id, role.description, prompt_path, tool_palette_json, tag],
+    )?;
+    if let EscalationContract::HandOffTo(target) = &role.escalation_contract {
         tx.execute(
-            "INSERT INTO roles (id, description, prompt_path, tool_palette_json, escalation_contract_tag)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![role.id, role.description, prompt_path, tool_palette_json, tag],
+            "INSERT INTO role_escalation_targets (role_id, target_role_id) VALUES (?1, ?2)",
+            params![role.id, target],
         )?;
-        if let EscalationContract::HandOffTo(target) = &role.escalation_contract {
-            tx.execute(
-                "INSERT INTO role_escalation_targets (role_id, target_role_id) VALUES (?1, ?2)",
-                params![role.id, target],
-            )?;
-        }
-        for skill_id in &role.skills {
-            if dangling.contains(&(role.id.as_str(), skill_id.as_str())) {
-                continue;
-            }
-            tx.execute(
-                "INSERT INTO role_skills (role_id, skill_id) VALUES (?1, ?2)",
-                params![role.id, skill_id],
-            )?;
-        }
     }
+    Ok(())
+}
 
-    for crew in &crews {
+fn insert_crews(tx: &Connection, crews: &[(PathBuf, Crew)], roles: &[Role], warnings: &mut Vec<String>) -> Result<()> {
+    let known: std::collections::HashSet<&str> = roles.iter().map(|r| r.id.as_str()).collect();
+    let kept = without_repeats(crews, |(_, c)| &c.id, |(path, c)| {
+        warnings.push(format!("warning: {}: crew id '{}' is already defined by another file: this one is skipped (#3798)", path.display(), c.id));
+    });
+    for (path, crew) in kept {
+        let file = path.display();
         tx.execute(
             "INSERT INTO crews (id, description) VALUES (?1, ?2)",
             params![crew.id, crew.description],
         )?;
-        for m in &crew.members {
+        let (members, unknown): (Vec<_>, Vec<_>) = crew.members.iter().partition(|m| known.contains(m.role_id.as_str()));
+        for m in unknown {
+            warnings.push(format!("warning: {file}: role '{}' does not exist: member skipped (#3798)", m.role_id));
+        }
+        let members = without_repeats(members, |m| &m.role_id, |m| {
+            warnings.push(format!("warning: {file}: role '{}' is a member twice: the first is used (#3798)", m.role_id));
+        });
+        for m in members {
             tx.execute(
                 "INSERT INTO crew_members (crew_id, role_id, position) VALUES (?1, ?2, ?3)",
                 params![crew.id, m.role_id, position_str(m.position)],
             )?;
         }
     }
+    Ok(())
+}
 
+fn insert_missions(tx: &Connection, missions: &[Mission], phases: &[Phase]) -> Result<()> {
     // (#2142) One mission's failed INSERT must not take down the rebuild: an ABORT conflict unwinds only the statement, so
     // warn and continue.
     let mut skipped_mission_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for mission in &missions {
+    for mission in missions {
         let status_str = mission_status_str(mission.status);
         let inserted = tx.execute(
             "INSERT INTO missions (id, description, status, created_ts, started_ts, finalized_ts)
@@ -528,8 +589,8 @@ fn populate(conn: &mut Connection) -> Result<()> {
     }
 
     // (#2142, #3675) A phase whose mission is not indexed is skipped, since its deferred FK would fail the whole rebuild.
-    let indexed_mission_ids = indexed_missions(&missions, &skipped_mission_ids);
-    for phase in &phases {
+    let indexed_mission_ids = indexed_missions(missions, &skipped_mission_ids);
+    for phase in phases {
         if skip_unindexed_phase(phase, &indexed_mission_ids, &skipped_mission_ids) {
             continue;
         }
@@ -551,31 +612,20 @@ fn populate(conn: &mut Connection) -> Result<()> {
             ],
         )?;
     }
+    Ok(())
+}
 
+fn insert_source_files(tx: &Connection) -> Result<()> {
     // User-side files only: builtins are gated by `meta_kv.darkmux_version`, not per-file mtime.
-    let kinds: &[&str] = &["role", "skill", "crew", "mission", "phase"];
-    for kind in kinds {
-        let dir = kind_to_dir(kind);
-        for (path, _id, bytes) in enumerate_user_files(&dir)? {
+    for (kind, ext) in SOURCE_KINDS {
+        for (path, hash) in source_files(kind, ext)? {
             let mtime = file_mtime(&path)?;
-            let hash = content_hash_hex(&bytes);
             tx.execute(
                 "INSERT INTO source_files (path, kind, mtime, content_hash) VALUES (?1, ?2, ?3, ?4)",
                 params![path.to_string_lossy(), *kind, mtime, hash],
             )?;
         }
     }
-
-    // (#994) The per-day JSONL is the source of truth; this indexes its detector firings.
-    derive_cautions(&tx)?;
-
-    let now = now_unix();
-    let darkmux_version = env!("CARGO_PKG_VERSION");
-    upsert_meta(&tx, "last_rebuild_ts", &now.to_string())?;
-    upsert_meta(&tx, "darkmux_version", darkmux_version)?;
-    upsert_meta(&tx, "schema_version", &SCHEMA_VERSION.to_string())?;
-
-    tx.commit()?;
     Ok(())
 }
 
@@ -696,45 +746,102 @@ fn derive_cautions(tx: &Connection) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        for line in content.lines() {
-            let Some(rec) = darkmux_flow::reader::parse_record(line) else {
-                continue;
-            };
-            if !is_detector_caution(&rec) {
-                continue;
+        let mut stored = Ok(());
+        let _ = darkmux_flow::reader::for_each_utf8_line(&path, |line| {
+            stored = darkmux_flow::reader::parse_record(line).map_or(Ok(()), |rec| insert_caution(&mut insert, &rec));
+            if stored.is_err() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        stored?;
+    }
+    Ok(())
+}
+
+fn insert_caution(insert: &mut rusqlite::Statement<'_>, rec: &darkmux_flow::FlowRecord) -> Result<()> {
+    if !is_detector_caution(rec) {
+        return Ok(());
+    }
+    let (kind, severity, detail, file, code_hash) = caution_fields(rec);
+    // (#2887, #2799) `repetition` is a signal about this run's own output, not a caution; one list serves both copies.
+    if darkmux_flow::payload::DARKMUX_INTERNAL_DETECTOR_KINDS.contains(&kind.as_str()) {
+        return Ok(());
+    }
+    insert.execute(params![
+        file,
+        kind,
+        severity,
+        detail,
+        code_hash,
+        rec.mission_id,
+        rec.phase_id,
+        rec.session_id,
+        rec.handle,
+        rec.model,
+        rec.ts,
+    ])?;
+    Ok(())
+}
+
+/// Damage a fresh file cures. A lock, a full disk or a read-only folder is not. Why: #3797.
+fn is_damage(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<rusqlite::Error>())
+        .any(|cause| matches!(cause.sqlite_error_code(), Some(DatabaseCorrupt | NotADatabase)))
+}
+
+fn remove_index_files(path: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        match fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("the crew index is damaged and {} could not be removed", Path::new(&file).display()));
             }
-            let (kind, severity, detail, file, code_hash) = caution_fields(&rec);
-            // (#2887, #2799) `repetition` is a signal about this run's own output, not a caution; one list serves both copies.
-            if darkmux_flow::payload::DARKMUX_INTERNAL_DETECTOR_KINDS.contains(&kind.as_str()) {
-                continue;
-            }
-            insert.execute(params![
-                file,
-                kind,
-                severity,
-                detail,
-                code_hash,
-                rec.mission_id,
-                rec.phase_id,
-                rec.session_id,
-                rec.handle,
-                rec.model,
-                rec.ts,
-            ])?;
+            _ => {}
         }
     }
     Ok(())
 }
 
-pub fn rebuild_at(path: &Path) -> Result<()> {
-    let mut conn = open_index(path)?;
-    init_schema(&conn)?;
-    populate(&mut conn)?;
+/// Runs `op`, and once more on a fresh file when the index turns out damaged: it only holds what is on disk elsewhere.
+fn replacing_damage<T>(path: &Path, op: impl Fn() -> Result<T>) -> Result<T> {
+    let damage = match op() {
+        Err(e) if is_damage(&e) => e,
+        done => return done,
+    };
+    remove_index_files(path)?;
+    eprintln!("warning: the crew index {} was damaged ({}), so it was replaced and is rebuilt from your files (#3797)", path.display(), damage.root_cause());
+    op().with_context(|| format!("the crew index {} is still damaged after it was replaced", path.display()))
+}
+
+fn check_index_healthy(conn: &Connection) -> Result<()> {
+    let found: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if found != "ok" {
+        let corrupt = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+        return Err(rusqlite::Error::SqliteFailure(corrupt, Some(found)).into());
+    }
     Ok(())
+}
+
+fn rebuild_in_place(path: &Path) -> Result<Vec<String>> {
+    let mut conn = open_index(path)?;
+    check_index_healthy(&conn)?;
+    init_schema(&conn)?;
+    populate(&mut conn)
+}
+
+pub fn rebuild_at(path: &Path) -> Result<()> {
+    let warnings = replacing_damage(path, || rebuild_in_place(path))?;
+    warnings.iter().for_each(|line| eprintln!("{line}"));
+    Ok(())
+}
+
+/// Reads an up to date index. The read itself can be what finds the damage. Why: #3797.
+pub fn read_fresh<T>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    replacing_damage(path, || {
+        ensure_fresh_index(path)?;
+        read(&open_index(path)?)
+    })
 }
 
 /// (#914) `init_schema` drops and recreates the derived tables and `populate` refills them: idempotent and self-healing.
@@ -745,16 +852,25 @@ pub fn rebuild() -> Result<()> {
     Ok(())
 }
 
-/// (#914, #2144) Rebuilds when missing, stale or unreadable. Also gates on `darkmux_version`: builtins are embedded, so a
-/// new builtin role ships with the same `SCHEMA_VERSION` and would otherwise stay invisible.
+/// (#914, #2144) Rebuilds when missing, stale, unreadable, or built from files that changed since (#3796). Also gates on
+/// `darkmux_version`: a new builtin role ships with the same `SCHEMA_VERSION` and would otherwise stay invisible.
 pub fn ensure_fresh_index(path: &Path) -> Result<()> {
     let fresh = path.exists()
         && populated_schema_version(path) == Some(SCHEMA_VERSION)
-        && populated_darkmux_version(path).as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        && populated_darkmux_version(path).as_deref() == Some(env!("CARGO_PKG_VERSION"))
+        && !user_manifests_drifted(path);
     if !fresh {
-        rebuild_at(path)?;
+        rebuild_at(path).with_context(|| format!("the crew index {} is out of date and could not be refreshed", path.display()))?;
     }
     Ok(())
+}
+
+/// Whether a file the index was built from was added, edited or deleted. Why: #3796.
+fn user_manifests_drifted(path: &Path) -> bool {
+    match status_at(path) {
+        Ok(r) => !r.added.is_empty() || !r.modified.is_empty() || !r.deleted.is_empty(),
+        Err(_) => true,
+    }
 }
 
 /// (#914) Deliberately not `PRAGMA user_version`, which `init_schema` bumps before `populate`: only a committed refill
@@ -828,8 +944,6 @@ fn status_at(path: &Path) -> Result<StatusReport> {
         .query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0))
         .unwrap_or(0);
 
-    let kinds: &[&str] = &["role", "skill", "crew", "mission", "phase"];
-
     let mut recorded_paths: std::collections::BTreeMap<String, (String, i64, String)> =
         std::collections::BTreeMap::new();
     {
@@ -849,9 +963,8 @@ fn status_at(path: &Path) -> Result<StatusReport> {
     }
 
     let mut seen_on_disk: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for kind in kinds {
-        let dir = kind_to_dir(kind);
-        for (path, _id, bytes) in enumerate_user_files(&dir)? {
+    for (kind, ext) in SOURCE_KINDS {
+        for (path, cur_hash) in source_files(kind, ext)? {
             let path_str = path.to_string_lossy().into_owned();
             seen_on_disk.insert(path_str.clone());
             match recorded_paths.get(&path_str) {
@@ -860,7 +973,6 @@ fn status_at(path: &Path) -> Result<StatusReport> {
                 }
                 Some((_recorded_kind, _recorded_mtime, recorded_hash)) => {
                     // (#891) Compare the hash unconditionally: an edit that does not advance mtime still changed the file.
-                    let cur_hash = content_hash_hex(&bytes);
                     if &cur_hash != recorded_hash {
                         report.modified.push(((*kind).to_string(), path_str));
                     }
@@ -1075,6 +1187,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(engagement_level, None, "engagement-level firing → NULL file");
+    }
+
+    /// Why: #3988.
+    #[serial_test::serial]
+    #[test]
+    fn rebuild_derives_the_cautions_around_an_undecodable_line() {
+        let crew = CrewDirGuard::new();
+        let firing = detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, "`edit` called 3x", None));
+        crew.write_flow_day("2026-06-22.jsonl", &[]);
+        let body = [firing.as_bytes(), b"\n\xff\xfe\n", firing.as_bytes(), b"\n"].concat();
+        std::fs::write(crew.path().join("flows/2026-06-22.jsonl"), body).unwrap();
+        let idx = index_path(crew.path());
+        rebuild_at(&idx).unwrap();
+        let count: i64 = open_index(&idx).unwrap().query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn a_caution_that_cannot_be_stored_fails_the_derive() {
+        let crew = CrewDirGuard::new();
+        crew.write_flow_day("2026-06-22.jsonl", &[detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, "x", None))]);
+        let conn = open_index(&index_path(crew.path())).unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON cautions BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(derive_cautions(&conn).is_err());
     }
 
     #[serial_test::serial]
@@ -2057,5 +2195,249 @@ mod tests {
             report.modified.iter().any(|(kind, _)| kind == "role"),
             "status must flag the role modified when the content hash differs, regardless of mtime"
         );
+    }
+
+    /// Why: #3796.
+    #[serial_test::serial]
+    #[test]
+    fn ensure_fresh_index_rebuilds_when_user_role_is_added_or_edited() {
+        let guard = CrewDirGuard::new();
+        let idx = guard.path().join("index.db");
+        ensure_fresh_index(&idx).unwrap();
+
+        write_role(guard.path(), "custom-added", "v1 desc", &[], "bail-with-explanation", None);
+        ensure_fresh_index(&idx).unwrap();
+        let conn = open_index(&idx).unwrap();
+        let desc: String = conn
+            .query_row("SELECT description FROM roles WHERE id = 'custom-added'", [], |r| r.get(0))
+            .expect("newly added role must appear after ensure_fresh_index");
+        assert_eq!(desc, "v1 desc");
+        drop(conn);
+
+        write_role(guard.path(), "custom-added", "v2 desc", &[], "bail-with-explanation", None);
+        ensure_fresh_index(&idx).unwrap();
+        let conn = open_index(&idx).unwrap();
+        let desc: String = conn
+            .query_row("SELECT description FROM roles WHERE id = 'custom-added'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(desc, "v2 desc", "edited role must be refreshed by ensure_fresh_index");
+    }
+
+    /// Why: #3797.
+    #[serial_test::serial]
+    #[test]
+    fn ensure_fresh_index_recovers_from_corrupt_index_db() {
+        let guard = CrewDirGuard::new();
+        let idx = guard.path().join("index.db");
+        std::fs::write(&idx, [0xDE; 8192]).unwrap();
+
+        ensure_fresh_index(&idx).expect("corrupt index.db must be deleted and rebuilt");
+        let conn = open_index(&idx).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0))
+            .unwrap();
+        assert!(count > 0, "rebuilt index must contain roles");
+    }
+
+    fn rows(idx: &Path, sql: &str) -> Vec<String> {
+        let conn = open_index(idx).unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn write_manifest(root: &Path, kind_dir: &str, stem: &str, json: &str) -> PathBuf {
+        let dir = root.join(kind_dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{stem}.json"));
+        fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// Fills the first page of `table` with garbage; the file still opens.
+    fn damage_table(idx: &Path, table: &str) {
+        use std::os::unix::fs::FileExt;
+        let conn = open_index(idx).unwrap();
+        let page: u32 = conn.query_row("SELECT rootpage FROM sqlite_master WHERE name = ?1", [table], |r| r.get(0)).unwrap();
+        let size: u32 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        drop(conn);
+        let file = fs::OpenOptions::new().write(true).open(idx).unwrap();
+        file.write_all_at(&vec![0xDE; size as usize], u64::from((page - 1) * size)).unwrap();
+    }
+
+    /// Why: #3796.
+    #[serial_test::serial]
+    #[test]
+    fn ensure_fresh_index_drops_a_deleted_role() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        write_role(guard.path(), "gone", "d", &[], "bail-with-explanation", None);
+        ensure_fresh_index(&idx).unwrap();
+        fs::remove_file(guard.path().join("roles/gone.json")).unwrap();
+        ensure_fresh_index(&idx).unwrap();
+        assert!(rows(&idx, "SELECT id FROM roles WHERE id = 'gone'").is_empty());
+    }
+
+    /// Dispatch uses `roles/<id>.md` at once, so the index must show it too. Why: #3796.
+    #[serial_test::serial]
+    #[test]
+    fn ensure_fresh_index_sees_a_role_prompt_added_and_removed() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        let prompt = guard.path().join("roles/coder.md");
+        let shown = || rows(&idx, "SELECT prompt_path FROM roles WHERE id = 'coder' AND prompt_path IS NOT NULL");
+
+        fs::create_dir_all(prompt.parent().unwrap()).unwrap();
+        fs::write(&prompt, "mine").unwrap();
+        ensure_fresh_index(&idx).unwrap();
+        assert_eq!(shown(), [prompt.to_string_lossy()]);
+        fs::write(&prompt, "mine, edited").unwrap();
+        assert!(!user_manifests_drifted(&idx), "only the path is indexed, so an edit needs no rebuild");
+        fs::remove_file(&prompt).unwrap();
+        ensure_fresh_index(&idx).unwrap();
+        assert!(shown().is_empty());
+    }
+
+    /// Why: #3796.
+    #[serial_test::serial]
+    #[test]
+    fn an_unreadable_role_file_does_not_fail_the_index_or_rebuild_it_every_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        write_role(guard.path(), "mine", "d", &[], "bail-with-explanation", None);
+        let locked = guard.path().join("roles/mine.json");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&locked).is_ok() {
+            return; // root reads it anyway
+        }
+        ensure_fresh_index(&idx).unwrap();
+        assert!(!user_manifests_drifted(&idx), "still unreadable: nothing changed");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+        ensure_fresh_index(&idx).unwrap();
+        assert_eq!(rows(&idx, "SELECT id FROM roles WHERE id = 'mine'"), ["mine"]);
+    }
+
+    /// Why: #3798.
+    #[serial_test::serial]
+    #[test]
+    fn a_rebuild_keeps_the_first_of_each_repeat_and_names_the_file() {
+        let guard = CrewDirGuard::new();
+        let root = guard.path();
+        let skill = write_manifest(root, "skills", "s", r#"{"id":"s","description":"d","keywords":[{"keyword":"rust","weight":1.0},{"keyword":"rust","weight":2.0}]}"#);
+        write_role(root, "r", "d", &["s", "s", "no-such-skill"], "bail-with-explanation", None);
+        let member = |role: &str, position: &str| format!(r#"{{"role_id":"{role}","position":"{position}"}}"#);
+        let members = [member("r", "lead"), member("r", "support"), member("no-such-role", "support")].join(",");
+        let crew = write_manifest(root, "crews", "team", &format!(r#"{{"id":"team","description":"kept","members":[{members}]}}"#));
+        let loser = write_manifest(root, "crews", "a-copy", r#"{"id":"team","description":"skipped","members":[]}"#);
+
+        let idx = index_path(root);
+        let warnings = rebuild_in_place(&idx).unwrap();
+        assert_eq!(rows(&idx, "SELECT CAST(weight AS TEXT) FROM skill_keywords WHERE skill_id = 's'"), ["1.0"]);
+        assert_eq!(rows(&idx, "SELECT skill_id FROM role_skills WHERE role_id = 'r'"), ["s"]);
+        assert_eq!(rows(&idx, "SELECT description FROM crews"), ["kept"], "the file named after the id wins");
+        assert_eq!(rows(&idx, "SELECT role_id || ' ' || position FROM crew_members"), ["r lead"]);
+
+        let role = root.join("roles/r.json");
+        for (path, about) in [(&skill, "keyword 'rust'"), (&role, "skill 's'"), (&role, "skill 'no-such-skill'"), (&crew, "role 'r'"), (&crew, "role 'no-such-role'"), (&loser, "crew id 'team'")] {
+            let path = path.display().to_string();
+            assert_eq!(warnings.iter().filter(|w| w.contains(&path) && w.contains(about)).count(), 1, "{about} in {path}: {warnings:#?}");
+        }
+        assert_eq!(warnings.len(), 6, "{warnings:#?}");
+    }
+
+    /// Why: #3797.
+    #[serial_test::serial]
+    #[test]
+    fn a_rebuild_replaces_an_index_damaged_where_the_rebuild_never_looks() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        damage_table(&idx, "allocations");
+        assert!(check_index_healthy(&open_index(&idx).unwrap()).is_err(), "the fixture is damaged");
+        rebuild_at(&idx).unwrap();
+        check_index_healthy(&open_index(&idx).unwrap()).unwrap();
+    }
+
+    fn sqlite_failure(code: std::os::raw::c_int) -> anyhow::Error {
+        anyhow::Error::from(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None)).context("rebuilding")
+    }
+
+    /// Why: #3797.
+    #[test]
+    fn only_damage_reads_as_damage() {
+        use rusqlite::ffi::*;
+        for code in [SQLITE_CORRUPT, SQLITE_CORRUPT_VTAB, SQLITE_NOTADB] {
+            assert!(is_damage(&sqlite_failure(code)), "{code}");
+        }
+        for code in [SQLITE_BUSY, SQLITE_LOCKED, SQLITE_READONLY, SQLITE_IOERR, SQLITE_FULL, SQLITE_CANTOPEN, SQLITE_CONSTRAINT] {
+            assert!(!is_damage(&sqlite_failure(code)), "{code}");
+        }
+        assert!(!is_damage(&anyhow::anyhow!("database disk image is malformed")), "a typed error decides, not its text");
+    }
+
+    /// A lock another darkmux holds must never cost it its file. Why: #3797.
+    #[test]
+    fn a_locked_index_is_reported_and_kept() {
+        let tmp = TempDir::new().unwrap();
+        let idx = index_path(tmp.path());
+        fs::write(&idx, "in use").unwrap();
+        let tries = std::cell::Cell::new(0);
+        let done: Result<()> = replacing_damage(&idx, || {
+            tries.set(tries.get() + 1);
+            Err(sqlite_failure(rusqlite::ffi::SQLITE_BUSY))
+        });
+        assert!(done.is_err());
+        assert_eq!((tries.get(), fs::read_to_string(&idx).unwrap().as_str()), (1, "in use"));
+    }
+
+    /// Why: #3797.
+    #[test]
+    fn damage_is_replaced_once_with_its_sidecars_and_then_reported() {
+        let tmp = TempDir::new().unwrap();
+        let idx = index_path(tmp.path());
+        let files = ["index.db", "index.db-wal", "index.db-shm", "index.db-journal"].map(|n| tmp.path().join(n));
+        for file in &files {
+            fs::write(file, "old").unwrap();
+        }
+        let tries = std::cell::Cell::new(0);
+        let done: Result<()> = replacing_damage(&idx, || {
+            tries.set(tries.get() + 1);
+            Err(sqlite_failure(rusqlite::ffi::SQLITE_CORRUPT))
+        });
+        let said = format!("{:#}", done.unwrap_err());
+        assert!(said.contains("still damaged after it was replaced"), "{said}");
+        assert_eq!(tries.get(), 2);
+        assert!(files.iter().all(|f| !f.exists()), "{files:?}");
+    }
+
+    /// Why: #3797.
+    #[test]
+    fn a_damaged_index_that_cannot_be_removed_says_so() {
+        let tmp = TempDir::new().unwrap();
+        let idx = index_path(tmp.path());
+        fs::create_dir(&idx).unwrap();
+        let said = format!("{:#}", remove_index_files(&idx).unwrap_err());
+        assert!(said.contains(&idx.display().to_string()) && said.contains("damaged"), "{said}");
+    }
+
+    /// Why: #3797.
+    #[serial_test::serial]
+    #[test]
+    fn a_read_only_index_that_is_out_of_date_is_kept_and_not_called_damaged() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        write_role(guard.path(), "new", "d", &[], "bail-with-explanation", None);
+        fs::set_permissions(&idx, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&idx).is_ok() {
+            return; // root writes it anyway
+        }
+        let said = format!("{:#}", ensure_fresh_index(&idx).unwrap_err());
+        assert!(said.contains("out of date and could not be refreshed") && said.contains("readonly"), "{said}");
+        assert!(!said.contains("delete"), "{said}");
+        assert!(idx.exists());
     }
 }

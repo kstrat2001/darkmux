@@ -2,6 +2,8 @@
 
 use anyhow::Result;
 mod checks_container;
+mod checks_credentials;
+mod checks_lessons;
 mod checks_power;
 mod checks_hooks;
 mod checks_engines;
@@ -190,7 +192,7 @@ fn run_on(
         checks_sandbox::docker_only(&sandbox, checks_container::NAME, checks_container::check_container_user),
         checks_container::check_lab_tests_placement(&sandbox),
         checks_sandbox::check_mission_config_workspace_paths(),
-        check_unmanaged_endpoint_credentials(),
+        checks_credentials::check_unmanaged_endpoint_credentials(),
         check_endpoints(),
         check_default_engine(),
         check_env_masks_config(),
@@ -211,6 +213,7 @@ fn run_on(
         check_fleet_routes(),
         check_role_tool_vocab_typos(),
         check_ignored_project_darkmux(),
+        checks_lessons::check_stranded_lessons(),
         check_relative_home(),
         check_relative_skills_dir(),
         check_mission_envelope_readability(),
@@ -2696,10 +2699,9 @@ fn check_generation_checkpoint_interval() -> Check {
     } else {
         "default"
     };
-    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (10000),
-    // which this crate cannot import: keep them in sync by hand.
+    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (32000). Why: #3991.
     const RUNTIME_BUILTIN_DEFAULT: u32 = 4000;
-    const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = 10_000;
+    const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = darkmux_types::config_access::DEFAULT_MAX_TOKENS_PER_CALL;
     // A deliberately slow floor: #2171 measured 10 to 20 tok/s on an M1 Max.
     const CONSERVATIVE_TOKENS_PER_SECOND: f64 = 10.0;
     let tokens = darkmux_types::config_access::generation_checkpoint_interval_tokens()
@@ -3150,109 +3152,6 @@ fn describe_host_probe(
                 .into()
         }),
     }
-}
-
-/// The same Keychain lookup the dispatch makes, for presence only: never the secret's value. Why: #85.
-fn check_unmanaged_endpoint_credentials() -> Check {
-    let name = "unmanaged endpoint credentials";
-    let registry = match profiles::load_registry(None) {
-        Ok(r) => r,
-        Err(e) => {
-            return Check {
-                name: name.into(),
-                status: Status::Warn,
-                message: format!(
-                    "can't check unmanaged endpoint credentials (profile registry load failed: {e:#})"
-                ),
-                hint: None,
-            };
-        }
-    };
-
-    let mut problems: Vec<String> = Vec::new();
-    let mut checked = 0usize;
-
-    let mut seen_named: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for profile in registry.registry.profiles.values() {
-        for model in &profile.models {
-            let Some(ep) = model.endpoint.as_ref() else {
-                continue;
-            };
-            let Some(id) = ep.named_id() else { continue };
-            if !seen_named.insert(id.to_string()) {
-                continue;
-            }
-            let subject = format!("endpoint `{id}`");
-            let Some(auth) = ep.auth.as_ref() else {
-                continue;
-            };
-            // The same order the dispatch reads the secret in. Why: #2902.
-            match auth.credential_source() {
-                darkmux_types::CredentialSource::NoHeader => continue,
-                darkmux_types::CredentialSource::Env(_) => checked += 1,
-                darkmux_types::CredentialSource::Missing { key_env } => {
-                    checked += 1;
-                    let via = key_env
-                        .map(|v| format!(" (declared env var `{v}` is not set in this environment)"))
-                        .unwrap_or_default();
-                    problems.push(format!(
-                        "{subject}: endpoint.auth.type is set \
-                         but no credential source resolved: set endpoint.auth.keychain or \
-                         export endpoint.auth.key_env{via}"
-                    ));
-                }
-                darkmux_types::CredentialSource::Keychain(keychain) => {
-                    checked += 1;
-                    if !keychain_item_present(keychain) {
-                        problems.push(format!("{subject}: Keychain item `{keychain}` not found on this machine"));
-                    }
-                }
-            }
-        }
-    }
-
-    if checked == 0 {
-        return Check {
-            name: name.into(),
-            status: Status::Pass,
-            message: "no profile models declare a remote endpoint with auth".into(),
-            hint: None,
-        };
-    }
-
-    if problems.is_empty() {
-        Check {
-            name: name.into(),
-            status: Status::Pass,
-            message: format!(
-                "{checked} remote-endpoint model(s) checked — all credentials resolved \
-                 (Keychain item present, or a declared key_env var set)"
-            ),
-            hint: None,
-        }
-    } else {
-        Check {
-            name: name.into(),
-            status: Status::Warn,
-            message: problems.join("; "),
-            hint: Some(
-                "Add the missing credential: `security add-generic-password -s <keychain-item-name> -w` \
-                 (paste the API key/secret when prompted, matching the item name in endpoint.auth.keychain). \
-                 Without it, the FIRST dispatch using that profile model bails loud rather than \
-                 failing silently — this check just surfaces it sooner."
-                    .into(),
-            ),
-        }
-    }
-}
-
-/// Never reads the value. Matches `remote_auth_header`'s lookup, which names no account. Why: #1182.
-fn keychain_item_present(name: &str) -> bool {
-    Command::new("security")
-        .args(["find-generic-password", "-s", name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
 }
 
 /// Fails on what every dispatching preflight refuses; an unlisted host with no `hardware` only warns.
@@ -8678,6 +8577,36 @@ mod tests {
         }
     }
 
+    /// Why: #3991.
+    #[serial_test::serial]
+    #[test]
+    fn check_generation_checkpoint_interval_is_disabled_only_from_the_runtimes_default_cap_up() {
+        const KEYS: [&str; 3] = [
+            "DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL",
+            "DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL",
+            "DARKMUX_INACTIVITY_TIMEOUT_SECONDS",
+        ];
+        let prev = KEYS.map(|k| std::env::var(k).ok());
+        unsafe {
+            std::env::remove_var(KEYS[1]);
+            std::env::set_var(KEYS[2], "0");
+        }
+        let said = ["10000", "31999", "32000"].map(|interval| {
+            unsafe { std::env::set_var(KEYS[0], interval) };
+            check_generation_checkpoint_interval()
+        });
+        for (k, v) in KEYS.iter().zip(prev) {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert_eq!(said.each_ref().map(|c| c.status), [Status::Pass, Status::Pass, Status::Warn], "{said:?}");
+        assert!(said[2].message.contains("silently disabled"), "{}", said[2].message);
+    }
+
     /// At a conservative floor of 10 tokens per second. Why: #2171.
     #[serial_test::serial]
     #[test]
@@ -8688,7 +8617,7 @@ mod tests {
         unsafe {
             // 6000 tokens / 10 tok/s = 600s, >= a 300s inactivity budget.
             std::env::set_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL", "6000");
-            std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL"); // built-in 10000, well above 6000
+            std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL"); // built-in 32000, well above 6000
             std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "300");
         }
         let check = check_generation_checkpoint_interval();
@@ -10846,7 +10775,7 @@ mod tests {
         let r = with_isolated_darkmux_home(run);
         // One row per check whatever the environment: a check that adds a row bumps this number.
         let expected =
-            90 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
+            91 + darkmux_types::config_enum::ENUM_SETTINGS.len() + darkmux_eureka::all_rules().len();
         assert_eq!(r.checks.len(), expected);
     }
 
@@ -13571,7 +13500,7 @@ mod tests {
         }"#;
         std::fs::write(&config_path, registry_json).unwrap();
 
-        let check = check_unmanaged_endpoint_credentials();
+        let check = checks_credentials::check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Pass);
         assert!(check.message.contains("no profile models declare a remote endpoint"));
     }
@@ -13595,7 +13524,7 @@ mod tests {
         }"#;
         std::fs::write(&config_path, registry_json).unwrap();
 
-        let check = check_unmanaged_endpoint_credentials();
+        let check = checks_credentials::check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Pass);
         assert!(check.message.contains("no profile models declare a remote endpoint"));
     }
@@ -13621,7 +13550,7 @@ mod tests {
         }"#;
         std::fs::write(&config_path, registry_json).unwrap();
 
-        let check = check_unmanaged_endpoint_credentials();
+        let check = checks_credentials::check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Warn);
         assert!(check.message.contains("endpoint `azure`"), "{}", check.message);
         assert!(check.message.contains("no credential source resolved"), "{}", check.message);
@@ -13653,11 +13582,10 @@ mod tests {
         }"#;
         std::fs::write(&config_path, registry_json).unwrap();
 
-        let check = check_unmanaged_endpoint_credentials();
+        let check = checks_credentials::check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Warn);
-        assert!(check.message.contains("not found on this machine"));
-        let hint = check.hint.as_deref().unwrap_or("");
-        assert!(hint.contains("security add-generic-password"));
+        assert!(check.message.contains("`darkmux-doctor-test-definitely-nonexistent-item-xyz123`"), "{}", check.message);
+        assert!(check.hint.is_some(), "with or without a Keychain, it says what to do");
     }
 
     #[serial_test::serial]
@@ -13692,7 +13620,7 @@ mod tests {
         );
         std::fs::write(&config_path, registry_json).unwrap();
 
-        let check = check_unmanaged_endpoint_credentials();
+        let check = checks_credentials::check_unmanaged_endpoint_credentials();
         assert_eq!(check.status, Status::Pass, "present key_env should satisfy: {}", check.message);
 
         unsafe {
@@ -13702,14 +13630,6 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn keychain_item_present_returns_false_for_nonexistent_item() {
-        assert!(!keychain_item_present(
-            "darkmux-doctor-test-definitely-nonexistent-item-xyz123"
-        ));
-    }
-
 
     #[serial_test::serial]
     #[test]
