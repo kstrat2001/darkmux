@@ -1625,11 +1625,12 @@ pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             let mut file = fs::OpenOptions::new()
+                .read(true)
                 .append(true)
                 .open(path)
                 .with_context(|| format!("opening flow log for append {}", path.display()))?;
             // One `write_all`, not `writeln!`, so concurrent appenders never fuse lines: #667.
-            file.write_all(format!("{record_line}\n").as_bytes())
+            file.write_all(format!("{}{record_line}\n", line_start(&file)).as_bytes())
                 .with_context(|| format!("appending to flow log {}", path.display()))?;
             file.sync_all()
                 .with_context(|| format!("syncing flow log {}", path.display()))?;
@@ -1637,6 +1638,15 @@ pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
         }
         Err(e) => Err(e).with_context(|| format!("creating flow log {}", path.display())),
     }
+}
+
+/// A newline when the file ends in a torn line, so the next record is not lost with it. Two writers may both add one;
+/// readers skip a blank line. Why: #3988.
+fn line_start(mut file: &fs::File) -> &'static str {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut last = [0u8];
+    let read = file.seek(SeekFrom::End(-1)).and_then(|_| file.read_exact(&mut last));
+    if read.is_ok() && last != *b"\n" { "\n" } else { "" }
 }
 
 #[cfg(test)]
@@ -2280,6 +2290,30 @@ mod tests {
         }
     }
 
+    /// Why: #3988.
+    #[test]
+    fn a_record_after_a_torn_tail_starts_its_own_line() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("2025-01-15.jsonl");
+        let note = |handle: &str| {
+            reader::parse_record(&format!(
+                r#"{{"ts":"2025-01-15T12:34:56Z","level":"info","category":"work","tier":"operator","stage":"dispatch","action":"operator.note","handle":"{handle}"}}"#
+            ))
+            .unwrap()
+        };
+        record_at(&note("first"), &path).unwrap();
+        record_at(&note("second"), &path).unwrap();
+        let healthy = fs::read(&path).unwrap();
+        assert!(!healthy.windows(2).any(|w| w == b"\n\n"), "a whole file gets no blank line");
+
+        fs::write(&path, [healthy.as_slice(), b"{\"handle\":\"caf\xc3"].concat()).unwrap();
+        record_at(&note("third"), &path).unwrap();
+        record_at(&note("fourth"), &path).unwrap();
+        let handles: Vec<String> =
+            reader::day_file_records(&path).iter().filter_map(|r| Some(r.get("handle")?.as_str()?.to_string())).collect();
+        assert_eq!(handles, ["first", "second", "third", "fourth"]);
+    }
+
     /// Why one `write_all`: #667. Not `#[serial]`: it drives concurrency against one
     /// file it owns.
     #[test]
@@ -2312,7 +2346,8 @@ mod tests {
 
         let contents = fs::read_to_string(&path).unwrap();
         let mut markers = HashSet::new();
-        for (n, line) in contents.lines().enumerate() {
+        // A writer that sees another's append half done adds a blank line, which every reader skips. Why: #3988.
+        for (n, line) in contents.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
             let v: Value = serde_json::from_str(line)
                 .unwrap_or_else(|e| panic!("torn line {n}: {e}: {line:?}"));
             if let Some(a) = v["handle"].as_str() {
@@ -5088,7 +5123,9 @@ mod tests {
         let mention = r#"{"ts":"t","action":"operator.note","handle":"audit.write_failed","payload":{"action":"audit.write_failed"}}"#;
         let write = |day: &str, lines: &[&str]| std::fs::write(flows.path().join(format!("{day}.jsonl")), lines.join("\n")).unwrap();
         write("2026-11-09", &[crumb]);
-        write("2026-11-12", &[crumb, mention, "not json", crumb]);
+        // An undecodable line hides only itself. Why: #3988.
+        let torn = [format!("{crumb}\n{mention}\nnot json\n").as_bytes(), b"\xff\xfe\n", crumb.as_bytes()].concat();
+        std::fs::write(flows.path().join("2026-11-12.jsonl"), torn).unwrap();
         write("2026-11-14", &[mention]);
         write("2026-11-17", &[crumb]);
         std::fs::write(flows.path().join("notes.jsonl"), crumb).unwrap();

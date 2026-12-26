@@ -339,29 +339,105 @@ pub fn read_whole_regular(path: &Path, cap: u64) -> Result<String> {
     String::from_utf8(read_whole_regular_bytes(path, cap)?).with_context(|| format!("reading {:?}: not UTF-8 text", shown(path)))
 }
 
-/// Never through a symlink at the final component, never to a pipe or device: #3643.
+/// Never through a symlink at the final component, never to a pipe or device: #3643. A sibling temp file renamed
+/// over the target, so a killed write or a full disk leaves the old content whole: #3985.
 pub fn write_file_nofollow(path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_symlink() {
             regular(path, &meta)?;
         }
     }
-    let mut file = open_regular_for_write(path)?;
-    file.write_all(content)
-        .with_context(|| format!("writing to {:?}", shown(path)))?;
-    file.flush()
-        .with_context(|| format!("flushing {:?}", shown(path)))?;
-    Ok(())
+    let written = match open_to_overwrite(path)? {
+        Some((file, old)) => overwrite(path, file, &old, content),
+        None => write_beside_then_rename(path, content, None),
+    };
+    written.with_context(|| format!("writing to {:?}", shown(path)))
 }
 
-/// Refuses a non-regular file swapped in after any earlier check.
-fn open_regular_for_write(path: &Path) -> Result<std::fs::File> {
-    let file = no_follow_no_block(std::fs::OpenOptions::new().write(true).create(true).truncate(true))
-        .open(path)
-        .with_context(|| format!("opening {:?} with O_NOFOLLOW", shown(path)))?;
-    regular(path, &file.metadata().with_context(|| format!("stat {:?}", shown(path)))?)?;
-    Ok(file)
+/// Not truncated, so a target this process may not write is refused untouched; `None` when nothing is there: #3985.
+fn open_to_overwrite(path: &Path) -> Result<Option<(std::fs::File, std::fs::Metadata)>> {
+    let file = match no_follow_no_block(std::fs::OpenOptions::new().write(true)).open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        opened => opened.with_context(|| format!("opening {:?} with O_NOFOLLOW", shown(path)))?,
+    };
+    // Again on the open file: one swapped in after the check before the open.
+    let meta = file.metadata().with_context(|| format!("stat {:?}", shown(path)))?;
+    regular(path, &meta)?;
+    Ok(Some((file, meta)))
+}
+
+/// In place only for a file with another hard link, or where no sibling may replace it: #3985.
+fn overwrite(path: &Path, mut file: std::fs::File, old: &std::fs::Metadata, content: &[u8]) -> std::io::Result<()> {
+    if !has_another_name(old) {
+        match write_beside_then_rename(path, content, Some(old)) {
+            Err(e) if may_not_replace(e.kind()) => {}
+            done => return done,
+        }
+    }
+    file.set_len(0)?;
+    std::io::Write::write_all(&mut file, content)
+}
+
+/// The folder takes no new file, or the target is a mount point. Never a full disk, where truncating loses it: #3985.
+fn may_not_replace(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem, ResourceBusy};
+    matches!(kind, PermissionDenied | ReadOnlyFilesystem | ResourceBusy)
+}
+
+fn write_beside_then_rename(path: &Path, content: &[u8], old: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = format!(".dm-tmp.{}.{nanos}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let tmp = path.with_file_name(name);
+    let mut file = create_temp(&tmp, old)?;
+    let put = std::io::Write::write_all(&mut file, content)
+        .and_then(|()| old.map_or(Ok(()), |old| take_after(&file, old)))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if put.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    put
+}
+
+/// Owner-only until it has the target's mode, so a private file's text is never readable beside it: #3985.
+fn create_temp(tmp: &Path, old: Option<&std::fs::Metadata>) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    no_follow_no_block(options.write(true).create_new(true));
+    #[cfg(unix)]
+    if old.is_some() {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = old;
+    options.open(tmp)
+}
+
+#[cfg(unix)]
+fn has_another_name(meta: &std::fs::Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(meta) > 1
+}
+
+#[cfg(not(unix))]
+fn has_another_name(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// `old`'s mode, less the setuid and setgid bits a write clears. A file of another owner or group is not replaced.
+/// Why: #3985.
+#[cfg(unix)]
+fn take_after(file: &std::fs::File, old: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let new = file.metadata()?;
+    if (new.uid(), new.gid()) != (old.uid(), old.gid()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(old.mode() & 0o777))
+}
+
+#[cfg(not(unix))]
+fn take_after(file: &std::fs::File, old: &std::fs::Metadata) -> std::io::Result<()> {
+    file.set_permissions(old.permissions())
 }
 
 #[cfg(test)]
@@ -386,6 +462,169 @@ mod tests {
         assert_eq!(named, "runs with cwd=.; paths inside ./...");
         assert_eq!(described, "runs with the workspace as its current directory; paths inside the workspace/...");
         assert_eq!(uncovered, "then read ./a.rs");
+    }
+
+    /// Its names, and its inode by name.
+    fn listing(dir: &Path) -> Vec<(String, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut all: Vec<(String, u64)> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().into_string().unwrap(), e.metadata().unwrap().ino()))
+            .collect();
+        all.sort();
+        all
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn is_root() -> bool {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    /// Replaced by a rename, so its old content is whole until the new one is. Why: #3985.
+    #[test]
+    fn an_overwrite_replaces_the_file_and_keeps_its_mode() {
+        let ws = fresh_workspace();
+        let target = ws.path().join("code.rs");
+        fs::write(&target, "old\n").unwrap();
+        chmod(&target, 0o640);
+        let before = listing(ws.path());
+
+        write_file_nofollow(&target, b"new\n").unwrap();
+        assert_eq!((fs::read_to_string(&target).unwrap().as_str(), mode(&target)), ("new\n", 0o640));
+        let after = listing(ws.path());
+        assert_eq!(after.len(), 1, "no temp file is left: {after:?}");
+        assert_ne!(after[0].1, before[0].1, "another file under the same name");
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn a_file_of_another_group_keeps_it() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        let ws = fresh_workspace();
+        let target = ws.path().join("f");
+        fs::write(&target, "a longer old text").unwrap();
+        let own = fs::metadata(&target).unwrap().gid();
+        let mut groups = [0 as libc::gid_t; 64];
+        let n = unsafe { libc::getgroups(64, groups.as_mut_ptr()) }.max(0) as usize;
+        let Some(other) = groups[..n].iter().copied().find(|g| *g != own && chown(&target, None, Some(*g)).is_ok()) else {
+            return;
+        };
+        write_file_nofollow(&target, b"new").unwrap();
+        assert_eq!((fs::read_to_string(&target).unwrap().as_str(), fs::metadata(&target).unwrap().gid()), ("new", other));
+        assert_eq!(listing(ws.path()).len(), 1);
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn only_a_refusal_to_replace_falls_back_to_a_write_in_place() {
+        use std::io::ErrorKind::*;
+        let falls: Vec<_> = [PermissionDenied, ReadOnlyFilesystem, ResourceBusy, StorageFull, QuotaExceeded, FileTooLarge, NotFound, Other]
+            .into_iter()
+            .filter(|k| may_not_replace(*k))
+            .collect();
+        assert_eq!(falls, [PermissionDenied, ReadOnlyFilesystem, ResourceBusy]);
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn a_failed_rename_leaves_no_temp_file() {
+        let ws = fresh_workspace();
+        let folder = ws.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        assert!(write_beside_then_rename(&folder, b"x", None).is_err());
+        assert_eq!(listing(ws.path()).len(), 1);
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn the_temp_file_of_an_overwrite_is_owner_only_until_it_takes_the_targets_mode() {
+        let ws = fresh_workspace();
+        let (old, tmp) = (ws.path().join("old"), ws.path().join("tmp"));
+        fs::write(&old, "x").unwrap();
+        chmod(&old, 0o6750);
+        let meta = fs::metadata(&old).unwrap();
+        let file = create_temp(&tmp, Some(&meta)).unwrap();
+        assert_eq!(mode(&tmp), 0o600);
+        take_after(&file, &meta).unwrap();
+        assert_eq!(mode(&tmp), 0o750, "the setuid and setgid bits go, as a write clears them");
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn a_new_file_gets_the_mode_any_new_file_gets() {
+        let ws = fresh_workspace();
+        fs::File::create(ws.path().join("plain")).unwrap();
+        write_file_nofollow(&ws.path().join("written"), b"x").unwrap();
+        assert_eq!(mode(&ws.path().join("written")), mode(&ws.path().join("plain")));
+        assert_eq!(listing(ws.path()).len(), 2);
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn a_hard_linked_file_is_written_in_place_so_every_name_sees_it() {
+        let ws = fresh_workspace();
+        let (one, two) = (ws.path().join("one"), ws.path().join("two"));
+        fs::write(&one, "a longer old text").unwrap();
+        fs::hard_link(&one, &two).unwrap();
+        write_file_nofollow(&one, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&two).unwrap(), "new");
+        assert_eq!(listing(ws.path()).len(), 2);
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn a_writable_file_in_a_folder_that_takes_no_sibling_is_written_in_place() {
+        if is_root() {
+            return;
+        }
+        let ws = fresh_workspace();
+        let target = ws.path().join("f");
+        fs::write(&target, "a longer old text").unwrap();
+        chmod(ws.path(), 0o555);
+        let written = write_file_nofollow(&target, b"new");
+        chmod(ws.path(), 0o755);
+        written.unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+    }
+
+    /// Though the folder would let it be replaced; 0464 is writable to others only. Why: #3985.
+    #[test]
+    fn a_file_its_owner_may_not_write_is_refused_untouched() {
+        if is_root() {
+            return;
+        }
+        let ws = fresh_workspace();
+        let target = ws.path().join("f");
+        fs::write(&target, "old").unwrap();
+        for unwritable in [0o444, 0o464] {
+            chmod(&target, unwritable);
+            let err = write_file_nofollow(&target, b"new").unwrap_err();
+            assert_eq!(err.downcast_ref::<std::io::Error>().map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied), "{err:#}");
+            assert_eq!((fs::read_to_string(&target).unwrap().as_str(), listing(ws.path()).len()), ("old", 1));
+        }
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn write_file_nofollow_refuses_symlink_without_replacing_it() {
+        let ws = fresh_workspace();
+        let (outside, link) = (ws.path().join("outside.txt"), ws.path().join("link.txt"));
+        fs::write(&outside, "secret\n").unwrap();
+        symlink(&outside, &link).unwrap();
+        let err = write_file_nofollow(&link, b"overwritten\n").unwrap_err();
+        assert!(format!("{err:#}").contains("O_NOFOLLOW"), "{err:#}");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
     }
 
     /// The user's message is renamed; `--system` is sent as passed, because the host
@@ -724,7 +963,7 @@ mod tests {
         let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let _reader = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&pipe).unwrap();
-        let err = open_regular_for_write(&pipe).unwrap_err();
+        let err = open_to_overwrite(&pipe).unwrap_err();
         assert!(err.downcast_ref::<NotRegular>().is_some(), "{err:#}");
         assert!(err.to_string().contains("named pipe"), "{err:#}");
     }

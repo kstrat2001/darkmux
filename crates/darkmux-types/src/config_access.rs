@@ -486,6 +486,9 @@ pub fn redis_db() -> Option<u8> {
     config().redis.as_ref().and_then(|r| r.db)
 }
 
+/// Built-in default for `runtime.max_tokens_per_call`, shared by doctor and dispatch budget. Why: #2836, #3991.
+pub const DEFAULT_MAX_TOKENS_PER_CALL: u32 = 32_000;
+
 /// `env(DARKMUX_AUDIT_DIR) > config.audit.dir` (tilde-expanded), or `None`; the caller defaults it.
 pub fn audit_dir_override() -> Option<std::path::PathBuf> {
     pick_dir_override(
@@ -2675,6 +2678,14 @@ mod tests {
                 None => std::env::remove_var(k),
             }
         }
+    }
+
+    #[test]
+    fn the_shared_call_cap_is_the_runtimes_own_constant() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../runtime/src/loop_runner.rs")).unwrap();
+        let declared = source.lines().find_map(|l| l.strip_prefix("const MAX_TOKENS_PER_CALL: u32 = ")?.strip_suffix(';'));
+        let declared: u32 = declared.expect("the runtime declares MAX_TOKENS_PER_CALL").replace('_', "").parse().unwrap();
+        assert_eq!(DEFAULT_MAX_TOKENS_PER_CALL, declared, "the runtime crate cannot import it: #3991");
     }
 
     #[serial_test::serial]
