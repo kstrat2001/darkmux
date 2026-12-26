@@ -2346,7 +2346,8 @@ mod tests {
 
         let contents = fs::read_to_string(&path).unwrap();
         let mut markers = HashSet::new();
-        for (n, line) in contents.lines().enumerate() {
+        // A writer that sees another's append half done adds a blank line, which every reader skips. Why: #3988.
+        for (n, line) in contents.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
             let v: Value = serde_json::from_str(line)
                 .unwrap_or_else(|e| panic!("torn line {n}: {e}: {line:?}"));
             if let Some(a) = v["handle"].as_str() {
