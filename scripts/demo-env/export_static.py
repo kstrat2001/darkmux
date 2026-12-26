@@ -197,12 +197,32 @@ def main():
         # `records[0].ts`, so an unsorted write would silently misdate the
         # demo.
         days_resp = get(a.base, "/flow-days")
+        dates = [
+            (day.get("date") if isinstance(day, dict) else day)
+            for day in days_resp.get("days", [])
+        ]
+        dates = [d for d in dates if d]
+        if len(dates) > 2:
+            sys.exit(
+                f"refusing to export demo spanning {len(dates)} days ({', '.join(dates)}); "
+                "rebuild the demo world cleanly with ./build.py (#3806)"
+            )
         flow_records = []
-        for day in days_resp.get("days", []):
-            date = day.get("date") if isinstance(day, dict) else day
-            if not date:
-                continue
+        for date in dates:
             flow_records.extend(get(a.base, f"/flow/{date}")["records"])
+        seen_starts = set()
+        dup_sessions = sorted({
+            r.get("session_id")
+            for r in flow_records
+            if r.get("action") == "dispatch.start"
+            and r.get("session_id")
+            and (r.get("session_id") in seen_starts or seen_starts.add(r.get("session_id")))
+        })
+        if dup_sessions:
+            sys.exit(
+                f"refusing to export demo with duplicate dispatch.start sessions ({', '.join(dup_sessions[:3])}); "
+                "stale day files may remain — rebuild cleanly with ./build.py (#3806)"
+            )
         flow_records.sort(key=lambda r: r.get("ts") or "")
     except urllib.error.URLError as e:
         sys.exit(f"cannot reach {a.base} ({e}). Start the demo world first: ./serve.py")

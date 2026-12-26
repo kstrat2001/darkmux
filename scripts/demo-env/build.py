@@ -25,7 +25,7 @@ Usage:
     ./build.py                      # -> ../../screenshots/{demo-home,fixtures}
     ./build.py --now 2026-08-26T14:30:00Z
 """
-import argparse, json, pathlib, random, subprocess, sys, zlib
+import argparse, json, pathlib, random, shutil, subprocess, sys, zlib
 from datetime import datetime, timedelta, timezone
 from lib_demo_env import without_retired_env
 
@@ -712,6 +712,10 @@ def main():
 
     out = pathlib.Path(a.out)
     home, fx = out / "demo-home", out / "fixtures"
+    # Clear previous demo flows/missions so rebuilding on a new day never publishes duplicate sessions (#3806).
+    for stale in (home / "flows", home / "missions"):
+        if stale.exists():
+            shutil.rmtree(stale)
     for d in (home / "flows", home / "missions", fx / "machine", fx / "panel"):
         d.mkdir(parents=True, exist_ok=True)
 

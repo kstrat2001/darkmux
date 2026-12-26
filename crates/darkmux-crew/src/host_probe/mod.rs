@@ -36,17 +36,24 @@ pub struct PowerSample {
     pub gpu_mw: Option<f64>,
     pub ane_mw: Option<f64>,
     total_mw: f64,
+    /// True when the sample is the mean power over the preceding interval (Mac IOReport), false for instantaneous (hwmon). Why: #3768.
+    pub interval_mean: bool,
 }
 
 impl PowerSample {
-    /// All three rails; the total is their sum.
+    /// All three rails (instantaneous); the total is their sum.
     pub const fn rails(cpu_mw: f64, gpu_mw: f64, ane_mw: f64) -> Self {
-        Self { cpu_mw: Some(cpu_mw), gpu_mw: Some(gpu_mw), ane_mw: Some(ane_mw), total_mw: cpu_mw + gpu_mw + ane_mw }
+        Self { cpu_mw: Some(cpu_mw), gpu_mw: Some(gpu_mw), ane_mw: Some(ane_mw), total_mw: cpu_mw + gpu_mw + ane_mw, interval_mean: false }
+    }
+
+    /// All three rails as an interval-mean reading (Mac IOReport); integrated right-Riemann. Why: #3768.
+    pub const fn interval_rails(cpu_mw: f64, gpu_mw: f64, ane_mw: f64) -> Self {
+        Self { cpu_mw: Some(cpu_mw), gpu_mw: Some(gpu_mw), ane_mw: Some(ane_mw), total_mw: cpu_mw + gpu_mw + ane_mw, interval_mean: true }
     }
 
     /// A total the host could not split into rails.
     pub const fn total_only(total_mw: f64) -> Self {
-        Self { cpu_mw: None, gpu_mw: None, ane_mw: None, total_mw }
+        Self { cpu_mw: None, gpu_mw: None, ane_mw: None, total_mw, interval_mean: false }
     }
 
     pub fn total_mw(&self) -> f64 {
@@ -261,12 +268,17 @@ pub fn reduce_host_extras(raw: &[HostExtraAt], configured_interval_ms: Option<u6
         total: reduce_mw(&total),
     });
 
-    // Left-Riemann: a reading holds until the next; a trailing sample contributes nothing. mW x ms / 3.6e6 = mWh.
+    // Interval-mean samples (Mac IOReport) integrate right-Riemann (`w[1]`), instantaneous (Linux hwmon)
+    // integrate left-Riemann (`w[0]`), working identically in dispatch envelopes and rolling rings (#3768).
     let energy_mwh = power.is_some().then(|| {
         let joules: f64 = raw
             .windows(2)
             .filter_map(|w| {
-                let p = w[0].power?;
+                let p = if w[1].power.is_some_and(|p| p.interval_mean) {
+                    w[1].power?
+                } else {
+                    w[0].power.filter(|p| !p.interval_mean)?
+                };
                 let gap = capped_gap(w[0].at_ms, w[1].at_ms) as f64;
                 Some(p.total_mw() * gap / 3.6e6)
             })
@@ -503,7 +515,7 @@ impl HostProbe {
 /// All three rails or none (#2108): a zeroed rail beside two real ones reads as a real zero.
 fn power_from_rails(cpu_mw: Option<f64>, gpu_mw: Option<f64>, ane_mw: Option<f64>) -> Option<PowerSample> {
     match (cpu_mw, gpu_mw, ane_mw) {
-        (Some(cpu_mw), Some(gpu_mw), Some(ane_mw)) => Some(PowerSample::rails(cpu_mw, gpu_mw, ane_mw)),
+        (Some(cpu_mw), Some(gpu_mw), Some(ane_mw)) => Some(PowerSample::interval_rails(cpu_mw, gpu_mw, ane_mw)),
         _ => None,
     }
 }
@@ -741,6 +753,30 @@ mod tests {
         ];
         let e = reduce_host_extras(&raw, None).energy_mwh.expect("energy measured");
         assert_eq!(e, 28800.0, "no configured cadence ⇒ no cap");
+    }
+
+    /// Why: #3768.
+    #[test]
+    fn energy_uses_right_riemann_for_interval_mean_ioreport_samples() {
+        let ip = |cpu: f64| Some(PowerSample::interval_rails(cpu, 0.0, 0.0));
+        // Sample 0 has `power: None` (baseline); each subsequent sample is mean power over the preceding interval.
+        let constant = vec![at(0, None, None), at(1000, ip(3600.0), None), at(2000, ip(3600.0), None)];
+        let e_const = reduce_host_extras(&constant, None).energy_mwh.unwrap();
+        assert!((e_const - 2.0).abs() < 1e-9, "2s at 3600 mW must be 2.0 mWh, got {e_const}");
+
+        let ramp = vec![
+            at(0, None, None),
+            at(2000, ip(2000.0), None),
+            at(4000, ip(60000.0), None),
+            at(6000, ip(60000.0), None),
+        ];
+        let e_ramp = reduce_host_extras(&ramp, None).energy_mwh.unwrap();
+        assert_eq!(e_ramp, 67.778, "ramp from 2W to 60W must not drop the final loaded interval");
+
+        // Rolling ring after sample 0 is evicted: raw[0].power is Some(interval_rails), still right-Riemann.
+        let ring = vec![at(2000, ip(2000.0), None), at(4000, ip(60000.0), None)];
+        let e_ring = reduce_host_extras(&ring, None).energy_mwh.unwrap();
+        assert_eq!(e_ring, 33.333, "rolling ring must still integrate right-Riemann after tick 0 eviction");
     }
 
     #[test]
@@ -981,7 +1017,7 @@ mod tests {
     fn power_from_rails_requires_all_three_or_none() {
         assert_eq!(
             power_from_rails(Some(1200.0), Some(30.0), Some(5.0)),
-            Some(PowerSample::rails(1200.0, 30.0, 5.0)),
+            Some(PowerSample::interval_rails(1200.0, 30.0, 5.0)),
             "all three present ⇒ a real reading"
         );
         assert_eq!(power_from_rails(None, None, None), None, "none present ⇒ no reading at all");

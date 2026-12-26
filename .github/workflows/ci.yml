@@ -786,8 +786,7 @@ jobs:
               # when the thing it guards is renamed or replaced.
               - 'crates/darkmux-serve/assets/**'
               - 'docs/demo/**'
-              - 'tests/fixtures/xss-flow.jsonl'
-              - 'tests/fixtures/lifecycle-flow.jsonl'
+              - 'tests/fixtures/**'
               - 'tests/e2e/**'
               - '.github/workflows/ci.yml'
 
