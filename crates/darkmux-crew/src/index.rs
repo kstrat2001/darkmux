@@ -736,37 +736,38 @@ fn derive_cautions(tx: &Connection) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        for line in content.lines() {
-            let Some(rec) = darkmux_flow::reader::parse_record(line) else {
-                continue;
-            };
-            if !is_detector_caution(&rec) {
-                continue;
-            }
-            let (kind, severity, detail, file, code_hash) = caution_fields(&rec);
-            // (#2887, #2799) `repetition` is a signal about this run's own output, not a caution; one list serves both copies.
-            if darkmux_flow::payload::DARKMUX_INTERNAL_DETECTOR_KINDS.contains(&kind.as_str()) {
-                continue;
-            }
-            insert.execute(params![
-                file,
-                kind,
-                severity,
-                detail,
-                code_hash,
-                rec.mission_id,
-                rec.phase_id,
-                rec.session_id,
-                rec.handle,
-                rec.model,
-                rec.ts,
-            ])?;
-        }
+        let mut stored = Ok(());
+        let _ = darkmux_flow::reader::for_each_utf8_line(&path, |line| {
+            stored = darkmux_flow::reader::parse_record(line).map_or(Ok(()), |rec| insert_caution(&mut insert, &rec));
+            if stored.is_err() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        stored?;
     }
+    Ok(())
+}
+
+fn insert_caution(insert: &mut rusqlite::Statement<'_>, rec: &darkmux_flow::FlowRecord) -> Result<()> {
+    if !is_detector_caution(rec) {
+        return Ok(());
+    }
+    let (kind, severity, detail, file, code_hash) = caution_fields(rec);
+    // (#2887, #2799) `repetition` is a signal about this run's own output, not a caution; one list serves both copies.
+    if darkmux_flow::payload::DARKMUX_INTERNAL_DETECTOR_KINDS.contains(&kind.as_str()) {
+        return Ok(());
+    }
+    insert.execute(params![
+        file,
+        kind,
+        severity,
+        detail,
+        code_hash,
+        rec.mission_id,
+        rec.phase_id,
+        rec.session_id,
+        rec.handle,
+        rec.model,
+        rec.ts,
+    ])?;
     Ok(())
 }
 
@@ -1163,6 +1164,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!(engagement_level, None, "engagement-level firing → NULL file");
+    }
+
+    /// Why: #3988.
+    #[serial_test::serial]
+    #[test]
+    fn rebuild_derives_the_cautions_around_an_undecodable_line() {
+        let crew = CrewDirGuard::new();
+        let firing = detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, "`edit` called 3x", None));
+        crew.write_flow_day("2026-06-22.jsonl", &[]);
+        let body = [firing.as_bytes(), b"\n\xff\xfe\n", firing.as_bytes(), b"\n"].concat();
+        std::fs::write(crew.path().join("flows/2026-06-22.jsonl"), body).unwrap();
+        let idx = index_path(crew.path());
+        rebuild_at(&idx).unwrap();
+        let count: i64 = open_index(&idx).unwrap().query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn a_caution_that_cannot_be_stored_fails_the_derive() {
+        let crew = CrewDirGuard::new();
+        crew.write_flow_day("2026-06-22.jsonl", &[detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, "x", None))]);
+        let conn = open_index(&index_path(crew.path())).unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON cautions BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        assert!(derive_cautions(&conn).is_err());
     }
 
     #[serial_test::serial]

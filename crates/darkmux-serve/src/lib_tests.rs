@@ -8318,6 +8318,24 @@ fn for_each_flow_record_in_day_range_spans_a_midnight_boundary() {
     assert_eq!(files_scanned, 2);
 }
 
+/// Why: #3988.
+#[test]
+fn for_each_flow_record_in_day_range_reads_past_an_undecodable_line_and_stops_when_told() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("2026-01-01.jsonl"), b"{\"action\":\"a\"}\n\xff\xfe\n\n{\"action\":\"b\"}\n{\"action\":\"c\"}\n").unwrap();
+    fs::write(tmp.path().join("2026-01-02.jsonl"), "{\"action\":\"d\"}\n").unwrap();
+    let walk = |last: &str| {
+        let mut seen = String::new();
+        let files = for_each_flow_record_in_day_range(tmp.path(), "2026-01-01", "2026-01-02", |_date, v| {
+            seen.push_str(v["action"].as_str().unwrap());
+            if seen.ends_with(last) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        (seen, files)
+    };
+    assert_eq!(walk("never"), ("abcd".to_string(), 2));
+    assert_eq!(walk("b"), ("ab".to_string(), 2), "a break ends the walk, the next day's file included");
+}
+
 #[test]
 fn for_each_flow_record_in_day_range_skips_the_schema_header_line() {
     let tmp = TempDir::new().unwrap();

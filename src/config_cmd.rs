@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
+use darkmux_profiles::registry_write::{self, WriteError};
 use darkmux_types::config::DarkmuxConfig;
 use darkmux_types::config_enum::{self, EnumSetting};
 use darkmux_types::paths::{ResolveScope, resolve};
@@ -143,7 +144,6 @@ const KEYS: &[(&str, Ty)] = &[
     ("radio.answerer_profile", Ty::Str),
     ("radio.humor", Ty::Uint),
     ("dirs.flows", Ty::Str),
-    ("dirs.audit", Ty::Str),
     ("dirs.skills", Ty::Str),
     ("dirs.templates", Ty::Str),
     ("dirs.identity", Ty::Str),
@@ -300,7 +300,7 @@ fn describe_key_at(path: &Path, key: &str) -> Result<String> {
     })
 }
 
-fn refuse_unsettable_key(key: &str) -> Result<()> {
+fn refuse_unsettable_key(key: &str, value: &str) -> Result<()> {
     if let Some((_, item)) = SECRET_KEYS.iter().find(|(k, _)| *k == key) {
         bail!(
             "`{key}` is a secret and never lives in config.json — store it in the macOS Keychain:\n  \
@@ -309,7 +309,7 @@ fn refuse_unsettable_key(key: &str) -> Result<()> {
     }
     // A retired or renamed key names what replaced it, never a near-miss guess.
     if let Some(line) = darkmux_types::user_files::config_retired(key) {
-        bail!("`{key}`: {line}");
+        bail!("`{key}`: {}", darkmux_types::user_files::retired_line_with(&line, Some(value)));
     }
     // Radio routing runs on the utility model, so a binding for it could never be honored. Why: #2914.
     if key == "role_profiles.radio-router" {
@@ -339,7 +339,7 @@ fn create_private_parent(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
-    refuse_unsettable_key(key)?;
+    refuse_unsettable_key(key, value)?;
     let Some(ty) = key_type(key) else {
         bail!("unknown config key `{key}`{}", suggestion(key));
     };
@@ -347,27 +347,26 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     let parsed = parse_value(ty, value).map_err(|e| anyhow!("invalid value for `{key}`: {e}"))?;
     check_value(key, value)?;
 
-    let mut root = load_object_for_write(path)?;
-    set_path(&mut root, key, parsed.clone());
+    update_config(path, |root| {
+        set_path(root, key, parsed.clone());
 
-    // The result must still deserialize, so a write never produces a config the loader rejects.
-    let parsed_cfg = serde_json::from_value::<DarkmuxConfig>(root.clone())
-        .context("the resulting config.json would not parse — aborting the write")?;
-    // Enum-valued fields inside a structured key are checked too, so a typo is refused, not silently unmatched.
-    // Why: #2947.
-    let bad: Vec<String> = config_enum::ENUM_SETTINGS
-        .iter()
-        .filter(|s| s.is_per_item() && s.key.starts_with(&format!("{key}[].")))
-        .flat_map(|s| config_enum::bad_in(s, &parsed_cfg, |_| None))
-        .map(|b| format!("{}. {}", b.summary(), b.valid_line()))
-        .collect();
-    if !bad.is_empty() {
-        bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
-    }
+        // The result must still deserialize, so a write never produces a config the loader rejects.
+        let parsed_cfg = serde_json::from_value::<DarkmuxConfig>(root.clone())
+            .context("the resulting config.json would not parse — aborting the write")?;
+        // Enum-valued fields inside a structured key are checked too, so a typo is refused, not silently unmatched.
+        // Why: #2947.
+        let bad: Vec<String> = config_enum::ENUM_SETTINGS
+            .iter()
+            .filter(|s| s.is_per_item() && s.key.starts_with(&format!("{key}[].")))
+            .flat_map(|s| config_enum::bad_in(s, &parsed_cfg, |_| None))
+            .map(|b| format!("{}. {}", b.summary(), b.valid_line()))
+            .collect();
+        if !bad.is_empty() {
+            bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
+        }
+        Ok(Some(()))
+    })?;
 
-    let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
-    create_private_parent(path)?;
-    std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
         "set `{key}` = {parsed} in {}\n{RESTART_CLAUSE}",
         path.display()
@@ -387,7 +386,25 @@ fn check_value(key: &str, value: &str) -> Result<()> {
     check_container_user(key, value)?;
     check_sandbox_memory(key, value)?;
     check_lmstudio_url(key, value)?;
-    check_skills_dir(key, value)
+    check_skills_dir(key, value)?;
+    check_json_keys(key, value)
+}
+
+/// A JSON value carries keys of its own, judged alone and as typed: a parsed one hides a key written twice.
+/// Why: #3723.
+fn check_json_keys(key: &str, value: &str) -> Result<()> {
+    use darkmux_types::user_files::{config_check_text, Problem};
+    if !matches!(key_type(key), Some(Ty::Json)) {
+        return Ok(());
+    }
+    let alone = key.rsplit('.').fold(value.to_string(), |inner, part| format!("{{\"{part}\":{inner}}}"));
+    match config_check_text(Path::new("config.json"), &alone).refusal.map(|r| r.problem) {
+        Some(Problem::Keys(issues)) => {
+            let lines: Vec<String> = issues.iter().map(ToString::to_string).collect();
+            Err(anyhow!("invalid value for `{key}`: {}", lines.join("; ")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Without a `scheme://` no model call can dial it. Why: #3827.
@@ -668,6 +685,37 @@ pub(crate) fn load_object_for_write(path: &Path) -> Result<Value> {
         );
     }
     Ok(root)
+}
+
+fn write_failed(path: &Path, e: WriteError) -> anyhow::Error {
+    match e {
+        WriteError::Changed => anyhow!("{} changed since it was read; nothing was written. Run it again", path.display()),
+        WriteError::Failed(why) => anyhow!(why),
+    }
+}
+
+fn config_text(root: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(root).context("serializing config.json")? + "\n")
+}
+
+/// One hold of the file's lock from the read to the write; `mutate` returning `None` writes nothing. Why: #3722.
+pub(crate) fn update_config<T>(path: &Path, mutate: impl FnOnce(&mut Value) -> Result<Option<T>>) -> Result<Option<T>> {
+    create_private_parent(path)?;
+    let _held = registry_write::lock(path).map_err(|e| write_failed(path, e))?;
+    let before = registry_write::read_now(path).map_err(|e| write_failed(path, e))?;
+    let mut root = load_object_for_write(path)?;
+    let Some(out) = mutate(&mut root)? else { return Ok(None) };
+    registry_write::replace_locked(path, before.as_deref(), &config_text(&root)?).map_err(|e| write_failed(path, e))?;
+    Ok(Some(out))
+}
+
+/// `false`, and nothing written, when the file no longer holds `expected` (`None`: no file). Why: #3722.
+pub(crate) fn replace_config(path: &Path, expected: Option<&str>, value: &Value) -> Result<bool> {
+    match registry_write::replace(path, expected, &config_text(value)?) {
+        Ok(()) => Ok(true),
+        Err(WriteError::Changed) => Ok(false),
+        Err(e) => Err(write_failed(path, e)),
+    }
 }
 
 fn parse_value(ty: Ty, raw: &str) -> Result<Value> {
@@ -1649,6 +1697,108 @@ mod tests {
         let out = get_at(f.path(), "redis.password").unwrap();
         assert!(out.contains("Keychain"), "{out}");
         assert!(out.contains("darkmux-redis"), "names the item: {out}");
+    }
+
+    /// Why: #3722.
+    #[test]
+    fn concurrent_config_set_preserves_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..15 {
+            let path = dir.path().join(format!("config-{round}.json"));
+            std::fs::write(&path, "{}\n").unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (p1, b1) = (path.clone(), barrier.clone());
+            let (p2, b2) = (path.clone(), barrier.clone());
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                set_at(&p1, "machine_id", "box-a").unwrap();
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                set_at(&p2, "lmstudio_url", "http://127.0.0.1:1234").unwrap();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(parsed["machine_id"], "box-a", "round {round} lost machine_id: {parsed}");
+            assert_eq!(parsed["lmstudio_url"], "http://127.0.0.1:1234", "round {round} lost lmstudio_url: {parsed}");
+        }
+    }
+
+    /// The write goes through the link, and the file keeps its mode. Why: #3722.
+    #[test]
+    fn config_set_writes_the_file_a_link_points_at_and_refuses_one_that_points_nowhere() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("dotfiles.json"), dir.path().join("config.json"));
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let refused = set_at(&link, "machine_id", "box").unwrap_err().to_string();
+        assert!(refused.contains("is a symlink to") && refused.contains("dotfiles.json"), "{refused}");
+        assert!(!real.exists(), "nothing is made at the far end");
+
+        std::fs::write(&real, "{}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        set_at(&link, "machine_id", "box").unwrap();
+
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "still a link");
+        assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&real).unwrap()).unwrap()["machine_id"], "box");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// An editor takes no lock, so the write also compares with what it read. Why: #3722.
+    #[test]
+    fn an_edit_made_during_an_update_is_kept_and_the_update_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, "{}").unwrap();
+        let by_hand = r#"{"machine_id":"by-hand"}"#;
+        let refused = update_config(&path, |root| {
+            std::fs::write(&path, by_hand)?;
+            set_path(root, "machine_id", Value::from("ours"));
+            Ok(Some(()))
+        });
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("config.json changed since it was read; nothing was written"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+    }
+
+    /// Why: #3723.
+    #[test]
+    fn config_set_refuses_a_bad_key_inside_a_json_value_and_writes_nothing() {
+        let f = tmp();
+        std::fs::write(f.path(), "{}").unwrap();
+        for (rules, says) in [
+            (r#"[{"htpp":"http://127.0.0.1:9/h","match":{"action":"dispatch.complete"}}]"#, "unknown key `hooks.rules[0].htpp`: did you mean `hooks.rules[0].http`"),
+            (r#"[{"http":"http://127.0.0.1:9/h","match":{"acton":"dispatch.complete"}}]"#, "`hooks.rules[0].match.acton`"),
+            (r#"[{"http":"http://127.0.0.1:9/a","http":"http://127.0.0.1:9/b","match":{"action":"x"}}]"#, "duplicate key `hooks.rules[0].http`"),
+        ] {
+            let err = set_at(f.path(), "hooks.rules", rules).expect_err(rules).to_string();
+            assert!(err.contains(says), "{err}");
+            assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "{}", "nothing was written");
+        }
+    }
+
+    /// A key already wrong in the file is doctor's, not this write's. Why: #3723.
+    #[test]
+    fn config_set_still_writes_beside_a_key_the_file_already_had_wrong() {
+        let f = tmp();
+        std::fs::write(f.path(), r#"{"redis": {"hots": "h"}}"#).unwrap();
+        set_at(f.path(), "hooks.rules", r#"[{"http":"http://127.0.0.1:9/h","match":{"action":"dispatch.complete"}}]"#).unwrap();
+        set_at(f.path(), "runtime.verbose", "true").unwrap();
+    }
+
+    /// Why: #3724.
+    #[test]
+    fn config_set_refuses_dirs_audit_with_the_command_that_works() {
+        let from_init = serde_json::to_string(&DarkmuxConfig::with_defaults()).unwrap();
+        for before in [from_init.as_str(), "{}"] {
+            let f = tmp();
+            std::fs::write(f.path(), before).unwrap();
+            let err = set_at(f.path(), "dirs.audit", "/vol/audit").unwrap_err().to_string();
+            assert!(err.contains("`darkmux config set audit.dir '/vol/audit'`"), "{err}");
+            assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before, "nothing was written");
+            set_at(f.path(), "audit.dir", "/vol/audit").unwrap();
+        }
     }
 
     /// Canary for the secret-in-file tests. Not a credential — it exists so an

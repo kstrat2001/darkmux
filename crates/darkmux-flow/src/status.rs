@@ -476,6 +476,20 @@ pub(crate) fn probe_redis(cfg: &RedisCfg) -> (RedisStatus, Vec<String>) {
     )
 }
 
+/// Racing first writers can put a few records before the header: #3735. Capped against a newline-free file: #170.
+fn day_file_schema(path: &std::path::Path) -> Option<String> {
+    use std::io::{BufRead, BufReader, Read};
+    const HEADER_WITHIN_LINES: usize = 32;
+    let file = fs::File::open(path).ok()?;
+    BufReader::new(file.take(64 * 1024))
+        .lines()
+        .take(HEADER_WITHIN_LINES)
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+        .find(|v| v.get("_type").and_then(|t| t.as_str()) == Some("schema"))
+        .and_then(|v| v.get("version").and_then(|v| v.as_str()).map(str::to_string))
+}
+
 pub(crate) fn probe_disk() -> DiskStatus {
     let dir = flows_dir();
     let dir_str = dir.display().to_string();
@@ -510,19 +524,7 @@ pub(crate) fn probe_disk() -> DiskStatus {
         if let Ok(meta) = entry.metadata() {
             total_bytes += meta.len();
         }
-        // First line only, capped at 64 KiB against a newline-free file: #170.
-        if let Ok(file) = fs::File::open(&path) {
-            use std::io::{BufRead, BufReader, Read};
-            let mut reader = BufReader::new(file.take(64 * 1024));
-            let mut first = String::new();
-            if reader.read_line(&mut first).is_ok() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(first.trim()) {
-                    if let Some(v) = val.get("version").and_then(|v| v.as_str()) {
-                        schemas.push(v.to_string());
-                    }
-                }
-            }
-        }
+        schemas.extend(day_file_schema(&path));
     }
 
     schemas.sort();
@@ -719,12 +721,8 @@ pub fn format_status_human(status: &FlowStatus) -> String {
                 }
             }
             if r.stalled {
-                let _ = writeln!(
-                    out,
-                    "      STALLED: {} consecutive cursor-write failure(s) — the drainer has stopped attempting \
-                     new deliveries for this rule until its cursor file becomes writable again",
-                    r.cursor_write_failures
-                );
+                let why = r.stall_reason.unwrap_or_default().describe(r.index, r.cursor_write_failures);
+                let _ = writeln!(out, "      STALLED: {why}");
             } else if r.cursor_write_failures > 0 {
                 let _ = writeln!(out, "      cursor-write failures: {} (recovered)", r.cursor_write_failures);
             }
@@ -766,7 +764,7 @@ pub struct HookRuleStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_problem: Option<crate::hooks::DestinationProblem>,
     /// (#2135 option 2) True when this rule signs its deliveries
-    /// (`signing_secret_keychain_item` configured).
+    /// (`signing_secret_keychain_item` configured; `stall_reason` says when it cannot be read).
     pub signed: bool,
     pub is_empty_match: bool,
     pub undelivered: usize,
@@ -777,6 +775,9 @@ pub struct HookRuleStatus {
     pub dropped_appends: u64,
     pub cursor_write_failures: u64,
     pub stalled: bool,
+    /// Why, when `stalled`. Additive; absent in a document an older darkmux wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_reason: Option<crate::hooks::StallReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_drainer_heartbeat: Option<String>,
     pub quarantined_lines: usize,
@@ -843,7 +844,8 @@ pub fn build_hooks_status(
                 last_error: s.last_error,
                 dropped_appends: s.dropped_appends,
                 cursor_write_failures: s.cursor_write_failures,
-                stalled: s.stalled,
+                stalled: s.stall.is_some(),
+                stall_reason: s.stall,
                 last_drainer_heartbeat: s.last_drainer_heartbeat,
                 quarantined_lines: s.quarantined_lines,
                 receiver_rejected_total: s.receiver_rejected_total,
@@ -1478,6 +1480,10 @@ mod hooks_status_tests {
 
     /// Writes the `.last` sidecar directly, bypassing the producer's sanitization: #2694.
     fn render_with_last_error(err: &str) -> String {
+        render_with_sidecar(&serde_json::json!({ "ts": "2026-01-01T00:00:00Z", "ok": false, "error": err }))
+    }
+
+    fn render_with_sidecar(sidecar: &serde_json::Value) -> String {
         let tmp = tempfile::TempDir::new().unwrap();
         let m = HookMatch { action: Some("crawl.*".to_string()), ..Default::default() };
         let url = "http://127.0.0.1:8794/events".to_string();
@@ -1494,12 +1500,12 @@ mod hooks_status_tests {
         let key = crate::hooks::rule_key(&m, &url);
         std::fs::write(
             tmp.path().join(format!("{key}.last")),
-            serde_json::json!({ "ts": "2026-01-01T00:00:00Z", "ok": false, "error": err }).to_string(),
+            sidecar.to_string(),
         )
         .unwrap();
 
         let hooks = build_hooks_status(true, tmp.path(), &rules);
-        assert_eq!(hooks.rules[0].last_error.as_deref(), Some(err), "the fixture must reach the renderer verbatim");
+        assert_eq!(hooks.rules[0].last_error.as_deref(), sidecar["error"].as_str(), "the fixture must reach the renderer verbatim");
         let status = FlowStatus {
             schema_version: "1.0".to_string(),
             sinks: SinkSummary {
@@ -1584,6 +1590,41 @@ mod hooks_status_tests {
             }
             assert!(block_lines >= 2, "the fixture must actually produce a wrapped block, saw {block_lines}: {err:?}");
         }
+    }
+
+    /// Why: #3735.
+    #[test]
+    fn a_day_files_schema_is_found_below_the_records_that_raced_its_header() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let day = tmp.path().join("2026-01-01.jsonl");
+        let header = crate::integrity::schema_header_line().unwrap();
+        // A record's own `version` is not the file's.
+        let record = r#"{"version":"0.0.1","action":"dispatch.tool"}"#;
+        std::fs::write(&day, format!("{record}\n{record}\n{header}\n{record}\n")).unwrap();
+        assert_eq!(day_file_schema(&day).as_deref(), Some(crate::FLOW_SCHEMA_VERSION));
+        std::fs::write(&day, format!("{record}\n")).unwrap();
+        assert_eq!(day_file_schema(&day), None);
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn flow_status_says_why_a_rule_is_stalled() {
+        let stalled = |extra: serde_json::Value| {
+            let mut sidecar = serde_json::json!({ "ts": "2026-01-01T00:00:00Z", "ok": false, "stalled": true });
+            sidecar.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            render_with_sidecar(&sidecar)
+        };
+        for (reason, says) in [
+            ("signing_secret_unreadable", "its signing secret cannot be read"),
+            ("header_unreadable", "a header's Keychain item cannot be read"),
+            ("transform_backlog", "timed-out evaluations of its transform"),
+            ("a_reason_from_the_future", "a reason this version of darkmux does not know"),
+        ] {
+            let out = stalled(serde_json::json!({ "stall_reason": reason }));
+            assert!(out.contains("[STALLED]") && out.contains(says) && !out.contains("cursor-write"), "{reason}: {out}");
+        }
+        let older = stalled(serde_json::json!({ "cursor_write_failures": 3 }));
+        assert!(older.contains("STALLED: 3 consecutive cursor-write failure(s)"), "{older}");
     }
 
     /// Why: #2694 (inverted case).

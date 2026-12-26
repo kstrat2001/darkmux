@@ -1,11 +1,12 @@
-//! The one way darkmux writes `profiles.json`: under one shared lock, only when the file still
-//! holds what the writer read, atomically, and through a symlink: #3569.
+//! The one way darkmux writes `profiles.json` and `config.json`: under one lock per file, only when it
+//! still holds what the writer read, atomically, and through a symlink: #3569, #3722.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
+    /// Its own words name `profiles.json`; a writer of another file says it for that file.
     Changed,
     Failed(String),
 }
