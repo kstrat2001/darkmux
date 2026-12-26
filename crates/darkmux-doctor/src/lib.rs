@@ -422,18 +422,25 @@ fn check_audit_integrity() -> Check {
 
     if reports.is_empty() {
         let dir = darkmux_flow::audit_dir().display().to_string();
-        return Check {
-            name: "audit integrity".into(),
-            status: Status::Warn,
-            message: format!("no audit files under {dir}"),
-            hint: Some(
-                "AuditFileSink is opt-in: set DARKMUX_AUDIT_DIR to enable a BLAKE3 hash-chained audit log whose edits `darkmux flow integrity-check` detects (absent a full re-chain — the chain is un-anchored), alongside the casual LocalFile sink."
-                    .into(),
-            ),
-        };
+        return no_audit_files_check(darkmux_types::config_access::audit_enabled(), &dir);
     }
 
     summarize_audit_reports(&reports)
+}
+
+/// Why: #3987.
+fn no_audit_files_check(audit_enabled: bool, dir: &str) -> Check {
+    let hint = if audit_enabled {
+        "Nothing has been recorded there yet, or the files were moved or their volume is not mounted. `darkmux flow note --text \"audit check\"` writes a first record; until a file exists, `darkmux flow integrity-check` exits 1."
+    } else {
+        "AuditFileSink is opt-in: set DARKMUX_AUDIT_DIR to enable a BLAKE3 hash-chained audit log whose edits `darkmux flow integrity-check` detects (absent a full re-chain — the chain is un-anchored), alongside the casual LocalFile sink."
+    };
+    Check {
+        name: "audit integrity".into(),
+        status: Status::Warn,
+        message: darkmux_flow::no_audit_files_line(audit_enabled, dir),
+        hint: Some(hint.into()),
+    }
 }
 
 fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
@@ -1903,7 +1910,7 @@ fn leftover_warning_row(w: &darkmux_types::user_files::LeftoverWarning) -> Check
     Check {
         name: format!("{USER_FILE_KEYS_CHECK_NAME}: config.json"),
         status: Status::Warn,
-        message: format!("{}. It holds its old default, so nothing refuses to start over it", w.to_string().trim_end_matches('.')),
+        message: format!("{}. Nothing refuses to start over it", w.to_string().trim_end_matches('.')),
         hint: Some("delete it from config.json; it is safe to remove".to_string()),
     }
 }
@@ -14923,6 +14930,38 @@ mod user_file_key_tests {
         assert!(rows.iter().all(|r| r.status == Status::Warn), "{rows:?}");
         assert!(rows.iter().any(|r| r.message.contains("remote in config.json is ignored: removed in 5.0")), "{rows:?}");
         assert!(rows.iter().all(|r| r.hint.as_deref().is_some_and(|h| h.contains("safe to remove"))), "{rows:?}");
+    }
+
+    /// Why: #3724.
+    #[test]
+    fn a_leftover_dirs_audit_is_a_warn_row_with_the_command_that_moves_the_folder() {
+        let from_init = serde_json::to_value(darkmux_types::config::DarkmuxConfig::with_defaults()).unwrap();
+        for mut doc in [from_init, serde_json::json!({})] {
+            doc["dirs"]["audit"] = "/vol/audit".into();
+            let check = darkmux_types::user_files::config_check_text(std::path::Path::new("config.json"), &doc.to_string());
+            assert_eq!(check.refusal, None);
+            let rows = user_file_key_rows(&[], &check.warnings);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].status, Status::Warn);
+            let says = &rows[0].message;
+            assert!(says.contains("dirs.audit in config.json is ignored"), "{says}");
+            assert!(says.contains("`darkmux config set audit.dir '/vol/audit'`"), "{says}");
+            assert!(says.contains("stay where they are"), "{says}");
+            assert!(!says.contains("old default"), "the user set it: {says}");
+        }
+    }
+
+    /// Why: #3987.
+    #[test]
+    fn no_audit_files_reads_by_whether_auditing_is_on() {
+        let off = no_audit_files_check(false, "/a");
+        assert_eq!((off.status, off.message.as_str()), (Status::Warn, "no audit files under /a"));
+        assert!(off.hint.unwrap().contains("opt-in"));
+        let on = no_audit_files_check(true, "/a");
+        assert_eq!(on.status, Status::Warn);
+        assert_eq!(on.message, darkmux_flow::no_audit_files_line(true, "/a"), "the verb's own sentence");
+        let hint = on.hint.unwrap();
+        assert!(!hint.contains("opt-in") && hint.contains("exits 1"), "{hint}");
     }
 
     /// Why: #3057.

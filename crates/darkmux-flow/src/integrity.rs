@@ -619,6 +619,20 @@ pub fn integrity_exit_code(reports: &[IntegrityReport], dropped: &[DroppedAuditW
     }
 }
 
+/// Auditing is on and left nothing to check, not even a dropped write: `flow integrity-check` exits 1: #3987.
+pub fn audit_trail_missing(reports: &[IntegrityReport], dropped: &[DroppedAuditWrites], audit_enabled: bool) -> bool {
+    audit_enabled && reports.is_empty() && dropped.is_empty()
+}
+
+/// The one sentence `flow integrity-check` and `doctor` both say over an empty audit folder: #3987.
+pub fn no_audit_files_line(audit_enabled: bool, dir: &str) -> String {
+    if audit_enabled {
+        format!("auditing is enabled, but no audit files exist under {dir}")
+    } else {
+        format!("no audit files under {dir}")
+    }
+}
+
 /// Audit writes one UTC day lost: the `audit.write_failed` breadcrumbs the
 /// tee left in that day's local flow file (#877). The hash chain cannot show
 /// such a gap (the next record links to the file's tail), so the breadcrumb
@@ -665,26 +679,31 @@ fn audit_write_failures_in(path: &Path) -> u64 {
 
 pub fn integrity_check_all() -> Result<Vec<IntegrityReport>> {
     let dir = crate::audit_dir();
+    // Only NotFound means "no audit dir yet": #3987.
     let entries = match fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(_) => return Ok(vec![]), // missing dir = nothing to check
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => {
+            return Err(anyhow::Error::from(e))
+                .with_context(|| format!("reading audit directory {}", dir.display()));
+        }
     };
-    let mut paths: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e == "jsonl")
-                .unwrap_or(false)
-        })
-        .collect();
-    paths.sort();
+    let paths = audit_files_in(&dir, entries.map(|entry| entry.map(|e| e.path())))?;
     let mut reports = Vec::with_capacity(paths.len());
     for p in paths {
         reports.push(integrity_check_file(&p)?);
     }
     Ok(reports)
+}
+
+/// The `.jsonl` files, sorted. An entry that cannot be read fails the walk, never a shorter list: #3987.
+pub(crate) fn audit_files_in(dir: &Path, entries: impl Iterator<Item = std::io::Result<PathBuf>>) -> Result<Vec<PathBuf>> {
+    let mut paths = entries
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("reading audit directory {}", dir.display()))?;
+    paths.retain(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"));
+    paths.sort();
+    Ok(paths)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]

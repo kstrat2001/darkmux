@@ -172,7 +172,9 @@ frame:
   a **dropped audit write** (`audit.write_failed`, left when the audit sink
   could not write a record) on any day the audit trail covers, since the chain
   itself cannot show a record that never reached it; `darkmux doctor` names
-  those days. A break (exit 2) wins over both.
+  those days. A break (exit 2) wins over both. It exits **1** when the audit
+  folder cannot be read, or when auditing is on and the folder holds no audit
+  files.
 
   **Whole-file deletion is undetectable**, because each per-day file seeds its
   own chain and nothing records which files should exist.

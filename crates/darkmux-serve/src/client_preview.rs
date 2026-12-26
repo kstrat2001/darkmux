@@ -118,7 +118,8 @@ fn read_capped(file: &Path) -> Result<String, RecipeRefusal> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // `O_NONBLOCK`, so a FIFO never waits for a writer before it is refused. Why: #3788.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut text = String::new();
     opts.open(file)
@@ -482,13 +483,54 @@ pub struct Serving {
 /// A wall clock, not `Instant`, so time a Mac spends asleep counts as idle. Why: #3459.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+type Entries = HashMap<String, Arc<Mutex<Entry>>>;
+
+pub(crate) type Loader = Arc<dyn Fn(&RecipeSource) -> Result<Recipe, RecipeRefusal> + Send + Sync>;
+
+type LoadingStarts = Mutex<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>;
+
+/// One start between its two looks at the entries, so a stop in that window finds it. Why: #3788.
+struct Loading<'a> {
+    starts: &'a LoadingStarts,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<'a> Loading<'a> {
+    fn begin(starts: &'a LoadingStarts, name: &str) -> Self {
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        starts.lock().unwrap().push((name.to_string(), stopped.clone()));
+        Loading { starts, stopped }
+    }
+
+    /// Whether any start of `name` was loading.
+    fn stop(starts: &LoadingStarts, name: &str) -> bool {
+        let starts = starts.lock().unwrap();
+        let named = starts.iter().filter(|(n, _)| n == name);
+        named.map(|(_, stopped)| stopped.store(true, std::sync::atomic::Ordering::SeqCst)).count() > 0
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        let mut starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        starts.retain(|(_, stopped)| !Arc::ptr_eq(stopped, &self.stopped));
+    }
+}
+
 pub struct Previews {
     dir: PathBuf,
     containers: Arc<dyn PreviewContainers>,
     /// Why: #3112.
     backends: Vec<(BackendKind, Arc<dyn PreviewContainers>)>,
     exposure_every: Duration,
-    entries: Mutex<HashMap<String, Arc<Mutex<Entry>>>>,
+    entries: Mutex<Entries>,
+    /// Starts reading their recipe; a start joins and a stop looks while holding `entries`. Why: #3788.
+    loading: LoadingStarts,
+    loader: Loader,
     clock: Clock,
     ports: Arc<dyn Fn() -> Result<u16, String> + Send + Sync>,
     /// No preview starts after it, and the background deletes give up. Why: #3496, #3585.
@@ -984,6 +1026,8 @@ impl Previews {
             backends: Vec::new(),
             exposure_every: EXPOSURE_CHECK_EVERY,
             entries: Mutex::new(HashMap::new()),
+            loading: Mutex::new(Vec::new()),
+            loader: Arc::new(RecipeSource::load),
             clock: Arc::new(unix_seconds),
             ports: Arc::new(free_port),
             stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1159,6 +1203,19 @@ impl Previews {
         self.start_holding(kind, name, workdir, source, ())
     }
 
+    /// A start's reply when there is nothing to start: `client serve` is stopping, or the preview is live.
+    fn answered(&self, entries: &Entries, name: &str) -> Option<Result<(PreviewState, bool), RecipeRefusal>> {
+        if self.stopping() {
+            return Some(Err(Self::refused_while_stopping()));
+        }
+        let mut e = entries.get(name)?.lock().unwrap();
+        if !e.status.live() {
+            return None;
+        }
+        e.last_asked = (self.clock)();
+        Some(Ok((Self::snapshot(name, &e), true)))
+    }
+
     /// `hold` keeps the workspace's name, so it cannot be removed under the preview. Why: #3536.
     pub fn start_holding(
         &self,
@@ -1168,18 +1225,22 @@ impl Previews {
         source: &RecipeSource,
         hold: impl Send + 'static,
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
-        let mut entries = self.entries.lock().unwrap();
-        if self.stopping() {
-            return Err(Self::refused_while_stopping());
-        }
-        if let Some(e) = entries.get(name) {
-            let mut e = e.lock().unwrap();
-            if e.status.live() {
-                e.last_asked = (self.clock)();
-                return Ok((Self::snapshot(name, &e), true));
+        let loading = {
+            let entries = self.entries.lock().unwrap();
+            if let Some(answer) = self.answered(&entries, name) {
+                return answer;
             }
+            Loading::begin(&self.loading, name)
+        };
+        // With the entries free, so one recipe never holds up another preview. Why: #3788.
+        let recipe = (self.loader)(source)?;
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(answer) = self.answered(&entries, name) {
+            return answer;
         }
-        let recipe = source.load()?;
+        if loading.stopped() {
+            return Err(RecipeRefusal::Unreadable("the preview was stopped before it started".to_string()));
+        }
         let unreadable = |e: String| RecipeRefusal::Unreadable(e);
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| unreadable(format!("{}: {e}", self.dir.display())))?;
@@ -1286,6 +1347,12 @@ impl Previews {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_loader(mut self, loader: Loader) -> Self {
+        self.loader = loader;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_remover(mut self, remover: Remover) -> Self {
         self.cleanings = Arc::new(Cleanings::new(remover));
         self
@@ -1333,8 +1400,11 @@ impl Previews {
     }
 
     pub fn stop(&self, name: &str) -> bool {
-        let entry = self.entries.lock().unwrap().get(name).cloned();
-        let Some(entry) = entry else { return false };
+        let (was_loading, entry) = {
+            let entries = self.entries.lock().unwrap();
+            (Loading::stop(&self.loading, name), entries.get(name).cloned())
+        };
+        let Some(entry) = entry else { return was_loading };
         let (container, containers) = {
             let mut e = entry.lock().unwrap();
             e.status = Status::Stopped;
@@ -3414,6 +3484,77 @@ mod tests {
         previews.stop("w");
     }
 
+    /// Runs `during` while a start of "w" is between its two looks at the entries, then gives that start's reply.
+    fn during_a_recipe_load(
+        dir: &Path,
+        during: impl FnOnce(&Previews),
+    ) -> (Arc<Previews>, Result<(PreviewState, bool), RecipeRefusal>) {
+        let wt = a_workspace(dir, "sleep 30");
+        let (loading, at_load) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (loading, released) = (Mutex::new(loading), Mutex::new(released));
+        let (previews, _emu) = emulated(dir);
+        let previews = Arc::new(previews.with_loader(Arc::new(move |source| {
+            loading.lock().unwrap().send(()).unwrap();
+            let _ = released.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            source.load()
+        })));
+        let start = {
+            let (previews, wt) = (previews.clone(), wt.clone());
+            std::thread::spawn(move || previews.start("w", &wt, &RecipeSource::Checkout(wt.clone())))
+        };
+        at_load.recv_timeout(Duration::from_secs(20)).expect("the start reached its recipe");
+        during(&previews);
+        drop(release);
+        (previews, start.join().unwrap())
+    }
+
+    /// Why: #3788.
+    #[test]
+    fn a_recipe_loads_with_the_entries_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut free = false;
+        let (previews, reply) = during_a_recipe_load(dir.path(), |p| free = p.entries.try_lock().is_ok());
+        assert!(free, "every other preview's beat, status and stop waits on this lock");
+        assert!(!reply.unwrap().1, "a new run");
+        previews.stop("w");
+    }
+
+    /// A recipe broken since then never turns a running preview's start into a refusal. Why: #3788.
+    #[test]
+    fn a_start_of_a_live_preview_reads_no_recipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (previews, first) = during_a_recipe_load(dir.path(), |_| {});
+        let nowhere = RecipeSource::Checkout(dir.path().join("no-checkout"));
+        let (again, joined) = previews.start("w", dir.path(), &nowhere).unwrap();
+        assert!(joined && again.port == first.unwrap().0.port, "{again:?}");
+        previews.stop("w");
+    }
+
+    /// Why: #3496, #3788.
+    #[test]
+    fn a_shutdown_during_a_recipe_load_leaves_no_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let (previews, reply) = during_a_recipe_load(dir.path(), |p| {
+            p.begin_shutdown();
+            assert!(p.stop_all().is_empty(), "nothing registered yet");
+        });
+        assert!(matches!(&reply, Err(RecipeRefusal::Unreadable(why)) if why.contains("stopping")), "{reply:?}");
+        assert!(previews.entries.lock().unwrap().is_empty(), "stop_all has already run");
+    }
+
+    /// Why: #3788.
+    #[test]
+    fn a_stop_during_a_recipe_load_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stopped = (false, false);
+        let (previews, reply) = during_a_recipe_load(dir.path(), |p| stopped = (p.stop("other"), p.stop("w")));
+        assert_eq!(stopped, (false, true), "only the loading start's own stop is answered as one");
+        assert!(matches!(&reply, Err(RecipeRefusal::Unreadable(why)) if why.contains("stopped")), "{reply:?}");
+        assert!(previews.entries.lock().unwrap().is_empty());
+        assert!(!previews.stop("w"), "the ended load is forgotten");
+    }
+
     /// Why: #3485.
     #[test]
     fn a_runs_end_removes_only_its_own_heartbeat() {
@@ -4500,6 +4641,33 @@ pub(crate) mod tests_shared {
         assert!(previews.stop("ws"));
         assert!(!http_ok(state.port, "/"), "nothing answers any more");
         (seen, name)
+    }
+
+    /// Why: #3788.
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_refuses_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("preview.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_capped(&fifo_clone));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("read_capped must not block on a FIFO");
+        let err = res.expect_err("FIFO must be refused as not a regular file");
+        assert!(
+            format!("{err:?}").contains("not a file"),
+            "expected not-a-file refusal, got {err:?}"
+        );
     }
 }
 

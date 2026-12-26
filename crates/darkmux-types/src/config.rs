@@ -132,6 +132,16 @@ pub const RETIRED_SETTINGS: &[RetiredSetting] = &[
         line: "removed in 5.0 (#3036): the licensed-adjacent acknowledgment gate and its roles retired, so \
                nothing writes or reads an acknowledgment file. Delete it",
     },
+    // Why no schema bump: a file that holds it still loads, and nothing ever read it: #3724.
+    RetiredSetting {
+        key: "dirs.audit",
+        env: None,
+        env_policy: LeftoverPolicy::Warn,
+        leftover: LeftoverValue::Any,
+        line: "it never moved the audit files; `audit.dir` is the setting that does (#3724). To send new audit \
+               records to that folder: `darkmux config set audit.dir <value>`. Audit files already written stay \
+               where they are",
+    },
     RetiredSetting {
         key: "runtime.log_level",
         env: Some("DARKMUX_LOG"),
@@ -407,7 +417,6 @@ pub struct DarkmuxConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DirsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub flows: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub audit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub skills: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub templates: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub identity: Option<String>,
@@ -1657,7 +1666,7 @@ mod tests {
             "machine_id": "studio",
             "lms_bin": "/usr/local/bin/lms",
             "lmstudio_url": "http://localhost:1234",
-            "dirs": { "flows": "~/dm/flows", "audit": "~/dm/audit" },
+            "dirs": { "flows": "~/dm/flows" },
             "redis": { "host": "100.64.0.2", "port": 6379, "stream": "darkmux:flow", "maxlen": 10000 },
             "runtime": { "inactivity_timeout_seconds": 600, "max_turns": 40, "strict_selection": true },
             "serve": { "token_keychain": true, "read_auth": true }

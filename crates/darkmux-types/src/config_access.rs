@@ -3198,6 +3198,32 @@ mod tests {
         );
     }
 
+    /// Why: #3724.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::serial]
+    fn a_leftover_dirs_audit_never_moves_the_audit_folder() {
+        let k = "DARKMUX_AUDIT_DIR";
+        let prev = std::env::var(k).ok();
+        unsafe { std::env::remove_var(k) };
+        let with_leftover = |mut doc: serde_json::Value| -> DarkmuxConfig {
+            doc["dirs"]["audit"] = "/tmp/from-dirs-audit".into();
+            serde_json::from_value(doc).unwrap()
+        };
+        let resolved = |cfg: DarkmuxConfig| {
+            let _guard = set_config_for_test(cfg);
+            audit_dir_override()
+        };
+        let from_init = serde_json::to_value(DarkmuxConfig::with_defaults()).unwrap();
+        let shipped = resolved(serde_json::from_value(from_init.clone()).unwrap());
+        assert!(shipped.is_some(), "init writes `audit.dir`");
+        assert_eq!(resolved(with_leftover(from_init)), shipped, "a config `init` wrote");
+        assert_eq!(resolved(with_leftover(serde_json::json!({}))), None, "a config with no `audit` block");
+        if let Some(v) = prev {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+
     /// (#2101) The root scopes every `dirs.*` default.
     #[serial_test::serial]
     #[test]

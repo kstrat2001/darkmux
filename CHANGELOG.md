@@ -16,6 +16,18 @@ darkmux release.
 
 ### Fixed
 
+- **A hook rule never posts without a secret it was given (#3986).** When the Keychain item for its signing secret or a header cannot be read, the rule now waits, keeps its records, and reads the item again about once a minute. Before, it posted unsigned or without the header. Off macOS an item can never be read, so such a rule waits until `DARKMUX_HOOK_SECRET_<rule-index>` supplies its signing secret. `flow status` (with a new `stall_reason` under `--json`) and `doctor` say why, and a `file` rule's dump shows what would not be sent.
+- **Two darkmux processes that change `config.json` at once keep both changes (#3722).** `config set`, `init`, `machine trust` and `machine untrust` now write under one lock, and refuse when the file changed underneath them. A `config.json` that is a symlink stays one, and one that points at nothing is refused. The lock is a file beside it, so `config set` now needs a folder it can write to.
+- **Processes that write the first flow records of a day at the same moment no longer overwrite each other's (#3735).**
+- **A client workspace's fetch or push reads your git config from its own repository, never from one planted in the files a sandbox can write (#3717).** Reading your credential helpers now also ends after 5 seconds.
+- **`darkmux init --with-hook` no longer erases a Claude `settings.json` it cannot read as JSON.** It refuses, naming the file, and leaves it unchanged (#3982).
+- **`darkmux mission abort --phase` no longer deletes a worktree or branch the mission did not make**, or one kept by a completed phase. It still cleans up after a failed run (#3743).
+- **A failed hand edit no longer overwrites a newer save.** darkmux takes its edit back only while the file still holds it, and says what it could not put back (#3984).
+- **A dispatch refused because its sandbox name is taken no longer stops the dispatch that holds the name** (#3972).
+- **`flow integrity-check` no longer passes when it checked nothing (#3987).** It exits 1 when the audit folder cannot be read, and when auditing is on and the folder holds no audit files (nothing recorded yet, files moved, a volume not mounted). Both exited 0 before. `darkmux doctor` now says so too, instead of calling auditing opt-in.
+- **`dirs.audit` is retired: `audit.dir` is the one setting that moves the audit folder (#3724).** `dirs.audit` was accepted but never read. `config set dirs.audit` is now refused and names the command to use. A config that already holds the key still works: doctor and each command warn with that command. No existing audit trail moves.
+- **`config set hooks.rules` refuses a rule with an unknown or repeated key (#3723)** and leaves the file unchanged. Before, a rule with an unknown key was written, and every command that starts work then refused to run; a repeated key silently kept its last value.
+- **A named pipe where a preview recipe should be no longer freezes every preview (#3788).** It is refused, and a slow recipe no longer holds up other previews. Stopping a preview while its recipe is still being read now stops it.
 - **One damaged line no longer hides the rest of a day's flow records.** A write cut inside a character made the runs, missions and replay views, `finding sync`, the caution index, the fleet roster and the dropped-audit-write count lose later records or the whole day. Each now skips only that line and says so once per file, and the next record starts on its own line instead of joining the damaged one (#3988).
 - **The agent's `write` and `edit` tools no longer empty a file when the disk is full or the run is killed mid-write.** The new text goes to a temp file that then replaces the old one, so extended attributes and ACLs on a replaced file are dropped, as `git` and most editors do. A file with a second hard link, or in a folder that takes no new file, is still written in place (#3985).
 - **A preview whose sandbox could not be made, or took too long, no longer leaves its folder behind**, which could hold the preview's environment values (#3971).
@@ -27,10 +39,6 @@ darkmux release.
 
 - **A fresh `darkmux init` can dispatch again.** Since 5.9.0, the sample hosted endpoint in a new `profiles.json` failed the endpoint host check, so every dispatch, mission launch and lab run refused to start until the sample was deleted. An endpoint whose `url` still has a `<your-...>` slot now refuses only the work that uses it, on existing installs too (#4010).
 - **`darkmux init` no longer picks the utility model as the worker** because darkmux had it loaded (#4010).
-- **`darkmux init --with-hook` no longer erases a Claude `settings.json` it cannot read as JSON.** It refuses, naming the file, and leaves it unchanged (#3982).
-- **`darkmux mission abort --phase` no longer deletes a worktree or branch the mission did not make**, or one kept by a completed phase. It still cleans up after a failed run (#3743).
-- **A failed hand edit no longer overwrites a newer save.** darkmux takes its edit back only while the file still holds it, and says what it could not put back (#3984).
-- **A dispatch refused because its sandbox name is taken no longer stops the dispatch that holds the name** (#3972).
 
 [5.15.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.15.1
 
