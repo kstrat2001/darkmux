@@ -437,15 +437,16 @@ fn is_false(v: &bool) -> bool {
 
 /// Why the sidecar's own path is locked and an existing file's mode is kept: #2453.
 fn write_status_sidecar_locked(path: &Path, json: &[u8]) -> Result<()> {
-    darkmux_types::flock::with_locked_file(path, |file| {
-        file.set_len(0).with_context(|| format!("truncating {}", path.display()))?;
-        file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", path.display()))?;
-        // Why a separate hook map from `LAST_STATUS_RACE_HOOKS`: #2453.
-        #[cfg(test)]
-        fire_last_status_truncate_hook(path);
-        file.write_all(json).with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
-    })
+    darkmux_types::flock::with_locked_file(path, |file| overwrite_locked(file, path, json))
+}
+
+fn overwrite_locked(file: &mut std::fs::File, path: &Path, json: &[u8]) -> Result<()> {
+    file.set_len(0).with_context(|| format!("truncating {}", path.display()))?;
+    file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", path.display()))?;
+    // Why a separate hook map from `LAST_STATUS_RACE_HOOKS`: #2453.
+    #[cfg(test)]
+    fire_last_status_truncate_hook(path);
+    file.write_all(json).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Cursor-write fields come from `rt`'s atomics, so a stall is never clobbered: #2093.
@@ -478,14 +479,10 @@ fn write_last_status_full(
     }
 }
 
-/// Why the read and the write share one lock: #2453.
-fn write_cursor_write_status(path: &Path, cursor_write_failures: u64, stall: Option<StallReason>) {
-    let result = darkmux_types::flock::with_locked_file(path, |file| {
-        // Why raw bytes, not a `String`: #2453.
-        let mut content = Vec::new();
-        file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", path.display()))?;
-        file.read_to_end(&mut content).with_context(|| format!("reading {}", path.display()))?;
-        let mut status = serde_json::from_slice::<LastStatus>(&content).unwrap_or_else(|_| LastStatus {
+impl LastStatus {
+    /// A sidecar's bytes, or a clean status when they hold none.
+    fn from_bytes(content: &[u8]) -> Self {
+        serde_json::from_slice(content).unwrap_or_else(|_| LastStatus {
             ts: schema::ts_utc_now(),
             ok: true,
             error: None,
@@ -494,20 +491,33 @@ fn write_cursor_write_status(path: &Path, cursor_write_failures: u64, stall: Opt
             stall_reason: None,
             last_receiver_rejected: None,
             last_receiver_rejected_reasons: Vec::new(),
-        });
+        })
+    }
+
+    /// Clears an error that belonged to a stall which is over: #3986.
+    fn change_stall(&mut self, stall: Option<StallReason>) {
+        if self.stall() != stall && self.stall().is_some_and(StallReason::owns_last_error) {
+            self.error = None;
+        }
+        self.set_stall(stall);
+    }
+}
+
+/// Why the read and the write share one lock: #2453.
+fn write_cursor_write_status(path: &Path, cursor_write_failures: u64, stall: Option<StallReason>) {
+    let result = darkmux_types::flock::with_locked_file(path, |file| {
+        // Why raw bytes, not a `String`: #2453.
+        let mut content = Vec::new();
+        file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", path.display()))?;
+        file.read_to_end(&mut content).with_context(|| format!("reading {}", path.display()))?;
+        let mut status = LastStatus::from_bytes(&content);
         // Why inside the locked closure: #2453.
         #[cfg(test)]
         fire_last_status_race_hook(path);
         status.cursor_write_failures = cursor_write_failures;
-        if status.stall() != stall && status.stall().is_some_and(StallReason::owns_last_error) {
-            status.error = None;
-        }
-        status.set_stall(stall);
+        status.change_stall(stall);
         let json = serde_json::to_string(&status).context("serializing cursor-write status")?;
-        file.set_len(0).with_context(|| format!("truncating {}", path.display()))?;
-        file.seek(SeekFrom::Start(0)).with_context(|| format!("seeking {}", path.display()))?;
-        file.write_all(json.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        overwrite_locked(file, path, json.as_bytes())
     });
     if let Err(e) = result {
         eprintln!("flow::HookSink: failed to write cursor-write status {}: {e:#}", path.display());
