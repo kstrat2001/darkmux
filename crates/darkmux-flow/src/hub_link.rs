@@ -114,8 +114,12 @@ impl Backfill<'_> {
     pub(crate) fn lines(&self) -> Vec<String> {
         let mut kept: Vec<(String, String)> = Vec::new();
         for path in self.day_files() {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            kept.extend(text.lines().filter_map(|l| self.keep(l)));
+            crate::reader::for_each_utf8_line(&path, |l| {
+                if let Some(pair) = self.keep(l) {
+                    kept.push(pair);
+                }
+                std::ops::ControlFlow::Continue(())
+            });
         }
         kept.sort_by(|a, b| a.0.cmp(&b.0));
         if let Some(cap) = self.cap {

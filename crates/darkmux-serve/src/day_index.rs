@@ -87,8 +87,6 @@ struct DayFile {
     /// Always the end of a newline.
     committed: u64,
     last: Vec<u8>,
-    /// A non-UTF-8 line ended this file's walk; nothing after it is read.
-    stopped: bool,
     kept: Arc<DaySummary>,
     /// `kept` plus the unterminated tail as of the last read.
     current: Arc<DaySummary>,
@@ -151,7 +149,7 @@ impl DayFile {
         let Ok(mut file) = std::fs::File::open(path) else { return false };
         self.restart_unless_appended(&mut file, stamp);
         self.stamp = Some(stamp);
-        if self.stopped || stamp.len == self.committed {
+        if stamp.len == self.committed {
             self.current = self.kept.clone();
             return true;
         }
@@ -185,23 +183,19 @@ impl DayFile {
             match parse_line(raw, parsed) {
                 Line::Record(v) => kept.add(&v),
                 Line::Skip => {}
-                Line::Stop => {
-                    self.stopped = true;
-                    return;
-                }
             }
         }
     }
 
     /// The unterminated `tail` is read as one more line and never kept.
     fn with_tail(&self, tail: &[u8], parsed: &mut u64) -> Arc<DaySummary> {
-        match (self.stopped, parse_line(tail, parsed)) {
-            (false, Line::Record(v)) => {
+        match parse_line(tail, parsed) {
+            Line::Record(v) => {
                 let mut with_tail = (*self.kept).clone();
                 with_tail.add(&v);
                 Arc::new(with_tail)
             }
-            _ => self.kept.clone(),
+            Line::Skip => self.kept.clone(),
         }
     }
 }
@@ -209,7 +203,6 @@ impl DayFile {
 enum Line {
     Record(Value),
     Skip,
-    Stop,
 }
 
 fn parse_line(raw: &[u8], parsed: &mut u64) -> Line {
@@ -218,7 +211,7 @@ fn parse_line(raw: &[u8], parsed: &mut u64) -> Line {
     }
     *parsed += 1;
     let Ok(line) = std::str::from_utf8(raw) else {
-        return Line::Stop;
+        return Line::Skip;
     };
     let line = line.trim();
     if line.is_empty() {
@@ -310,8 +303,9 @@ mod tests {
         assert!(index.days(dir.path()).is_empty());
     }
 
+    /// Why: #3988.
     #[test]
-    fn a_non_utf8_line_ends_the_file_as_a_walk_does() {
+    fn a_non_utf8_line_is_skipped_and_later_records_survive() {
         let dir = tempfile::tempdir().unwrap();
         let day = dir.path().join("2026-11-10.jsonl");
         let mut bytes = format!("{START}\n").into_bytes();
@@ -321,7 +315,8 @@ mod tests {
         let index = DayIndex::new();
         let s = summary_of(&index, dir.path(), "2026-11-10");
         assert_eq!(s, walked(&day));
-        assert!(!s.sessions.contains("s2"));
+        assert!(s.sessions.contains("s1"));
+        assert!(s.sessions.contains("s2"));
     }
 
     #[test]

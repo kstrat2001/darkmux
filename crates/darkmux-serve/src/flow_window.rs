@@ -70,14 +70,11 @@ struct DayFile {
     committed: u64,
     last: Vec<u8>,
     lines: Arc<Vec<Box<str>>>,
-    /// A non-UTF-8 line ended this file's walk; nothing after it is read.
-    stopped: bool,
 }
 
 enum Line {
     Keep(Box<str>),
     Skip,
-    Stop,
 }
 
 impl FlowRecordStore {
@@ -148,7 +145,7 @@ impl DayFile {
     fn refresh(&mut self, path: &Path, keep: fn(&Value) -> bool, parsed: &mut u64) -> Option<Vec<Box<str>>> {
         let mut file = std::fs::File::open(path).ok()?;
         let len = self.check(&mut file)?;
-        if self.stopped || len == self.committed {
+        if len == self.committed {
             return Some(Vec::new());
         }
         let start = self.committed;
@@ -180,10 +177,6 @@ impl DayFile {
             match parse_line(raw, keep, parsed) {
                 Line::Keep(line) => fresh.push(line),
                 Line::Skip => {}
-                Line::Stop => {
-                    self.stopped = true;
-                    break;
-                }
             }
         }
         if !fresh.is_empty() {
@@ -194,7 +187,7 @@ impl DayFile {
 
     /// The unterminated tail read as one more line, never kept.
     fn tail(&self, bytes: &[u8], keep: fn(&Value) -> bool, parsed: &mut u64) -> Vec<Box<str>> {
-        if self.stopped || bytes.is_empty() {
+        if bytes.is_empty() {
             return Vec::new();
         }
         match parse_line(bytes, keep, parsed) {
@@ -228,7 +221,7 @@ pub(crate) fn file_id(_meta: &std::fs::Metadata) -> Option<FileId> {
 fn parse_line(raw: &[u8], keep: fn(&Value) -> bool, parsed: &mut u64) -> Line {
     *parsed += 1;
     let Ok(line) = std::str::from_utf8(raw) else {
-        return Line::Stop;
+        return Line::Skip;
     };
     let line = line.trim();
     if line.is_empty() {
@@ -257,9 +250,8 @@ mod tests {
         v.get("session_id").is_some()
     }
 
-    /// The walk `/runs` made before #2891, kept verbatim as the oracle.
+    /// The walk `/runs` makes, skipping undecodable UTF-8 lines (#3988).
     fn oracle(dir: &Path, cutoff: &str, keep: fn(&Value) -> bool) -> Vec<Value> {
-        use std::io::BufRead;
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else { return out };
         let mut day_files: Vec<PathBuf> = Vec::new();
@@ -274,19 +266,17 @@ mod tests {
         }
         day_files.sort();
         for path in day_files {
-            let Ok(file) = std::fs::File::open(&path) else { continue };
-            for line in std::io::BufReader::new(file).lines() {
-                let Ok(line) = line else { break };
+            darkmux_flow::reader::for_each_utf8_line(&path, |line| {
                 let line = line.trim();
-                if line.is_empty() {
-                    continue;
+                if !line.is_empty() {
+                    if let Some(v) = darkmux_flow::reader::parse_value(line) {
+                        if v.get("_type").and_then(|t| t.as_str()) != Some("schema") && keep(&v) {
+                            out.push(v);
+                        }
+                    }
                 }
-                let Some(v) = darkmux_flow::reader::parse_value(line) else { continue };
-                if v.get("_type").and_then(|t| t.as_str()) == Some("schema") || !keep(&v) {
-                    continue;
-                }
-                out.push(v);
-            }
+                std::ops::ControlFlow::Continue(())
+            });
         }
         out
     }

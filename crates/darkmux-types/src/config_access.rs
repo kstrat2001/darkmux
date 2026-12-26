@@ -486,6 +486,9 @@ pub fn redis_db() -> Option<u8> {
     config().redis.as_ref().and_then(|r| r.db)
 }
 
+/// Built-in default for `runtime.max_tokens_per_call`, shared by doctor and dispatch budget. Why: #2836, #3991.
+pub const DEFAULT_MAX_TOKENS_PER_CALL: u32 = 32_000;
+
 /// `env(DARKMUX_AUDIT_DIR) > config.audit.dir` (tilde-expanded), or `None`; the caller defaults it.
 pub fn audit_dir_override() -> Option<std::path::PathBuf> {
     pick_dir_override(

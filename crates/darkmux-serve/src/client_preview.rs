@@ -895,7 +895,10 @@ impl PreviewContainers for Docker {
                 "docker create: {}",
                 String::from_utf8_lossy(&stderr).trim()
             )),
-            other => Err(format!("docker create did not finish: {other:?}")),
+            other => {
+                self.remove(&spec.name);
+                Err(format!("docker create did not finish: {other:?}"))
+            }
         }
     }
 

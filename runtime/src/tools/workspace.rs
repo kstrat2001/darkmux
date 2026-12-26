@@ -339,29 +339,61 @@ pub fn read_whole_regular(path: &Path, cap: u64) -> Result<String> {
     String::from_utf8(read_whole_regular_bytes(path, cap)?).with_context(|| format!("reading {:?}: not UTF-8 text", shown(path)))
 }
 
-/// Never through a symlink at the final component, never to a pipe or device: #3643.
+/// Never through a symlink at the final component, never to a pipe or device; written atomically via temp+rename: #3643, #3985.
 pub fn write_file_nofollow(path: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_symlink() {
-            regular(path, &meta)?;
-        }
-    }
-    let mut file = open_regular_for_write(path)?;
-    file.write_all(content)
-        .with_context(|| format!("writing to {:?}", shown(path)))?;
-    file.flush()
-        .with_context(|| format!("flushing {:?}", shown(path)))?;
-    Ok(())
-}
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Refuses a non-regular file swapped in after any earlier check.
-fn open_regular_for_write(path: &Path) -> Result<std::fs::File> {
-    let file = no_follow_no_block(std::fs::OpenOptions::new().write(true).create(true).truncate(true))
-        .open(path)
-        .with_context(|| format!("opening {:?} with O_NOFOLLOW", shown(path)))?;
-    regular(path, &file.metadata().with_context(|| format!("stat {:?}", shown(path)))?)?;
-    Ok(file)
+    let existing_perms = match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to write through symlink {:?} (O_NOFOLLOW)", shown(path));
+            }
+            regular(path, &meta)?;
+            if meta.permissions().readonly() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{:?} is read-only", shown(path)),
+                )
+                .into());
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("stat {:?}", shown(path))),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".dm-tmp.{}.{nanos}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut f = no_follow_no_block(std::fs::OpenOptions::new().write(true).create_new(true))
+            .open(&tmp)
+            .with_context(|| format!("creating temp file beside {:?}", shown(path)))?;
+        f.write_all(content)
+            .with_context(|| format!("writing to {:?}", shown(path)))?;
+        if let Some(perms) = existing_perms {
+            f.set_permissions(perms)
+                .with_context(|| format!("copying permissions for {:?}", shown(path)))?;
+        }
+        f.sync_all()
+            .with_context(|| format!("syncing {:?}", shown(path)))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("renaming into {:?}", shown(path)))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 #[cfg(test)]
@@ -386,6 +418,37 @@ mod tests {
         assert_eq!(named, "runs with cwd=.; paths inside ./...");
         assert_eq!(described, "runs with the workspace as its current directory; paths inside the workspace/...");
         assert_eq!(uncovered, "then read ./a.rs");
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn write_file_nofollow_writes_atomically_and_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("code.rs");
+        fs::write(&target, "old\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_file_nofollow(&target, b"new\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing permissions must be preserved");
+    }
+
+    /// Why: #3985.
+    #[test]
+    fn write_file_nofollow_refuses_symlink_without_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
+        let link = dir.path().join("link.txt");
+        fs::write(&outside, "secret\n").unwrap();
+        symlink(&outside, &link).unwrap();
+
+        let err = write_file_nofollow(&link, b"overwritten\n")
+            .expect_err("symlink target must be refused");
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
     }
 
     /// The user's message is renamed; `--system` is sent as passed, because the host
@@ -724,7 +787,7 @@ mod tests {
         let c = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let _reader = fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&pipe).unwrap();
-        let err = open_regular_for_write(&pipe).unwrap_err();
+        let err = write_file_nofollow(&pipe, b"x").unwrap_err();
         assert!(err.downcast_ref::<NotRegular>().is_some(), "{err:#}");
         assert!(err.to_string().contains("named pipe"), "{err:#}");
     }

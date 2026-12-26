@@ -188,8 +188,18 @@ impl PreviewContainers for OnHost {
                 self.ports.lock().unwrap().insert(spec.name.clone(), spec.ports);
                 Ok(())
             }
-            Bounded::Finished { stderr, .. } => Err(format!("making the preview's sandbox: {}", String::from_utf8_lossy(&stderr).trim())),
-            other => Err(format!("making the preview's sandbox did not finish: {other:?}")),
+            Bounded::Finished { stderr, .. } => {
+                let msg = String::from_utf8_lossy(&stderr).trim().to_string();
+                if !(msg.contains("sandbox ") && msg.ends_with(" exists")) {
+                    self.remove(&spec.name);
+                }
+                Err(format!("making the preview's sandbox: {msg}"))
+            }
+            other => {
+                // Killed/timed-out create may have left a state dir with `env`; clean it up: #3971.
+                self.remove(&spec.name);
+                Err(format!("making the preview's sandbox did not finish: {other:?}"))
+            }
         }
     }
 

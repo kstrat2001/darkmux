@@ -2689,10 +2689,9 @@ fn check_generation_checkpoint_interval() -> Check {
     } else {
         "default"
     };
-    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (10000),
-    // which this crate cannot import: keep them in sync by hand.
+    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (32000). Why: #3991.
     const RUNTIME_BUILTIN_DEFAULT: u32 = 4000;
-    const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = 10_000;
+    const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = darkmux_types::config_access::DEFAULT_MAX_TOKENS_PER_CALL;
     // A deliberately slow floor: #2171 measured 10 to 20 tok/s on an M1 Max.
     const CONSERVATIVE_TOKENS_PER_SECOND: f64 = 10.0;
     let tokens = darkmux_types::config_access::generation_checkpoint_interval_tokens()
@@ -8548,6 +8547,8 @@ mod tests {
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("4000"), "{}", check.message);
         assert!(check.message.contains("default"), "{}", check.message);
+        // Drift guard (#3991): DEFAULT_MAX_TOKENS_PER_CALL matches runtime/src/loop_runner.rs.
+        assert_eq!(darkmux_types::config_access::DEFAULT_MAX_TOKENS_PER_CALL, 32_000);
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL", v),
