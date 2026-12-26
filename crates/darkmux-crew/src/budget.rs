@@ -381,7 +381,7 @@ impl Ledger {
         // time, from the start of its line.
         let Some(last_nl) = buf.iter().rposition(|b| *b == b'\n') else { return };
         for line in buf[..=last_nl].split(|b| *b == b'\n') {
-            if let Some(e) = parse_entry(line) {
+            if let Some(e) = parse_entry(&path, line) {
                 entry.entries.push(e);
             }
         }
@@ -401,12 +401,12 @@ fn read_at(file: &mut std::fs::File, at: u64, len: u64) -> Option<Vec<u8>> {
 }
 
 /// A cheap substring test first, so every OTHER record's JSON is never parsed.
-fn parse_entry(line: &[u8]) -> Option<(String, i64, Spend)> {
+fn parse_entry(path: &Path, line: &[u8]) -> Option<(String, i64, Spend)> {
     const NEEDLE: &[u8] = b"\"endpoint_id\"";
     if line.len() < NEEDLE.len() || !line.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
         return None;
     }
-    let v = darkmux_flow::reader::parse_value(std::str::from_utf8(line).ok()?)?;
+    let v = darkmux_flow::reader::parse_value(darkmux_flow::reader::utf8_line(path, line)?)?;
     let amount = crate::usage::usage_contribution(&v)?;
     let id = crate::usage::payload_of(&v).get("endpoint_id")?.as_str()?.to_string();
     let ts = darkmux_flow::parse_ts_utc(v.get("ts")?.as_str()?)?;

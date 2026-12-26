@@ -8547,8 +8547,6 @@ mod tests {
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("4000"), "{}", check.message);
         assert!(check.message.contains("default"), "{}", check.message);
-        // Drift guard (#3991): DEFAULT_MAX_TOKENS_PER_CALL matches runtime/src/loop_runner.rs.
-        assert_eq!(darkmux_types::config_access::DEFAULT_MAX_TOKENS_PER_CALL, 32_000);
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL", v),
@@ -8672,6 +8670,36 @@ mod tests {
         }
     }
 
+    /// Why: #3991.
+    #[serial_test::serial]
+    #[test]
+    fn check_generation_checkpoint_interval_is_disabled_only_from_the_runtimes_default_cap_up() {
+        const KEYS: [&str; 3] = [
+            "DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL",
+            "DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL",
+            "DARKMUX_INACTIVITY_TIMEOUT_SECONDS",
+        ];
+        let prev = KEYS.map(|k| std::env::var(k).ok());
+        unsafe {
+            std::env::remove_var(KEYS[1]);
+            std::env::set_var(KEYS[2], "0");
+        }
+        let said = ["10000", "31999", "32000"].map(|interval| {
+            unsafe { std::env::set_var(KEYS[0], interval) };
+            check_generation_checkpoint_interval()
+        });
+        for (k, v) in KEYS.iter().zip(prev) {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert_eq!(said.each_ref().map(|c| c.status), [Status::Pass, Status::Pass, Status::Warn], "{said:?}");
+        assert!(said[2].message.contains("silently disabled"), "{}", said[2].message);
+    }
+
     /// At a conservative floor of 10 tokens per second. Why: #2171.
     #[serial_test::serial]
     #[test]
@@ -8682,7 +8710,7 @@ mod tests {
         unsafe {
             // 6000 tokens / 10 tok/s = 600s, >= a 300s inactivity budget.
             std::env::set_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL", "6000");
-            std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL"); // built-in 10000, well above 6000
+            std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL"); // built-in 32000, well above 6000
             std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "300");
         }
         let check = check_generation_checkpoint_interval();

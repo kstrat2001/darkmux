@@ -858,8 +858,31 @@ fn an_on_host_preview_that_cannot_be_made_or_logged_says_why() {
     let host = OnHost::with_backend(backend);
     let spec = a_spec_in(dir.path());
     assert_eq!(host.create(&spec).unwrap_err(), "making the preview's sandbox: refused");
+    // What a failed create left holds the preview's environment, so it goes. Why: #3971.
+    assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "create\nstop\nremove\n");
     assert!(host.ports.lock().unwrap().is_empty());
     let log = dir.path().join("missing/preview.log");
     assert!(host.start(&spec.name, &log).unwrap_err().starts_with(&format!("opening {}", log.display())));
+}
+
+/// Why: #3971.
+#[test]
+fn a_create_refused_because_the_name_is_taken_leaves_the_holder_alone() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let refused = "echo 'seatbelt: sandbox /s/darkmux-preview-t exists' >&2; echo 'a later line' >&2; exit 125";
+    let backend: &'static Scripted = Box::leak(Box::new(Scripted { create: refused, start: "true", calls: dir.path().join("calls") }));
+    let host = OnHost::with_backend(backend);
+    assert!(host.create(&a_spec_in(dir.path())).unwrap_err().contains("darkmux-preview-t exists"));
     assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "create\n");
+}
+
+/// Why: #3971.
+#[test]
+fn a_create_cut_short_is_cleaned_up() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let backend: &'static Scripted = Box::leak(Box::new(Scripted { create: "sleep 30", start: "true", calls: dir.path().join("calls") }));
+    let host = OnHost::with_backend(backend);
+    let err = host.create_within(&a_spec_in(dir.path()), Duration::from_millis(300)).unwrap_err();
+    assert!(err.starts_with("making the preview's sandbox did not finish"), "{err}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "create\nstop\nremove\n");
 }

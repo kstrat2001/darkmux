@@ -12,6 +12,15 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
+## [Unreleased]
+
+### Fixed
+
+- **One damaged line no longer hides the rest of a day's flow records.** A write cut inside a character made the runs, missions and replay views, `finding sync`, the caution index, the fleet roster and the dropped-audit-write count lose later records or the whole day. Each now skips only that line and says so once per file, and the next record starts on its own line instead of joining the damaged one (#3988).
+- **The agent's `write` and `edit` tools no longer empty a file when the disk is full or the run is killed mid-write.** The new text goes to a temp file that then replaces the old one, so extended attributes and ACLs on a replaced file are dropped, as `git` and most editors do. A file with a second hard link, or in a folder that takes no new file, is still written in place (#3985).
+- **A preview whose sandbox could not be made, or took too long, no longer leaves its folder behind**, which could hold the preview's environment values (#3971).
+- **`darkmux doctor` and an endpoint's per-dispatch token limit now use the real default of 32,000 tokens per call**, not 10,000. Doctor no longer calls a checkpoint interval from 10,000 to 31,999 disabled, and a turn that reports no usage is charged 32,000 (#3991).
+
 ## [5.15.1] - 2026-12-26
 
 ### Fixed

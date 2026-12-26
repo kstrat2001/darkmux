@@ -2544,18 +2544,13 @@ fn flow_day_files(flows_dir: &std::path::Path) -> Vec<(String, std::path::PathBu
     day_files
 }
 
+/// `false` when the file cannot be read to its end.
 fn for_each_record_in_day_file(path: &std::path::Path, mut visit: impl FnMut(&serde_json::Value)) -> bool {
-    darkmux_flow::reader::for_each_utf8_line(path, |line| {
-        let line = line.trim();
-        if !line.is_empty() {
-            if let Some(v) = darkmux_flow::reader::parse_value(line) {
-                if v.get("_type").and_then(|t| t.as_str()) != Some("schema") {
-                    visit(&v);
-                }
-            }
-        }
+    let walked = darkmux_flow::reader::for_each_record(path, |v| {
+        visit(v);
         std::ops::ControlFlow::Continue(())
-    })
+    });
+    walked.is_ok()
 }
 
 /// Only the run's own days: scanning every file (108 files, 181 MB) pinned the daemon on a 5s poll. Why: #2436.
@@ -2586,20 +2581,7 @@ pub(crate) fn for_each_flow_record_in_day_range(
     day_files.sort_by(|a, b| a.0.cmp(&b.0));
     let files_scanned = day_files.len();
     for (date, path) in day_files {
-        let mut broke = false;
-        darkmux_flow::reader::for_each_utf8_line(&path, |line| {
-            let line = line.trim();
-            if !line.is_empty() {
-                if let Some(v) = darkmux_flow::reader::parse_value(line) {
-                    if v.get("_type").and_then(|t| t.as_str()) != Some("schema") && visit(&date, &v).is_break() {
-                        broke = true;
-                        return std::ops::ControlFlow::Break(());
-                    }
-                }
-            }
-            std::ops::ControlFlow::Continue(())
-        });
-        if broke {
+        if matches!(darkmux_flow::reader::for_each_record(&path, |v| visit(&date, v)), Ok(std::ops::ControlFlow::Break(()))) {
             return files_scanned;
         }
     }

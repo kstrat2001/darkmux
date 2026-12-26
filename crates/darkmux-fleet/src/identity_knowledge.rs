@@ -97,7 +97,6 @@ pub fn gather_identity_knowledge(
     flows_dir: Option<&std::path::Path>,
     live: &LiveIdentity,
 ) -> FleetIdentityKnowledge {
-    use std::io::BufRead;
     let mut known = FleetIdentityKnowledge::default();
     let mut files: Vec<std::path::PathBuf> = flows_dir
         .and_then(|d| std::fs::read_dir(d).ok())
@@ -114,14 +113,14 @@ pub fn gather_identity_knowledge(
         known.history_truncated_to = Some(ROSTER_HISTORY_FILES);
     }
     for path in files.into_iter().skip(skip) {
-        let Ok(file) = std::fs::File::open(&path) else { continue };
-        for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-            let Some((name, uid)) = record_identity(&line) else { continue };
+        let _ = darkmux_flow::reader::for_each_utf8_line(&path, |line| {
             // A record without a uid names no machine, and is never matched by name.
-            let Some(uid) = uid else { continue };
-            known.uids_by_name.entry(name.clone()).or_default().insert(uid.clone());
-            known.current_name_by_uid.insert(uid, name);
-        }
+            if let Some((name, Some(uid))) = record_identity(line) {
+                known.uids_by_name.entry(name.clone()).or_default().insert(uid.clone());
+                known.current_name_by_uid.insert(uid, name);
+            }
+            std::ops::ControlFlow::Continue(())
+        });
     }
     // An env override is a per-shell name, not this machine's name for the fleet: #2924.
     let local_overlay = if live.local_name_from_env {
@@ -146,3 +145,18 @@ pub fn gather_identity_knowledge(
     known
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Why: #3988.
+    #[test]
+    fn a_machine_recorded_after_an_undecodable_line_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = b"{\"machine_id\":\"a\",\"machine_uid\":\"u1\"}\n\xff\xfe\n{\"machine_id\":\"b\",\"machine_uid\":\"u2\"}\n";
+        std::fs::write(dir.path().join("2026-12-26.jsonl"), body).unwrap();
+        let live = LiveIdentity { beats: vec![], local_uid: None, local_name: None, local_name_from_env: true, presence: PresenceState::default() };
+        let known = gather_identity_knowledge(Some(dir.path()), &live);
+        assert_eq!(known.uids_by_name.keys().collect::<Vec<_>>(), ["a", "b"]);
+    }
+}

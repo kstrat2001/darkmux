@@ -136,6 +136,14 @@ impl OnHost {
         OnHost { kind: backend.kind(), backend, ports: Mutex::new(HashMap::new()) }
     }
 
+    pub(crate) fn create_within(&self, spec: &ContainerSpec, bound: Duration) -> Result<(), String> {
+        let (cmd, made) = self.backend.create(&super::preview_policy(spec));
+        let ran = darkmux_crew::bounded_command::run_bounded(cmd, bound);
+        super::settle_create(ran, "making the preview's sandbox", &made, || self.remove(&spec.name))?;
+        self.ports.lock().unwrap().insert(spec.name.clone(), spec.ports);
+        Ok(())
+    }
+
     fn handle(&self, name: &str) -> SandboxHandle {
         SandboxHandle { backend: self.kind, id: name.to_string() }
     }
@@ -181,26 +189,7 @@ impl PreviewContainers for OnHost {
     }
 
     fn create(&self, spec: &ContainerSpec) -> Result<(), String> {
-        use darkmux_crew::bounded_command::{run_bounded, Bounded};
-        let (cmd, _) = self.backend.create(&super::preview_policy(spec));
-        match run_bounded(cmd, CALL_BOUND) {
-            Bounded::Finished { success: true, .. } => {
-                self.ports.lock().unwrap().insert(spec.name.clone(), spec.ports);
-                Ok(())
-            }
-            Bounded::Finished { stderr, .. } => {
-                let msg = String::from_utf8_lossy(&stderr).trim().to_string();
-                if !(msg.contains("sandbox ") && msg.ends_with(" exists")) {
-                    self.remove(&spec.name);
-                }
-                Err(format!("making the preview's sandbox: {msg}"))
-            }
-            other => {
-                // Killed/timed-out create may have left a state dir with `env`; clean it up: #3971.
-                self.remove(&spec.name);
-                Err(format!("making the preview's sandbox did not finish: {other:?}"))
-            }
-        }
+        self.create_within(spec, CALL_BOUND)
     }
 
     fn start(&self, name: &str, log: &Path) -> Result<std::process::Child, String> {

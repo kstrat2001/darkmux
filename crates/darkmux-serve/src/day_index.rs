@@ -161,10 +161,10 @@ impl DayFile {
         }
         // Just past the last newline: the bytes before it are whole lines.
         let complete = buf.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-        self.keep_lines(&buf[..complete], parsed);
+        self.keep_lines(path, &buf[..complete], parsed);
         self.committed = start + complete as u64;
         self.last = crate::flow_window::last_bytes(&mut file, self.committed);
-        self.current = self.with_tail(&buf[complete..], parsed);
+        self.current = self.with_tail(path, &buf[complete..], parsed);
         true
     }
 
@@ -176,11 +176,11 @@ impl DayFile {
         }
     }
 
-    fn keep_lines(&mut self, whole: &[u8], parsed: &mut u64) {
+    fn keep_lines(&mut self, path: &Path, whole: &[u8], parsed: &mut u64) {
         let Some((_, lines)) = whole.split_last() else { return };
         let kept = Arc::make_mut(&mut self.kept);
         for raw in lines.split(|b| *b == b'\n') {
-            match parse_line(raw, parsed) {
+            match parse_line(path, raw, parsed) {
                 Line::Record(v) => kept.add(&v),
                 Line::Skip => {}
             }
@@ -188,8 +188,8 @@ impl DayFile {
     }
 
     /// The unterminated `tail` is read as one more line and never kept.
-    fn with_tail(&self, tail: &[u8], parsed: &mut u64) -> Arc<DaySummary> {
-        match parse_line(tail, parsed) {
+    fn with_tail(&self, path: &Path, tail: &[u8], parsed: &mut u64) -> Arc<DaySummary> {
+        match parse_line(path, tail, parsed) {
             Line::Record(v) => {
                 let mut with_tail = (*self.kept).clone();
                 with_tail.add(&v);
@@ -205,12 +205,12 @@ enum Line {
     Skip,
 }
 
-fn parse_line(raw: &[u8], parsed: &mut u64) -> Line {
+fn parse_line(path: &Path, raw: &[u8], parsed: &mut u64) -> Line {
     if raw.is_empty() {
         return Line::Skip;
     }
     *parsed += 1;
-    let Ok(line) = std::str::from_utf8(raw) else {
+    let Some(line) = darkmux_flow::reader::utf8_line(path, raw) else {
         return Line::Skip;
     };
     let line = line.trim();
@@ -317,6 +317,16 @@ mod tests {
         assert_eq!(s, walked(&day));
         assert!(s.sessions.contains("s1"));
         assert!(s.sessions.contains("s2"));
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn a_non_utf8_line_is_said_once_for_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("2026-11-10.jsonl");
+        std::fs::write(&day, b"\xff\xfe\n").unwrap();
+        summary_of(&DayIndex::new(), dir.path(), "2026-11-10");
+        assert!(!darkmux_flow::reader::say_undecodable_line(&day), "the read already said so");
     }
 
     #[test]

@@ -114,10 +114,8 @@ impl Backfill<'_> {
     pub(crate) fn lines(&self) -> Vec<String> {
         let mut kept: Vec<(String, String)> = Vec::new();
         for path in self.day_files() {
-            crate::reader::for_each_utf8_line(&path, |l| {
-                if let Some(pair) = self.keep(l) {
-                    kept.push(pair);
-                }
+            let _ = crate::reader::for_each_utf8_line(&path, |l| {
+                kept.extend(self.keep(l));
                 std::ops::ControlFlow::Continue(())
             });
         }

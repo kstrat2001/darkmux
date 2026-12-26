@@ -18928,7 +18928,7 @@ fn an_identifier_taken_remedy_keeps_eject_for_a_darkmux_identifier() {
         }
         assert_eq!(env.actions(), vec![darkmux_flow::FlowAction::BudgetWarn], "one warning, at the crossing");
         let w = env.payload(darkmux_flow::FlowAction::BudgetWarn);
-        assert_eq!((w["spent"].as_u64(), w["limit"].as_u64()), (Some(10_006), Some(10)), "{w}");
+        assert_eq!((w["spent"].as_u64(), w["limit"].as_u64()), (Some(32_006), Some(10)), "the turn with no usage costs the runtime's default cap (#3991): {w}");
     }
 
     #[test]

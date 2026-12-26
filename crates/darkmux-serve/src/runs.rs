@@ -1427,7 +1427,7 @@ fn any_dispatch_live_in(dir: &std::path::Path, day: &str, now_ms: u64, max_age_m
     let mut last_activity_ms: HashMap<String, u64> = HashMap::new();
     // Open only from its own bookend start to its own terminal, never from presence. Why: #2413.
     let mut open: HashSet<String> = HashSet::new();
-    if !darkmux_flow::reader::for_each_utf8_line(&path, |line| {
+    let walked = darkmux_flow::reader::for_each_utf8_line(&path, |line| {
         if let Some(rec) = darkmux_flow::reader::parse_record(line) {
             if let (Some(sid), Some(ts_secs)) = (rec.session_id.clone(), parse_flow_ts(&rec.ts)) {
                 let ts_ms = ts_secs.saturating_mul(1000);
@@ -1443,7 +1443,8 @@ fn any_dispatch_live_in(dir: &std::path::Path, day: &str, now_ms: u64, max_age_m
             }
         }
         std::ops::ControlFlow::Continue(())
-    }) {
+    });
+    if walked.is_err() {
         return false;
     }
     open.into_iter()
@@ -1981,20 +1982,7 @@ fn for_each_flow_record_from(
     }
     day_files.sort();
     for path in day_files {
-        let mut broke = false;
-        darkmux_flow::reader::for_each_utf8_line(&path, |line| {
-            let line = line.trim();
-            if !line.is_empty() {
-                if let Some(v) = darkmux_flow::reader::parse_value(line) {
-                    if v.get("_type").and_then(|t| t.as_str()) != Some("schema") && visit(&v).is_break() {
-                        broke = true;
-                        return std::ops::ControlFlow::Break(());
-                    }
-                }
-            }
-            std::ops::ControlFlow::Continue(())
-        });
-        if broke {
+        if matches!(darkmux_flow::reader::for_each_record(&path, |v| visit(v)), Ok(std::ops::ControlFlow::Break(()))) {
             return;
         }
     }
@@ -2222,6 +2210,26 @@ mod tests {
         );
         let start_ms = parse_flow_ts("2026-01-01T00:00:00Z").unwrap() * 1000;
         assert!(any_dispatch_live_in(tmp.path(), &today(), start_ms + 5_000, 60_000));
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn a_live_dispatch_and_a_window_walk_read_past_an_undecodable_line() {
+        let tmp = TempDir::new().unwrap();
+        let start = br#"{"level":"info","category":"work","tier":"local","stage":"dispatch","handle":"h","ts":"2026-01-01T00:00:00Z","action":"dispatch.start","session_id":"s1"}"#;
+        std::fs::write(tmp.path().join("2026-01-01.jsonl"), [b"\xff\xfe\n".as_slice(), start, b"\n", start, b"\n"].concat()).unwrap();
+        let start_ms = parse_flow_ts("2026-01-01T00:00:00Z").unwrap() * 1000;
+        assert!(any_dispatch_live_in(tmp.path(), "2026-01-01", start_ms + 5_000, 60_000));
+
+        let walk = |stop: bool| {
+            let mut seen = 0;
+            for_each_flow_record_from(tmp.path(), "2026-01-01", |_| {
+                seen += 1;
+                if stop { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+            });
+            seen
+        };
+        assert_eq!((walk(false), walk(true)), (2, 1));
     }
 
     #[test]

@@ -654,7 +654,7 @@ pub fn dropped_audit_writes() -> Vec<DroppedAuditWrites> {
 fn audit_write_failures_in(path: &Path) -> u64 {
     let wire = crate::FlowAction::AuditWriteFailed.as_str();
     let mut count = 0u64;
-    crate::reader::for_each_utf8_line(path, |line| {
+    let _ = crate::reader::for_each_utf8_line(path, |line| {
         if line.contains(wire) && crate::reader::action_field(line).as_deref() == Some(wire) {
             count += 1;
         }
