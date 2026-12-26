@@ -2042,8 +2042,8 @@ struct RuleRuntime {
     cursor_write_failures: AtomicU64,
     stall: Mutex<Option<StallReason>>,
     secrets: Mutex<SecretStore>,
-    /// Whether this process has looked for a secret stall that a process before it left in the status: #3986.
-    checked_leftover_stall: AtomicBool,
+    /// When to look next for a secret stall that another process left in the status: #3986.
+    next_leftover_check: Mutex<Instant>,
     last_cursor_write_warning: Mutex<Option<Instant>>,
     non_record_lines: AtomicU64,
     /// Shared so an orphaned thread decrements it when it finishes: #2183.
@@ -2061,7 +2061,7 @@ impl RuleRuntime {
     fn with_secret_reader(rule: ResolvedRule, reader: SecretReader) -> Self {
         Self {
             secrets: Mutex::new(SecretStore { known: rule.secrets.clone(), reading: None, reader }),
-            checked_leftover_stall: AtomicBool::new(false),
+            next_leftover_check: Mutex::new(Instant::now()),
             rule,
             backoff: Mutex::new(INITIAL_BACKOFF),
             next_attempt: Mutex::new(Instant::now()),
@@ -2088,6 +2088,11 @@ impl RuleRuntime {
         std::mem::replace(&mut *self.stall.lock().unwrap_or_else(|e| e.into_inner()), stall)
     }
 
+    /// Starts no read: only a rule that waits reads the Keychain again. Why: #3986.
+    fn known_secrets(&self) -> RuleSecrets {
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner()).known.clone()
+    }
+
     fn secrets_now(&self) -> SecretsNow {
         self.secrets.lock().unwrap_or_else(|e| e.into_inner()).poll()
     }
@@ -2097,26 +2102,28 @@ impl RuleRuntime {
         if self.rule.file_dir.is_some() { None } else { secrets.unreadable() }
     }
 
-    /// Another process may have rewritten the status, so it is compared, and written only when it differs. Why: #3986.
+    /// Another process may have rewritten the status, so it is compared, and written only when it differs. With
+    /// nothing left to send, a stall written here would be one no delivery clears. Why: #3986.
     fn say_waiting(&self, stall: StallReason, why: &str) {
         self.set_stall(Some(stall));
+        if next_pending_line(&self.rule.outbox_path, read_cursor(&self.rule.cursor_path)).is_none() {
+            return;
+        }
         let shown = read_last_status(&self.rule.last_status_path).map(|s| (s.stall(), s.error));
         if shown != Some((Some(stall), Some(why.to_string()))) {
             write_last_status(self, false, Some(why));
         }
     }
 
-    /// A process that can send clears, once, the secret stall that one before it left behind. Why: #3986.
+    /// A process that can send clears, about once a minute, a secret stall that another left behind. Why: #3986.
     fn clear_leftover_secret_stall(&self) {
-        if self.checked_leftover_stall.load(Ordering::Acquire) {
+        if Instant::now() < *self.next_leftover_check.lock().unwrap() {
             return;
         }
-        // Looks without starting a read: an idle rule must not read the Keychain on every poll.
-        let known = self.secrets.lock().unwrap_or_else(|e| e.into_inner()).known.clone();
-        if self.waits_for(&known).is_some() {
+        if self.waits_for(&self.known_secrets()).is_some() {
             return;
         }
-        self.checked_leftover_stall.store(true, Ordering::Release);
+        *self.next_leftover_check.lock().unwrap() = Instant::now() + MAX_BACKOFF;
         let path = &self.rule.last_status_path;
         if let Some(left) = read_last_status(path).filter(|s| s.stall().is_some_and(StallReason::is_secret)) {
             write_cursor_write_status(path, left.cursor_write_failures, None);
@@ -2475,7 +2482,7 @@ fn stall_cleared(rt: &RuleRuntime) -> bool {
     }
     let probe_cursor = read_cursor(&rt.rule.cursor_path);
     if write_cursor(&rt.rule.cursor_path, probe_cursor).is_err() {
-        note_cursor_stall_after_secret(rt);
+        note_cursor_holds_it_now(rt);
         apply_backoff(rt);
         return false;
     }
@@ -2501,10 +2508,10 @@ fn secrets_ready(rt: &RuleRuntime) -> bool {
     false
 }
 
-/// The secret has been read and now the cursor is what holds the rule. Why: #3986.
-fn note_cursor_stall_after_secret(rt: &RuleRuntime) {
-    if rt.stall().is_some_and(StallReason::is_secret) {
-        let stall = Some(StallReason::CursorWrite);
+/// What stalled the rule has passed, and now its cursor holds it. Why: #3986.
+fn note_cursor_holds_it_now(rt: &RuleRuntime) {
+    let stall = Some(StallReason::CursorWrite);
+    if rt.stall() != stall {
         rt.set_stall(stall);
         let failures = rt.cursor_write_failures.fetch_add(1, Ordering::AcqRel) + 1;
         write_cursor_write_status(&rt.rule.last_status_path, failures, stall);
@@ -2550,7 +2557,7 @@ impl Pending<'_> {
         let Some(body) = self.body() else {
             return;
         };
-        let secrets = rt.secrets_now().secrets;
+        let secrets = rt.known_secrets();
         if let Some((stall, why)) = rt.waits_for(&secrets) {
             self.on_unreadable_secret(stall, &why);
             return;
@@ -2630,7 +2637,8 @@ impl Pending<'_> {
         apply_backoff(rt);
     }
 
-    /// The record waits in the outbox; [`stall_cleared`] takes in the next read of the secret. Why: #3986.
+    /// The record waits in the outbox; [`stall_cleared`] reads the secret again after the backoff, so a command
+    /// that is about to exit leaves no read running. Why: #3986.
     fn on_unreadable_secret(&self, stall: StallReason, why: &str) {
         let rt = self.rt;
         rt.say_waiting(stall, why);
@@ -7032,6 +7040,7 @@ mod tests {
             let rt = runtime_reading(&rule, tmp.path(), &keychain);
             enqueue(&rt);
             drain_now(&rt);
+            assert!(rt.secrets.lock().unwrap().reading.is_none(), "the one at load just failed: the next waits out the backoff");
             let backoff = *rt.backoff.lock().unwrap();
             drain_through_a_read(&rt);
             assert_eq!((rt.stall(), receiver.request_count()), (Some(stall), 0), "a read that failed clears nothing");
@@ -7071,6 +7080,7 @@ mod tests {
         enqueue(&waiting);
         let (first_pass, passed) = (waiting.clone(), std::sync::mpsc::channel());
         std::thread::spawn(move || {
+            drain_now(&first_pass);
             drain_now(&first_pass);
             passed.0.send(())
         });
@@ -7164,6 +7174,61 @@ mod tests {
         assert_eq!(fs::read_to_string(&rt.rule.last_status_path).unwrap(), marked);
     }
 
+    /// Another process delivered everything, so this one waits for nothing. Why: #3986.
+    #[test]
+    fn a_waiting_rule_with_nothing_undelivered_writes_no_stall() {
+        let rule = waiting_rule_with_no_receiver();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime_reading(&rule, tmp.path(), &FakeKeychain::default());
+        enqueue(&rt);
+        drain_now(&rt);
+        write_cursor(&rt.rule.cursor_path, fs::metadata(&rt.rule.outbox_path).unwrap().len()).unwrap();
+        write_cursor_write_status(&rt.rule.last_status_path, 0, None);
+
+        drain_through_a_read(&rt);
+        let shown = summary_of(&rule, tmp.path());
+        assert_eq!((shown.stall, shown.last_error, shown.undelivered), (None, None, 0));
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_rule_that_can_send_looks_again_for_a_stall_another_process_left_but_not_on_every_poll() {
+        let rule = HookRule { signing_secret_keychain_item: None, ..waiting_rule_with_no_receiver() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime_for(&rule, tmp.path());
+        drain_now(&rt);
+        write_cursor_write_status(&rt.rule.last_status_path, 0, Some(StallReason::SigningSecretUnreadable));
+        drain_now(&rt);
+        assert_eq!(summary_of(&rule, tmp.path()).stall, Some(StallReason::SigningSecretUnreadable), "not due yet");
+        let mut next = rt.next_leftover_check.lock().unwrap();
+        assert!(*next <= Instant::now() + Duration::from_secs(60), "due again within a minute");
+        *next = Instant::now();
+        drop(next);
+        drain_now(&rt);
+        assert_eq!(summary_of(&rule, tmp.path()).stall, None);
+    }
+
+    /// Why: #3986.
+    #[test]
+    #[serial_test::serial]
+    fn a_secret_read_that_panics_is_tried_again() {
+        let receiver = HookReceiver::start();
+        let rule = HookRule { http: Some(receiver.url("/events")), ..rule_signing_with_no_such_item() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reads = AtomicU32::new(0);
+        let reader: SecretReader = Arc::new(move |_| {
+            assert!(reads.fetch_add(1, Ordering::AcqRel) > 0, "the first read panics");
+            crate::ResolvedHookSecret::Ready(crate::RawHookSecret::new("k".to_string()))
+        });
+        let rt = RuleRuntime::with_secret_reader(resolve_one_rule(0, &rule, tmp.path()).unwrap(), reader);
+        enqueue(&rt);
+        let delivered = || {
+            drain_now(&rt);
+            receiver.request_count() == 1
+        };
+        assert!(wait_until(delivered, Duration::from_secs(20)));
+    }
+
     /// Why: #3986.
     #[test]
     fn a_stall_whose_cause_changes_shows_the_cause_it_has_now() {
@@ -7188,6 +7253,21 @@ mod tests {
             assert_eq!((shown.stall, shown.last_error), (Some(StallReason::CursorWrite), None), "then the cursor");
             assert!(shown.cursor_write_failures > 0);
         }
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn a_transform_backlog_that_ends_on_an_unwritable_cursor_shows_the_cursor() {
+        let rule = HookRule { signing_secret_keychain_item: None, ..waiting_rule_with_no_receiver() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rt = runtime_for(&rule, tmp.path());
+        let backlog = Some(StallReason::TransformBacklog);
+        rt.set_stall(backlog);
+        write_cursor_write_status(&rt.rule.last_status_path, 0, backlog);
+        set_force_cursor_write_failure(&rt.rule.cursor_path, true);
+        drain_now(&rt);
+        set_force_cursor_write_failure(&rt.rule.cursor_path, false);
+        assert_eq!(summary_of(&rule, tmp.path()).stall, Some(StallReason::CursorWrite));
     }
 
     /// Why: #3986.
