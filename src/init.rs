@@ -70,6 +70,8 @@ pub struct InitReport {
     pub skills_ignored: Vec<String>,
     pub hook_added: Option<PathBuf>,
     pub hook_already_present: bool,
+    /// An entry Claude Code skips was replaced with one it runs. Why: #3983.
+    pub hook_repaired: bool,
     pub claude_md_path: Option<PathBuf>,
     pub claude_md_appended: bool,
     pub claude_md_already_present: bool,
@@ -215,9 +217,10 @@ fn install_integrations(opts: &InitOptions, report: &mut InitReport) -> Result<(
 
     if opts.with_hook {
         let settings = claude_settings_path()?;
-        let result = ensure_session_start_hook(&settings, opts.dry_run, opts.force)?;
+        let outcome = ensure_session_start_hook(&settings, opts.dry_run, opts.force)?;
         report.hook_added = Some(settings);
-        report.hook_already_present = !result;
+        report.hook_already_present = outcome == HookOutcome::AlreadyPresent;
+        report.hook_repaired = outcome == HookOutcome::Repaired;
     }
 
     // `--force` refreshes a stale block in place; without it an existing block is a no-op. Why: #1449.
@@ -1512,7 +1515,61 @@ fn write_claude_settings(path: &Path, read: Option<&str>, text: &str) -> Result<
     darkmux_profiles::registry_write::replace_locked(path, read, text).map_err(|e| claude_settings_error(path, e))
 }
 
-fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<bool> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HookOutcome {
+    Added,
+    AlreadyPresent,
+    Repaired,
+}
+
+fn runs_darkmux_hook(handler: &Value) -> bool {
+    handler.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(HOOK_MARKER))
+}
+
+/// `SessionStart` holds groups of handlers. An older darkmux wrote its handler where a group goes, which Claude
+/// Code skips. Why: #3983.
+fn group_handlers(group: &Value) -> &[Value] {
+    group.get("hooks").and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// Takes out darkmux's own handlers and leaves everyone else's; a group goes only when that empties it. Why: #3983.
+fn remove_darkmux_hooks(groups: &mut Vec<Value>) {
+    groups.retain_mut(|group| {
+        let misplaced = runs_darkmux_hook(group);
+        let grouped = group_handlers(group).iter().any(runs_darkmux_hook);
+        if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+            handlers.retain(|h| !runs_darkmux_hook(h));
+        }
+        !(misplaced || grouped) || keeps_others(group, misplaced)
+    });
+}
+
+fn keeps_others(group: &mut Value, misplaced: bool) -> bool {
+    if let Some(fields) = group.as_object_mut().filter(|_| misplaced) {
+        fields.remove("type");
+        fields.remove("command");
+    }
+    !group_handlers(group).is_empty()
+}
+
+/// Edits the groups in place, except for [`HookOutcome::AlreadyPresent`].
+fn place_darkmux_hook(groups: &mut Vec<Value>, force: bool) -> HookOutcome {
+    let misplaced = groups.iter().any(runs_darkmux_hook);
+    let grouped = groups.iter().flat_map(group_handlers).any(runs_darkmux_hook);
+    if grouped && !misplaced && !force {
+        return HookOutcome::AlreadyPresent;
+    }
+    remove_darkmux_hooks(groups);
+    groups.push(serde_json::json!({
+        "hooks": [{
+            "type": "command",
+            "command": format!("# {HOOK_MARKER}\n/usr/bin/env -S sh -c 'darkmux machine status 2>/dev/null || true'")
+        }]
+    }));
+    if misplaced { HookOutcome::Repaired } else { HookOutcome::Added }
+}
+
+fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<HookOutcome> {
     let (raw, mut value) = read_claude_settings(settings_path)?;
 
     let hooks = value
@@ -1523,41 +1580,18 @@ fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -
     let hooks_obj = hooks
         .as_object_mut()
         .ok_or_else(|| anyhow!("{}: `hooks` is not an object", settings_path.display()))?;
-    let arr = hooks_obj
+    let groups = hooks_obj
         .entry("SessionStart".to_string())
-        .or_insert(Value::Array(Vec::new()));
-    let arr = arr
+        .or_insert(Value::Array(Vec::new()))
         .as_array_mut()
         .ok_or_else(|| anyhow!("{}: `hooks.SessionStart` is not an array", settings_path.display()))?;
 
-    let already_present = arr.iter().any(|h| {
-        h.get("command")
-            .and_then(|c| c.as_str())
-            .map(|c| c.contains(HOOK_MARKER))
-            .unwrap_or(false)
-    });
-    if already_present && !force {
-        return Ok(false);
-    }
-    if already_present && force {
-        arr.retain(|h| {
-            !h.get("command")
-                .and_then(|c| c.as_str())
-                .map(|c| c.contains(HOOK_MARKER))
-                .unwrap_or(false)
-        });
-    }
-
-    arr.push(serde_json::json!({
-        "type": "command",
-        "command": format!("# {HOOK_MARKER}\n/usr/bin/env -S sh -c 'darkmux machine status 2>/dev/null || true'")
-    }));
-
-    if !dry_run {
+    let outcome = place_darkmux_hook(groups, force);
+    if outcome != HookOutcome::AlreadyPresent && !dry_run {
         let pretty = serde_json::to_string_pretty(&value)? + "\n";
         write_claude_settings(settings_path, raw.as_deref(), &pretty)?;
     }
-    Ok(true)
+    Ok(outcome)
 }
 
 /// Idempotent via the marker comments; with `--force` the marked block is refreshed and the user's prose
@@ -2101,12 +2135,12 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let p = tmp.path().join(".claude/settings.json");
         let added = ensure_session_start_hook(&p, false, false).unwrap();
-        assert!(added);
+        assert_eq!(added, HookOutcome::Added);
         let raw = fs::read_to_string(&p).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let arr = parsed["hooks"]["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
-        assert!(arr[0]["command"].as_str().unwrap().contains(HOOK_MARKER));
+        assert!(arr[0]["hooks"][0]["command"].as_str().unwrap().contains(HOOK_MARKER));
     }
 
     #[test]
@@ -2115,7 +2149,7 @@ mod tests {
         let p = tmp.path().join(".claude/settings.json");
         ensure_session_start_hook(&p, false, false).unwrap();
         let second = ensure_session_start_hook(&p, false, false).unwrap();
-        assert!(!second);
+        assert_eq!(second, HookOutcome::AlreadyPresent);
         let raw = fs::read_to_string(&p).unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let arr = parsed["hooks"]["SessionStart"].as_array().unwrap();
@@ -2128,13 +2162,78 @@ mod tests {
         let p = tmp.path().join(".claude/settings.json");
         ensure_session_start_hook(&p, false, false).unwrap();
         let second = ensure_session_start_hook(&p, false, true).unwrap();
-        assert!(second);
+        assert_eq!(second, HookOutcome::Added);
         let arr = serde_json::from_str::<Value>(&fs::read_to_string(&p).unwrap()).unwrap()
             ["hooks"]["SessionStart"]
             .as_array()
             .cloned()
             .unwrap();
         assert_eq!(arr.len(), 1); // not duplicated
+        assert!(arr[0]["hooks"][0]["command"].as_str().unwrap().contains(HOOK_MARKER));
+    }
+
+    fn darkmux_handler() -> Value {
+        serde_json::json!({ "type": "command", "command": format!("# {HOOK_MARKER}\necho old") })
+    }
+
+    /// The `SessionStart` groups after a run over `before`, and what the run said it did.
+    fn session_start_after(before: Value, force: bool) -> (Vec<Value>, HookOutcome) {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("settings.json");
+        fs::write(&p, serde_json::json!({ "hooks": { "SessionStart": before } }).to_string()).unwrap();
+        let outcome = ensure_session_start_hook(&p, false, force).unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        (after["hooks"]["SessionStart"].as_array().unwrap().clone(), outcome)
+    }
+
+    fn is_the_current_group(group: &Value) -> bool {
+        group["hooks"].as_array().is_some_and(|h| h.len() == 1)
+            && group["hooks"][0]["command"].as_str().is_some_and(|c| c.contains("machine status"))
+            && group.get("command").is_none()
+    }
+
+    /// Why: #3983.
+    #[test]
+    fn an_entry_claude_code_skips_is_replaced_without_force() {
+        let theirs = serde_json::json!({ "matcher": "startup", "hooks": [{ "type": "command", "command": "mine.sh" }] });
+        for force in [false, true] {
+            let (after, outcome) = session_start_after(serde_json::json!([darkmux_handler(), theirs]), force);
+            assert_eq!((outcome, &after[0], after.len()), (HookOutcome::Repaired, &theirs, 2));
+            assert!(is_the_current_group(&after[1]), "{after:?}");
+        }
+        let both = serde_json::json!([darkmux_handler(), { "hooks": [darkmux_handler()] }]);
+        let (after, outcome) = session_start_after(both, false);
+        assert_eq!((outcome, after.len()), (HookOutcome::Repaired, 1), "one hook, not two");
+        assert!(is_the_current_group(&after[0]), "{after:?}");
+    }
+
+    /// Why: #3983.
+    #[test]
+    fn force_takes_out_only_darkmux_own_handler() {
+        let mine = serde_json::json!({ "type": "command", "command": "mine.sh" });
+        let before = serde_json::json!([
+            { "matcher": "startup", "hooks": [darkmux_handler(), mine] },
+            { "matcher": "resume", "hooks": [darkmux_handler()] },
+            { "matcher": "clear", "hooks": [] },
+        ]);
+        let (untouched, outcome) = session_start_after(before.clone(), false);
+        assert_eq!((outcome, Value::from(untouched)), (HookOutcome::AlreadyPresent, before.clone()));
+
+        let (after, outcome) = session_start_after(before, true);
+        assert_eq!((outcome, after.len()), (HookOutcome::Added, 3), "{after:?}");
+        assert_eq!(after[0], serde_json::json!({ "matcher": "startup", "hooks": [mine] }));
+        assert_eq!(after[1], serde_json::json!({ "matcher": "clear", "hooks": [] }), "a group darkmux did not empty stays");
+        assert!(is_the_current_group(&after[2]), "{after:?}");
+    }
+
+    /// Why: #3983.
+    #[test]
+    fn a_group_that_also_carries_the_misplaced_command_keeps_its_other_handlers() {
+        let mine = serde_json::json!({ "type": "command", "command": "mine.sh" });
+        let mut group = darkmux_handler();
+        group["hooks"] = serde_json::json!([mine]);
+        let (after, _) = session_start_after(serde_json::json!([group]), false);
+        assert_eq!((&after[0], after.len()), (&serde_json::json!({ "hooks": [mine] }), 2));
     }
 
     /// Text-level and case-insensitive: the failure was prose in a `description`. Why: #2055.
@@ -2242,7 +2341,7 @@ mod tests {
         fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        assert!(ensure_session_start_hook(&link, false, false).unwrap(), "a blank file holds no settings to lose");
+        assert_eq!(ensure_session_start_hook(&link, false, false).unwrap(), HookOutcome::Added, "a blank file holds no settings to lose");
 
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);

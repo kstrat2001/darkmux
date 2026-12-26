@@ -1617,6 +1617,7 @@ mod hooks_status_tests {
         for (reason, says) in [
             ("signing_secret_unreadable", "its signing secret cannot be read"),
             ("header_unreadable", "a header's Keychain item cannot be read"),
+            ("header_invalid", "a header's Keychain item holds a value no header can carry"),
             ("transform_backlog", "timed-out evaluations of its transform"),
             ("a_reason_from_the_future", "a reason this version of darkmux does not know"),
         ] {

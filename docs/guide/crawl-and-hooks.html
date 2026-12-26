@@ -312,7 +312,7 @@ http.createServer((req, res) => {
     "Authorization": { "keychain_item": "darkmux-hook-jira" }
   },
   "transform": "jira-issue.jq" }</code></pre>
-    <p>A <code>headers</code> value is sent as written. To keep a secret out of the file, use <code>{"keychain_item": "..."}</code>: darkmux reads the complete header value (<code>Basic ...</code>, <code>Bearer ...</code>) from the Keychain, waits instead of sending without it when it cannot be read, and prints it as <code>"&lt;redacted&gt;"</code> everywhere else. Set <code>attribution_headers: false</code> for a receiver that rejects the <code>X-Darkmux-*</code> headers.</p>
+    <p>A <code>headers</code> value is sent as written. To keep a secret out of the file, use <code>{"keychain_item": "..."}</code>: darkmux reads the complete header value (<code>Basic ...</code>, <code>Bearer ...</code>) from the Keychain, sends it whole, waits instead of sending without it when it cannot be read or holds something no header can carry (a line break, a character that is not visible ASCII, a space at either end), and prints it as <code>"&lt;redacted&gt;"</code> everywhere else. Set <code>attribution_headers: false</code> for a receiver that rejects the <code>X-Darkmux-*</code> headers.</p>
     <p><code>~/.darkmux/hooks/adapters/jira-issue.jq</code>:</p>
     <pre><code>{
   fields: {
