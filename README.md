@@ -5,8 +5,6 @@
   </picture>
 </p>
 
-<h1 align="center">darkmux</h1>
-
 <p align="center">Run a crew of local models on the Macs you own, give them real engineering work, and see everything they did.</p>
 
 <p align="center">
