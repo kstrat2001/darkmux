@@ -14,6 +14,14 @@ darkmux release.
 
 ## [Unreleased]
 
+### Added
+
+- **`coder-phase` takes the coder's task at launch (#4007).** `darkmux mission launch coder-phase --param task="Fix the failing test in test/a.test.js" ...` works without a copy of the config. A copy's own `source_input` still reaches the coder, ahead of the task, and `--dry-run` shows the two together. Free text from radio and the editor panel becomes the `task`.
+
+### Changed
+
+- **A `coder-phase` launch that gives the coder no task is refused (#4007).** Before, it ran with only the built-in's generic description. This also refuses a copy that has no phase `description`, or still has the built-in's, even when its work was described in a custom role. To launch one, pass `--param task="..."` or set `source_input` in the copy. A copy saved before this release must add `task` to its `inputs` before it accepts the parameter.
+
 ### Fixed
 
 - **`darkmux init --with-hook` no longer erases a Claude `settings.json` it cannot read as JSON.** It refuses, naming the file, and leaves it unchanged (#3982).

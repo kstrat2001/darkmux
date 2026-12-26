@@ -177,13 +177,11 @@ darkmux mission launch review --param diff_file=&lt;diff&gt; --param workspace=&
 <section>
   <div class="wrap">
     <h2 id="coder-phase">Make a code change: <code>coder-phase</code></h2>
-    <p>The coder's task comes from the config, not the command line. Save a copy of the built-in with your task in <code>source_input</code>, then launch the copy from inside your repo. <code>workdir</code> is where the new worktree goes: a path that does not exist yet.</p>
-    <pre><code>mkdir -p ~/.darkmux/mission-configs
-curl -fsSL https://raw.githubusercontent.com/kstrat2001/darkmux/v5.15.0/templates/builtin/mission-configs/coder-phase.json \
-  | jq '.id = "fix-tests" | .source_input = "Fix the failing test in test/a.test.js"' \
-  &gt; ~/.darkmux/mission-configs/fix-tests.json
-
-darkmux mission launch fix-tests --param workdir=&lt;new-path&gt; --param branch=&lt;name&gt; --param base=main</code></pre>
+    <p>Run this inside your repo. <code>task</code> is what the coder should do, and <code>workdir</code> is where the new worktree goes: a path that does not exist yet.</p>
+    <pre><code>darkmux mission launch coder-phase \
+  --param task="Fix the failing test in test/a.test.js" \
+  --param workdir=&lt;new-path&gt; --param branch=&lt;name&gt; --param base=main</code></pre>
+    <p>Instructions you want on every launch, such as "never edit vendor/", can go in <code>source_input</code> in your own copy of the config. The coder gets them first, then the <code>task</code>; <code>--dry-run</code> shows both together. A launch that gives the coder no task is refused.</p>
     <p>darkmux then:</p>
     <ol>
       <li>creates a git worktree and branch off <code>base</code>;</li>

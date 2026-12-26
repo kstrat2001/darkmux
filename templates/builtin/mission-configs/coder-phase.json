@@ -6,7 +6,7 @@
   "inputs": [
     {
       "name": "task",
-      "description": "What the coder should do (e.g. \"Fix the failing test in ...\"). Carried onto the mission's `source_input` and into the coder brief. Optional when the config itself supplies `source_input` or a custom phase description.",
+      "description": "What the coder should do, such as \"Fix the failing test in test/a.test.js\". Reaches the coder in the brief, after the config's own `source_input` when it has one. A launch needs one of the two, or a phase description that says what to do.",
       "required": false
     },
     {

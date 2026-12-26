@@ -167,11 +167,11 @@ fn is_declared_input(config: &MissionConfig, name: &str) -> bool {
     config.inputs.iter().any(|i| i.name == name)
 }
 
-/// A config declaring `task` (such as `coder-phase`) takes free text as `task=...`. Why: #4007.
+/// Free text for a config with a coder is the coder's `task`. Why: #4007.
 fn free_text_input_key(config: &MissionConfig) -> Option<&'static str> {
     if mission_config::takes_panel_args(config) {
         Some("args")
-    } else if is_declared_input(config, "task") {
+    } else if crate::mission_launch::reads_coder_task(config) && is_declared_input(config, "task") {
         Some("task")
     } else {
         None
@@ -251,7 +251,10 @@ pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>
         bail!("{}", no_free_text_refusal(config, &text));
     };
     if key != "args" && supplies(&params, key) {
-        bail!("{}", no_free_text_refusal(config, &text));
+        bail!(
+            "`{text}` is outside `{key}=`, so `{}` was not launched. Put the whole value in quotes: `{key}=\"...\"`.",
+            config.id
+        );
     }
     params.push(format!("{key}={text}"));
     Ok(params)
@@ -1122,9 +1125,13 @@ pub(crate) mod tests {
         assert!(map_launch_args(&cfg, "").unwrap().is_empty());
     }
 
+    fn coder_phase_config() -> MissionConfig {
+        serde_json::from_str(include_str!("../templates/builtin/mission-configs/coder-phase.json")).unwrap()
+    }
+
     #[test]
-    fn free_text_for_a_config_declaring_task_maps_to_task_param() {
-        let cfg = config_with(&["task", "workdir", "branch", "base"], false);
+    fn free_text_for_a_coder_config_becomes_its_task() {
+        let cfg = coder_phase_config();
         assert_eq!(
             map_launch_args(&cfg, "fix the failing test in src/lib.rs").unwrap(),
             vec!["task=fix the failing test in src/lib.rs".to_string()]
@@ -1133,12 +1140,26 @@ pub(crate) mod tests {
             map_launch_args(&cfg, r#"workdir=/tmp/wt task="fix the test""#).unwrap(),
             vec!["workdir=/tmp/wt".to_string(), "task=fix the test".to_string()]
         );
-        assert!(
-            map_launch_args(&cfg, r#"task="already set" trailing words"#).is_err(),
-            "extra free text when task= is already supplied must be refused"
-        );
     }
 
+    #[test]
+    fn words_left_over_after_task_are_refused_saying_to_quote_the_value() {
+        for text in ["task=fix the parser", r#"task="fix" the parser"#] {
+            let err = map_launch_args(&coder_phase_config(), text).unwrap_err().to_string();
+            assert!(err.contains("`the parser` is outside `task=`"), "{err}");
+            assert!(err.contains("quotes"), "names the fix: {err}");
+            assert!(!err.contains("takes no free text"), "it does take free text: {err}");
+        }
+    }
+
+    #[test]
+    fn free_text_is_not_guessed_into_a_task_input_no_coder_reads() {
+        let err = map_launch_args(&config_with(&["task"], false), "look here").unwrap_err().to_string();
+        assert!(err.contains("takes no free text"), "{err}");
+        let mut undeclared = coder_phase_config();
+        undeclared.inputs.retain(|i| i.name != "task");
+        assert!(map_launch_args(&undeclared, "look here").is_err());
+    }
 
     struct HomeGuard(Option<String>);
 

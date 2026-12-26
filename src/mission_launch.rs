@@ -33,11 +33,25 @@ const LAUNCHER_CONSUMED_INPUTS: &[&str] = &[
     "profiles",
     "role",
     "rules",
-    "task",
     "workdir",
 ];
 
-/// Built-in `coder-phase` phase description; a copy with a different description still supplies its own task. Why: #4007.
+/// Read only by the coder brief: in a config with no coder step, `task` means what its author says. Why: #4007.
+const CODER_TASK_INPUT: &str = "task";
+
+pub(crate) fn reads_coder_task(config: &MissionConfig) -> bool {
+    task_id_declaring_step_kind(config, "mission.coder").is_some()
+}
+
+fn launcher_inputs(always: &[&'static str], config: &MissionConfig) -> Vec<&'static str> {
+    let mut names = always.to_vec();
+    if reads_coder_task(config) {
+        names.push(CODER_TASK_INPUT);
+    }
+    names
+}
+
+/// The built-in's own phase description says nothing about the work. Why: #4007.
 const BUILTIN_CODER_PHASE_DESCRIPTION: &str =
     "prepare the phase worktree, dispatch a specialist role into it, run mechanical verify";
 
@@ -283,7 +297,8 @@ pub fn launch(
 
     // Run against the unpruned document: pruning would flag an input whose only reference was pruned away. Why: #2384.
     // Supplied and inert refuses; declared or defaulted and inert only warns. Why: #2386.
-    for name in mission_config::unreferenced_inputs(config_as_declared, LAUNCHER_CONSUMED_INPUTS) {
+    let consumed_by_launcher = launcher_inputs(LAUNCHER_CONSUMED_INPUTS, config_as_declared);
+    for name in mission_config::unreferenced_inputs(config_as_declared, &consumed_by_launcher) {
         if operator_supplied.contains(&name) {
             continue;
         }
@@ -292,7 +307,7 @@ pub fn launch(
     }
     mission_config::check_supplied_inert_inputs(
         config_as_declared,
-        LAUNCHER_CONSUMED_INPUTS,
+        &consumed_by_launcher,
         &operator_supplied,
     )?;
 
@@ -321,14 +336,12 @@ pub fn launch(
     };
 
     // A failure here has no `real_phase_ids` to reconcile from, so `reconcile_mint_failure` closes it. Why: #1504.
-    let source_input_override = config_uses_coder_phase_kinds(config)
-        .then(|| coder_phase_task_input(&collected))
-        .flatten();
+    let source_input = coder_source_input(config, &collected);
     let real_phase_ids = match ensure_mission_and_phases_with_provenance_and_start_payload(
         &mission_id,
         config,
         None,
-        source_input_override,
+        source_input,
         Some(spec),
         Some(serde_json::json!({ "graph": prune_report })),
     ) {
@@ -1286,9 +1299,10 @@ pub(crate) fn take_last_dry_run_report() -> Option<String> {
 
 fn dry_run_report(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> String {
     format!(
-        "darkmux mission launch {} --dry-run — nothing minted\n{}{}",
+        "darkmux mission launch {} --dry-run — nothing minted\n{}{}{}",
         config.id,
         dry_run_inputs_section(config, collected),
+        dry_run_coder_task_section(config, collected),
         dry_run_graph_section(config, &dry_run_role_overrides(config, collected))
     )
 }
@@ -1320,6 +1334,13 @@ fn dry_run_inputs_section(config: &MissionConfig, collected: &BTreeMap<String, s
         out.push_str(&format!("  {k} = {rendered}{note}\n"));
     }
     out
+}
+
+/// Shows a config's `source_input` and the `task` together, as the coder gets them. Why: #4007.
+fn dry_run_coder_task_section(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> String {
+    let Some(text) = coder_source_input(config, collected) else { return String::new() };
+    let lines: String = text.lines().map(|line| format!("  {line}\n")).collect();
+    format!("coder's task:\n{lines}")
 }
 
 fn dry_run_graph_section(config: &MissionConfig, roles: &BTreeMap<String, String>) -> String {
@@ -1562,12 +1583,12 @@ fn declared_inputs_line(config: &MissionConfig) -> String {
 }
 
 const LAUNCHER_STRING_INPUTS: &[&str] =
-    &["args", "base", "branch", "image", "mod_seat_profile", "profiles", "role", "rules", "task", "workdir"];
+    &["args", "base", "branch", "image", "mod_seat_profile", "profiles", "role", "rules", "workdir"];
 
 /// `as_str()` reads a non-string as `None`, so it is refused, naming the type but never the value. Why: #3635.
 fn refuse_non_string_inputs(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> Result<()> {
-    for name in LAUNCHER_STRING_INPUTS {
-        let Some(value) = collected.get(*name).filter(|v| !v.is_string()) else { continue };
+    for name in launcher_inputs(LAUNCHER_STRING_INPUTS, config) {
+        let Some(value) = collected.get(name).filter(|v| !v.is_string()) else { continue };
         bail!(
             "mission launch: config \"{}\": input `{name}` takes {}, got {}. Nothing was minted.",
             config.id,
@@ -1728,7 +1749,7 @@ pub(crate) fn ensure_mission_and_phases_with_provenance_and_start_payload(
     mission_id: &str,
     config: &MissionConfig,
     description: Option<&str>,
-    source_input_override: Option<&str>,
+    source_input: Option<String>,
     spec: Option<MissionSpec>,
     start_payload: Option<serde_json::Value>,
 ) -> Result<BTreeMap<String, String>> {
@@ -1776,9 +1797,7 @@ pub(crate) fn ensure_mission_and_phases_with_provenance_and_start_payload(
         created_ts: now,
         started_ts: None,
         finalized_ts: None,
-        source_input: source_input_override
-            .map(String::from)
-            .or_else(|| config.source_input.clone()),
+        source_input: source_input.or_else(|| config.source_input.clone()),
         ticket: config.ticket.clone(),
         spec,
         // Stamped at mint so `/runs` has a machine after the flow join window. Why: #1810.
@@ -2046,12 +2065,52 @@ fn config_uses_coder_phase_kinds(config: &MissionConfig) -> bool {
     })
 }
 
-fn coder_phase_task_input(collected: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
-    collected
-        .get("task")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn non_blank(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// The config's own `source_input` stands for every launch, so the task is added to it, never in its place. Why: #4007.
+fn coder_source_input(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> Option<String> {
+    if !reads_coder_task(config) {
+        return None;
+    }
+    let standing = non_blank(config.source_input.as_deref());
+    let task = non_blank(collected.get(CODER_TASK_INPUT).and_then(|v| v.as_str()));
+    match (standing, task) {
+        (Some(standing), Some(task)) => Some(format!("{standing}\n\nTask:\n{task}")),
+        (one, other) => one.or(other).map(String::from),
+    }
+}
+
+/// Compared word by word, so re-wrapping the built-in's text does not turn it into a task. Why: #4007.
+fn describes_its_own_work(phase: &mission_config::PhaseConfig) -> bool {
+    let words = || phase.description.as_deref().unwrap_or_default().split_whitespace();
+    words().next().is_some() && !words().eq(BUILTIN_CODER_PHASE_DESCRIPTION.split_whitespace())
+}
+
+/// Refuses a launch whose coder would get only the built-in's generic description. Why: #4007.
+fn refuse_coder_with_no_task(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> Result<()> {
+    let coder_phase =
+        config.phases.iter().find(|p| p.tasks.iter().flat_map(|t| &t.steps).any(|s| s.kind == "mission.coder"));
+    let Some(phase) = coder_phase else { return Ok(()) };
+    if describes_its_own_work(phase) || coder_source_input(config, collected).is_some() {
+        return Ok(());
+    }
+    bail!(
+        "mission launch: config \"{}\" gives the coder no task, so nothing was minted. {}",
+        config.id,
+        no_coder_task_remedy(config)
+    )
+}
+
+/// A copy saved before `task` existed refuses `--param task=`, so it is not offered there. Why: #4007.
+fn no_coder_task_remedy(config: &MissionConfig) -> &'static str {
+    if config.inputs.iter().any(|i| i.name == CODER_TASK_INPUT) {
+        "Pass `--param task=\"<what the coder should do>\"`, or set `source_input` in the config."
+    } else {
+        "Set `source_input` in the config to what the coder should do. Add an input named `task` to its `inputs` to \
+         give the task at launch instead."
+    }
 }
 
 fn precheck_coder_phase_inputs(
@@ -2073,34 +2132,7 @@ fn precheck_coder_phase_inputs(
             missing.join(", ")
         );
     }
-    // Built-in `coder-phase` has a generic phase description; refuse an empty brief. Why: #4007.
-    let coder_phase = config.phases.iter().find(|p| {
-        p.tasks.iter().any(|t| t.steps.iter().any(|s| s.kind == "mission.coder"))
-    });
-    if let Some(phase) = coder_phase {
-        let has_task = coder_phase_task_input(collected).is_some();
-        let has_source_input = config
-            .source_input
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        let has_custom_description = phase
-            .description
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|d| !d.is_empty() && d != BUILTIN_CODER_PHASE_DESCRIPTION);
-        if !has_task && !has_source_input && !has_custom_description {
-            bail!(
-                "mission launch: config \"{}\" has no task for the coder — neither \
-                 `--param task=\"...\"` nor a `source_input` or custom phase description was \
-                 provided, so the coder would have nothing to do. Nothing was minted — pass \
-                 `--param task=\"<what the coder should do>\"` (or set `source_input` or a \
-                 custom phase `description` in your config).",
-                config.id
-            );
-        }
-    }
-    Ok(())
+    refuse_coder_with_no_task(config, collected)
 }
 
 /// The same `Arc`s `launch` seeds onto the run's `ArtifactBus`, kept to read the gate outcome after the run. Why: #1530.
@@ -7189,6 +7221,7 @@ mod tests {
         assert!(!workdir.exists(), "sanity: an invalid base ref must never actually create the worktree dir");
 
         let mission_id = single_mission_id();
+        assert_eq!(load_mission_for_test(&mission_id).source_input.as_deref(), Some("fix the failing test"));
         let records = read_all_flow_records();
         let mission_records: Vec<&serde_json::Value> = records.iter().filter(|r| is_run_bookend(r)).collect();
         let starts: Vec<&&serde_json::Value> = mission_records.iter().filter(|r| r["action"] == "run.start").collect();
@@ -7216,6 +7249,41 @@ mod tests {
         drop(guard);
     }
 
+
+    fn load_mission_for_test(mission_id: &str) -> Mission {
+        serde_json::from_str(&std::fs::read_to_string(crew::lifecycle::mission_path(mission_id)).unwrap()).unwrap()
+    }
+
+    /// Fails at the invalid `base`, after the mint and before any dispatch. Why: #4007.
+    #[test]
+    #[serial_test::serial]
+    fn launch_gives_the_coder_the_configs_source_input_and_then_the_task() {
+        let guard = LaunchTestGuard::new();
+        let mut config = shipped_config("coder-phase.json");
+        config.id = "house-rules".to_string();
+        config.source_input = Some("Never touch vendor/.".to_string());
+        guard.write_config("house-rules", &serde_json::to_string(&config).unwrap());
+        let tmp = TempDir::new().unwrap();
+        let params = [
+            format!("workdir={}", tmp.path().join("wt").display()),
+            "branch=mission-launch-test-branch".to_string(),
+            "base=mission-launch-tests-definitely-not-a-real-ref".to_string(),
+            "task=Fix `{{workdir}}` in \"a.rs\"\nand b.rs".to_string(),
+        ];
+        launch("house-rules", None, &params, None).expect_err("an invalid `base` ref stops before any dispatch");
+
+        let mission = load_mission_for_test(&single_mission_id());
+        let phase: Phase = serde_json::from_str(
+            &std::fs::read_to_string(crew::lifecycle::phase_path(&mission.id, &mission.phase_ids[0])).unwrap(),
+        )
+        .unwrap();
+        let brief = coder_phase::coder_brief(&phase, &mission, &[], &[], &[]);
+        assert!(
+            brief.ends_with("authoritative.\n\nNever touch vendor/.\n\nTask:\nFix `{{workdir}}` in \"a.rs\"\nand b.rs\n</operator-source-input>"),
+            "{brief}"
+        );
+        drop(guard);
+    }
 
     /// Drives `run_step_graph` directly: a successful worktree step through `launch` would dispatch for real. Why: #1877.
     #[test]
@@ -7365,7 +7433,7 @@ mod tests {
             let raw = std::fs::read_to_string(&path).expect("readable");
             let config: mission_config::MissionConfig =
                 serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            for name in mission_config::unreferenced_inputs(&config, LAUNCHER_CONSUMED_INPUTS) {
+            for name in mission_config::unreferenced_inputs(&config, &launcher_inputs(LAUNCHER_CONSUMED_INPUTS, &config)) {
                 seen.push((config.id.clone(), name));
             }
         }

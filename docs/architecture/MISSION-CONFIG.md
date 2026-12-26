@@ -169,6 +169,10 @@ a built-in launches the same way. What a copy must keep differs between the two 
   `<phase-id>-verify-step` only if none does.
 - **`--param role=`, `image=` and `workdir=` attach by kind,** to whichever task declares `mission.coder` or
   `mission.verify`, not to a task id.
+- **The coder's task is `source_input`, then `--param task=`.** The coder's brief is the phase's `description`, then the
+  config's own `source_input`, then the `task` input. In a config with no `mission.coder` step, `task` is an ordinary
+  input. A launch is refused when both are blank and the phase `description` is missing or still the built-in's. A copy
+  saved before `task` existed must set `source_input` or declare the input.
 
 So keep the step ids of the worktree and coder steps, give the coder and verify steps the right kinds, and a renamed copy
 works end to end.

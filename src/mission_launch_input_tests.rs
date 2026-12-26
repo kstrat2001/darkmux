@@ -83,6 +83,36 @@ fn coder_phase_dry_run(extra: &[&str]) -> Result<i32> {
     launch("coder-phase", None, &params, None)
 }
 
+/// No coder step: `task` here is the config author's own input.
+fn non_coder_config(id: &str, command: &str) -> MissionConfig {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "name": id,
+        "inputs": [{ "name": "task", "required": false }],
+        "phases": [{ "id": "p", "tasks": [{ "id": "t", "description": "d", "steps": [
+            { "id": "s", "kind": "procedural.shell", "config": { "command": command } }
+        ]}]}],
+    }))
+    .unwrap()
+}
+
+fn write_user_config(config: &MissionConfig) {
+    let dir = crew::loader::mission_configs_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{}.json", config.id)), serde_json::to_string(config).unwrap()).unwrap();
+}
+
+/// A copy saved before the built-in had `task`.
+fn copy_without_task_input() -> MissionConfig {
+    let mut config = shipped("coder-phase.json");
+    config.inputs.retain(|i| i.name != "task");
+    config
+}
+
+fn worktree_inputs() -> BTreeMap<String, serde_json::Value> {
+    ["workdir", "branch", "base"].map(|name| (name.to_string(), serde_json::json!("x"))).into()
+}
+
 
 #[test]
 #[serial_test::serial]
@@ -174,7 +204,7 @@ fn a_rules_input_that_is_not_a_string_is_refused_naming_the_accepted_shape() {
 #[test]
 fn every_input_the_launcher_reads_as_text_refuses_a_non_string() {
     let config = shipped("coder-phase.json");
-    for name in LAUNCHER_STRING_INPUTS {
+    for name in launcher_inputs(LAUNCHER_STRING_INPUTS, &config) {
         let collected = BTreeMap::from([(name.to_string(), serde_json::json!(7))]);
         let err = refuse_non_string_inputs(&config, &collected)
             .expect_err(name)
@@ -348,37 +378,6 @@ fn coder_phase_without_task_or_source_input_is_refused_before_minting() {
 }
 
 #[test]
-#[serial_test::serial]
-fn coder_phase_accepts_task_param_and_carries_it_into_coder_brief() {
-    let _env = DryRunEnv::new();
-    let config = shipped("coder-phase.json");
-    let task_text = "Fix the failing test in src/parser.rs";
-    let mission_id = "coder-phase-task-carry-test";
-    let phase_ids = ensure_mission_and_phases_with_provenance_and_start_payload(
-        mission_id,
-        &config,
-        None,
-        Some(task_text),
-        None,
-        None,
-    )
-    .expect("mints mission with task as source_input");
-
-    let mission: Mission = serde_json::from_str(
-        &std::fs::read_to_string(crew::lifecycle::mission_path(mission_id)).unwrap(),
-    )
-    .unwrap();
-    let phase: Phase = serde_json::from_str(
-        &std::fs::read_to_string(crew::lifecycle::phase_path(mission_id, &phase_ids["build"])).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(mission.source_input.as_deref(), Some(task_text));
-    let brief = coder_phase::coder_brief(&phase, &mission, &[], &[], &[]);
-    assert!(brief.contains("<operator-source-input>"), "{brief}");
-    assert!(brief.contains(task_text), "{brief}");
-}
-
-#[test]
 fn coder_phase_copy_with_custom_description_or_source_input_passes_precheck() {
     let base_collected = BTreeMap::from([
         ("workdir".to_string(), serde_json::json!("/tmp/wt")),
@@ -406,4 +405,95 @@ fn coder_phase_copy_with_custom_description_or_source_input_passes_precheck() {
         precheck_coder_phase_inputs(&with_source_input, &base_collected).is_ok(),
         "a copy with source_input supplies its own task"
     );
+}
+
+#[test]
+fn a_config_with_no_coder_may_give_task_any_json_type() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let input = dir.path().join("in.json");
+    std::fs::write(&input, r#"{"task":42}"#).unwrap();
+
+    let own = resolve_inputs(&non_coder_config("notes", "echo {{task}}"), Some(&input), &[]).unwrap();
+    assert_eq!(own.collected["task"], serde_json::json!(42));
+
+    let err = resolve_inputs(&copy_with_only_task_input(), Some(&input), &[]).unwrap_err().to_string();
+    assert!(err.contains("input `task` takes a string, got a JSON number"), "{err}");
+}
+
+/// `coder-phase` with no other required input, so the type check is what answers.
+fn copy_with_only_task_input() -> MissionConfig {
+    let mut config = shipped("coder-phase.json");
+    config.inputs.retain(|i| i.name == "task");
+    config
+}
+
+#[test]
+#[serial_test::serial]
+fn a_config_with_no_coder_still_refuses_a_task_nothing_reads() {
+    let env = DryRunEnv::new();
+    write_user_config(&non_coder_config("inert", "echo hi"));
+    let err = launch("inert", None, &strings(&["task=hello", "dry_run=true"]), None)
+        .expect_err("a value nothing reads is refused, never dropped")
+        .to_string();
+    assert!(err.contains("input `task` is declared but referenced by no step"), "{err}");
+    assert!(env.minted_nothing());
+}
+
+#[test]
+fn the_no_task_refusal_only_offers_a_param_the_config_declares() {
+    let declared = precheck_coder_phase_inputs(&shipped("coder-phase.json"), &worktree_inputs()).unwrap_err().to_string();
+    assert!(declared.contains("Pass `--param task="), "{declared}");
+    assert!(!declared.contains("Add an input"), "{declared}");
+
+    let old_copy = precheck_coder_phase_inputs(&copy_without_task_input(), &worktree_inputs()).unwrap_err().to_string();
+    assert!(!old_copy.contains("--param"), "`--param task=` would be refused here too: {old_copy}");
+    assert!(old_copy.contains("Add an input named `task`") && old_copy.contains("`source_input`"), "{old_copy}");
+}
+
+#[test]
+fn a_blank_or_built_in_description_and_a_blank_source_input_are_no_task() {
+    let refused = |edit: &dyn Fn(&mut MissionConfig)| {
+        let mut config = shipped("coder-phase.json");
+        edit(&mut config);
+        precheck_coder_phase_inputs(&config, &worktree_inputs()).is_err()
+    };
+    assert!(refused(&|c| c.phases[0].description = None));
+    assert!(refused(&|c| c.phases[0].description = Some("  \n".to_string())));
+    assert!(refused(&|c| c.phases[0].description = Some(BUILTIN_CODER_PHASE_DESCRIPTION.replace(' ', "\n  "))));
+    assert!(refused(&|c| c.source_input = Some("  \n".to_string())));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_dry_run_shows_the_source_input_and_the_task_the_coder_gets() {
+    let _env = DryRunEnv::new();
+    let mut config = shipped("coder-phase.json");
+    config.id = "house-rules".to_string();
+    config.source_input = Some("Never touch vendor/.".to_string());
+    write_user_config(&config);
+    let dry_run = |extra: &[&str]| {
+        let mut params = strings(&["workdir=/tmp/x", "branch=b", "base=main", "dry_run=true"]);
+        params.extend(strings(extra));
+        launch("house-rules", None, &params, None).unwrap();
+        take_last_dry_run_report().unwrap()
+    };
+
+    let both = dry_run(&["task=Fix a\nand b"]);
+    assert!(
+        both.contains("coder's task:\n  Never touch vendor/.\n  \n  Task:\n  Fix a\n  and b\ngraph:"),
+        "{both}"
+    );
+    let source_only = dry_run(&[]);
+    assert!(source_only.contains("coder's task:\n  Never touch vendor/.\ngraph:"), "{source_only}");
+}
+
+#[test]
+fn a_config_with_no_coder_keeps_its_task_out_of_the_mission_brief() {
+    let mut config = non_coder_config("notes", "echo {{task}}");
+    config.source_input = Some("standing".to_string());
+    let mut collected = worktree_inputs();
+    collected.insert("task".to_string(), serde_json::json!("its own meaning"));
+    assert_eq!(coder_source_input(&config, &collected), None);
+    assert!(!dry_run_report(&config, &collected).contains("coder's task"));
+    assert!(precheck_coder_phase_inputs(&config, &worktree_inputs()).is_ok(), "no coder, so no task is needed");
 }

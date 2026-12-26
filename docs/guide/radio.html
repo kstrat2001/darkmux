@@ -250,7 +250,7 @@ darkmux: no machine utility model is registered, and `radio-router` is a utility
     <ul>
       <li><strong>Lead the <code>description</code> with one plain sentence about what it does.</strong> The routing seat reads only that first sentence (or the <code>name</code> when there is no description).</li>
       <li><strong>Put <code>"gate": "operator"</code> on any step that changes state.</strong> darkmux then waits for your confirmation.</li>
-      <li><strong>To take free text after the id, have a task read <code>__panel_args__</code>.</strong> Otherwise the config accepts only its declared inputs, as <code>name=value</code>.</li>
+      <li><strong>To take free text after the id, have a task read <code>__panel_args__</code>.</strong> Otherwise the config accepts only its declared inputs, as <code>name=value</code>. The one exception is a config with a coder step and a <code>task</code> input, such as <code>coder-phase</code>: free text becomes its <code>task</code>.</li>
       <li><strong>If the list shows a refusal instead of configs,</strong> one of your files carries a retired key, and every launch is refused until it is fixed. <code>darkmux doctor</code> names the file.</li>
     </ul>
     <pre><code>{
