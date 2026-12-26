@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(max-width: 600px)" srcset="docs/media/hero-mobile.svg">
-    <img src="docs/media/hero.svg" width="880" alt="darkmux, the AI runtime built for Apple Silicon. A mission to fix a failing test goes into darkmux, a coder writes the fix, a reviewer checks it, the result waits for your sign-off, and a record keeps the machine, model and role.">
+    <img src="docs/media/hero.svg" width="880" alt="darkmux, the AI runtime built for Apple Silicon. A mission to fix a failing test goes into darkmux, a coder writes the fix, a reviewer checks it, a record keeps the machine, model and role, and the mission stops for you to read the diff and ship it.">
   </picture>
 </p>
 
@@ -42,15 +42,15 @@ A real answer from a 35B model on an M5 Max. `radio` takes plain text: ask it so
 
 [![The darkmux viewer, fleet view, on the demo fleet: 1,743,918 tokens in 24 hours across 12 dispatches, with three Macs, one of them processing a prompt.](docs/media/fleet.png)](https://darkmux.com/demo)
 
-`darkmux serve` gives you this view of every Mac you own, on your desk or on your phone. **[Click through the demo](https://darkmux.com/demo)**, with nothing to install.
+`darkmux serve` gives you this view of your Mac. [Join your other Macs](https://darkmux.com/guide/fleet.html) and it shows them all, and [Tailscale](https://darkmux.com/guide/always-on-hub.html) puts it on your phone. **[Click through the demo](https://darkmux.com/demo)**, with nothing to install.
 
 ## Three ways in
 
 | You want to | Start with | What you get |
 |---|---|---|
 | Put local models to work on your code | **darkmux** (this repo) | Missions, a crew of roles, a lab and a live view of your fleet, from the command line, your editor or your coding agent. |
-| Show how your model or engine performs | **[darkmux evals](https://evals.darkmux.com)** | Real tasks with public graders. Run them on your Mac, [submit the results](https://darkmux.com/guide/share-runs.html), and compare pass rate and speed by model, engine, quant and chip. |
-| Make something with AI, with no terminal | **[Mux Bot](https://muxbot.darkmux.com)** | Build a website or a book by chatting with bots on your Mac, iPhone or iPad. Your Mac runs the AI, and nothing changes until you tap Approve. Coming soon to the App Store; the [source](https://github.com/kstrat2001/muxbot) is open now. |
+| Show how your model or engine performs | **[darkmux evals](https://evals.darkmux.com)** | Real tasks with public graders. Run them on your Mac, [submit the results for review](https://darkmux.com/guide/share-runs.html), and compare pass rate and speed by model, engine, quant and chip. |
+| Make something with AI, with no terminal | **[Mux Bot](https://muxbot.darkmux.com)** | Build a website or a book by chatting with a bot. The AI runs on your Mac, and nothing changes until you tap Approve. Coming soon to the App Store; the [source](https://github.com/kstrat2001/muxbot) is open now. |
 
 Building your own app? Mux Bot runs on the same [client API](docs/CLIENTS.md) you can use.
 
@@ -58,10 +58,11 @@ Building your own app? Mux Bot runs on the same [client API](docs/CLIENTS.md) yo
 
 - **Your memory, managed.** darkmux loads and unloads models to fit your unified memory, and shows what each one is holding, including models you loaded yourself.
 - **A crew, not one model.** A coder, a reviewer, a crawler: each role gets the model that suits it, local or hosted. You choose.
-- **You sign off.** Coding missions run as a task graph and stop for your approval before anything ships.
+- **You decide what ships.** A coding mission runs as a task graph, then stops for you to read the diff.
+- **Reviews your changes.** The review mission checks a diff rule by rule and prepares inline comments for the pull request.
 - **Several Macs, one fleet.** Send a job to another Mac on your tailnet, and watch all of them in one place.
 - **Measured, not guessed.** `darkmux lab run` records time, every turn, and whether the work passed its checks. Change one setting and measure again.
-- **Every job leaves a record.** Which machine, which model, which role. An optional hash-chained audit log makes edits detectable.
+- **Every job leaves a record.** Which machine, which model, which role. An optional hash-chained audit log detects most later edits ([known gaps](SECURITY.md)).
 
 ## The proof
 
@@ -82,7 +83,7 @@ You need one engine with one model: a local server or a hosted seat. `darkmux in
 ```bash
 darkmux init                          # config, profiles and agent skills
 darkmux doctor                        # checks engines, models, sandbox and memory
-darkmux profile scan                  # models you have that no profile covers yet
+darkmux profile scan                  # LM Studio models no profile covers yet
 darkmux dispatch coder --workdir . "add a smoke test for src/lib.rs"
 darkmux radio "review this branch"    # reviewed by a local crew (asks first)
 darkmux serve                         # the live view, at http://localhost:8765

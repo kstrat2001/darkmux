@@ -12,7 +12,7 @@ from fontTools.ttLib import TTFont
 
 ROOT = Path(__file__).resolve().parents[3]
 MEDIA = ROOT / "docs/media"
-LOOP = 14.0
+LOOP = 13.0
 
 BG, CARD, LINE = "#0b0e17", "#131826", "#263045"
 TEXT, MUTED = "#e8eaf0", "#8f98ad"
@@ -24,7 +24,7 @@ STEPS = [  # name, what it does, start, end (seconds)
     ("Coder", "writes the fix", 4.3, 6.8),
     ("Reviewer", "checks the fix", 7.3, 9.0),
 ]
-GATE, CLICK, RECORD, END = 9.5, 11.1, 11.5, 13.6
+RECORD, STOP, END = 6.9, 9.5, 12.6
 
 
 def pct(t):
@@ -125,10 +125,10 @@ def states(s, x, y, start, end, size=12, anchor="start"):
     )
 
 
-def wire(s, d, start, seconds=.6, color=TEAL, rail=True):
+def wire(s, d, start, seconds=.6, color=TEAL):
     return (
-        (f'<path d="{d}" fill="none" stroke="{LINE}" stroke-width="2"/>' if rail else "")
-        +
+        f'<path d="{d}" fill="none" stroke="{LINE}" stroke-width="2"/>'
+        
         f'<path d="{d}" pathLength="1" fill="none" stroke="{color}" stroke-width="2" stroke-linecap="round" class="{s.draw(start, seconds)}"/>'
     )
 
@@ -142,21 +142,16 @@ def mission(s, x, y, w):
 
 
 def gate(s, x, y, w):
-    asks = s.window(GATE, CLICK)
-    ok = s.window(CLICK, None)
-    lit = s.window(GATE, CLICK, "stroke", AMBER, LINE)
-    bw = 104
+    """The mission stops here with the phase still open. Nothing in darkmux ships for you."""
+    here = s.window(STOP, None)
+    lit = s.window(STOP, None, "stroke", AMBER, LINE)
     return (
-        card(x, y, w, 104, GREEN, lit)
+        card(x, y, w, 104, AMBER, lit)
         + text(x + 16, y + 25, "SIGN-OFF", 11, MUTED, 700)
-        + text(x + 16, y + 49, "Nothing ships yet", 15, MUTED, cls=s.before(GATE), hidden=True)
-        + text(x + 16, y + 49, "Waiting for you", 15, AMBER, cls=asks, hidden=True)
-        + text(x + 16, y + 49, "You signed off", 15, cls=ok)
-        + f'<g class="{asks}" opacity="0"><rect x="{x+16}" y="{y+62}" width="{bw}" height="28" rx="7" fill="{AMBER}"/>'
-        + text(x + 16 + bw / 2, y + 81, "Approve", 13, "#1b1206", 700, anchor="middle") + "</g>"
-        + f'<g class="{ok}"><rect x="{x+16}" y="{y+62}" width="{bw}" height="28" rx="7" fill="{GREEN}"/>'
-        + text(x + 16 + bw / 2, y + 81, "Approved", 13, "#06170c", 700, anchor="middle") + "</g>"
-        + f'<g class="tap" opacity="0"><path transform="translate({x+16+bw*.72:.0f} {y+78})" d="M0 0V17L4.4 13.2L7.4 19.6L10.4 18.2L7.5 12H13Z" fill="#fff" stroke="#0b0e17" stroke-width="1.2" stroke-linejoin="round"/></g>'
+        + text(x + 16, y + 49, "Nothing ships yet", 15, MUTED, cls=s.before(STOP), hidden=True)
+        + text(x + 16, y + 49, "Your turn", 15, AMBER, 700, cls=here)
+        + text(x + 16, y + 70, "Read the diff,", 13, cls=here)
+        + text(x + 16, y + 88, "then ship it.", 13, cls=here)
     )
 
 
@@ -173,9 +168,6 @@ def common(s):
     s.raw("text{font-family:'dm',ui-monospace,SFMono-Regular,Menlo,monospace}")
     s.raw("@keyframes spin{to{transform:rotate(360deg)}}.spin1{animation:spin 3s linear infinite}"
           ".spin2{animation:spin 4.4s linear infinite reverse}.spin3{animation:spin 6s linear infinite}")
-    s.raw(f"@keyframes tap{{0%,{pct(GATE+.5)}{{opacity:0;transform:translate(46px,34px)}}{pct(GATE+.8)}{{opacity:1;transform:translate(46px,34px)}}"
-          f"{pct(CLICK-.3)}{{opacity:1;transform:none}}{pct(CLICK-.12)}{{transform:translateY(2px)}}{pct(CLICK+.1)}{{opacity:1;transform:none}}{pct(CLICK+.4)},100%{{opacity:0}}}}"
-          f".tap{{animation:tap {LOOP}s ease-in-out infinite}}")
 
 
 def desktop():
@@ -184,7 +176,7 @@ def desktop():
     W, H = 880, 470
     b = [mark(28, 22, 46), text(82, 54, "darkmux", 27, TEAL, 700),
          text(32, 108, "The AI runtime built for Apple Silicon", 25, weight=700),
-         text(32, 136, "Local models do the work on the Macs you own. You approve what ships.", 14, MUTED)]
+         text(32, 136, "Local models do the work on the Macs you own. You decide what ships.", 14, MUTED)]
     mid = 299
     b.append(wire(s, f"M212 {mid}H254", 1.6, .4))
     ys = [178, 262, 346]
@@ -198,7 +190,7 @@ def desktop():
         y = ys[i]
         b += [card(400, y, 210, 74, LINE, s.window(start, end, "stroke", TEAL, LINE)), scope(s, 437, y + 37, 26, start, end),
               text(476, y + 25, name, 14, weight=700), text(476, y + 43, role, 12, MUTED), states(s, 476, y + 61, start, end)]
-    b += [wire(s, "M753 284V316", RECORD - .3, .3, GREEN, rail=False), gate(s, 658, 180, 190), record(s, 658, 316, 190)]
+    b += [gate(s, 658, 180, 190), record(s, 658, 316, 190)]
     b.append(text(32, 448, "Same engine: Mux Bot for everyone, darkmux evals for model and engine builders", 12, MUTED))
     return s, W, H, "".join(b)
 
@@ -209,7 +201,7 @@ def mobile():
     W, H = 400, 690
     b = [mark(18, 18, 44), text(70, 49, "darkmux", 26, TEAL, 700),
          text(22, 98, "The AI runtime built", 25, weight=700), text(22, 129, "for Apple Silicon", 25, weight=700),
-         text(22, 158, "Local models work. You approve.", 15, MUTED)]
+         text(22, 158, "Local models work. You decide.", 15, MUTED)]
     mid = 226
     b.append(wire(s, f"M206 {mid}H244", 1.6, .4))
     xs = [22, 144, 266]
@@ -223,7 +215,7 @@ def mobile():
         b += [card(x, 326, 112, 150, LINE, s.window(start, end, "stroke", TEAL, LINE)), scope(s, x + 56, 370, 32, start, end),
               text(x + 56, 424, name, 13, weight=700, anchor="middle"), text(x + 56, 442, role, 11, MUTED, anchor="middle"),
               states(s, x + 56, 462, start, end, 12, "middle")]
-    b += [wire(s, "M206 578H214", RECORD - .3, .3, GREEN, rail=False), gate(s, 22, 526, 176), record(s, 206, 526, 172)]
+    b += [gate(s, 22, 526, 176), record(s, 206, 526, 172)]
     b += [text(22, 656, "Same engine: Mux Bot for everyone,", 12, MUTED), text(22, 673, "darkmux evals for model and engine builders", 12, MUTED)]
     return s, W, H, "".join(b)
 
@@ -252,7 +244,7 @@ def write(name, made):
     fonts = "".join(font(weight, "".join(sorted(chars))) for weight, chars in sorted(used.items()))
     still = "@media (prefers-reduced-motion:reduce){*{animation:none!important}}"
     desc = ("A mission, fix the failing parser test, goes into darkmux. darkmux makes a clean worktree, a coder writes the fix and a "
-            "reviewer checks it. The result waits for your sign-off, you approve it, and a record keeps the machine, model and role.")
+            "reviewer checks it. A record keeps the machine, model and role. Then the mission stops for you to read the diff and ship it.")
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-labelledby="t d">'
            f'<title id="t">darkmux: the AI runtime built for Apple Silicon</title><desc id="d">{desc}</desc>'
            f"<style>{fonts}{''.join(s.css)}{still}</style>"
