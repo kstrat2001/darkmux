@@ -625,24 +625,24 @@
   <div class="wrap">
     <h2>Get going</h2>
     <h3>Installed to first inference in a few minutes.</h3>
-    <p class="agent-start"><span>Rather have your AI agent set it up?</span><button class="copy-btn copy-btn--text" data-copy="Help me set up darkmux on this Mac. darkmux is a command-line tool that runs local AI models. Follow its getting-started guide: https://darkmux.com/guide/getting-started.html
+    <p class="agent-start"><span>Rather have your AI agent set it up?</span><button class="copy-btn copy-btn--text" data-copy="Help me set up darkmux on this Mac. darkmux is a command-line tool for running work on local AI models. Follow its getting-started guide: https://darkmux.com/guide/getting-started.html
 
-How to work:
-- If you can run commands on this computer, run them one step at a time and show me what each one printed. If you can&#x27;t, give me each command to run and wait for me to paste back what it printed.
-- Ask me before you install anything, download a model, or change anything in ~/.darkmux.
-- I choose the model. If it looks too big for this Mac&#x27;s memory, say so, but don&#x27;t choose a different one for me.
-- If darkmux refuses something, tell me what it said. Don&#x27;t work around it.
+Rules:
+- Ask me before you install, download or change anything. That includes the steps below.
+- If you can run commands on this Mac, run them one at a time and show me what each one printed. If you can&#x27;t, give me one command at a time and wait for me to paste back what it printed.
+- I choose the model. If a model looks too big for this Mac&#x27;s memory, tell me, but don&#x27;t switch to another one yourself.
+- If darkmux refuses to do something, show me its message. Don&#x27;t work around it.
 
 Steps:
-1. Check that this Mac has Apple Silicon, Homebrew, and LM Studio with at least one model downloaded and its command-line tool enabled (~/.lmstudio/bin/lms bootstrap). Tell me what is missing. If I use another engine, &quot;darkmux init --help&quot; covers it once darkmux is installed.
-2. Install darkmux: brew install kstrat2001/tap/darkmux
-3. Set it up: darkmux init. Tell me which worker model it picked and ask whether I want a different one.
-4. Check the setup: darkmux doctor. Show me any failure with its fix. A warning about the audit log or the utility model is normal on a fresh install.
-5. Get a first answer: darkmux radio &quot;do you have a brain?&quot;
-6. Try a first dispatch: darkmux dispatch code-reviewer &quot;What do you do?&quot;
-7. Start the viewer: brew services start darkmux, then open http://127.0.0.1:8765/
+1. Check that this Mac has Apple Silicon, Homebrew, and LM Studio with at least one model downloaded and its command-line tool enabled. The command that enables that tool is `~/.lmstudio/bin/lms bootstrap`. Tell me what is missing. If I use another engine instead of LM Studio, install darkmux first, then read `darkmux init --help`.
+2. Install darkmux: `brew install kstrat2001/tap/darkmux`. If Homebrew refuses the tap as untrusted, ask me before you run `brew trust kstrat2001/tap`, then install again.
+3. Set it up: `darkmux init`. Tell me which worker model it picked and ask whether I want a different one.
+4. Check the setup: `darkmux doctor`. Show me each failure and its fix. On a fresh install, warnings about missing flow files, the audit log, the utility model and the daemon are normal, so leave those alone. Step 7 starts the daemon.
+5. Get a first answer: `darkmux radio &quot;do you have a brain?&quot;`
+6. Run a first dispatch (one task for one role): `darkmux dispatch code-reviewer &quot;What do you do?&quot;`
+7. Start the daemon, which serves the viewer: `brew services start darkmux`. Then have me open http://127.0.0.1:8765/ in a browser.
 
-When it all works, ask me what I want to do next and use the guide: https://darkmux.com/guide/" aria-label="Copy setup prompt" title="Copy a prompt to paste into your agent"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Copy setup prompt</button></p>
+When all of that works, ask me what I want to do next. The full guide is at https://darkmux.com/guide/" aria-label="Copy setup prompt" title="Copy a setup prompt to paste into your AI agent"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>Copy setup prompt</button></p>
     <!-- One session, top to bottom. The two radio answers are real,
          captured 2026-08-28 on the author's M5 Max from the exact commands
          shown (qwen3.6-35b-a3b answering, qwen3-4b routing), the first at

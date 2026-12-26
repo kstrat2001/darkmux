@@ -158,7 +158,7 @@
     var btn = document.createElement("button");
     btn.type = "button";
     btn.className = "copy-page";
-    btn.title = "Copy this page as Markdown, to paste into an AI agent";
+    btn.title = "Copy this page as Markdown to paste into your AI agent";
     btn.innerHTML = '<span class="copy-page__rest">Copy page</span><span class="copy-page__done" role="status"></span>';
     btn.addEventListener("click", function () {
       writeClipboard(pageMarkdown(), function (ok) {
