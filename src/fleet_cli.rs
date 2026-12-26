@@ -472,50 +472,10 @@ pub(crate) fn trust_at(
     roster_host: Option<&str>,
 ) -> Result<String> {
     fleet::validate_machine_name("machine name", req.name)?;
-    let mut root = crate::config_cmd::load_object_for_write(config_path)?;
-    let key = existing_key(&root, req.name);
-    let existing = root.get("fleet").and_then(|f| f.get("accept_work")).and_then(|a| a.get(&key)).cloned();
-    let name = key.as_str();
-    let from_existing = |field: &str| string_list(existing.as_ref().and_then(|e| e.get(field)));
-    let profiles = if req.profiles.is_empty() { from_existing("profiles") } else { Some(clean_list(req.profiles)) }
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "name the profiles `{name}` may run on this machine: `darkmux machine trust {name} \
-                 --profiles <profile>[,...] --roles <role>[,...]` (`darkmux profile list` shows them)"
-            )
-        })?;
-    let roles = if req.roles.is_empty() { from_existing("roles") } else { Some(clean_list(req.roles)) }
-        .filter(|r| !r.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "name the roles `{name}` may dispatch on this machine: `--roles <role>[,...]` \
-                 (`darkmux role list` shows them). There is no \"any role\": a role is a tool palette."
-            )
-        })?;
-    let images = match req.images {
-        Some(i) => clean_list(i),
-        None => from_existing("images").unwrap_or_default(),
-    };
-    let mut problems: Vec<String> = profiles.iter().filter_map(|p| grantable_profile(registry, p).err()).collect();
-    for r in &roles {
-        match known_roles.iter().find(|(id, _)| id == r) {
-            None => problems.push(format!("role `{r}` is not defined on this machine")),
-            Some((_, true)) => problems.push(format!(
-                "role `{r}` is a utility role; utility work is never taken from another machine (#2914)"
-            )),
-            Some(_) => {}
-        }
-    }
-    for i in &images {
-        if let Err(e) = fleet::validate_image_ref(i) {
-            problems.push(format!("image `{i}`: {e:#}"));
-        }
-    }
-    if !problems.is_empty() {
-        anyhow::bail!("not trusting `{name}`: {}", problems.join("; "));
-    }
-    let node = resolve_trust_node(provider, name, req.node_hint, roster_host)?;
+    // Resolve peer identity before taking config.json.lock so slow provider IPC never blocks config writers. Why: #3722.
+    let pre_root = crate::config_cmd::load_object_for_write(config_path)?;
+    let pre_key = existing_key(&pre_root, req.name);
+    let node = resolve_trust_node(provider, &pre_key, req.node_hint, roster_host)?;
     // Never trusts its own node: a local process could pass as a peer. Why: #2916.
     if let Ok(me) = provider.local_node() {
         if me.node_id == node.node_id {
@@ -525,76 +485,117 @@ pub(crate) fn trust_at(
             );
         }
     }
-    let workspace = req
-        .workspace
-        .or_else(|| existing.as_ref().and_then(|e| e.get("workspace")).and_then(|w| w.as_bool()))
-        .unwrap_or(false);
+    let msg = crate::config_cmd::update_config_locked(config_path, |root| {
+        let key = existing_key(root, req.name);
+        let existing = root.get("fleet").and_then(|f| f.get("accept_work")).and_then(|a| a.get(&key)).cloned();
+        let name = key.as_str();
+        let from_existing = |field: &str| string_list(existing.as_ref().and_then(|e| e.get(field)));
+        let profiles = if req.profiles.is_empty() { from_existing("profiles") } else { Some(clean_list(req.profiles)) }
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "name the profiles `{name}` may run on this machine: `darkmux machine trust {name} \
+                     --profiles <profile>[,...] --roles <role>[,...]` (`darkmux profile list` shows them)"
+                )
+            })?;
+        let roles = if req.roles.is_empty() { from_existing("roles") } else { Some(clean_list(req.roles)) }
+            .filter(|r| !r.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "name the roles `{name}` may dispatch on this machine: `--roles <role>[,...]` \
+                     (`darkmux role list` shows them). There is no \"any role\": a role is a tool palette."
+                )
+            })?;
+        let images = match req.images {
+            Some(i) => clean_list(i),
+            None => from_existing("images").unwrap_or_default(),
+        };
+        let mut problems: Vec<String> = profiles.iter().filter_map(|p| grantable_profile(registry, p).err()).collect();
+        for r in &roles {
+            match known_roles.iter().find(|(id, _)| id == r) {
+                None => problems.push(format!("role `{r}` is not defined on this machine")),
+                Some((_, true)) => problems.push(format!(
+                    "role `{r}` is a utility role; utility work is never taken from another machine (#2914)"
+                )),
+                Some(_) => {}
+            }
+        }
+        for i in &images {
+            if let Err(e) = fleet::validate_image_ref(i) {
+                problems.push(format!("image `{i}`: {e:#}"));
+            }
+        }
+        if !problems.is_empty() {
+            anyhow::bail!("not trusting `{name}`: {}", problems.join("; "));
+        }
+        let workspace = req
+            .workspace
+            .or_else(|| existing.as_ref().and_then(|e| e.get("workspace")).and_then(|w| w.as_bool()))
+            .unwrap_or(false);
 
-    // Keep any field on the entry this binary does not know.
-    let mut entry = existing.and_then(|e| e.as_object().cloned()).unwrap_or_default();
-    entry.insert("node_id".into(), serde_json::Value::String(node.node_id.clone()));
-    entry.insert("profiles".into(), serde_json::json!(profiles));
-    entry.insert("roles".into(), serde_json::json!(roles));
-    if images.is_empty() {
-        entry.remove("images");
-    } else {
-        entry.insert("images".into(), serde_json::json!(images));
-    }
-    entry.insert("workspace".into(), serde_json::Value::Bool(workspace));
-    {
-        let obj = root.as_object_mut().expect("load_object returns an object");
-        let fleet_v = obj.entry("fleet").or_insert_with(|| serde_json::json!({}));
-        if !fleet_v.is_object() {
-            *fleet_v = serde_json::json!({});
-        }
-        let aw = fleet_v.as_object_mut().unwrap().entry("accept_work").or_insert_with(|| serde_json::json!({}));
-        if !aw.is_object() {
-            *aw = serde_json::json!({});
-        }
-        aw.as_object_mut().unwrap().insert(name.to_string(), serde_json::Value::Object(entry));
-    }
-    serde_json::from_value::<darkmux_types::config::DarkmuxConfig>(root.clone())
-        .map_err(|e| anyhow::anyhow!("the resulting config.json would not parse ({e}); nothing written"))?;
-    std::fs::write(config_path, serde_json::to_string_pretty(&root)? + "\n")
-        .map_err(|e| anyhow::anyhow!("writing {}: {e}", config_path.display()))?;
-    let state = match node.online {
-        Some(true) => "online",
-        Some(false) => "offline",
-        None => "online state unknown",
-    };
-    Ok(format!(
-        "machine: this machine now accepts work from `{name}`: the {} node `{}` ({state}; owner: {})\n  \
-         may run profiles: {}\n  roles: {}\n  images: {}\n  workspace: {}\n  \
-         written to {} (fleet.accept_work.{name}); the daemon reads it per request, no restart",
-        provider.provider_name(),
-        node.dns_name.as_deref().unwrap_or(&node.name),
-        node.owner.as_deref().unwrap_or("not reported"),
-        profiles.join(", "),
-        roles.join(", "),
-        if images.is_empty() { "darkmux's own runtime only".to_string() } else { images.join(", ") },
-        if workspace {
-            "yes (may mount any directory under this machine's worktrees base read-write)"
+        // Keep any field on the entry this binary does not know.
+        let mut entry = existing.and_then(|e| e.as_object().cloned()).unwrap_or_default();
+        entry.insert("node_id".into(), serde_json::Value::String(node.node_id.clone()));
+        entry.insert("profiles".into(), serde_json::json!(profiles));
+        entry.insert("roles".into(), serde_json::json!(roles));
+        if images.is_empty() {
+            entry.remove("images");
         } else {
-            "no"
-        },
-        config_path.display(),
-    ))
+            entry.insert("images".into(), serde_json::json!(images));
+        }
+        entry.insert("workspace".into(), serde_json::Value::Bool(workspace));
+        {
+            let obj = root.as_object_mut().expect("load_object returns an object");
+            let fleet_v = obj.entry("fleet").or_insert_with(|| serde_json::json!({}));
+            if !fleet_v.is_object() {
+                *fleet_v = serde_json::json!({});
+            }
+            let aw = fleet_v.as_object_mut().unwrap().entry("accept_work").or_insert_with(|| serde_json::json!({}));
+            if !aw.is_object() {
+                *aw = serde_json::json!({});
+            }
+            aw.as_object_mut().unwrap().insert(name.to_string(), serde_json::Value::Object(entry));
+        }
+        serde_json::from_value::<darkmux_types::config::DarkmuxConfig>(root.clone())
+            .map_err(|e| anyhow::anyhow!("the resulting config.json would not parse ({e}); nothing written"))?;
+        let state = match node.online {
+            Some(true) => "online",
+            Some(false) => "offline",
+            None => "online state unknown",
+        };
+        Ok(Some(format!(
+            "machine: this machine now accepts work from `{name}`: the {} node `{}` ({state}; owner: {})\n  \
+             may run profiles: {}\n  roles: {}\n  images: {}\n  workspace: {}\n  \
+             written to {} (fleet.accept_work.{name}); the daemon reads it per request, no restart",
+            provider.provider_name(),
+            node.dns_name.as_deref().unwrap_or(&node.name),
+            node.owner.as_deref().unwrap_or("not reported"),
+            profiles.join(", "),
+            roles.join(", "),
+            if images.is_empty() { "darkmux's own runtime only".to_string() } else { images.join(", ") },
+            if workspace {
+                "yes (may mount any directory under this machine's worktrees base read-write)"
+            } else {
+                "no"
+            },
+            config_path.display(),
+        )))
+    })?;
+    Ok(msg.expect("trust_at always writes on Ok"))
 }
 
 pub(crate) fn untrust_at(config_path: &std::path::Path, name: &str) -> Result<bool> {
-    let mut root = crate::config_cmd::load_object_for_write(config_path)?;
-    let key = existing_key(&root, name);
-    let removed = root
-        .get_mut("fleet")
-        .and_then(|f| f.get_mut("accept_work"))
-        .and_then(|a| a.as_object_mut())
-        .and_then(|a| a.remove(&key))
-        .is_some();
-    if removed {
-        std::fs::write(config_path, serde_json::to_string_pretty(&root)? + "\n")
-            .map_err(|e| anyhow::anyhow!("writing {}: {e}", config_path.display()))?;
-    }
-    Ok(removed)
+    let removed = crate::config_cmd::update_config_locked(config_path, |root| {
+        let key = existing_key(root, name);
+        let removed = root
+            .get_mut("fleet")
+            .and_then(|f| f.get_mut("accept_work"))
+            .and_then(|a| a.as_object_mut())
+            .and_then(|a| a.remove(&key))
+            .is_some();
+        Ok(removed.then_some(()))
+    })?;
+    Ok(removed.is_some())
 }
 
 fn user_config_path() -> std::path::PathBuf {

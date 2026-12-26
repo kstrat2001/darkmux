@@ -516,12 +516,12 @@ pub struct ResolvedRule {
     pub receiver_rejected_path: PathBuf,
     /// Re-validated at every POST. `None` for a `file` rule: #2135, #2183.
     pub target_kind: Option<HookTargetKind>,
-    /// Read once at construction: #2135.
-    pub signing_secret: Option<crate::RawHookSecret>,
+    /// Three-state so an unreadable Keychain secret stalls delivery instead of posting unsigned: #2135, #3986.
+    pub signing_secret: crate::ResolvedHookSecret,
     pub file_dir: Option<PathBuf>,
     pub transform: Option<Arc<crate::hook_transform::LoadedAdapter>>,
-    /// A `None` secret (failed Keychain lookup) is dropped at delivery, never sent: #2183.
-    pub headers: Vec<(String, bool, Option<crate::RawHookSecret>)>,
+    /// Three-state so an unreadable Keychain header stalls delivery instead of dropping: #2183, #3986.
+    pub headers: Vec<(String, bool, crate::ResolvedHookSecret)>,
     pub attribution_headers: bool,
 }
 
@@ -557,7 +557,7 @@ pub fn resolve_one_rule(index: usize, r: &HookRule, outbox_dir: &Path) -> Result
     let drain_lock_path = drain_lock_path(outbox_dir, &key);
     let dropped_appends_path = dropped_appends_path(outbox_dir, &key);
     let receiver_rejected_path = receiver_rejected_path(outbox_dir, &key);
-    let signing_secret = crate::hook_signing_secret(index, r.signing_secret_keychain_item.as_deref());
+    let signing_secret = crate::resolve_hook_signing_secret(index, r.signing_secret_keychain_item.as_deref());
     let transform = match &r.transform {
         Some(name) if !name.trim().is_empty() => {
             let adapters_dir = darkmux_types::config_access::hooks_adapters_dir();
@@ -573,7 +573,7 @@ pub fn resolve_one_rule(index: usize, r: &HookRule, outbox_dir: &Path) -> Result
         .unwrap_or_default()
         .into_iter()
         .map(|(name, v)| {
-            let (is_secret, value) = crate::resolve_hook_header_value(&v);
+            let (is_secret, value) = crate::resolve_hook_header_secret(&v);
             (name, is_secret, value)
         })
         .collect();
@@ -2210,11 +2210,47 @@ fn drain_rule(rt: &RuleRuntime, report_sink: &dyn FlowSink) -> bool {
     true
 }
 
+/// Re-probes any unreadable Keychain secret before delivery; never degrades to unsigned or drops a header: #3986.
+fn resolve_rule_secrets(
+    rule: &ResolvedRule,
+) -> std::result::Result<(Option<crate::RawHookSecret>, Vec<(String, bool, Option<crate::RawHookSecret>)>), String> {
+    let signing = match &rule.signing_secret {
+        crate::ResolvedHookSecret::NotConfigured => None,
+        crate::ResolvedHookSecret::Ready(s) => Some(s.clone()),
+        crate::ResolvedHookSecret::Unreadable { item } => {
+            match crate::resolve_hook_signing_secret(rule.index, Some(item)) {
+                crate::ResolvedHookSecret::Ready(s) => Some(s),
+                _ => return Err(format!("signing secret keychain item `{item}` is unreadable")),
+            }
+        }
+    };
+    let mut headers = Vec::with_capacity(rule.headers.len());
+    for (name, is_secret, value) in &rule.headers {
+        let resolved = match value {
+            crate::ResolvedHookSecret::NotConfigured => None,
+            crate::ResolvedHookSecret::Ready(s) => Some(s.clone()),
+            crate::ResolvedHookSecret::Unreadable { item } => {
+                let v = darkmux_types::config::HeaderValue::Keychain { keychain_item: item.clone() };
+                match crate::resolve_hook_header_secret(&v).1 {
+                    crate::ResolvedHookSecret::Ready(s) => Some(s),
+                    _ => return Err(format!("header `{name}` keychain item `{item}` is unreadable")),
+                }
+            }
+        };
+        headers.push((name.clone(), *is_secret, resolved));
+    }
+    Ok((signing, headers))
+}
+
 /// Why a stalled rule probes the cursor before delivering anything: #2093.
 fn stall_cleared(rt: &RuleRuntime) -> bool {
     // Why a busy stall skips the cursor probe: #2183.
     if rt.orphaned_transforms.load(Ordering::Acquire) >= crate::hook_transform::MAX_ORPHANED_TRANSFORM_THREADS_PER_RULE
     {
+        apply_backoff(rt);
+        return false;
+    }
+    if resolve_rule_secrets(&rt.rule).is_err() {
         apply_backoff(rt);
         return false;
     }
@@ -2269,13 +2305,22 @@ impl Pending<'_> {
         let Some(body) = self.body() else {
             return;
         };
+        let (signing_secret, extra_headers) = match resolve_rule_secrets(&rt.rule) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                rt.stalled.store(true, Ordering::Release);
+                apply_backoff(rt);
+                write_last_status(rt, false, Some(&reason));
+                return;
+            }
+        };
         // Why the signature covers the transformed body: #2183.
         let headers = build_delivery_headers(
             &body,
             Some(&parsed),
             &self.delivery_id,
-            rt.rule.signing_secret.as_ref(),
-            &rt.rule.headers,
+            signing_secret.as_ref(),
+            &extra_headers,
             rt.rule.attribution_headers,
         );
         if let Some(dir) = &rt.rule.file_dir {
@@ -6675,6 +6720,65 @@ mod tests {
         let headers = receiver.headers();
         assert!(!headers[0].contains_key("x-darkmux-delivery"), "{:?}", headers[0]);
         assert!(!headers[0].contains_key("x-darkmux-signature"), "{:?}", headers[0]);
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn unreadable_signing_secret_stalls_rule_instead_of_posting_unsigned() {
+        let receiver = HookReceiver::start();
+        let rules = vec![HookRule {
+            r#match: Some(HookMatch { action: Some("*".to_string()), ..Default::default() }),
+            http: Some(receiver.url("/events")),
+            signing_secret_keychain_item: Some("darkmux-nonexistent-test-secret-3986".to_string()),
+            ..Default::default()
+        }];
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sink = HookSink::new(&rules, tmp.path().to_path_buf(), Arc::new(NoopSink)).unwrap();
+        sink.write(&record(crate::FlowAction::DispatchTool)).unwrap();
+        let stalled = wait_until(
+            || {
+                sink.rules
+                    .first()
+                    .is_some_and(|r| r.stalled.load(Ordering::Acquire))
+            },
+            Duration::from_secs(3),
+        );
+        drop(sink);
+        assert!(stalled, "rule with unreadable signing secret must mark itself stalled");
+        assert_eq!(receiver.request_count(), 0, "must never POST unsigned when signing is configured");
+    }
+
+    /// Why: #3986.
+    #[test]
+    fn unreadable_keychain_header_stalls_rule_instead_of_dropping_header() {
+        let receiver = HookReceiver::start();
+        let mut hdrs = std::collections::BTreeMap::new();
+        hdrs.insert(
+            "X-Api-Key".to_string(),
+            darkmux_types::config::HeaderValue::Keychain {
+                keychain_item: "darkmux-nonexistent-test-header-3986".to_string(),
+            },
+        );
+        let rules = vec![HookRule {
+            r#match: Some(HookMatch { action: Some("*".to_string()), ..Default::default() }),
+            http: Some(receiver.url("/events")),
+            headers: Some(hdrs),
+            ..Default::default()
+        }];
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sink = HookSink::new(&rules, tmp.path().to_path_buf(), Arc::new(NoopSink)).unwrap();
+        sink.write(&record(crate::FlowAction::DispatchTool)).unwrap();
+        let stalled = wait_until(
+            || {
+                sink.rules
+                    .first()
+                    .is_some_and(|r| r.stalled.load(Ordering::Acquire))
+            },
+            Duration::from_secs(3),
+        );
+        drop(sink);
+        assert!(stalled, "rule with unreadable keychain header must mark itself stalled");
+        assert_eq!(receiver.request_count(), 0, "must never POST with a silently dropped keychain header");
     }
 
     #[test]

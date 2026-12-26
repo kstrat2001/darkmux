@@ -347,27 +347,26 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     let parsed = parse_value(ty, value).map_err(|e| anyhow!("invalid value for `{key}`: {e}"))?;
     check_value(key, value)?;
 
-    let mut root = load_object_for_write(path)?;
-    set_path(&mut root, key, parsed.clone());
+    update_config_locked(path, |root| {
+        set_path(root, key, parsed.clone());
 
-    // The result must still deserialize, so a write never produces a config the loader rejects.
-    let parsed_cfg = serde_json::from_value::<DarkmuxConfig>(root.clone())
-        .context("the resulting config.json would not parse — aborting the write")?;
-    // Enum-valued fields inside a structured key are checked too, so a typo is refused, not silently unmatched.
-    // Why: #2947.
-    let bad: Vec<String> = config_enum::ENUM_SETTINGS
-        .iter()
-        .filter(|s| s.is_per_item() && s.key.starts_with(&format!("{key}[].")))
-        .flat_map(|s| config_enum::bad_in(s, &parsed_cfg, |_| None))
-        .map(|b| format!("{}. {}", b.summary(), b.valid_line()))
-        .collect();
-    if !bad.is_empty() {
-        bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
-    }
+        // The result must still deserialize, so a write never produces a config the loader rejects.
+        let parsed_cfg = serde_json::from_value::<DarkmuxConfig>(root.clone())
+            .context("the resulting config.json would not parse — aborting the write")?;
+        // Enum-valued fields inside a structured key are checked too, so a typo is refused, not silently unmatched.
+        // Why: #2947.
+        let bad: Vec<String> = config_enum::ENUM_SETTINGS
+            .iter()
+            .filter(|s| s.is_per_item() && s.key.starts_with(&format!("{key}[].")))
+            .flat_map(|s| config_enum::bad_in(s, &parsed_cfg, |_| None))
+            .map(|b| format!("{}. {}", b.summary(), b.valid_line()))
+            .collect();
+        if !bad.is_empty() {
+            bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
+        }
+        Ok(Some(()))
+    })?;
 
-    let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
-    create_private_parent(path)?;
-    std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
         "set `{key}` = {parsed} in {}\n{RESTART_CLAUSE}",
         path.display()
@@ -668,6 +667,107 @@ pub(crate) fn load_object_for_write(path: &Path) -> Result<Value> {
         );
     }
     Ok(root)
+}
+
+/// Resolves a symlink target (refusing dangling links) and locks its sidecar `.lock` file. Why: #3722.
+fn config_target_and_lock(path: &Path) -> Result<(std::path::PathBuf, darkmux_types::flock::FlockGuard)> {
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(_) if is_link => {
+            let points_to = std::fs::read_link(path)
+                .map(|t| t.display().to_string())
+                .unwrap_or_else(|_| "?".into());
+            bail!(
+                "{} is a symlink to {points_to}, which does not exist; restore that file or remove the link",
+                path.display()
+            );
+        }
+        Err(_) => path.to_path_buf(),
+    };
+    create_private_parent(&target)?;
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".into());
+    let guard = darkmux_types::flock::lock_exclusive(&target.with_file_name(format!("{name}.lock")))?;
+    Ok((target, guard))
+}
+
+fn write_config_atomic(target: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    if target.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(target)
+            .with_context(|| format!("writing {}", target.display()))?;
+    }
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".into());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".{name}.{}.{nanos}.{seq}.tmp", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Ok(meta) = std::fs::metadata(target) {
+            std::fs::set_permissions(&tmp, meta.permissions())?;
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, target)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", target.display()));
+    }
+    Ok(())
+}
+
+/// Serializes every `config.json` read-modify-write under one flock and atomic rename. Why: #3722.
+pub(crate) fn update_config_locked<T>(
+    path: &Path,
+    mutate: impl FnOnce(&mut Value) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let (target, _guard) = config_target_and_lock(path)?;
+    let mut root = load_object_for_write(&target)?;
+    let Some(out) = mutate(&mut root)? else {
+        return Ok(None);
+    };
+    let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")? + "\n";
+    write_config_atomic(&target, &pretty)?;
+    Ok(Some(out))
+}
+
+/// Precondition checked under `config.json.lock` before atomic rename. Why: #3722.
+pub(crate) enum ConfigExpected<'a> {
+    Absent,
+    Bytes(&'a [u8]),
+}
+
+/// Writes `value` atomically under the config lock only when the file matches `expected`. Why: #3722.
+pub(crate) fn write_config_if_unchanged(
+    path: &Path,
+    expected: ConfigExpected<'_>,
+    value: &Value,
+) -> Result<bool> {
+    let (target, _guard) = config_target_and_lock(path)?;
+    let matches = match expected {
+        ConfigExpected::Absent => !target.exists(),
+        ConfigExpected::Bytes(want) => std::fs::read(&target).ok().as_deref() == Some(want),
+    };
+    if !matches {
+        return Ok(false);
+    }
+    let pretty = serde_json::to_string_pretty(value).context("serializing config.json")? + "\n";
+    write_config_atomic(&target, &pretty)?;
+    Ok(true)
 }
 
 fn parse_value(ty: Ty, raw: &str) -> Result<Value> {
@@ -1649,6 +1749,32 @@ mod tests {
         let out = get_at(f.path(), "redis.password").unwrap();
         assert!(out.contains("Keychain"), "{out}");
         assert!(out.contains("darkmux-redis"), "names the item: {out}");
+    }
+
+    /// Why: #3722.
+    #[test]
+    fn concurrent_config_set_preserves_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..15 {
+            let path = dir.path().join(format!("config-{round}.json"));
+            std::fs::write(&path, "{}\n").unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (p1, b1) = (path.clone(), barrier.clone());
+            let (p2, b2) = (path.clone(), barrier.clone());
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                set_at(&p1, "machine_id", "box-a").unwrap();
+            });
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                set_at(&p2, "lmstudio_url", "http://127.0.0.1:1234").unwrap();
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+            let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(parsed["machine_id"], "box-a", "round {round} lost machine_id: {parsed}");
+            assert_eq!(parsed["lmstudio_url"], "http://127.0.0.1:1234", "round {round} lost lmstudio_url: {parsed}");
+        }
     }
 
     /// Canary for the secret-in-file tests. Not a credential — it exists so an

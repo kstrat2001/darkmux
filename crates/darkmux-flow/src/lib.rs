@@ -671,29 +671,65 @@ fn keychain_hook_secret(_item: &str) -> Option<String> {
     None
 }
 
-/// Env secret, then the rule's Keychain item, then unsigned: #2135.
-pub fn hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> Option<RawHookSecret> {
+/// Three-state hook secret resolution so an unreadable Keychain item never degrades to unsigned: #3986.
+#[derive(Debug, Clone)]
+pub enum ResolvedHookSecret {
+    NotConfigured,
+    Ready(RawHookSecret),
+    Unreadable { item: String },
+}
+
+/// Env secret, then the rule's Keychain item (distinguishing unreadable from unconfigured): #2135, #3986.
+pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> ResolvedHookSecret {
     let env_key = format!("DARKMUX_HOOK_SECRET_{rule_index}");
     // Why: #2643.
     #[cfg(any(test, feature = "test-support"))]
     darkmux_types::env_audit::audit_env_read(&env_key);
     if let Some(tok) = std::env::var(&env_key).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return Some(RawHookSecret::new(tok));
+        return ResolvedHookSecret::Ready(RawHookSecret::new(tok));
     }
-    let item = keychain_item.filter(|s| !s.trim().is_empty())?;
-    keychain_hook_secret(item).map(RawHookSecret::new)
+    let Some(item) = keychain_item.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ResolvedHookSecret::NotConfigured;
+    };
+    match keychain_hook_secret(item) {
+        Some(secret) => ResolvedHookSecret::Ready(RawHookSecret::new(secret)),
+        None => ResolvedHookSecret::Unreadable { item: item.to_string() },
+    }
+}
+
+/// Env secret, then the rule's Keychain item, then unsigned: #2135.
+pub fn hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> Option<RawHookSecret> {
+    match resolve_hook_signing_secret(rule_index, keychain_item) {
+        ResolvedHookSecret::Ready(secret) => Some(secret),
+        ResolvedHookSecret::NotConfigured | ResolvedHookSecret::Unreadable { .. } => None,
+    }
 }
 
 // Why header values reuse `RawHookSecret`, with `is_secret` beside it: #2183.
 
-/// An unreadable Keychain value drops the header at delivery, never sends it empty: #2183.
-pub fn resolve_hook_header_value(v: &darkmux_types::config::HeaderValue) -> (bool, Option<RawHookSecret>) {
+/// Three-state header resolution so an unreadable Keychain header stalls delivery instead of dropping: #2183, #3986.
+pub fn resolve_hook_header_secret(v: &darkmux_types::config::HeaderValue) -> (bool, ResolvedHookSecret) {
     match v {
-        darkmux_types::config::HeaderValue::Literal(s) => (false, Some(RawHookSecret::new(s.clone()))),
+        darkmux_types::config::HeaderValue::Literal(s) => {
+            (false, ResolvedHookSecret::Ready(RawHookSecret::new(s.clone())))
+        }
         darkmux_types::config::HeaderValue::Keychain { keychain_item } => {
-            (true, keychain_hook_secret(keychain_item).map(RawHookSecret::new))
+            match keychain_hook_secret(keychain_item) {
+                Some(secret) => (true, ResolvedHookSecret::Ready(RawHookSecret::new(secret))),
+                None => (true, ResolvedHookSecret::Unreadable { item: keychain_item.clone() }),
+            }
         }
     }
+}
+
+/// An unreadable Keychain value drops the header at delivery, never sends it empty: #2183.
+pub fn resolve_hook_header_value(v: &darkmux_types::config::HeaderValue) -> (bool, Option<RawHookSecret>) {
+    let (is_secret, resolved) = resolve_hook_header_secret(v);
+    let val = match resolved {
+        ResolvedHookSecret::Ready(s) => Some(s),
+        ResolvedHookSecret::NotConfigured | ResolvedHookSecret::Unreadable { .. } => None,
+    };
+    (is_secret, val)
 }
 
 /// Ephemeral by design (MAXLEN drops old records), never the audit substrate: #162, #163.
@@ -1569,14 +1605,15 @@ pub(crate) fn record_at(record: &FlowRecord, path: &Path) -> Result<()> {
     let header_line = schema_header_line()?;
     let record_line = serde_json::to_string(record)?;
 
-    // Owner-only on the create that wins the race; an existing 0o644 file is not chmod'ed: #2451.
+    // Owner-only on the create that wins the race; `.append(true)` ensures a concurrent appender
+    // can never be overwritten at offset 0: #2451, #3735.
     #[cfg(unix)]
     let opened = {
         use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+        fs::OpenOptions::new().create_new(true).write(true).append(true).mode(0o600).open(path)
     };
     #[cfg(not(unix))]
-    let opened = fs::OpenOptions::new().create_new(true).write(true).open(path);
+    let opened = fs::OpenOptions::new().create_new(true).write(true).append(true).open(path);
     match opened {
         Ok(mut file) => {
             file.write_all(format!("{header_line}\n{record_line}\n").as_bytes())
@@ -1634,6 +1671,49 @@ mod tests {
             super::keychain_outcome(true, None),
             KeychainRead::Unavailable
         ));
+    }
+
+    /// Why: #3735.
+    #[test]
+    fn concurrent_first_writes_to_new_day_file_never_lose_or_corrupt_records() {
+        let dir = TempDir::new().unwrap();
+        for round in 0..40 {
+            let path = dir.path().join(format!("day-{round}.jsonl"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let p = path.clone();
+                    let b = barrier.clone();
+                    std::thread::spawn(move || {
+                        let run = darkmux_types::session_id::RunId::standalone(&format!("s-{round}-{i}")).unwrap();
+                        let session = darkmux_types::session_id::SessionId::adhoc(run, "coder", "n");
+                        let rec = FlowRecord::for_session(
+                            &session,
+                            Level::Info,
+                            Category::Work,
+                            Stage::Dispatch,
+                            FlowAction::DispatchStart,
+                            format!("worker-{i}"),
+                        );
+                        b.wait();
+                        record_at(&rec, &p).unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let content = fs::read_to_string(&path).unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for line in content.lines() {
+                let v: Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("round {round} had unparseable line `{line}`: {e}"));
+                if let Some(w) = v.get("handle").and_then(|x| x.as_str()) {
+                    seen.insert(w.to_string());
+                }
+            }
+            assert_eq!(seen.len(), 8, "round {round} lost record(s): {seen:?}\n{content}");
+        }
     }
 
     #[test]

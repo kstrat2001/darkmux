@@ -347,7 +347,7 @@ pub(crate) fn scrub(text: &str, token: Option<&GitToken>) -> String {
 }
 
 /// With a token: only `github.com`, through askpass, no helper; without: the operator's own helpers and ssh.
-fn net_plan(wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, to_url: bool) -> Result<(Vec<String>, bool), Refused> {
+fn net_plan(_wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, to_url: bool) -> Result<(Vec<String>, bool), Refused> {
     use crate::client_workspace as ws;
     match token {
         Some(_) if !remote.starts_with("github.com/") => Err(coded(
@@ -355,7 +355,7 @@ fn net_plan(wc: &WorkCopy, what: &str, token: Option<&GitToken>, remote: &str, t
             format!("not {what}: {remote} is not on github.com, and darkmux hands a token only to GitHub"),
         )),
         Some(_) => Ok((ws::token_network_config(), true)),
-        None => Ok((ws::operator_network_config(&wc.work_tree), to_url)),
+        None => Ok((ws::operator_network_config(Path::new("/")), to_url)),
     }
 }
 

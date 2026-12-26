@@ -1300,9 +1300,8 @@ fn default_config() -> Result<Value> {
 }
 
 fn write_config(path: &Path, value: &Value) -> Result<()> {
-    let mut json = serde_json::to_string_pretty(value).context("serializing config.json")?;
-    json.push('\n');
-    fs::write(path, json).with_context(|| format!("writing {}", path.display()))
+    crate::config_cmd::write_config_if_unchanged(path, crate::config_cmd::ConfigExpected::Absent, value)?;
+    Ok(())
 }
 
 pub fn config_line(report: &InitReport) -> Option<String> {
@@ -1371,10 +1370,16 @@ fn offer_missing_settings(path: &Path, dry_run: bool, confirm: &mut dyn Confirm)
         match confirm.confirm(&missing_settings_question(path, &missing)) {
             None => GapOutcome::NoTerminal,
             Some(false) => GapOutcome::Declined,
-            Some(true) if fs::read(path).ok() != before => GapOutcome::ChangedMeanwhile,
             Some(true) => {
-                write_config(path, &completed)?;
-                GapOutcome::Added
+                let expected = match before.as_deref() {
+                    Some(b) => crate::config_cmd::ConfigExpected::Bytes(b),
+                    None => crate::config_cmd::ConfigExpected::Absent,
+                };
+                if crate::config_cmd::write_config_if_unchanged(path, expected, &completed)? {
+                    GapOutcome::Added
+                } else {
+                    GapOutcome::ChangedMeanwhile
+                }
             }
         }
     };

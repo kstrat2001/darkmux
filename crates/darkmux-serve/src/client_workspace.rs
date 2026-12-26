@@ -297,17 +297,46 @@ fn global_network_config(dir: &Path) -> Vec<String> {
 const OPERATOR_SCOPES: [&str; 3] = ["system", "global", "unknown"];
 
 /// In the order git read them, so git's URL matching builds the operator's own list minus the checkout's.
-/// An entry whose key holds `=` cannot be given as `-c`. Why: #3496.
-fn operator_credential_helpers(dir: &Path) -> Vec<String> {
-    let out = darkmux_types::host_git::HostGit::trusted(dir)
-        .command(&["config", "-z", "--show-scope", "--get-regexp", r"^credential\.(.+\.)?helper$"])
+/// Always runs from `/` with a wall-clock bound so a run-replaced `.git` is never discovered: #3496, #3717.
+fn operator_credential_helpers(_dir: &Path) -> Vec<String> {
+    let mut child = match darkmux_types::host_git::HostGit::trusted("/")
+        .command_with_drivers(&["config", "-z", "--show-scope", "--get-regexp", r"^credential\.(.+\.)?helper$"], &[])
         .env_remove("GIT_CONFIG_NOSYSTEM")
         .stdin(std::process::Stdio::null())
-        .output();
-    let Some(out) = out.ok().filter(|o| o.status.success()) else {
-        return Vec::new();
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
     };
-    out.stdout
+    let mut stdout = child.stdout.take();
+    let drain = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout.take() {
+            let _ = std::io::Read::read_to_end(&mut s, &mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let bytes = drain.join().unwrap_or_default();
+    if !ok {
+        return Vec::new();
+    }
+    bytes
         .split(|b| *b == 0)
         .collect::<Vec<_>>()
         .chunks_exact(2)
@@ -1766,6 +1795,27 @@ mod tests {
         });
         assert_eq!(plain, ["system", "global"], "the system and global helpers, never the checkout's");
         assert_eq!(gh, ["gh"], "a per-URL reset and helper apply to their host as they do for the operator");
+    }
+
+    /// Why: #3717.
+    #[test]
+    #[serial_test::serial]
+    fn operator_network_config_ignores_broken_planted_dot_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir_all(wt.join(".git")).unwrap();
+        std::fs::write(wt.join(".git/config"), "[broken\n\tnot valid git config\n").unwrap();
+        let global = tmp.path().join("global-gitconfig");
+        std::fs::write(&global, "[credential]\n\thelper = store\n").unwrap();
+        let env = [
+            ("GIT_CONFIG_GLOBAL", Some(global.as_os_str())),
+            ("GIT_CONFIG_NOSYSTEM", Some(std::ffi::OsStr::new("1"))),
+        ];
+        let args = with_env(&env, || operator_network_config(&wt));
+        assert!(
+            args.iter().any(|a| a == "credential.helper=store"),
+            "planted broken .git/config in work tree must not break reading global helpers: {args:?}"
+        );
     }
 
     #[test]
