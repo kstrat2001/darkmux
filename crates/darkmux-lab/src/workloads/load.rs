@@ -140,6 +140,13 @@ fn load_from_evals(id: &str, homes: &[EvalHome]) -> Result<Option<LoadedWorkload
     };
     let raw = read_document(doc)?;
     let mut loaded = parse_read(doc, &raw, WorkloadSource::Eval)?;
+    check_eval_binding(id, home, doc, &loaded)?;
+    loaded.eval_document = Some(eval_document(home, doc, &raw)?);
+    Ok(Some(loaded))
+}
+
+/// The document names the workload asked for and binds the fixture that defines it.
+fn check_eval_binding(id: &str, home: &EvalHome, doc: &Path, loaded: &LoadedWorkload) -> Result<()> {
     if loaded.manifest.workload.id != id {
         bail!(
             "workload document {} declares id \"{}\" but is named for \"{id}\"; \
@@ -159,8 +166,7 @@ fn load_from_evals(id: &str, homes: &[EvalHome]) -> Result<Option<LoadedWorkload
             home.satisfies
         );
     }
-    loaded.eval_document = Some(eval_document(home, doc, &raw)?);
-    Ok(Some(loaded))
+    Ok(())
 }
 
 fn eval_document(home: &EvalHome, doc: &Path, raw: &str) -> Result<EvalDocument> {

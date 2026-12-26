@@ -319,13 +319,7 @@ fn lessons_edit(
 ) -> Result<i32> {
     use darkmux_crew::lessons;
         let (path, tier) = lessons_tier(global)?;
-        // tri-state: --clear-file wins (Some(None)); else --file (Some(Some));
-        // else leave unchanged (None).
-        let file_update: Option<Option<&str>> = if clear_file {
-            Some(None)
-        } else {
-            file.map(Some)
-        };
+        let file_update = lesson_file_update(file, clear_file);
         if title.is_none() && body.is_none() && file_update.is_none() {
             eprintln!(
                 "{}",
@@ -344,42 +338,30 @@ fn lessons_edit(
             file_update,
             None,
         )?;
-        if changed {
-            println!(
-                "{}",
-                darkmux_types::style::success(&format!("edited lesson #{id} ({tier})"))
-            );
-            Ok(0)
-        } else {
-            eprintln!(
-                "{}",
-                darkmux_types::style::error(&format!(
-                    "no lesson #{id} in the {tier} store (ids are per-tier: try --global?)"
-                ))
-            );
-            Ok(1)
-        }
+        Ok(report_lesson_change(changed, "edited", id, tier))
+}
+
+/// Tri-state: `Some(None)` clears it, `--clear-file` winning over `--file`; `None` leaves it unchanged.
+fn lesson_file_update(file: Option<&str>, clear_file: bool) -> Option<Option<&str>> {
+    if clear_file { Some(None) } else { file.map(Some) }
+}
+
+/// The exit code: 1 when the store has no such lesson.
+fn report_lesson_change(found: bool, done: &str, id: i64, tier: &str) -> i32 {
+    use darkmux_types::style::{error, success};
+    if found {
+        println!("{}", success(&format!("{done} lesson #{id} ({tier})")));
+        return 0;
+    }
+    eprintln!("{}", error(&format!("no lesson #{id} in the {tier} store (ids are per-tier: try --global?)")));
+    1
 }
 
 fn lessons_remove(id: i64, global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
         let (path, tier) = lessons_tier(global)?;
         let conn = lessons::open_at(&path)?;
-        if lessons::remove(&conn, id)? {
-            println!(
-                "{}",
-                darkmux_types::style::success(&format!("removed lesson #{id} ({tier})"))
-            );
-            Ok(0)
-        } else {
-            eprintln!(
-                "{}",
-                darkmux_types::style::error(&format!(
-                    "no lesson #{id} in the {tier} store (ids are per-tier: try --global?)"
-                ))
-            );
-            Ok(1)
-        }
+        Ok(report_lesson_change(lessons::remove(&conn, id)?, "removed", id, tier))
 }
 
 fn lessons_export(global: bool) -> Result<i32> {
@@ -1929,6 +1911,19 @@ mod tests {
     use super::*;
 
     /// Why: #3112.
+    #[test]
+    fn clear_file_wins_over_a_file_and_neither_leaves_it_unchanged() {
+        assert_eq!(lesson_file_update(Some("a.rs"), true), Some(None));
+        assert_eq!(lesson_file_update(Some("a.rs"), false), Some(Some("a.rs")));
+        assert_eq!(lesson_file_update(None, false), None);
+    }
+
+    #[test]
+    fn a_lesson_that_is_not_in_the_store_exits_1() {
+        assert_eq!(report_lesson_change(true, "edited", 3, "repo"), 0);
+        assert_eq!(report_lesson_change(false, "edited", 3, "repo"), 1);
+    }
+
     #[test]
     fn inits_first_steps_follow_the_sandbox_and_whether_it_runs_here() {
         use darkmux_types::config::SandboxKind::{Docker, Landlock, Seatbelt};
