@@ -769,6 +769,9 @@ impl std::error::Error for PreflightRefusal {}
 /// The preflight pass for one entry point. Not skippable by `--skip-preflight`: that flag skips a probe,
 /// and bad config cannot be stale.
 pub fn preflight(scope: Scope) -> Result<(), PreflightRefusal> {
+    // Re-read config.json if it changed since process start so long-lived processes (acp, serve) judge
+    // enum settings against the current file on disk: #3770.
+    crate::config_access::refresh_config_if_changed();
     let bad: Vec<BadEnumValue> = ENUM_SETTINGS
         .iter()
         .filter(|s| s.scopes.contains(&scope))

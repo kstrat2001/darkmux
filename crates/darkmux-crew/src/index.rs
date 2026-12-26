@@ -415,13 +415,21 @@ fn populate(conn: &mut Connection) -> Result<()> {
     // Belt and braces: the delete trigger already emptied the FTS mirror.
     tx.execute("DELETE FROM skill_keywords_fts;", [])?;
 
-    // Insert skills + keywords first (roles depend on skills via FK).
+    // Insert skills + keywords first (roles depend on skills via FK). Dedupe duplicate keywords per skill (#3798).
     for skill in &skills {
         tx.execute(
             "INSERT INTO skills (id, description) VALUES (?1, ?2)",
             params![skill.id, skill.description],
         )?;
+        let mut seen_kw: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for kw in &skill.keywords {
+            if !seen_kw.insert(kw.keyword.as_str()) {
+                eprintln!(
+                    "warning: skill '{}' lists duplicate keyword '{}': duplicate skipped (#3798)",
+                    skill.id, kw.keyword
+                );
+                continue;
+            }
             tx.execute(
                 "INSERT INTO skill_keywords (skill_id, keyword, weight) VALUES (?1, ?2, ?3)",
                 params![skill.id, kw.keyword, kw.weight as f64],
@@ -476,8 +484,16 @@ fn populate(conn: &mut Connection) -> Result<()> {
                 params![role.id, target],
             )?;
         }
+        let mut seen_skills: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for skill_id in &role.skills {
             if dangling.contains(&(role.id.as_str(), skill_id.as_str())) {
+                continue;
+            }
+            if !seen_skills.insert(skill_id.as_str()) {
+                eprintln!(
+                    "warning: role '{}' lists duplicate skill '{}': duplicate skipped (#3798)",
+                    role.id, skill_id
+                );
                 continue;
             }
             tx.execute(
@@ -487,12 +503,36 @@ fn populate(conn: &mut Connection) -> Result<()> {
         }
     }
 
+    // Skip duplicate crew ids, unknown member roles, and duplicate members with warnings instead of aborting (#3798).
+    let mut seen_crew_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for crew in &crews {
+        if !seen_crew_ids.insert(crew.id.as_str()) {
+            eprintln!(
+                "warning: duplicate crew id '{}': second definition skipped (#3798)",
+                crew.id
+            );
+            continue;
+        }
         tx.execute(
             "INSERT INTO crews (id, description) VALUES (?1, ?2)",
             params![crew.id, crew.description],
         )?;
+        let mut seen_members: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for m in &crew.members {
+            if !known_role_ids.contains(m.role_id.as_str()) {
+                eprintln!(
+                    "warning: crew '{}' names unknown role '{}': member skipped (#3798)",
+                    crew.id, m.role_id
+                );
+                continue;
+            }
+            if !seen_members.insert(m.role_id.as_str()) {
+                eprintln!(
+                    "warning: crew '{}' lists duplicate member '{}': duplicate skipped (#3798)",
+                    crew.id, m.role_id
+                );
+                continue;
+            }
             tx.execute(
                 "INSERT INTO crew_members (crew_id, role_id, position) VALUES (?1, ?2, ?3)",
                 params![crew.id, m.role_id, position_str(m.position)],
@@ -730,9 +770,49 @@ fn derive_cautions(tx: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn remove_derived_index_files(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(Path::new(&sidecar));
+    }
+}
+
+fn check_index_healthy(conn: &Connection) -> Result<()> {
+    let result: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if result != "ok" {
+        anyhow::bail!("SQLite quick_check failed: {result}");
+    }
+    Ok(())
+}
+
+/// Rebuilds the derived index; if an existing file is corrupt/unreadable, deletes it and recreates fresh (#3797).
 pub fn rebuild_at(path: &Path) -> Result<()> {
-    let mut conn = open_index(path)?;
-    init_schema(&conn)?;
+    let mut conn = match open_index(path).and_then(|c| {
+        check_index_healthy(&c)?;
+        init_schema(&c)?;
+        Ok(c)
+    }) {
+        Ok(c) => c,
+        Err(_first_err) if path.exists() => {
+            remove_derived_index_files(path);
+            let c = open_index(path).with_context(|| {
+                format!(
+                    "recreating corrupt crew index at {} (this file is derived and safe to delete)",
+                    path.display()
+                )
+            })?;
+            init_schema(&c).with_context(|| {
+                format!(
+                    "initializing recreated crew index at {} (this file is derived and safe to delete)",
+                    path.display()
+                )
+            })?;
+            c
+        }
+        Err(e) => return Err(e),
+    };
     populate(&mut conn)?;
     Ok(())
 }
@@ -745,16 +825,24 @@ pub fn rebuild() -> Result<()> {
     Ok(())
 }
 
-/// (#914, #2144) Rebuilds when missing, stale or unreadable. Also gates on `darkmux_version`: builtins are embedded, so a
-/// new builtin role ships with the same `SCHEMA_VERSION` and would otherwise stay invisible.
+/// (#914, #2144, #3796) Rebuilds when missing, stale, unreadable, binary-upgraded, or when user manifests drifted.
 pub fn ensure_fresh_index(path: &Path) -> Result<()> {
     let fresh = path.exists()
         && populated_schema_version(path) == Some(SCHEMA_VERSION)
-        && populated_darkmux_version(path).as_deref() == Some(env!("CARGO_PKG_VERSION"));
+        && populated_darkmux_version(path).as_deref() == Some(env!("CARGO_PKG_VERSION"))
+        && !user_manifests_drifted(path);
     if !fresh {
         rebuild_at(path)?;
     }
     Ok(())
+}
+
+/// Returns true if any user manifest under roles/skills/crews/missions/phases was added, edited, or deleted (#3796).
+fn user_manifests_drifted(path: &Path) -> bool {
+    match status_at(path) {
+        Ok(r) => !r.added.is_empty() || !r.modified.is_empty() || !r.deleted.is_empty(),
+        Err(_) => true,
+    }
 }
 
 /// (#914) Deliberately not `PRAGMA user_version`, which `init_schema` bumps before `populate`: only a committed refill
@@ -2057,5 +2145,77 @@ mod tests {
             report.modified.iter().any(|(kind, _)| kind == "role"),
             "status must flag the role modified when the content hash differs, regardless of mtime"
         );
+    }
+
+    /// Why: #3796.
+    #[serial_test::serial]
+    #[test]
+    fn ensure_fresh_index_rebuilds_when_user_role_is_added_or_edited() {
+        let guard = CrewDirGuard::new();
+        let idx = guard.path().join("index.db");
+        ensure_fresh_index(&idx).unwrap();
+
+        write_role(guard.path(), "custom-added", "v1 desc", &[], "bail-with-explanation", None);
+        ensure_fresh_index(&idx).unwrap();
+        let conn = open_index(&idx).unwrap();
+        let desc: String = conn
+            .query_row("SELECT description FROM roles WHERE id = 'custom-added'", [], |r| r.get(0))
+            .expect("newly added role must appear after ensure_fresh_index");
+        assert_eq!(desc, "v1 desc");
+        drop(conn);
+
+        write_role(guard.path(), "custom-added", "v2 desc", &[], "bail-with-explanation", None);
+        ensure_fresh_index(&idx).unwrap();
+        let conn = open_index(&idx).unwrap();
+        let desc: String = conn
+            .query_row("SELECT description FROM roles WHERE id = 'custom-added'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(desc, "v2 desc", "edited role must be refreshed by ensure_fresh_index");
+    }
+
+    /// Why: #3797.
+    #[serial_test::serial]
+    #[test]
+    fn ensure_fresh_index_recovers_from_corrupt_index_db() {
+        let guard = CrewDirGuard::new();
+        let idx = guard.path().join("index.db");
+        std::fs::write(&idx, vec![0xDEu8, 0xAD, 0xBE, 0xEF].repeat(2048)).unwrap();
+
+        ensure_fresh_index(&idx).expect("corrupt index.db must be deleted and rebuilt");
+        let conn = open_index(&idx).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0))
+            .unwrap();
+        assert!(count > 0, "rebuilt index must contain roles");
+    }
+
+    /// Why: #3798.
+    #[serial_test::serial]
+    #[test]
+    fn rebuild_skips_duplicate_skill_keywords_duplicate_crews_and_unknown_crew_members() {
+        let guard = CrewDirGuard::new();
+        let skills_dir = guard.path().join("skills");
+        let crews_dir = guard.path().join("crews");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::create_dir_all(&crews_dir).unwrap();
+
+        std::fs::write(
+            skills_dir.join("dup-kw.json"),
+            r#"{"id":"dup-kw","description":"d","keywords":[{"keyword":"rust","weight":1.0},{"keyword":"rust","weight":2.0}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            crews_dir.join("crew-a.json"),
+            r#"{"id":"same-crew","description":"a","members":[{"role_id":"coder","position":"primary"},{"role_id":"coder","position":"support"},{"role_id":"no-such-role-3798","position":"support"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            crews_dir.join("crew-b.json"),
+            r#"{"id":"same-crew","description":"b","members":[]}"#,
+        )
+        .unwrap();
+
+        let idx = guard.path().join("index.db");
+        rebuild_at(&idx).expect("bad skill keywords and bad crews must warn and skip, not fail rebuild");
     }
 }

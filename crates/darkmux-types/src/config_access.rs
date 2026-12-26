@@ -3,11 +3,42 @@
 
 use crate::config::DarkmuxConfig;
 use std::str::FromStr;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::OnceLock;
 
 // The loaded `config.json`, production only: a test build's `config()` is empty (#811).
+// Stored behind an AtomicPtr so long-lived processes (`acp`, `serve`) can reload on preflight when
+// config.json changes on disk (#3770).
 #[cfg(not(any(test, feature = "test-support")))]
-static CONFIG: OnceLock<DarkmuxConfig> = OnceLock::new();
+static CONFIG_PTR: std::sync::atomic::AtomicPtr<DarkmuxConfig> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(not(any(test, feature = "test-support")))]
+static CONFIG_LOADED_BYTES: std::sync::Mutex<Option<Option<Vec<u8>>>> = std::sync::Mutex::new(None);
+
+/// Reloads the process's `config()` snapshot when `config.json` changed on disk since last load. Why: #3770.
+pub fn refresh_config_if_changed() {
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        // Hold the lock across read + swap so a slower reader can never overwrite a newer config (#3770).
+        let mut guard = CONFIG_LOADED_BYTES.lock().unwrap_or_else(|e| e.into_inner());
+        let path = crate::paths::resolve(crate::paths::ResolveScope::ForceUser).config;
+        let now_bytes = std::fs::read(&path).ok();
+        let ptr = CONFIG_PTR.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() || guard.as_ref() != Some(&now_bytes) {
+            let loaded = match &now_bytes {
+                Some(b) => std::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<DarkmuxConfig>(s).ok())
+                    .unwrap_or_default(),
+                None => DarkmuxConfig::default(),
+            };
+            let leaked = Box::into_raw(Box::new(loaded));
+            CONFIG_PTR.store(leaked, std::sync::atomic::Ordering::Release);
+            *guard = Some(now_bytes);
+        }
+    }
+}
 
 // (#811) The empty config a test or test-support build returns.
 #[cfg(any(test, feature = "test-support"))]
@@ -38,7 +69,15 @@ pub(crate) fn config() -> &'static DarkmuxConfig {
         EMPTY_CONFIG.get_or_init(DarkmuxConfig::default)
     }
     #[cfg(not(any(test, feature = "test-support")))]
-    CONFIG.get_or_init(DarkmuxConfig::load_resolved)
+    {
+        let ptr = CONFIG_PTR.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(cfg) = unsafe { ptr.as_ref() } {
+            return cfg;
+        }
+        refresh_config_if_changed();
+        let ptr = CONFIG_PTR.load(std::sync::atomic::Ordering::Acquire);
+        unsafe { ptr.as_ref().expect("refresh_config_if_changed initializes CONFIG_PTR") }
+    }
 }
 
 /// (#2498) Restores the config tier this guard displaced, on unwind too. Bind it to a named variable; the test and every
