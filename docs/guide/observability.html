@@ -54,20 +54,14 @@
     <h2>Open the viewer</h2>
     <p>Point any browser at the daemon's own address:</p>
 <figure class="shot">
-  <img src="../media/fleet.png" alt="The darkmux dashboard, fleet view: a headline of local tokens against zero cloud tokens, three machine cards showing an M5 Ultra, an M1 Max and a Mac mini, and a live event stream on the right." loading="lazy">
-  <figcaption>The fleet view. Local versus cloud tokens at the top, one card per machine, and every flow record streaming on the right as it lands.</figcaption>
+  <img src="../media/fleet.png" alt="The darkmux dashboard, fleet view: a headline of all tokens in the last 24 hours, three machine cards showing an M5 Ultra, an M1 Max and a Mac mini, and a live event stream on the right." loading="lazy">
+  <figcaption>The fleet view. Total tokens at the top, one card per machine, and every flow record streaming on the right as it lands.</figcaption>
 </figure>
 
     <pre><code>http://127.0.0.1:8765/</code></pre>
     <p>Because the page is served by your local daemon, it is same-origin with the data it reads: it loads your records directly, with no "connect" step, no account, and nothing uploaded. (The <code>darkmux.com/flow</code> URL from older docs now redirects to the playback <a href="../demo/">demo</a>; for your <em>live</em> data, use the daemon's own address above. Loading a remote page like <code>darkmux.com</code> against your local daemon would be blocked by the daemon's default CORS policy anyway, which is the safe default.)</p>
-    <p>The captures here come from a demo fleet, not a real machine. Each card shows:</p>
-    <ul>
-      <li><strong>Tier stripe</strong>: the colored bar on the left. Cyan = operator (manual mission/phase actions), violet = frontier (orchestrator narrative), green = local (model work).</li>
-      <li><strong>Action + handle</strong>: what happened ("dispatch.start", "dispatch.complete", "phase.review.verdict") and which entity it acted on (the role id, phase id, or mission id).</li>
-      <li><strong>Meta pills</strong>: category, tier, stage, source, model (if known), phase, session id. The <code>model</code> pill on dispatch cards shows which LMStudio model handled the work.</li>
-      <li><strong>Wall-clock graphic</strong>: for dispatch records, an SVG ring shows the duration, sweeping while the dispatch is mid-flight and frozen at the final duration once complete.</li>
-    </ul>
-    <p>A <strong>source pill</strong> in the toolbar tells you the truth about the data path: <code>live</code> (reading your daemon, Redis-aggregated if configured), <code>no daemon</code> (can't reach the daemon), or <code>replay</code> (a static fixture, as on the demo).</p>
+    <p>The captures here come from a demo fleet, not a real machine. The event list on the right has one row per record: the time, what happened, and a short preview. Select a row for its full payload; filters narrow the list.</p>
+    <p>The pill at the top says where the data comes from: <code>LIVE</code> (reading your daemon, Redis-aggregated if configured), <code>reconnecting</code> (the daemon can't be reached), or a date (a recorded day, as on the demo).</p>
   </div>
 </section>
 
@@ -76,17 +70,17 @@
     <h2>Reading a live dispatch</h2>
     <p>Run something that emits records and watch them land:</p>
 <figure class="shot">
-  <img src="../media/run-detail.png" alt="A running dispatch in the run detail view: a RUNNING pill, the route and model, an expandable prompt, MODEL metrics for turns and tokens, and SYSTEM metrics for wall clock, CPU, RAM and GPU peaks." loading="lazy">
-  <figcaption>One dispatch, still running. MODEL counts what the model did; SYSTEM counts what it cost the machine — the split answers &ldquo;are these numbers about the model, or about darkmux?&rdquo;</figcaption>
+  <img src="../media/run-detail.png" alt="A running dispatch in the run detail view: a RUNNING pill, the route and model, an expandable prompt, and MODEL metrics for turns, tool calls, active time, tokens and context." loading="lazy">
+  <figcaption>One dispatch, still running. MODEL counts what the model did; SYSTEM, further down the page, counts what it cost the machine.</figcaption>
 </figure>
 
     <pre><code>darkmux mission launch &lt;your-config&gt;         <span class="comment"># cyan: mission launch record (mints + starts the mission)</span>
 darkmux dispatch coder "..."                <span class="comment"># green: dispatch.start + (later) dispatch.complete</span>
-darkmux mission finalize &lt;your-mission-id&gt;   <span class="comment"># cyan: mission finalize + duration arc</span></code></pre>
+darkmux mission finalize &lt;your-mission-id&gt;   <span class="comment"># the mission finalize record</span></code></pre>
 
-    <p>With the viewer open as you run those commands, the records appear in order: a cyan operator-tier launch record, then a green local-tier dispatch pair (with the model pill visible on each green card), followed by the cyan mission-finalize record with its duration arc.</p>
+    <p>With the viewer open as you run those commands, the records appear in order: the mission launch, then the dispatch start and completion, then the mission finalize.</p>
 
-    <p>The records pair via <code>session_id</code>: <code>dispatch.start</code> and <code>dispatch.complete</code> share the same session id, which is how the wall-clock graphic computes duration. The viewer joins them automatically.</p>
+    <p>The records pair via <code>session_id</code>: <code>dispatch.start</code> and <code>dispatch.complete</code> share the same session id. The viewer joins them automatically.</p>
   </div>
 </section>
 
@@ -100,7 +94,7 @@ darkmux mission finalize &lt;your-mission-id&gt;   <span class="comment"># cyan:
     <pre><code>brew services start darkmux       <span class="comment"># start now + at every login</span>
 brew services restart darkmux     <span class="comment"># after `brew upgrade darkmux`</span>
 brew services stop darkmux        <span class="comment"># stop + unregister from login</span>
-brew services info darkmux        <span class="comment"># is it running? where are the logs?</span></code></pre>
+brew services info darkmux --verbose   <span class="comment"># is it running? where are the logs?</span></code></pre>
     <p>The brew service binds <code>127.0.0.1:8765</code> by default and resolves its Redis connection (if any) from <code>config.redis</code> plus the Keychain. For the production-grade always-on setup (Redis hardening, audit substrate, log rotation, daily integrity checks), see the <a href="always-on-hub.html">always-on hub guide</a>.</p>
 
     <h3>From source (manual)</h3>
@@ -111,13 +105,13 @@ darkmux serve --port 9000 --bind 127.0.0.1   <span class="comment"># override th
 
     <div class="callout warn">
       <strong>Keep the bind on loopback.</strong>
-      <p style="margin: 6px 0 0;">The daemon's data surface (flow records + the mission/phase state of whatever you're working on) is fleet-wide. Don't bind it to <code>0.0.0.0</code>. To reach the viewer from another device on your tailnet, keep the daemon on <code>127.0.0.1</code> and put Tailscale Serve in front of it (HTTPS terminated at the tailnet node, daemon untouched): see the <a href="always-on-hub.html#viewer">always-on hub guide</a>. A non-loopback bind also trips darkmux's remote-auth gate, which a browser page-load can't satisfy.</p>
+      <p style="margin: 6px 0 0;">The daemon's data surface (flow records + the mission/phase state of whatever you're working on) is fleet-wide. Don't bind it to <code>0.0.0.0</code>. To reach the viewer from another device on your tailnet, keep the daemon on <code>127.0.0.1</code> and put Tailscale Serve in front of it (HTTPS terminated at the tailnet node, daemon untouched): see the <a href="always-on-hub.html#viewer">always-on hub guide</a>. The daemon also refuses to start on a non-loopback address unless <code>serve.read_auth</code> is on with a serve token, which a browser page-load can't send.</p>
     </div>
 
     <h3>Verify it's up</h3>
     <pre><code><span class="comment"># 8765 unless you set serve.port — `darkmux doctor`'s `serve address` row prints the resolved one.</span>
 curl -s http://127.0.0.1:8765/health
-<span class="comment"># {"darkmux_version":"5.0.0","flow_schema_version":"2.1.0", ...}</span></code></pre>
+<span class="comment"># {"darkmux_version":"5.15.0","flow_schema_version":"2.10.0", ...}</span></code></pre>
     <p>Or run <code>darkmux doctor</code>: the <code>daemon: reachable</code> check reports Pass, and shows the viewer URL. It resolves the address itself, which makes it the reliable answer when you are not certain what this daemon is listening on.</p>
   </div>
 </section>
@@ -140,7 +134,7 @@ curl -s http://127.0.0.1:8765/health
     <h2>The pre-dispatch nudge</h2>
     <p>When you run <code>darkmux dispatch</code> or <code>darkmux mission launch review</code> while the daemon is off, darkmux prints a one-line stderr nudge: the daemon isn't reachable, your flow records still write to disk, and you won't see them live until you start it (<code>brew services start darkmux</code> on Homebrew, or <code>darkmux serve</code> from source).</p>
     <p>The dispatch proceeds either way: this is situational awareness, not consent-gating. You won't commit to a multi-minute dispatch only to realize the viewer would have been empty.</p>
-    <p>If you started the daemon mid-dispatch, the records that landed before you started it are still visible. The viewer fetches the whole day's file first, then opens an SSE stream for new records. No data lost.</p>
+    <p>If you started the daemon mid-dispatch, the records that landed before you started it are still visible. The viewer fetches the day's records first (up to 10,000; past that it says so), then opens an SSE stream for new ones. The files on disk keep everything.</p>
   </div>
 </section>
 
@@ -196,7 +190,7 @@ curl -s http://127.0.0.1:8765/health
       </tr>
       <tr>
         <td><code>GET /machine/status</code></td>
-        <td>Snapshot of <code>lms ps --json</code>. Backs the <code>darkmux machine status &lt;id&gt;</code> peer read (<code>MachineStatusResponse</code>).</td>
+        <td>The models resident on this machine, and the engine servers darkmux knows about. Backs the <code>darkmux machine status &lt;id&gt;</code> peer read (<code>MachineStatusResponse</code>).</td>
       </tr>
       <tr>
         <td><code>GET /machine/specs</code></td>

@@ -44,8 +44,8 @@
       <thead><tr><th>Required</th><th>Why</th></tr></thead>
       <tbody>
         <tr><td><a href="https://brew.sh">Homebrew</a></td><td>How darkmux installs.</td></tr>
-        <tr><td><a href="https://lmstudio.ai">LM Studio</a>, with at least one model downloaded and its command-line tool enabled (<code>~/.lmstudio/bin/lms bootstrap</code>)</td><td>darkmux loads and unloads models through <code>lms</code>. <code>init</code> picks your first worker model from what you have downloaded.</td></tr>
-        <tr><td>Docker: optional on macOS</td><td>On a Mac, <code>dispatch</code>, <code>lab run</code>, and missions run in macOS’s own sandbox (Seatbelt), which needs nothing installed. Docker is the opt-in: <code>darkmux config set runtime.sandbox docker</code> runs each dispatch in a small <code>darkmux-runtime</code> container, pulled on first use, with Docker running. It is the default on Linux. Client previews run in whichever sandbox is selected. <code>radio</code>, <code>doctor</code>, and the viewer need no sandbox at all.</td></tr>
+        <tr><td><a href="https://lmstudio.ai">LM Studio</a>, with at least one model downloaded and its command-line tool enabled (<code>~/.lmstudio/bin/lms bootstrap</code>)</td><td>darkmux loads and unloads models through <code>lms</code>. <code>init</code> picks your first worker model from what you have downloaded. This page uses LM Studio; for Tensorfold, Flint or your own server, see <code>darkmux init --help</code>.</td></tr>
+        <tr><td>Docker: optional on macOS</td><td>On a Mac, <code>dispatch</code>, <code>lab run</code>, and missions run in macOS’s own sandbox (Seatbelt), which needs nothing installed. Docker is the opt-in: <code>darkmux config set runtime.sandbox docker</code> runs each dispatch in a small <code>darkmux-runtime</code> container, pulled on first use, with Docker running. It is the default only on a Linux without Landlock (kernels before 6.12). Client previews run in whichever sandbox is selected. <code>radio</code>, <code>doctor</code>, and the viewer need no sandbox at all.</td></tr>
       </tbody>
     </table>
     <p>darkmux is developed and tested on Apple Silicon. Everything below was run on one.</p>
@@ -64,7 +64,7 @@ worker model: <code>qwen3.6-35b-a3b-turboquant-mlx</code> (LM Studio has it; eve
 utility model: <code>qwen3-4b-instruct-2507</code> (the registry named one LM Studio does not have; this is the closest downloaded match, edit ~/.darkmux/profiles.json to change)
 config: created at ~/.darkmux/config.json (machine_id seeded — edit to set Redis, dirs, runtime knobs)
 skills targets: ~/.claude/skills
-  installed (15): darkmux-bootstrap, darkmux-mission-debrief, darkmux-enable-audit, darkmux-add-machine, darkmux-status, darkmux-list-stacks, darkmux-list-workloads, darkmux-lab-run, darkmux-list-runs, darkmux-analyze-run, darkmux-compare-runs, darkmux-design-profile, darkmux-scan-and-suggest, darkmux-qa-review, darkmux-escalation-handler
+  installed (17): darkmux-bootstrap, darkmux-mission-debrief, darkmux-enable-audit, darkmux-add-machine, darkmux-status, darkmux-list-stacks, darkmux-list-workloads, darkmux-lab-run, darkmux-list-runs, darkmux-analyze-run, darkmux-compare-runs, darkmux-design-profile, darkmux-scan-and-suggest, darkmux-qa-review, darkmux-escalation-handler, darkmux-mod-create, darkmux-lab-notebook
 
 Next steps:
   1. First answer: <code>darkmux radio "do you have a brain?"</code>
@@ -72,7 +72,7 @@ Next steps:
   3. A first dispatch, in macOS's own sandbox (no Docker needed): <code>darkmux dispatch code-reviewer "What do you do?"</code></div>
     </div>
     <p class="session-caption">Captured 2026-08-28 on an M5 Max from a home directory with no <code>~/.darkmux</code>, LM Studio installed with a few models downloaded; the next steps are this release’s wording on a Mac. Under <code>runtime.sandbox docker</code> the third step asks for Docker running.</p>
-    <p>If Homebrew refuses the tap as untrusted, run <code>brew trust kstrat2001/tap</code> once and install again. Update later with <code>brew upgrade darkmux</code>. <code>init</code> is safe to re-run: it refreshes a skill it can prove it wrote itself, leaves an edited one alone, and never overwrites a registry or config you have edited. When an existing <code>config.json</code> lacks default settings, <code>init</code> names them and asks at the terminal before adding any; with no terminal it leaves the file alone and says how many are missing. A skill installed by an older darkmux carries no such proof, so the first re-run after upgrading reports every skill as kept rather than refreshed — <code>darkmux init --force</code> takes the new versions and discards any edits.</p>
+    <p>If Homebrew refuses the tap as untrusted, run <code>brew trust kstrat2001/tap</code> once and install again. Update later with <code>brew upgrade darkmux</code>. <code>init</code> is safe to re-run: it refreshes a skill it can prove it wrote itself, leaves an edited one alone, and never overwrites a registry or config you have edited. When an existing <code>config.json</code> lacks default settings, <code>init</code> names them and asks at the terminal before adding any; with no terminal it leaves the file alone and says how many are missing. A skill installed before darkmux 3.10 carries no such proof and is reported as kept: <code>darkmux init --force</code> takes the new version and discards any edits.</p>
   </div>
 </section>
 
@@ -127,14 +127,14 @@ user state (0):
 
 matches no registered profile</div>
     </div>
-    <p class="session-caption">Three warnings on a fresh install are normal: no flow files yet, the audit log is opt-in, and the utility model loads itself on the first dispatch. One thing is redacted: the machine’s tailnet hostname on the daemon line.</p>
+    <p class="session-caption">Two warnings on a fresh install are normal: the audit log is opt-in, and the utility model loads itself on the first dispatch. One thing is redacted: the machine’s tailnet hostname on the daemon line.</p>
   </div>
 </section>
 
 <section>
   <div class="wrap">
     <h2>Profiles</h2>
-    <p>A profile is a named loadout: which model at which context length. <code>init</code> wrote three worker profiles around the model it picked (<code>fast</code> at 32K, <code>balanced</code> at 100K, the default, and <code>deep</code> at 200K) plus a few reference profiles for the review pipeline. Nothing loads by hand: a dispatch loads what its profile declares, under the RAM budget, and never touches a model you loaded yourself.</p>
+    <p>A profile is a named loadout: which model at which context length. <code>init</code> wrote three worker profiles around the model it picked (<code>fast</code> at 32K, <code>balanced</code> at 100K, the default, and <code>deep</code> at 200K) plus one example profile for a hosted endpoint, which you can delete. Nothing loads by hand: a dispatch loads what its profile declares, under the RAM budget, and never touches a model you loaded yourself.</p>
     <div class="session">
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux profile list</span><button class="copy-btn" data-copy="darkmux profile list" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux profile scan</span><button class="copy-btn" data-copy="darkmux profile scan" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
@@ -146,7 +146,7 @@ matches no registered profile</div>
 <section>
   <div class="wrap">
     <h2>First dispatch</h2>
-    <p>A dispatch hands one role one message and lets it work with real tools, isolated in the sandbox <code>runtime.sandbox</code> names. On a Mac that is macOS’s own Seatbelt sandbox: the model can read, write, and run things in its workspace and write nothing else on your Mac. Under <code>runtime.sandbox docker</code> (the default on Linux), each dispatch runs in a fresh <code>darkmux-runtime</code> container with only its workspace mounted, gone when the dispatch ends; the first such dispatch pulls the image, and after that it is seconds. The workspace itself is the model’s to change, which is why coding missions stop at a sign-off gate before anything ships. <code>darkmux lab run quick-q</code> runs the same path as a recorded, timed run.</p>
+    <p>A dispatch hands one role one message and lets it work with real tools, isolated in the sandbox <code>runtime.sandbox</code> names. On a Mac that is macOS’s own Seatbelt sandbox: the model can read, write, and run things in its workspace and write nothing else on your Mac. Under <code>runtime.sandbox docker</code>, each dispatch runs in a fresh <code>darkmux-runtime</code> container with only its workspace mounted, gone when the dispatch ends; the first such dispatch pulls the image, and after that it is seconds. The workspace itself is the model’s to change, which is why coding missions stop at a sign-off gate before anything ships. <code>darkmux lab run quick-q</code> runs the same path as a recorded, timed run.</p>
     <div class="session">
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux dispatch code-reviewer "In two sentences, what do you do and what do you never do?"</span><button class="copy-btn" data-copy="darkmux dispatch code-reviewer &quot;In two sentences, what do you do and what do you never do?&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
       <div class="cmd-out">dispatching to model: qwen3.6-35b-a3b-turboquant-mlx
@@ -163,14 +163,13 @@ compactions:       0
 prompt tokens:     3527
 completion tokens: 277
 rest:              0ms over 0 rest(s)
-wall:              2933ms
-darkmux-runtime: trajectory → /darkmux-out/.darkmux-runtime/trajectory.jsonl</div>
+wall:              2933ms</div>
     </div>
     <p class="session-caption">Every dispatch writes a flow record and a trajectory. The message is positional; <code>git diff | darkmux dispatch pr-reviewer</code> pipes one in. With no <code>--workdir</code>, the workspace is a fresh temporary directory, as above.</p>
   </div>
 </section>
 
-<section>
+<section id="see-it-work">
   <div class="wrap">
     <h2>Watch it work</h2>
     <p>The daemon serves your flow records to a viewer in your browser: one drillable view, fleet to machine to run to tool call. It runs as a Homebrew service and comes back at login.</p>
@@ -185,11 +184,11 @@ darkmux-runtime: trajectory → /darkmux-out/.darkmux-runtime/trajectory.jsonl</
 <section>
   <div class="wrap">
     <h2>Your first mission</h2>
-    <p>A dispatch runs one role once. A mission runs a task graph: a crew of roles works the phases and the graph is live in the viewer as it goes. The built-in <code>coder-phase</code> is the dispatch-to-PR loop: a worktree, a coder, a QA review, then a stop at a sign-off gate before anything ships.</p>
+    <p>A dispatch runs one role once. A mission runs a task graph: a crew of roles works the phases and the graph is live in the viewer as it goes. The built-in <code>review</code> reads the committed changes on your branch against a set of rules. Run this inside a git repo of your own, on a branch with a commit or two:</p>
     <div class="session">
-      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux mission launch coder-phase --param workdir=/tmp/darkmux-first-mission --param base=main --param branch=darkmux/first-mission --param mission_id=first-mission</span><button class="copy-btn" data-copy="darkmux mission launch coder-phase --param workdir=/tmp/darkmux-first-mission --param base=main --param branch=darkmux/first-mission --param mission_id=first-mission" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
+      <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux radio "review this branch"</span><button class="copy-btn" data-copy="darkmux radio &quot;review this branch&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
     </div>
-    <p class="session-caption">A mission drives real dispatches for minutes, so its output is yours to generate; run it against a repo of your own and watch the graph. From the gate, you (or your agent) ship the git work, then <code>darkmux mission finalize &lt;id&gt;</code> closes it out. The whole model is in <a href="missions.html">Missions, phases, and dispatch</a>.</p>
+    <p class="session-caption">radio prints the command and asks before it runs. A mission drives real dispatches for minutes, so its output is yours to generate; watch the graph in the viewer. Another built-in, <code>coder-phase</code>, makes a code change and stops for you before anything ships: <a href="missions.html#coder-phase">how to give it a task</a>.</p>
   </div>
 </section>
 
