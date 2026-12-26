@@ -1871,6 +1871,9 @@ fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
 }
 
 fn endpoint_label(ep: &darkmux_types::ModelEndpoint) -> String {
+    if ep.unfilled_slot().is_some() {
+        return "a sample, not filled in".to_string();
+    }
     match ep.kind() {
         // The backend's own token, so a Tensorfold endpoint never reads as LM Studio. Why: #3448.
         Ok(darkmux_types::EndpointKind::Managed(backend)) => {

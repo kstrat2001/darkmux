@@ -859,16 +859,18 @@ pub fn worker_model_budget_bytes(total_ram_gb: u32) -> u64 {
     u64::from(total_ram_gb) * 1_000_000_000 * 6 / 10
 }
 
-/// A loaded model wins (the operator chose it), else the largest downloaded LLM under the budget. Why: #2038.
+/// A loaded model wins (the operator chose it), else the largest downloaded LLM under the budget. The utility
+/// model is darkmux's own load, so no choice. Why: #2038, #4010.
 pub fn choose_worker_model(
     loaded: &[String],
     available: &[engine::ModelMeta],
     total_ram_gb: u32,
+    utility: Option<&str>,
 ) -> Option<String> {
     let llms: Vec<&engine::ModelMeta> = available.iter().filter(|m| m.model_type == "llm").collect();
     for id in loaded {
         let key = darkmux_gestalt::bare_model_key(id);
-        if let Some(m) = llms.iter().find(|m| m.model_key == key) {
+        if let Some(m) = llms.iter().find(|m| m.model_key == key && utility.map(last_segment) != Some(last_segment(key))) {
             return Some(m.model_key.clone());
         }
     }
@@ -877,6 +879,10 @@ pub fn choose_worker_model(
         .filter(|m| m.size_bytes <= budget)
         .max_by_key(|m| m.size_bytes)
         .map(|m| m.model_key.clone())
+}
+
+fn last_segment(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
 }
 
 /// The model chosen, and the profiles it was put in.
@@ -893,7 +899,8 @@ fn fill_worker_model(registry: &mut RegistryEdit<'_>) -> std::result::Result<Opt
         .map(|v| v.into_iter().map(|m| m.model).collect())
         .unwrap_or_default();
     let ram_gb = darkmux_hardware::detect().total_ram_gb;
-    let Some(id) = choose_worker_model(&loaded, &available, ram_gb) else {
+    let utility = shipped_utility_binding(&text).map(|(id, _)| id);
+    let Some(id) = choose_worker_model(&loaded, &available, ram_gb, utility.as_deref()) else {
         return Err(no_worker_model_reason(ram_gb));
     };
     let filled = fill_placeholder_models(&text, &id).expect("placeholder was present");
@@ -2138,7 +2145,7 @@ mod tests {
         assert!(issues.is_empty(), "the example registry must validate clean: {issues:?}");
         let hosted = &loaded.registry.profiles["hosted-frontier"].models[0];
         assert_eq!(hosted.endpoint.as_ref().and_then(|e| e.named_id()), Some("azure-openai"));
-        assert_eq!(hosted.endpoint_kind().unwrap(), darkmux_types::EndpointKind::Unmanaged);
+        assert!(hosted.endpoint_kind().unwrap_err().to_string().contains("<your-resource>"), "unusable until filled in: #4010");
     }
 
     #[test]
@@ -2190,14 +2197,16 @@ mod tests {
     #[test]
     fn choose_prefers_a_loaded_model_then_the_largest_llm_that_fits() {
         let avail = vec![meta("small-4b", 3, "llm"), meta("big-70b", 45, "llm"), meta("huge-120b", 70, "llm"), meta("embed", 1, "embedding")];
-        assert_eq!(choose_worker_model(&["small-4b".to_string()], &avail, 128).as_deref(), Some("small-4b"));
-        assert_eq!(choose_worker_model(&[], &avail, 128).as_deref(), Some("huge-120b"));
-        assert_eq!(choose_worker_model(&[], &avail, 80).as_deref(), Some("big-70b"));
-        assert_eq!(choose_worker_model(&[], &avail, 16).as_deref(), Some("small-4b"));
-        assert_eq!(choose_worker_model(&[], &[meta("embed", 1, "embedding")], 128), None);
-        assert_eq!(choose_worker_model(&[], &[], 128), None);
+        assert_eq!(choose_worker_model(&["small-4b".to_string()], &avail, 128, None).as_deref(), Some("small-4b"));
+        assert_eq!(choose_worker_model(&[], &avail, 128, None).as_deref(), Some("huge-120b"));
+        assert_eq!(choose_worker_model(&[], &avail, 80, None).as_deref(), Some("big-70b"));
+        assert_eq!(choose_worker_model(&[], &avail, 16, None).as_deref(), Some("small-4b"));
+        assert_eq!(choose_worker_model(&[], &[meta("embed", 1, "embedding")], 128, None), None);
+        assert_eq!(choose_worker_model(&[], &[], 128, None), None);
+        assert_eq!(choose_worker_model(&["small-4b".to_string()], &avail, 128, Some("maker/small-4b")).as_deref(), Some("huge-120b"));
+        assert_eq!(choose_worker_model(&["small-4b".to_string()], &avail[..1], 128, Some("small-4b")).as_deref(), Some("small-4b"));
         // A loaded id that is not in the catalog (a namespaced identifier) still counts.
-        assert_eq!(choose_worker_model(&["darkmux:big-70b".to_string()], &avail, 128).as_deref(), Some("big-70b"));
+        assert_eq!(choose_worker_model(&["darkmux:big-70b".to_string()], &avail, 128, None).as_deref(), Some("big-70b"));
     }
 
     #[test]

@@ -12,6 +12,13 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
+## [Unreleased]
+
+### Fixed
+
+- **A fresh `darkmux init` can dispatch again.** Since 5.9.0, the sample hosted endpoint in a new `profiles.json` failed the endpoint host check, so every dispatch, mission launch and lab run refused to start until the sample was deleted. An endpoint whose `url` still has a `<your-...>` slot now refuses only the work that uses it, on existing installs too (#4010).
+- **`darkmux init` no longer picks the utility model as the worker** because darkmux had it loaded (#4010).
+
 ## [5.15.0] - 2026-12-24
 
 `lab grade` and `lab run` judge a model's tests more fairly. A test marked as a known failure no longer
