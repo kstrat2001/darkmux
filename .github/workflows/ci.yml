@@ -88,22 +88,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-test-lint:
-    name: build + test + lint (macos-latest)
-    runs-on: macos-latest
-    # (#2790) Raised 15 -> 25. The 15-minute bound was measured at ~14m25s on
-    # 2026-09-17 — 35 seconds of headroom — and the very next change to the root
-    # binary crate tripped it: PR #2791 was CANCELLED at exactly 15m01s with no
-    # step having failed, which `gh pr checks` renders indistinguishably from a
-    # real test failure. A timeout this tight stops being a runaway guard and
-    # becomes a coin flip on job scheduling; 25 still bounds a genuine hang.
-    # Raised 25 -> 40 (2026-10-28), when the isolation leak check ran as a
-    # step here and the release commit d85aab9c6 was CANCELLED at 26m48s
-    # twice with every step green. The leak check is now its own job
-    # (`leak-check`), so this job is tests (~15-18 min) and clippy (~2 min);
-    # 40 still bounds a genuine hang.
-    timeout-minutes: 40
-
+  # Decides on Linux which Mac jobs have work. Why: #4004.
+  changes:
+    name: what changed (picks the runners)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tests: ${{ steps.gate.outputs.tests }}
+      leak: ${{ steps.gate.outputs.leak }}
+      runtime: ${{ steps.gate.outputs.runtime }}
+      msrv: ${{ steps.gate.outputs.msrv }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -117,11 +111,11 @@ jobs:
       # workspace root (#463) with zero dependency on these sources, and now
       # runs as its own parallel job below with its own scoped filter, so a
       # runtime-only PR doesn't also pay for this (heavier) job.
-      - name: Detect Rust-relevant changes
+      - name: Which areas changed
         uses: dorny/paths-filter@v3
         id: filter
         with:
-          # Fail open: this job runs on ANY change except files proven inert
+          # `rust` fails open: it matches ANY change except files proven inert
           # (no Rust build embeds them and no Rust test reads them). A list of
           # what counts as Rust input would miss what the binary embeds or a
           # test reads: skills/*/SKILL.md, config.example.json, the viewer
@@ -145,6 +139,14 @@ jobs:
               - '!docs/{ENGAGEMENTS,OPERATIONS}.md'
               - '!packaging/homebrew/{darkmux.rb,README.md}'
               - '!packaging/homebrew/tap-bootstrap/**'
+              - '!docs/{index.html,media/**}'
+              - '!scripts/brand/**'
+            runtime:
+              - '{runtime/**,crates/darkmux-trajectory/**,.github/workflows/ci.yml}'
+              - '!**/CLAUDE.md'
+            msrv:
+              - '{*.rs,**/*.rs,Cargo.toml,**/Cargo.toml,Cargo.lock,**/Cargo.lock,templates/**,scripts/ci-msrv-check.sh,.github/workflows/ci.yml}'
+              - '!**/CLAUDE.md'
 
       # (#3137) Results keyed by TREE, not commit. A squash merge's commit on
       # main has the same tree as the PR merge ref that already passed this
@@ -165,25 +167,62 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/ci-tree-pass.py lookup --kind build-test-lint --workflow .github/workflows/ci.yml
 
-      - name: Which steps run
+      - name: Has this tree already passed the leak check?
+        id: tree_leak
+        if: steps.filter.outputs.rust == 'true' && github.event_name != 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-tree-pass.py lookup --kind leak-check --workflow .github/workflows/ci.yml
+
+      # The jobs below skip only on an explicit `false`. Why: #4004.
+      - name: Which jobs have work
         id: gate
         env:
           RUST: ${{ steps.filter.outputs.rust }}
+          RUNTIME: ${{ steps.filter.outputs.runtime }}
+          MSRV: ${{ steps.filter.outputs.msrv }}
           TESTS_HIT: ${{ steps.tree_tests.outputs.hit }}
+          LEAK_WANTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+          LEAK_HIT: ${{ steps.tree_leak.outputs.hit }}
         run: |
-          tests=false
-          if [ "$RUST" = "true" ] && [ "$TESTS_HIT" != "true" ]; then tests=true; fi
-          echo "tests=$tests" >> "$GITHUB_OUTPUT"
-          echo "tests+clippy: $tests (the leak check is its own job, leak-check)"
+          tests=true; leak=true; runtime=true; msrv=true
+          if [ "$RUST" = "false" ] || [ "$TESTS_HIT" = "true" ]; then tests=false; fi
+          if [ "$RUST" = "false" ] || [ "$LEAK_WANTED" = "false" ] || [ "$LEAK_HIT" = "true" ]; then leak=false; fi
+          if [ "$RUNTIME" = "false" ]; then runtime=false; fi
+          if [ "$MSRV" = "false" ]; then msrv=false; fi
+          printf '%s\n' "tests=$tests" "leak=$leak" "runtime=$runtime" "msrv=$msrv" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+  build-test-lint:
+    name: build + test + lint (macos-latest)
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.tests == 'false' && 'ubuntu-latest' || 'macos-latest' }}
+    # (#2790) Raised 15 -> 25. The 15-minute bound was measured at ~14m25s on
+    # 2026-09-17 — 35 seconds of headroom — and the very next change to the root
+    # binary crate tripped it: PR #2791 was CANCELLED at exactly 15m01s with no
+    # step having failed, which `gh pr checks` renders indistinguishably from a
+    # real test failure. A timeout this tight stops being a runaway guard and
+    # becomes a coin flip on job scheduling; 25 still bounds a genuine hang.
+    # Raised 25 -> 40 (2026-10-28), when the isolation leak check ran as a
+    # step here and the release commit d85aab9c6 was CANCELLED at 26m48s
+    # twice with every step green. The leak check is now its own job
+    # (`leak-check`), so this job is tests (~15-18 min) and clippy (~2 min);
+    # 40 still bounds a genuine hang.
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        if: needs.changes.outputs.tests != 'false'
+        uses: actions/checkout@v4
 
       - name: Install Rust stable toolchain
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt
 
       - name: Cache cargo registry + build artifacts
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         uses: Swatinem/rust-cache@v2
 
       # Format check intentionally NOT enforced yet — the codebase has
@@ -202,13 +241,13 @@ jobs:
       # running the job into its timeout. nextest does not run doctests; the
       # step after this one does.
       - name: Install cargo-nextest
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
 
       - name: Test (whole workspace)
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         run: cargo nextest run --workspace --profile ci
 
       # (#2896) The one doctest nextest skips: a `compile_fail` check that
@@ -216,11 +255,11 @@ jobs:
       # guard moved across threads let a second materialize tear the tree
       # down mid-read. ~6s warm.
       - name: Doc tests (nextest does not run them)
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         run: cargo test -q --workspace --doc
 
       - name: Clippy (whole workspace, all targets, no warnings allowed)
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         # (#3112) `darkmux-runtime-linked` has no sources of its own: its
         # library is `runtime/src`, whose tests run and are linted in the
         # runtime job against runtime/'s own dev-dependencies, which this
@@ -231,26 +270,26 @@ jobs:
       # it, with this workspace's lockfile and unified features: the lint the
       # step above leaves out, minus the test code it cannot compile here.
       - name: Clippy (the runtime as darkmux links it, library only)
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         run: cargo clippy -p darkmux-runtime-linked -- -D warnings
 
       # (#3137) The records, last, so each exists only when every step before
       # it passed. Fork PR runs upload them too; the lookup ignores those.
       - name: Record that this tree passed
         id: rec_tests
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         run: python3 scripts/ci-tree-pass.py record --kind build-test-lint --out "$RUNNER_TEMP/tree-pass-tests"
       - name: Upload the tests + clippy record
-        if: steps.gate.outputs.tests == 'true'
+        if: needs.changes.outputs.tests != 'false'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.rec_tests.outputs.name }}
           path: ${{ runner.temp }}/tree-pass-tests/record.json
           if-no-files-found: error
           retention-days: 30
-      - name: No Rust-relevant changes — pipeline skipped
-        if: steps.filter.outputs.rust != 'true'
-        run: echo "No Rust / Cargo / template / workflow changes detected; test+lint skipped (reports green)."
+      - name: Nothing to do
+        if: needs.changes.outputs.tests == 'false'
+        run: echo "Nothing to run for this change (reports green); the 'what changed' summary says why."
 
   # The execution-side isolation check (#2717), as its own job so it runs
   # beside build-test-lint instead of after it. As a step it reused that job's
@@ -273,74 +312,45 @@ jobs:
   # push whose tree already passed it skips the heavy steps.
   leak-check:
     name: isolation leak check (macos-latest)
-    runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.leak == 'false' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
 
     steps:
       - name: Checkout
+        if: needs.changes.outputs.leak != 'false'
         uses: actions/checkout@v4
 
-      # The same filter as build-test-lint's; keep the two in step.
-      - name: Detect Rust-relevant changes
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          predicate-quantifier: 'every'
-          filters: |
-            rust:
-              - '**'
-              - '!**/CLAUDE.md'
-              - '!docs/agents/**'
-              - '!{README.md,CONTRIBUTING.md,CHANGELOG.md,DISCLAIMER.md,SECURITY.md,LICENSE}'
-              - '!docs/{ENGAGEMENTS,OPERATIONS}.md'
-              - '!packaging/homebrew/{darkmux.rb,README.md}'
-              - '!packaging/homebrew/tap-bootstrap/**'
-
-      - name: Has this tree already passed the leak check?
-        id: tree_leak
-        if: steps.filter.outputs.rust == 'true' && github.event_name != 'schedule'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci-tree-pass.py lookup --kind leak-check --workflow .github/workflows/ci.yml
-
-      - name: Does the leak check run
-        id: gate
-        env:
-          RUST: ${{ steps.filter.outputs.rust }}
-          LEAK_WANTED: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci') }}
-          LEAK_HIT: ${{ steps.tree_leak.outputs.hit }}
-        run: |
-          leak=false
-          if [ "$RUST" = "true" ] && [ "$LEAK_WANTED" = "true" ] && [ "$LEAK_HIT" != "true" ]; then leak=true; fi
-          echo "leak=$leak" >> "$GITHUB_OUTPUT"
-          echo "leak check: $leak"
-
       - name: Install Rust stable toolchain
-        if: steps.gate.outputs.leak == 'true'
+        if: needs.changes.outputs.leak != 'false'
         uses: dtolnay/rust-toolchain@1.97.1
 
       - name: Cache cargo registry + build artifacts
-        if: steps.gate.outputs.leak == 'true'
+        if: needs.changes.outputs.leak != 'false'
         uses: Swatinem/rust-cache@v2
 
       - name: Isolation leak check (each test unit under a sentinel tree)
-        if: steps.gate.outputs.leak == 'true'
+        if: needs.changes.outputs.leak != 'false'
         env:
           DARKMUX_LEAK_CHECK: "1"
         run: cargo test --test state_leak_execution_guard -- --nocapture
 
       - name: Record that this tree passed the leak check
         id: rec_leak
-        if: steps.gate.outputs.leak == 'true'
+        if: needs.changes.outputs.leak != 'false'
         run: python3 scripts/ci-tree-pass.py record --kind leak-check --out "$RUNNER_TEMP/tree-pass-leak"
       - name: Upload the leak check record
-        if: steps.gate.outputs.leak == 'true'
+        if: needs.changes.outputs.leak != 'false'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.rec_leak.outputs.name }}
           path: ${{ runner.temp }}/tree-pass-leak/record.json
           if-no-files-found: error
           retention-days: 30
+      - name: Nothing to do
+        if: needs.changes.outputs.leak == 'false'
+        run: echo "Nothing to run for this change (reports green); the 'what changed' summary says why."
 
   fleet-e2e:
     name: fleet e2e (ubuntu-latest, real redis)
@@ -558,40 +568,24 @@ jobs:
 
   runtime-test-lint:
     name: runtime crate — test + lint (macos-latest)
-    runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.runtime == 'false' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 10
 
     steps:
       - name: Checkout
+        if: needs.changes.outputs.runtime != 'false'
         uses: actions/checkout@v4
 
-      # The runtime crate is EXCLUDED from the parent cargo workspace (#463 —
-      # it builds against musl in the darkmux-runtime Docker image) and is its
-      # own workspace root with its own Cargo.lock. Its one dependency on the
-      # parent tree is the path dependency crates/darkmux-trajectory (the
-      # trajectory event types it shares with the host), so this job's filter
-      # is `runtime/**` plus that crate, letting it run IN PARALLEL with
-      # `build-test-lint` above instead of appending to that job's sequential
-      # steps (the change that fixed this job's chronic near-timeout).
-      - name: Detect runtime-relevant changes
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          # `every` + one brace list: see the build-test-lint filter.
-          predicate-quantifier: 'every'
-          filters: |
-            runtime:
-              - '{runtime/**,crates/darkmux-trajectory/**,.github/workflows/ci.yml}'
-              - '!**/CLAUDE.md'
-
       - name: Install Rust stable toolchain
-        if: steps.filter.outputs.runtime == 'true'
+        if: needs.changes.outputs.runtime != 'false'
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt
 
       - name: Cache cargo registry + build artifacts
-        if: steps.filter.outputs.runtime == 'true'
+        if: needs.changes.outputs.runtime != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: runtime
@@ -606,13 +600,13 @@ jobs:
       # terminate-after instead of running the job into its timeout (two
       # runtime tests spun for 9+ minutes when a remedy was ignored).
       - name: Install cargo-nextest
-        if: steps.filter.outputs.runtime == 'true'
+        if: needs.changes.outputs.runtime != 'false'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.140
 
       - name: Test (runtime crate)
-        if: steps.filter.outputs.runtime == 'true'
+        if: needs.changes.outputs.runtime != 'false'
         run: cargo nextest run --manifest-path runtime/Cargo.toml --config-file .config/nextest.toml --profile ci
 
       # (#3112) The runtime also ships inside the darkmux binary
@@ -622,16 +616,16 @@ jobs:
       # then change what the runtime emits (`runtime/src/key_order.rs`); the
       # root's `tests/runtime_parity.rs` compares the two programs' bytes.
       - name: Test (runtime crate, as darkmux links it)
-        if: steps.filter.outputs.runtime == 'true'
+        if: needs.changes.outputs.runtime != 'false'
         run: cargo nextest run --manifest-path runtime/Cargo.toml --config-file .config/nextest.toml --profile ci --locked --features serde_json/preserve_order
 
       - name: Clippy (runtime crate, all targets, no warnings allowed)
-        if: steps.filter.outputs.runtime == 'true'
+        if: needs.changes.outputs.runtime != 'false'
         run: cargo clippy --manifest-path runtime/Cargo.toml --all-targets -- -D warnings
 
-      - name: No runtime-relevant changes — pipeline skipped
-        if: steps.filter.outputs.runtime != 'true'
-        run: echo "No runtime/ changes detected; test+lint skipped (reports green)."
+      - name: Nothing to do
+        if: needs.changes.outputs.runtime == 'false'
+        run: echo "Nothing to run for this change (reports green); the 'what changed' summary says why."
 
   # (#1793) Every `rust-version` in a manifest is a published claim: "this
   # compiles on that toolchain". Before this job nothing checked it, and when
@@ -652,7 +646,9 @@ jobs:
   # Linux check would never compile.
   msrv:
     name: MSRV — check each package on its declared rust-version (macos-latest)
-    runs-on: macos-latest
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ${{ needs.changes.outputs.msrv == 'false' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 15
     env:
       # The claim is "compiles", not "compiles without warnings on an old
@@ -661,29 +657,17 @@ jobs:
 
     steps:
       - name: Checkout
+        if: needs.changes.outputs.msrv != 'false'
         uses: actions/checkout@v4
-
-      # Source edits can break the floor too (a std API newer than the
-      # MSRV), so any Rust change in either manifest's tree runs this.
-      - name: Detect Rust-relevant changes
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          # `every` + one brace list: see the build-test-lint filter.
-          predicate-quantifier: 'every'
-          filters: |
-            rust:
-              - '{*.rs,**/*.rs,Cargo.toml,**/Cargo.toml,Cargo.lock,**/Cargo.lock,templates/**,scripts/ci-msrv-check.sh,.github/workflows/ci.yml}'
-              - '!**/CLAUDE.md'
 
       # The pinned DEV toolchain, only so `cargo metadata` can run under
       # rust-toolchain.toml. The MSRV toolchains are installed by the script.
       - name: Install Rust stable toolchain
-        if: steps.filter.outputs.rust == 'true'
+        if: needs.changes.outputs.msrv != 'false'
         uses: dtolnay/rust-toolchain@1.97.1
 
       - name: Cache cargo registry + build artifacts
-        if: steps.filter.outputs.rust == 'true'
+        if: needs.changes.outputs.msrv != 'false'
         uses: Swatinem/rust-cache@v2
         with:
           key: msrv
@@ -692,18 +676,18 @@ jobs:
             runtime -> target
 
       - name: MSRV check (workspace)
-        if: steps.filter.outputs.rust == 'true'
+        if: needs.changes.outputs.msrv != 'false'
         run: scripts/ci-msrv-check.sh Cargo.toml
 
       # runtime/ is its own workspace root with its own Cargo.lock (#463), so
       # `--workspace` at the repo root never reaches it.
       - name: MSRV check (runtime crate)
-        if: steps.filter.outputs.rust == 'true'
+        if: needs.changes.outputs.msrv != 'false'
         run: scripts/ci-msrv-check.sh runtime/Cargo.toml
 
-      - name: No Rust-relevant changes — MSRV check skipped
-        if: steps.filter.outputs.rust != 'true'
-        run: echo "No Rust-relevant changes; MSRV check skipped (reports green)."
+      - name: Nothing to do
+        if: needs.changes.outputs.msrv == 'false'
+        run: echo "Nothing to run for this change (reports green); the 'what changed' summary says why."
 
   # A `mock-dispatch-proof` nightly job was written here and withdrawn before
   # merge (#2486, #2600): `tests/mock_dispatch_proof.rs` is the only test in
