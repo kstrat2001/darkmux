@@ -3433,6 +3433,10 @@ fn endpoints_status(
     }
     let mut lines: Vec<String> = Vec::new();
     for (id, ep) in &registry.endpoints {
+        if ep.unfilled_slot().is_some() {
+            lines.push(format!("`{id}`: a sample, not filled in"));
+            continue;
+        }
         let kind = endpoint_kind_label(ep);
         let dialect = ep.resolved_dialect().map(|d| d.as_str()).unwrap_or("?");
         let credential = match ep.auth.as_ref().map(|a| a.credential_source()) {
@@ -10395,6 +10399,15 @@ mod tests {
         let mut r: darkmux_types::ProfileRegistry = serde_json::from_str(json).unwrap();
         r.materialize_endpoints();
         r
+    }
+
+    /// The registry `init` ships passes the endpoints row as it is. Why: #4010.
+    #[test]
+    fn the_shipped_sample_endpoint_is_not_a_problem() {
+        let r = materialized(include_str!("../../../profiles.example.json"));
+        let c = endpoints_status(&r, &[], &mut no_spend, REGISTRY);
+        assert_eq!(c.status, Status::Pass, "{c:?}");
+        assert!(c.message.contains("`azure-openai`: a sample, not filled in"), "{}", c.message);
     }
 
     /// Why: #3397.

@@ -2044,7 +2044,8 @@ fn a_dry_run_says_which_registry_it_would_leave_or_ask_about() {
     env.write_registry(&filled.replace(shipped_utility(), "operator/utility"));
     assert_eq!(left_by(&env), None, "a hand-set utility");
     let binding = format!("\"id\": \"{}\"", shipped_utility());
-    let served_elsewhere = filled.replace(&binding, &format!("{binding}, \"endpoint\": \"azure-openai\""));
+    let served_elsewhere = filled.replace(&binding, &format!("{binding}, \"endpoint\": \"azure-openai\""))
+        .replace("https://<your-resource>.cognitiveservices.azure.com/openai/deployments/<your-deployment>", "https://studio.local/v1");
     assert_ne!(served_elsewhere, filled);
     env.write_registry(&served_elsewhere);
     assert_eq!(left_by(&env), None, "a utility on an endpoint darkmux does not manage");
@@ -2258,4 +2259,30 @@ fn a_registry_write_that_breaks_the_file_or_changes_more_than_its_fill_is_refuse
     }
     RegistryEdit::in_place(&path).write(before, &filled, worker).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), filled);
+}
+
+/// What `init` writes on a clean machine passes the preflight every dispatch runs. Why: #4010.
+#[test]
+#[serial_test::serial]
+fn a_fresh_init_can_dispatch() {
+    darkmux_types::run_in_own_process!();
+    use darkmux_types::config_enum::Scope;
+    let env = InitEnv::new();
+    env.lms(&[model("worker-30b", 20_000_000_000, "llm"), model("qwen3-4b-instruct-2507", 2_000_000_000, "llm")], &[]);
+    init(&opts()).unwrap();
+    assert!(env.read_registry().contains("https://<your-resource>"), "the sample ships unfilled, or this proves nothing");
+    for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun] {
+        darkmux_profiles::preflight(scope).unwrap_or_else(|e| panic!("{scope:?} refuses a fresh install: {e}"));
+    }
+}
+
+/// darkmux loads the utility model itself, so finding it loaded is no operator's choice of worker. Why: #4010.
+#[test]
+#[serial_test::serial]
+fn a_loaded_utility_model_is_not_taken_as_the_worker() {
+    darkmux_types::run_in_own_process!();
+    let env = InitEnv::new();
+    let catalog = [model("worker-4gb", 4_000_000_000, "llm"), model("qwen3-4b-instruct-2507", 2_000_000_000, "llm")];
+    env.lms(&catalog, &["darkmux:qwen3-4b-instruct-2507"]);
+    assert_eq!(init(&opts()).unwrap().worker_model_filled.as_deref(), Some("worker-4gb"));
 }
