@@ -24,6 +24,8 @@ darkmux release.
 - **`dirs.audit` is retired: `audit.dir` is the one setting that moves the audit folder (#3724).** `dirs.audit` was accepted but never read. `config set dirs.audit` is now refused and names the command to use. A config that already holds the key still works: doctor and each command warn with that command. No existing audit trail moves.
 - **`config set hooks.rules` refuses a rule with an unknown or repeated key (#3723)** and leaves the file unchanged. Before, a rule with an unknown key was written, and every command that starts work then refused to run; a repeated key silently kept its last value.
 - **A named pipe where a preview recipe should be no longer freezes every preview (#3788).** It is refused, and a slow recipe no longer holds up other previews. Stopping a preview while its recipe is still being read now stops it.
+- **In darkmux's runtime image, a bash command that runs out of time is reported as timed out (#3783).** The image now has GNU coreutils. Before, the model saw `exit: -1`, sometimes with a note that the command had finished. In every sandbox, a command that exits 124 on its own before the limit, such as one that runs `timeout` itself, is no longer called a timeout.
+- **A dispatch on a Mac no longer leaves its last power reading out of `host.energy_mwh` (#3768).** Each reading now counts for the interval it measured, so a short dispatch reports more of its energy. The time after the last sample, up to about 2 seconds, is still not counted. The machine drawer's energy window uses the same rule. Records already written keep their old figures.
 
 ## [5.15.1] - 2026-12-26
 

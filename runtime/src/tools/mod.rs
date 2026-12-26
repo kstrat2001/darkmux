@@ -565,7 +565,9 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
     let exit_code = bounded.exit_code.unwrap_or(-1);
 
     // A timeout and a killed leftover mean opposite things to the model: #2215.
-    let timed_out_marker = if (used_timeout && exit_code == 124) || bounded.forced_timeout {
+    let limit = Duration::from_secs(timeout_secs);
+    let wrapper_fired = used_timeout && is_timeout_exit(exit_code, bounded.elapsed, limit);
+    let timed_out_marker = if wrapper_fired || bounded.forced_timeout {
         format!(" (TIMED OUT after {timeout_secs}s)")
     } else if bounded.killed_leftovers {
         " (this command finished, but a process it left running kept its output stream open \
@@ -581,6 +583,11 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
          --- stdout ---\n{stdout}\n\
          --- stderr ---\n{stderr}"
     ))
+}
+
+/// A command can exit 124 on its own, so the code counts only once the limit is up. Why: #3783.
+fn is_timeout_exit(exit_code: i32, elapsed: Duration, limit: Duration) -> bool {
+    exit_code == 124 && elapsed >= limit
 }
 
 /// Why slack past the tool's own timeout: #2215.
@@ -615,6 +622,8 @@ fn capped_text(stream: &CappedStream, name: &str) -> String {
 
 struct BoundedBash {
     exit_code: Option<i32>,
+    /// From before the spawn to the exit, so never shorter than `timeout`'s own clock: #3783.
+    elapsed: Duration,
     stdout: CappedStream,
     stderr: CappedStream,
     /// This runner's own deadline killed the group: the command was still running: #2215.
@@ -643,6 +652,7 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
         cmd.process_group(0);
     }
 
+    let started = Instant::now();
     let mut child = cmd.spawn()?;
     let pid = child.id();
 
@@ -675,7 +685,6 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
     }
     drop(eof_tx);
 
-    let started = Instant::now();
     let mut exit_status = None;
     let mut forced_timeout = false;
     loop {
@@ -689,6 +698,7 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
         }
         std::thread::sleep(BASH_POLL_INTERVAL);
     }
+    let elapsed = started.elapsed();
 
     if forced_timeout {
         // Why kill before the drain grace: #2215.
@@ -733,6 +743,7 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
     let stderr = take(&err_buf);
     Ok(BoundedBash {
         exit_code: exit_status.and_then(|s| s.code()),
+        elapsed,
         stdout,
         stderr,
         forced_timeout,
@@ -1398,6 +1409,42 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Why: #3783.
+    #[test]
+    fn a_124_is_darkmuxs_timeout_only_once_the_limit_is_up() {
+        let limit = Duration::from_secs(60);
+        assert!(!is_timeout_exit(124, Duration::from_secs(1), limit), "the command's own 124");
+        assert!(!is_timeout_exit(124, limit - Duration::from_millis(1), limit));
+        assert!(is_timeout_exit(124, limit, limit), "`timeout` fired");
+        assert!(!is_timeout_exit(1, limit, limit), "another code at the limit is the command's own");
+    }
+
+    /// Bites where a `timeout` is on PATH, as in the runtime image. Why: #3783.
+    #[test]
+    fn a_nested_timeout_is_the_commands_result_and_ours_is_a_failure() {
+        use crate::failure_rate::{classify_outcome, ToolOutcome};
+        let ws = fresh_workspace();
+        let run = |command: &str, secs: u64| {
+            let raw = serde_json::json!({"command": command, "timeout_seconds": secs}).to_string();
+            execute_bash(&raw, ws.path()).unwrap()
+        };
+        let own = run("exit 124", 60);
+        assert!(own.starts_with("exit: 124\n"), "{own}");
+        assert_eq!(classify_outcome("bash", &own), ToolOutcome::Reported { exit_code: 124 });
+
+        let ours = run("sleep 30", 1);
+        assert!(ours.contains("(TIMED OUT after 1s)"), "{ours}");
+        assert!(matches!(classify_outcome("bash", &ours), ToolOutcome::Failed { .. }), "{ours}");
+    }
+
+    /// busybox's `timeout` never exits 124, so the image needs GNU's. Why: #3783.
+    #[test]
+    fn the_runtime_image_installs_coreutils() {
+        let dockerfile = include_str!("../../Dockerfile");
+        let installed = dockerfile.rsplit("RUN apk add").next().unwrap().split("\n\n").next().unwrap();
+        assert!(installed.split_whitespace().any(|w| w == "coreutils"), "{installed}");
     }
 
     /// Why: #2215.

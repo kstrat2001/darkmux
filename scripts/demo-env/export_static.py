@@ -76,7 +76,7 @@ or simply run `./build.py && ./serve.py & ./export_static.py` any time before
 a release, since every fixture's "how long ago" reads relative to the moment
 `build.py` ran, not to when the fixture was last hand-touched.
 """
-import argparse, json, pathlib, re, sys, urllib.error, urllib.request
+import argparse, collections, json, pathlib, re, sys, urllib.error, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -116,6 +116,41 @@ def get_optional(base, path, headers=None):
     except urllib.error.HTTPError as e:
         print(f"  WARNING: {path} -> HTTP {e.code}, skipping this mission's graph", file=sys.stderr)
         return None
+
+
+def record_days(records):
+    """The days the demo's records span. `/flow-days` also lists a day that holds only this host's
+    telemetry, which `serve.py` drops from the records."""
+    return sorted({r["ts"][:10] for r in records if r.get("ts")})
+
+
+def stale_world(records):
+    """Why these records look like more than one build, or None. One build can cross midnight."""
+    days = record_days(records)
+    if len(days) > 2:
+        return f"the records span {len(days)} days ({', '.join(days)})"
+    starts = collections.Counter(
+        r["session_id"] for r in records if r.get("action") == "dispatch.start" and r.get("session_id"))
+    twice = sorted(sid for sid, n in starts.items() if n > 1)
+    if twice:
+        return f"{len(twice)} session(s) start twice ({', '.join(twice[:3])})"
+    return None
+
+
+def self_test():
+    """One build exports, also across midnight; two builds in one home do not."""
+    def start(day, sid):
+        return {"ts": f"{day}T00:10:00Z", "action": "dispatch.start", "session_id": sid}
+
+    one = [start("2026-09-09", "a"), start("2026-09-10", "b"),
+           {"ts": "2026-09-10T00:20:00Z", "action": "dispatch.turn", "session_id": "a"},
+           {"ts": "2026-09-10T00:20:00Z", "action": "machine.online"},
+           {"ts": "2026-09-10T00:20:00Z", "action": "machine.online"}]
+    assert stale_world(one) is None, "a build that crosses midnight exports"
+    assert "3 days" in stale_world(one + [start("2026-08-27", "c")]), "a third day is an old build"
+    assert "start twice (a)" in stale_world(one + [start("2026-09-10", "a")]), "a session starts once"
+    assert record_days(one) == ["2026-09-09", "2026-09-10"]
+    print("export_static.py self-test: all checks passed")
 
 
 def main():
@@ -201,28 +236,12 @@ def main():
             (day.get("date") if isinstance(day, dict) else day)
             for day in days_resp.get("days", [])
         ]
-        dates = [d for d in dates if d]
-        if len(dates) > 2:
-            sys.exit(
-                f"refusing to export demo spanning {len(dates)} days ({', '.join(dates)}); "
-                "rebuild the demo world cleanly with ./build.py (#3806)"
-            )
         flow_records = []
-        for date in dates:
+        for date in filter(None, dates):
             flow_records.extend(get(a.base, f"/flow/{date}")["records"])
-        seen_starts = set()
-        dup_sessions = sorted({
-            r.get("session_id")
-            for r in flow_records
-            if r.get("action") == "dispatch.start"
-            and r.get("session_id")
-            and (r.get("session_id") in seen_starts or seen_starts.add(r.get("session_id")))
-        })
-        if dup_sessions:
-            sys.exit(
-                f"refusing to export demo with duplicate dispatch.start sessions ({', '.join(dup_sessions[:3])}); "
-                "stale day files may remain — rebuild cleanly with ./build.py (#3806)"
-            )
+        refusal = stale_world(flow_records)
+        if refusal:
+            sys.exit(f"refusing to export: {refusal}. Rebuild the demo world with ./build.py (#3806)")
         flow_records.sort(key=lambda r: r.get("ts") or "")
     except urllib.error.URLError as e:
         sys.exit(f"cannot reach {a.base} ({e}). Start the demo world first: ./serve.py")
@@ -259,8 +278,11 @@ def main():
           f"{sum(1 for r in runs_resp.get('runs', []) if r.get('status') == 'running')} running)")
     print(f"wrote {OUT / 'demo-lab-runs.json'} (configured={lab_runs_resp.get('configured')})")
     print(f"wrote {OUT / 'demo-flow.jsonl'} ({len(flow_records)} records across "
-          f"{len(days_resp.get('days', []))} day(s))")
+          f"{len(record_days(flow_records))} day(s))")
 
 
 if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        self_test()
+        sys.exit(0)
     main()

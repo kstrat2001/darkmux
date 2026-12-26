@@ -244,7 +244,7 @@ fn reduce_mw(vals: &[f64]) -> MwStats {
     }
 }
 
-/// Caps a pair's dt before any left-Riemann sum, so a sleep/wake or restart gap is not billed (#2108).
+/// Caps a pair's dt before any energy or duty sum, so a sleep/wake or restart gap is not billed (#2108).
 const MAX_GAP_CADENCE_MULTIPLE: u64 = 3;
 
 /// Mirrors `telemetry_sampler::reduce_host_stats`. `configured_interval_ms` caps each pair's gap at
@@ -777,6 +777,25 @@ mod tests {
         let ring = vec![at(2000, ip(2000.0), None), at(4000, ip(60000.0), None)];
         let e_ring = reduce_host_extras(&ring, None).energy_mwh.unwrap();
         assert_eq!(e_ring, 33.333, "rolling ring must still integrate right-Riemann after tick 0 eviction");
+    }
+
+    /// Why: #2108, #3768.
+    #[test]
+    fn energy_caps_a_sleep_gap_for_interval_mean_samples_too() {
+        let eight_hours_ms = 8 * 60 * 60 * 1000;
+        let ip = Some(PowerSample::interval_rails(3600.0, 0.0, 0.0));
+        let raw = vec![at(0, ip, None), at(eight_hours_ms, ip, None)];
+        let e = reduce_host_extras(&raw, Some(5000)).energy_mwh;
+        assert_eq!(e, Some(15.0), "capped at 3x the 5000ms cadence, not the 8-hour gap");
+    }
+
+    /// Why: #3768.
+    #[test]
+    fn an_interval_mean_reading_is_not_billed_again_when_the_next_one_fails() {
+        let ip = Some(PowerSample::interval_rails(3600.0, 0.0, 0.0));
+        let raw = vec![at(0, None, None), at(1000, ip, None), at(2000, None, None)];
+        let e = reduce_host_extras(&raw, None).energy_mwh;
+        assert_eq!(e, Some(1.0), "one measured second, billed once");
     }
 
     #[test]
