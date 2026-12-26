@@ -25,7 +25,7 @@
 brew install kstrat2001/tap/darkmux
 ```
 
-Free and open source. darkmux runs AI-generated code in a sandbox that is not a hardened security boundary, so [read this first](#before-you-run-it).
+Free and open source. Code the models write runs in a sandbox on your Mac: [what it covers](#before-you-run-it).
 
 ## See it work
 
