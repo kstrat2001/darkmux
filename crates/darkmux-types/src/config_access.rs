@@ -486,6 +486,9 @@ pub fn redis_db() -> Option<u8> {
     config().redis.as_ref().and_then(|r| r.db)
 }
 
+/// Built-in default for `runtime.max_tokens_per_call`, shared by doctor and dispatch budget. Why: #2836, #3991.
+pub const DEFAULT_MAX_TOKENS_PER_CALL: u32 = 32_000;
+
 /// `env(DARKMUX_AUDIT_DIR) > config.audit.dir` (tilde-expanded), or `None`; the caller defaults it.
 pub fn audit_dir_override() -> Option<std::path::PathBuf> {
     pick_dir_override(
@@ -2677,6 +2680,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_shared_call_cap_is_the_runtimes_own_constant() {
+        let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../runtime/src/loop_runner.rs")).unwrap();
+        let declared = source.lines().find_map(|l| l.strip_prefix("const MAX_TOKENS_PER_CALL: u32 = ")?.strip_suffix(';'));
+        let declared: u32 = declared.expect("the runtime declares MAX_TOKENS_PER_CALL").replace('_', "").parse().unwrap();
+        assert_eq!(DEFAULT_MAX_TOKENS_PER_CALL, declared, "the runtime crate cannot import it: #3991");
+    }
+
     #[serial_test::serial]
     #[test]
     fn max_tokens_per_call_with_source_env_overrides_then_built_in() {
@@ -3185,6 +3196,32 @@ mod tests {
             tmp.path().join("flows"),
             "must scope under DARKMUX_HOME, not the real user home"
         );
+    }
+
+    /// Why: #3724.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::serial]
+    fn a_leftover_dirs_audit_never_moves_the_audit_folder() {
+        let k = "DARKMUX_AUDIT_DIR";
+        let prev = std::env::var(k).ok();
+        unsafe { std::env::remove_var(k) };
+        let with_leftover = |mut doc: serde_json::Value| -> DarkmuxConfig {
+            doc["dirs"]["audit"] = "/tmp/from-dirs-audit".into();
+            serde_json::from_value(doc).unwrap()
+        };
+        let resolved = |cfg: DarkmuxConfig| {
+            let _guard = set_config_for_test(cfg);
+            audit_dir_override()
+        };
+        let from_init = serde_json::to_value(DarkmuxConfig::with_defaults()).unwrap();
+        let shipped = resolved(serde_json::from_value(from_init.clone()).unwrap());
+        assert!(shipped.is_some(), "init writes `audit.dir`");
+        assert_eq!(resolved(with_leftover(from_init)), shipped, "a config `init` wrote");
+        assert_eq!(resolved(with_leftover(serde_json::json!({}))), None, "a config with no `audit` block");
+        if let Some(v) = prev {
+            unsafe { std::env::set_var(k, v) };
+        }
     }
 
     /// (#2101) The root scopes every `dirs.*` default.

@@ -487,6 +487,21 @@ fn backfill_skips_lab_session_records() {
     assert_eq!(handles, ["solo"]);
 }
 
+/// Why: #3988.
+#[test]
+fn backfill_sends_the_records_around_an_undecodable_line() {
+    let dir = TempDir::new().unwrap();
+    let now = current_epoch_secs();
+    let line = |handle: &str| serde_json::json!({"ts": ts_utc_at(now - 10), "action": "dispatch.tool", "handle": handle}).to_string();
+    let body = [line("before").as_bytes(), b"\n\xff\xfe\n", line("after").as_bytes()].concat();
+    std::fs::write(dir.path().join(format!("{}.jsonl", day_utc_at(now))), body).unwrap();
+    let since = ts_utc_at(now - 60);
+    let lines = Backfill { dir: dir.path(), now_secs: now, since: &since, own_uid: None, skip_identity: "", cap: None }.lines();
+    let handles: Vec<String> =
+        lines.iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["handle"].as_str().unwrap().to_string()).collect();
+    assert_eq!(handles, ["before", "after"]);
+}
+
 /// Why: #2101, #3210.
 #[test]
 fn backfill_skips_heartbeats_and_still_sends_the_rest() {

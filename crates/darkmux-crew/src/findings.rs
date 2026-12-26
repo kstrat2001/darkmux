@@ -432,66 +432,69 @@ pub fn sync_at(flows_dir: &Path, store_root: &Path, since: Option<&str>) -> Resu
     day_files.sort();
 
     for path in day_files {
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in content.lines() {
-            let Some(rec) = darkmux_flow::reader::parse_value(line) else {
-                continue;
-            };
-            if darkmux_flow::reader::action_of(&rec) != Some(darkmux_flow::FlowAction::DispatchTool) {
-                continue;
-            }
-            let Some(darkmux_flow::Payload::DispatchTool(payload)) = darkmux_flow::reader::payload_of(&rec) else {
-                continue;
-            };
-            if !is_finding_tool(&payload.tool_name) || payload.ok != Some(true) {
-                continue;
-            }
-            report.scanned += 1;
-            let Some(emitted) = payload.emitted.as_ref() else {
-                report.skipped_no_emission += 1;
-                continue;
-            };
-            let (Some(execution), Some(seq)) = (
-                store_address_of(&rec)
-                    .filter(|d| is_safe_execution_segment(d)),
-                payload.emit_seq,
-            ) else {
-                // No usable `<execution>/<seq>`: counted in the same bucket as a pre-1.33.0 call, never silently dropped.
-                report.skipped_no_emission += 1;
-                continue;
-            };
-            let record = build_record(
-                &execution,
-                seq,
-                rec.get("ts").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                payload.tool_name.as_str(),
-                Proposer {
-                    handle: rec.get("handle").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    model: rec.get("model").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
-                    machine_id: rec
-                        .get("machine_id")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                },
-                Scope {
-                    // Top-level on the flow record, never in `payload.context` (#2288); `step_id` is stamped into the payload
-                    // (#1483), with the top level as fallback.
-                    mission_id: str_field(&rec, "mission_id"),
-                    phase_id: str_field(&rec, "phase_id"),
-                    step_id: payload.step_id.clone().or_else(|| str_field(&rec, "step_id")),
-                },
-                payload.context.clone(),
-                emitted.clone(),
-            );
-            match materialize(store_root, &record)? {
-                Materialized::Created => report.created += 1,
-                Materialized::AlreadyPresent => report.present += 1,
-            }
-        }
+        let mut stored = Ok(());
+        let _ = darkmux_flow::reader::for_each_record(&path, |rec| {
+            stored = sync_call(store_root, rec, &mut report);
+            if stored.is_err() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        });
+        stored?;
     }
     Ok(report)
+}
+
+/// Stores one record's finding, when it is an accepted finding call.
+fn sync_call(store_root: &Path, rec: &serde_json::Value, report: &mut SyncReport) -> Result<()> {
+    if darkmux_flow::reader::action_of(rec) != Some(darkmux_flow::FlowAction::DispatchTool) {
+        return Ok(());
+    }
+    let Some(darkmux_flow::Payload::DispatchTool(payload)) = darkmux_flow::reader::payload_of(rec) else {
+        return Ok(());
+    };
+    if !is_finding_tool(&payload.tool_name) || payload.ok != Some(true) {
+        return Ok(());
+    }
+    report.scanned += 1;
+    let Some(emitted) = payload.emitted.as_ref() else {
+        report.skipped_no_emission += 1;
+        return Ok(());
+    };
+    let (Some(execution), Some(seq)) = (
+        store_address_of(rec)
+            .filter(|d| is_safe_execution_segment(d)),
+        payload.emit_seq,
+    ) else {
+        // No usable `<execution>/<seq>`: counted in the same bucket as a pre-1.33.0 call, never silently dropped.
+        report.skipped_no_emission += 1;
+        return Ok(());
+    };
+    let record = build_record(
+        &execution,
+        seq,
+        rec.get("ts").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        payload.tool_name.as_str(),
+        Proposer {
+            handle: rec.get("handle").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            model: rec.get("model").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            machine_id: rec
+                .get("machine_id")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        },
+        Scope {
+            // Top-level on the flow record, never in `payload.context` (#2288); `step_id` is stamped into the payload
+            // (#1483), with the top level as fallback.
+            mission_id: str_field(rec, "mission_id"),
+            phase_id: str_field(rec, "phase_id"),
+            step_id: payload.step_id.clone().or_else(|| str_field(rec, "step_id")),
+        },
+        payload.context.clone(),
+        emitted.clone(),
+    );
+    match materialize(store_root, &record)? {
+        Materialized::Created => report.created += 1,
+        Materialized::AlreadyPresent => report.present += 1,
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -832,6 +835,30 @@ mod tests {
             "mission_id": "crawl-1", "payload": payload,
         })
         .to_string()
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn sync_at_stores_the_findings_around_an_undecodable_line() {
+        let tmp = TempDir::new().unwrap();
+        let (flows, store) = (tmp.path().join("flows"), tmp.path().join("findings"));
+        let found = |sess: &str| flow_line(sess, "create_finding", true, Some(serde_json::json!({"file": "a.ts"})), Some(1));
+        std::fs::create_dir_all(&flows).unwrap();
+        let body = [found("sess-a").as_bytes(), b"\n\xff\xfe\n", found("sess-b").as_bytes(), b"\n"].concat();
+        std::fs::write(flows.join("2026-09-03.jsonl"), body).unwrap();
+        let r = sync_at(&flows, &store, None).unwrap();
+        assert_eq!((r.scanned, r.created), (2, 2), "{r:?}");
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn sync_at_reports_a_store_it_cannot_write() {
+        let tmp = TempDir::new().unwrap();
+        let flows = tmp.path().join("flows");
+        write_day(&flows, "2026-09-03.jsonl", &[flow_line("sess-a", "create_finding", true, Some(serde_json::json!({"file": "a.ts"})), Some(1))]);
+        let store = tmp.path().join("a-file");
+        std::fs::write(&store, "").unwrap();
+        assert!(sync_at(&flows, &store, None).is_err());
     }
 
     #[test]

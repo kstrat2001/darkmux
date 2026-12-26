@@ -156,8 +156,6 @@ pub fn aggregate_records_emitted(lines: &[(FlowRecord, u64)], mission_id: &str, 
 /// Streams the day files in the mission's window and pre-filters lines on substrings before parsing: a whole
 /// read cost ~370ms on a 44 MB file, and every bare dispatch pays it. Why: #2426.
 pub fn records_emitted_for_mission(mission_id: &str, mission_created_ts: u64, finalize_secs: i64) -> (RecordsEmitted, Vec<String>) {
-    use std::io::BufRead;
-
     let dir = darkmux_flow::flows_dir();
     let mut day_files_searched: Vec<String> = Vec::new();
     let mut lines: Vec<(FlowRecord, u64)> = Vec::new();
@@ -185,21 +183,14 @@ pub fn records_emitted_for_mission(mission_id: &str, mission_created_ts: u64, fi
 
         for (stem, path) in day_paths {
             day_files_searched.push(stem);
-            let Ok(file) = std::fs::File::open(&path) else { continue };
-            for line in std::io::BufReader::new(file).lines() {
-                let Ok(raw) = line else { continue };
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    continue;
+            let _ = darkmux_flow::reader::for_each_utf8_line(&path, |line| {
+                if line.contains(mission_id) || line.contains(FlowAction::MachineTelemetry.as_str()) {
+                    let rec = darkmux_flow::reader::parse_record(line);
+                    let counted = rec.filter(|r| r.mission_id.as_deref() == Some(mission_id) || r.action == FlowAction::MachineTelemetry);
+                    lines.extend(counted.map(|r| (r, line.trim().len() as u64)));
                 }
-                if !trimmed.contains(mission_id) && !trimmed.contains(FlowAction::MachineTelemetry.as_str()) {
-                    continue;
-                }
-                let Some(rec) = darkmux_flow::reader::parse_record(trimmed) else { continue };
-                if rec.mission_id.as_deref() == Some(mission_id) || rec.action == FlowAction::MachineTelemetry {
-                    lines.push((rec, trimmed.len() as u64));
-                }
-            }
+                std::ops::ControlFlow::Continue(())
+            });
         }
     }
 
@@ -507,6 +498,11 @@ mod tests {
             }));
         }
         write_day_jsonl(tmp.path(), "2023-11-14", &lines);
+        // An undecodable line and a day that cannot be read cost only themselves. Why: #3988.
+        let day = tmp.path().join("2023-11-14.jsonl");
+        let torn = [b"\xff\xfe\n".as_slice(), &std::fs::read(&day).unwrap()].concat();
+        std::fs::write(&day, torn).unwrap();
+        std::fs::create_dir(tmp.path().join("2023-11-15.jsonl")).unwrap();
 
         let prev = std::env::var("DARKMUX_FLOWS_DIR").ok();
         // SAFETY: serialized via #[serial_test::serial].

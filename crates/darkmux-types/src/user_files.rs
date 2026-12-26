@@ -1260,12 +1260,21 @@ pub fn config_retired(path: &str) -> Option<String> {
     crate::config::RETIRED_SETTINGS.iter().find(|r| r.key == path).map(|r| r.line.to_string())
 }
 
+/// A retired `line` with its `<value>` slot filled, shell-quoted, so the command it names can be pasted. A blank
+/// or non-string value leaves the slot. Why: #3724.
+pub fn retired_line_with(line: &str, value: Option<&str>) -> String {
+    match value.filter(|v| !v.trim().is_empty()) {
+        Some(v) => line.replace("<value>", &format!("'{}'", escape_text(v).replace('\'', r"'\''"))),
+        None => line.to_string(),
+    }
+}
+
 /// A retired key at a value that changes nothing: it only warns. Why: #3057.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftoverWarning {
     /// The dotted key (`remote`, `runtime.log_level`).
     pub key: String,
-    /// What removed it and what to do: the key's [`config_retired`] line.
+    /// What removed it and what to do: the key's [`config_retired`] line, its value filled in.
     pub line: String,
 }
 
@@ -1328,7 +1337,10 @@ pub fn config_check_text(path: &Path, text: &str) -> ConfigCheck {
         warnings = quiet
             .into_iter()
             .filter_map(|k| match k.issue {
-                Issue::Retired(line) => Some(LeftoverWarning { key: k.path, line }),
+                Issue::Retired(line) => {
+                    let line = retired_line_with(&line, value_at(&doc, &k.path).and_then(Value::as_str));
+                    Some(LeftoverWarning { key: k.path, line })
+                }
                 _ => None,
             })
             .collect();

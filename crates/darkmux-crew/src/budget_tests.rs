@@ -392,11 +392,11 @@ fn a_usage_record_without_a_prompt_count_has_an_unknown_spend() {
         .to_string()
     };
     let partial = rec(serde_json::json!({"endpoint_id": "azure", "token_source": "provider", "completion_tokens": 12}));
-    assert_eq!(parse_entry(partial.as_bytes()).map(|e| e.2), Some(Spend::partial(12)), "the known half is kept as a lower bound");
+    assert_eq!(parse_entry(Path::new("day.jsonl"), partial.as_bytes()).map(|e| e.2), Some(Spend::partial(12)), "the known half is kept as a lower bound");
     let absent = rec(serde_json::json!({"endpoint_id": "azure", "token_source": "absent"}));
-    assert_eq!(parse_entry(absent.as_bytes()).map(|e| e.2), Some(Spend::partial(0)), "no usage at all is unknown too");
+    assert_eq!(parse_entry(Path::new("day.jsonl"), absent.as_bytes()).map(|e| e.2), Some(Spend::partial(0)), "no usage at all is unknown too");
     let whole = rec(serde_json::json!({"endpoint_id": "azure", "prompt_tokens": 90, "completion_tokens": 12}));
-    assert_eq!(parse_entry(whole.as_bytes()).map(|e| e.2), Some(Spend::full(102)));
+    assert_eq!(parse_entry(Path::new("day.jsonl"), whole.as_bytes()).map(|e| e.2), Some(Spend::full(102)));
 }
 
 #[test]

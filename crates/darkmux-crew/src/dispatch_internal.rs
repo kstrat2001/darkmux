@@ -4593,8 +4593,8 @@ fn tailer_endpoint_id(target: Option<&crate::target::Target>) -> Option<String> 
     target.and_then(|t| t.endpoint.named_id().map(str::to_string))
 }
 
-/// What a container turn with no usage is charged when `runtime.max_tokens_per_call` is unset.
-const RUNTIME_MAX_TOKENS_PER_CALL: u32 = 10_000;
+/// What a container turn with no usage is charged when `runtime.max_tokens_per_call` is unset. Why: #3991.
+const RUNTIME_MAX_TOKENS_PER_CALL: u32 = darkmux_types::config_access::DEFAULT_MAX_TOKENS_PER_CALL;
 
 fn dispatch_cap_for(
     target: Option<&crate::target::Target>,

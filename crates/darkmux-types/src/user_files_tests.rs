@@ -687,7 +687,7 @@ fn every_historical_config_key_is_named_as_retired() {
         "orchestrator": "claude",
         "gh": {"enabled": true, "allowed": []},
         "review": {"judge_concurrency": 2, "judge_fail_on_any_skip": true},
-        "dirs": {"notebook": "/n", "openclaw_config": "/o", "runtime_agents": "/r", "crew": "/c"},
+        "dirs": {"notebook": "/n", "openclaw_config": "/o", "runtime_agents": "/r", "crew": "/c", "audit": "/a"},
         "radio": {"router_profile": "p"},
         "remote": {"max_tokens_per_execution": 1, "stage_budget_policy": "warn", "concurrent_cap": 2},
         "runtime": {"telemetry_record_every_samples": 5, "daemon_auth_enabled": true, "log_level": "debug"},
@@ -697,7 +697,7 @@ fn every_historical_config_key_is_named_as_retired() {
     let not_retired: Vec<String> =
         keys.iter().filter(|k| !matches!(k.issue, Issue::Retired(_))).map(ToString::to_string).collect();
     assert!(not_retired.is_empty(), "{not_retired:#?}");
-    assert_eq!(keys.len(), 13, "the retired `remote` block is one key: {keys:#?}");
+    assert_eq!(keys.len(), 14, "the retired `remote` block is one key: {keys:#?}");
     let msg: String = keys.iter().map(|k| format!("{k}\n")).collect();
     for says in ["`gh`: renamed to `cmd`", "`orchestrator`: removed", "`remote`: removed in 5.0 (#3035)", "host_sampler_interval_ms", "`runtime.daemon_auth_enabled`: replaced in 5.0 (#2988) by `serve.token_keychain`", "`dirs.crew`: removed in 5.0", "DARKMUX_HOME", "`runtime.log_level`: removed in 5.0", "`machine_rollup`: removed in 5.0"] {
         assert!(msg.contains(says), "{says}: {msg}");
@@ -914,6 +914,23 @@ fn a_harmless_leftover_beside_an_unsafe_one_still_warns() {
     assert!(refusal.contains("`remote`") && !refusal.contains("log_level"), "{refusal}");
 }
 
+/// Why: #3724.
+#[test]
+fn a_leftover_dirs_audit_warns_with_the_command_that_sets_audit_dir() {
+    for (written, command) in [
+        ("/vol/audit", "`darkmux config set audit.dir '/vol/audit'`"),
+        ("~/it's here", r"`darkmux config set audit.dir '~/it'\''s here'`"),
+        (" ", "`darkmux config set audit.dir <value>`"),
+    ] {
+        let check = config_check(json!({"dirs": {"audit": written}}));
+        assert_eq!(check.refusal, None, "{written}: the file still starts work");
+        assert_eq!(warned(&check), ["dirs.audit"]);
+        let line = check.warnings[0].to_string();
+        assert!(line.contains(command), "{written}: {line}");
+        assert!(line.contains("stay where they are"), "{line}");
+    }
+}
+
 /// A genuinely unknown key is not a leftover: it refuses as before.
 #[test]
 fn an_unknown_key_beside_a_harmless_leftover_still_refuses() {
@@ -934,6 +951,7 @@ fn each_retired_key_is_judged_by_its_value() {
         ("machine_rollup.enabled", json!(false)),
         ("machine_rollup.period_seconds", json!(60)),
         ("dirs.ack", json!("/any/where")),
+        ("dirs.audit", json!("/any/where")),
         ("dirs.notebook", json!("/any/where")),
         ("radio.router_profile", json!("p")), // flow-action-guard:allow a retired config key, asserted by name
         ("remote.step_budget_policy", json!("wait")),

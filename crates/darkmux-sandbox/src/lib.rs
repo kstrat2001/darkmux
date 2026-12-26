@@ -168,9 +168,12 @@ pub struct SandboxHandle {
 /// Whether a start was refused because another sandbox holds the name, read from the backend's own message.
 /// Exit 125 alone is no proof: `docker run` also exits 125 when it loses a container still running. Why: #3972.
 pub fn refused_for_taken_name(handle: &SandboxHandle, status: &std::process::ExitStatus, stderr: &str) -> bool {
-    if status.code() != Some(125) {
-        return false;
-    }
+    status.code() == Some(125) && says_name_taken(handle, stderr)
+}
+
+/// The same message with no exit code read, for a `create`: no program runs in one, so its stderr is the backend's
+/// own, and Docker's exits 1 for a taken name. Why: #3971.
+pub fn says_name_taken(handle: &SandboxHandle, stderr: &str) -> bool {
     let id = &handle.id;
     let refusal = match handle.backend {
         BackendKind::Docker => {
@@ -661,6 +664,8 @@ mod tests {
         assert!(!ended(BackendKind::Docker, "1", conflict), "a program's own output is not a refusal");
         assert!(!ended(BackendKind::Docker, "125", "error waiting for container: unexpected EOF"));
         assert!(!ended(BackendKind::Docker, "125", &conflict.replace("darkmux-a", "darkmux-ab")));
+        let handle = SandboxHandle { backend: BackendKind::Docker, id: "darkmux-a".into() };
+        assert!(says_name_taken(&handle, conflict), "a `docker create` says it with another exit code (#3971)");
     }
 
     /// The scripts' own words, so rewording one breaks this. Why: #3972.
