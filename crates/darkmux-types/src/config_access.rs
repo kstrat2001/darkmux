@@ -486,16 +486,12 @@ pub fn redis_db() -> Option<u8> {
     config().redis.as_ref().and_then(|r| r.db)
 }
 
-/// `env(DARKMUX_AUDIT_DIR) > config.audit.dir > config.dirs.audit` (tilde-expanded), or `None`; the caller defaults it. Why: #3724.
+/// `env(DARKMUX_AUDIT_DIR) > config.audit.dir` (tilde-expanded), or `None`; the caller defaults it.
 pub fn audit_dir_override() -> Option<std::path::PathBuf> {
-    let cfg = config();
-    let from_config = cfg
-        .audit
-        .as_ref()
-        .and_then(|a| a.dir.as_deref())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| cfg.dirs.as_ref().and_then(|d| d.audit.as_deref()));
-    pick_dir_override(env_str("DARKMUX_AUDIT_DIR"), from_config)
+    pick_dir_override(
+        env_str("DARKMUX_AUDIT_DIR"),
+        config().audit.as_ref().and_then(|a| a.dir.as_deref()),
+    )
 }
 /// `DARKMUX_AUDIT_DIR` set, or `config.audit.enabled`. No `DARKMUX_AUDIT_ENABLED`: setting the dir is the env path.
 pub fn audit_enabled() -> bool {
@@ -3191,6 +3187,32 @@ mod tests {
         );
     }
 
+    /// Why: #3724.
+    #[cfg(feature = "test-support")]
+    #[test]
+    #[serial_test::serial]
+    fn a_leftover_dirs_audit_never_moves_the_audit_folder() {
+        let k = "DARKMUX_AUDIT_DIR";
+        let prev = std::env::var(k).ok();
+        unsafe { std::env::remove_var(k) };
+        let with_leftover = |mut doc: serde_json::Value| -> DarkmuxConfig {
+            doc["dirs"]["audit"] = "/tmp/from-dirs-audit".into();
+            serde_json::from_value(doc).unwrap()
+        };
+        let resolved = |cfg: DarkmuxConfig| {
+            let _guard = set_config_for_test(cfg);
+            audit_dir_override()
+        };
+        let from_init = serde_json::to_value(DarkmuxConfig::with_defaults()).unwrap();
+        let shipped = resolved(serde_json::from_value(from_init.clone()).unwrap());
+        assert!(shipped.is_some(), "init writes `audit.dir`");
+        assert_eq!(resolved(with_leftover(from_init)), shipped, "a config `init` wrote");
+        assert_eq!(resolved(with_leftover(serde_json::json!({}))), None, "a config with no `audit` block");
+        if let Some(v) = prev {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+
     /// (#2101) The root scopes every `dirs.*` default.
     #[serial_test::serial]
     #[test]
@@ -4700,39 +4722,6 @@ mod tests {
             match prev {
                 Some(v) => std::env::set_var(k, v),
                 None => std::env::remove_var(k),
-            }
-        }
-    }
-
-    /// Why: #3724.
-    #[cfg(feature = "test-support")]
-    #[test]
-    #[serial_test::serial]
-    fn audit_dir_override_reads_dirs_audit_and_prefers_audit_dir() {
-        let prev = std::env::var("DARKMUX_AUDIT_DIR").ok();
-        unsafe { std::env::remove_var("DARKMUX_AUDIT_DIR") };
-
-        let cfg: DarkmuxConfig =
-            serde_json::from_value(serde_json::json!({"dirs": {"audit": "/tmp/from-dirs-audit"}})).unwrap();
-        {
-            let _guard = set_config_for_test(cfg);
-            assert_eq!(audit_dir_override(), Some(std::path::PathBuf::from("/tmp/from-dirs-audit")));
-        }
-
-        let cfg_both: DarkmuxConfig = serde_json::from_value(serde_json::json!({
-            "dirs": {"audit": "/tmp/from-dirs-audit"},
-            "audit": {"dir": "/tmp/from-audit-dir"}
-        }))
-        .unwrap();
-        {
-            let _guard = set_config_for_test(cfg_both);
-            assert_eq!(audit_dir_override(), Some(std::path::PathBuf::from("/tmp/from-audit-dir")));
-        }
-
-        unsafe {
-            match prev {
-                Some(v) => std::env::set_var("DARKMUX_AUDIT_DIR", v),
-                None => std::env::remove_var("DARKMUX_AUDIT_DIR"),
             }
         }
     }

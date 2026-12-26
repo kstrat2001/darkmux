@@ -5857,32 +5857,34 @@ fn integrity_check_exits_3_for_an_emptied_day_file_and_for_a_dropped_write() {
 
 /// Why: #3987.
 #[test]
-fn integrity_check_exits_1_when_auditing_enabled_but_no_files_exist() {
-    let audit = TempDir::new().unwrap();
-    let flows = TempDir::new().unwrap();
-    let out = darkmux_cmd()
-        .env("DARKMUX_AUDIT_DIR", audit.path())
-        .env("DARKMUX_FLOWS_DIR", flows.path())
-        .args(["flow", "integrity-check"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("no audit files exist"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn integrity_check_exits_1_only_when_auditing_is_on_and_nothing_was_recorded() {
+    let home = TempDir::new().unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = darkmux_cmd();
+        cmd.env("DARKMUX_HOME", home.path()).args(["flow", "integrity-check"]).args(args);
+        cmd
+    };
+    // Set at all, the variable turns auditing on.
+    let check = |args: &[&str]| command(args).env("DARKMUX_AUDIT_DIR", home.path().join("audit")).output().unwrap();
+    let off = command(&[]).output().unwrap();
+    assert_eq!(off.status.code(), Some(0), "auditing is off: {}", String::from_utf8_lossy(&off.stderr));
+    assert!(String::from_utf8_lossy(&off.stdout).contains("no audit files under"));
 
-    let out_json = darkmux_cmd()
-        .env("DARKMUX_AUDIT_DIR", audit.path())
-        .env("DARKMUX_FLOWS_DIR", flows.path())
-        .args(["flow", "integrity-check", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(out_json.status.code(), Some(1));
-    let v: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
-    assert_eq!(v["reports"].as_array().unwrap().len(), 0);
-    assert!(String::from_utf8_lossy(&out_json.stderr).contains("no audit files exist"));
+    for args in [&[][..], &["--json"][..]] {
+        let on = check(args);
+        let stderr = String::from_utf8_lossy(&on.stderr);
+        assert_eq!(on.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("no audit files exist"), "{args:?}: {stderr}");
+    }
+    let v: serde_json::Value = serde_json::from_slice(&check(&["--json"]).stdout).unwrap();
+    assert_eq!(v, serde_json::json!({"reports": [], "dropped_writes": []}));
+
+    let today = darkmux_flow::day_utc_now();
+    fs::create_dir_all(home.path().join("flows")).unwrap();
+    let breadcrumb = format!("{{\"ts\":\"{today}T00:00:00Z\",\"action\":\"audit.write_failed\",\"category\":\"audit\",\"level\":\"error\"}}\n");
+    fs::write(home.path().join("flows").join(format!("{today}.jsonl")), breadcrumb).unwrap();
+    let dropped = check(&[]);
+    assert_eq!(dropped.status.code(), Some(3), "a dropped write is an incomplete trail: {}", String::from_utf8_lossy(&dropped.stderr));
 }
 
 /// Why: #3650.

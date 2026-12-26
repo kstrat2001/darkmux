@@ -140,6 +140,8 @@ pub enum FlowCmd {
     /// trail is incomplete: a day file's chain restarted (it was emptied,
     /// cut to whitespace, or its first line set aside), or the local flow
     /// files record dropped audit writes over the days the trail covers.
+    /// Exits with status 1 when the check could not run: the audit folder
+    /// cannot be read, or auditing is on and it holds no audit files.
     #[command(name = "integrity-check")]
     IntegrityCheck {
         /// Restrict the walk to a single file path. Useful when the
@@ -528,77 +530,60 @@ fn print_dropped_writes(dropped: &[flow::DroppedAuditWrites]) {
 
 fn print_integrity_check(path: Option<std::path::PathBuf>, json: bool) -> Result<()> {
     let (reports, dropped) = integrity_walk(path.as_deref())?;
-
-    let empty_while_enabled = path.is_none()
-        && reports.is_empty()
-        && dropped.is_empty()
-        && darkmux_types::config_access::audit_enabled();
-    let exit_code = if empty_while_enabled {
-        1
-    } else {
-        flow::integrity_exit_code(&reports, &dropped)
-    };
+    let audit_enabled = darkmux_types::config_access::audit_enabled();
+    let missing = flow::audit_trail_missing(&reports, &dropped, audit_enabled);
 
     use darkmux_types::style;
     if json {
         style::set_colorize_override(Some(false));
         cli_json::emit(&IntegrityCheckOutput { reports: &reports, dropped_writes: &dropped })?;
-        if empty_while_enabled {
-            eprintln!(
-                "darkmux flow integrity-check — auditing is enabled, but no audit files exist under {}",
-                flow::audit_dir().display()
-            );
-        }
-    } else if empty_while_enabled {
-        eprintln!(
-            "{}",
-            style::error(&format!(
-                "darkmux flow integrity-check — auditing is enabled, but no audit files exist under {}",
-                flow::audit_dir().display()
-            ))
-        );
-    } else if reports.is_empty() && dropped.is_empty() {
-        println!(
-            "{}",
-            style::dim(&format!(
-                "darkmux flow integrity-check — no audit files under {}",
-                flow::audit_dir().display()
-            ))
-        );
     } else {
-        for r in &reports {
-            let status = if r.chain_valid {
-                style::success("✓ valid")
-            } else {
-                style::error("✗ BROKEN")
-            };
-            println!(
-                "{status}  {}  {}",
-                r.path,
-                style::dim(&format!("({} record(s))", r.records_checked))
-            );
-            print_torn_tails(r);
-            if r.chain_restarted {
-                println!(
-                    "{}",
-                    style::warn("       chain restarted: the file was found cut (emptied, whitespace only, or its first line set aside), so the chain above covers only what was written after")
-                );
-            }
-            if !r.chain_valid {
-                if let Some(line) = r.break_at_line {
-                    println!("{}", style::error(&format!("       chain break at line {line}")));
-                }
-                if let Some(reason) = r.break_reason.as_ref() {
-                    println!("{}", style::error(&format!("       reason: {reason}")));
-                }
-            }
-        }
+        print_integrity_reports(&reports);
         print_dropped_writes(&dropped);
     }
+    let nothing = || format!("darkmux flow integrity-check: {}", flow::no_audit_files_line(audit_enabled, &flow::audit_dir().display().to_string()));
+    if missing {
+        eprintln!("{}", style::error(&nothing()));
+        std::process::exit(1);
+    }
+    if !json && reports.is_empty() && dropped.is_empty() {
+        println!("{}", style::dim(&nothing()));
+    }
 
-    match exit_code {
+    match flow::integrity_exit_code(&reports, &dropped) {
         0 => Ok(()),
         code => std::process::exit(code),
+    }
+}
+
+fn print_integrity_reports(reports: &[flow::IntegrityReport]) {
+    use darkmux_types::style;
+    for r in reports {
+        let status = if r.chain_valid {
+            style::success("✓ valid")
+        } else {
+            style::error("✗ BROKEN")
+        };
+        println!(
+            "{status}  {}  {}",
+            r.path,
+            style::dim(&format!("({} record(s))", r.records_checked))
+        );
+        print_torn_tails(r);
+        if r.chain_restarted {
+            println!(
+                "{}",
+                style::warn("       chain restarted: the file was found cut (emptied, whitespace only, or its first line set aside), so the chain above covers only what was written after")
+            );
+        }
+        if !r.chain_valid {
+            if let Some(line) = r.break_at_line {
+                println!("{}", style::error(&format!("       chain break at line {line}")));
+            }
+            if let Some(reason) = r.break_reason.as_ref() {
+                println!("{}", style::error(&format!("       reason: {reason}")));
+            }
+        }
     }
 }
 

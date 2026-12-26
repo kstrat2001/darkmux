@@ -143,7 +143,6 @@ const KEYS: &[(&str, Ty)] = &[
     ("radio.answerer_profile", Ty::Str),
     ("radio.humor", Ty::Uint),
     ("dirs.flows", Ty::Str),
-    ("dirs.audit", Ty::Str),
     ("dirs.skills", Ty::Str),
     ("dirs.templates", Ty::Str),
     ("dirs.identity", Ty::Str),
@@ -300,7 +299,7 @@ fn describe_key_at(path: &Path, key: &str) -> Result<String> {
     })
 }
 
-fn refuse_unsettable_key(key: &str) -> Result<()> {
+fn refuse_unsettable_key(key: &str, value: &str) -> Result<()> {
     if let Some((_, item)) = SECRET_KEYS.iter().find(|(k, _)| *k == key) {
         bail!(
             "`{key}` is a secret and never lives in config.json — store it in the macOS Keychain:\n  \
@@ -309,7 +308,7 @@ fn refuse_unsettable_key(key: &str) -> Result<()> {
     }
     // A retired or renamed key names what replaced it, never a near-miss guess.
     if let Some(line) = darkmux_types::user_files::config_retired(key) {
-        bail!("`{key}`: {line}");
+        bail!("`{key}`: {}", darkmux_types::user_files::retired_line_with(&line, Some(value)));
     }
     // Radio routing runs on the utility model, so a binding for it could never be honored. Why: #2914.
     if key == "role_profiles.radio-router" {
@@ -339,7 +338,7 @@ fn create_private_parent(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
-    refuse_unsettable_key(key)?;
+    refuse_unsettable_key(key, value)?;
     let Some(ty) = key_type(key) else {
         bail!("unknown config key `{key}`{}", suggestion(key));
     };
@@ -366,14 +365,6 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     }
 
     let pretty = serde_json::to_string_pretty(&root).context("serializing config.json")?;
-    // Run the user-file gate on the newly-set key so unknown keys inside JSON values (e.g. hooks.rules)
-    // are refused without blocking unrelated writes on a pre-existing dirty config. Why: #3723.
-    let mut probe = Value::Object(Default::default());
-    set_path(&mut probe, key, parsed.clone());
-    let probe_text = serde_json::to_string_pretty(&probe).context("serializing config probe")?;
-    if let Some(refusal) = darkmux_types::user_files::config_check_text(path, &probe_text).refusal {
-        bail!("{refusal}");
-    }
     create_private_parent(path)?;
     std::fs::write(path, pretty + "\n").with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
@@ -395,7 +386,25 @@ fn check_value(key: &str, value: &str) -> Result<()> {
     check_container_user(key, value)?;
     check_sandbox_memory(key, value)?;
     check_lmstudio_url(key, value)?;
-    check_skills_dir(key, value)
+    check_skills_dir(key, value)?;
+    check_json_keys(key, value)
+}
+
+/// A JSON value carries keys of its own, judged alone and as typed: a parsed one hides a key written twice.
+/// Why: #3723.
+fn check_json_keys(key: &str, value: &str) -> Result<()> {
+    use darkmux_types::user_files::{config_check_text, Problem};
+    if !matches!(key_type(key), Some(Ty::Json)) {
+        return Ok(());
+    }
+    let alone = key.rsplit('.').fold(value.to_string(), |inner, part| format!("{{\"{part}\":{inner}}}"));
+    match config_check_text(Path::new("config.json"), &alone).refusal.map(|r| r.problem) {
+        Some(Problem::Keys(issues)) => {
+            let lines: Vec<String> = issues.iter().map(ToString::to_string).collect();
+            Err(anyhow!("invalid value for `{key}`: {}", lines.join("; ")))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Without a `scheme://` no model call can dial it. Why: #3827.
@@ -1661,29 +1670,41 @@ mod tests {
 
     /// Why: #3723.
     #[test]
-    fn set_at_refuses_unknown_key_inside_hooks_rules() {
+    fn config_set_refuses_a_bad_key_inside_a_json_value_and_writes_nothing() {
         let f = tmp();
-        std::fs::write(f.path(), "{}\n").unwrap();
+        std::fs::write(f.path(), "{}").unwrap();
+        for (rules, says) in [
+            (r#"[{"htpp":"http://127.0.0.1:9/h","match":{"action":"dispatch.complete"}}]"#, "unknown key `hooks.rules[0].htpp`: did you mean `hooks.rules[0].http`"),
+            (r#"[{"http":"http://127.0.0.1:9/h","match":{"acton":"dispatch.complete"}}]"#, "`hooks.rules[0].match.acton`"),
+            (r#"[{"http":"http://127.0.0.1:9/a","http":"http://127.0.0.1:9/b","match":{"action":"x"}}]"#, "duplicate key `hooks.rules[0].http`"),
+        ] {
+            let err = set_at(f.path(), "hooks.rules", rules).expect_err(rules).to_string();
+            assert!(err.contains(says), "{err}");
+            assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "{}", "nothing was written");
+        }
+    }
 
-        let err = set_at(
-            f.path(),
-            "hooks.rules",
-            r#"[{"htpp":"http://127.0.0.1:9999/hook","match":{"action":"dispatch.complete"}}]"#,
-        )
-        .expect_err("unknown key `htpp` inside hooks.rules must be refused");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("htpp"), "error must name the unknown key: {msg}");
-        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "{}\n", "file must remain untouched");
+    /// A key already wrong in the file is doctor's, not this write's. Why: #3723.
+    #[test]
+    fn config_set_still_writes_beside_a_key_the_file_already_had_wrong() {
+        let f = tmp();
+        std::fs::write(f.path(), r#"{"redis": {"hots": "h"}}"#).unwrap();
+        set_at(f.path(), "hooks.rules", r#"[{"http":"http://127.0.0.1:9/h","match":{"action":"dispatch.complete"}}]"#).unwrap();
+        set_at(f.path(), "runtime.verbose", "true").unwrap();
+    }
 
-        let err = set_at(
-            f.path(),
-            "hooks.rules",
-            r#"[{"http":"http://127.0.0.1:9999/hook","match":{"acton":"dispatch.complete"}}]"#,
-        )
-        .expect_err("unknown key `acton` inside hooks.rules[].match must be refused");
-        let msg = format!("{err:#}");
-        assert!(msg.contains("acton"), "error must name the unknown match key: {msg}");
-        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), "{}\n", "file must remain untouched");
+    /// Why: #3724.
+    #[test]
+    fn config_set_refuses_dirs_audit_with_the_command_that_works() {
+        let from_init = serde_json::to_string(&DarkmuxConfig::with_defaults()).unwrap();
+        for before in [from_init.as_str(), "{}"] {
+            let f = tmp();
+            std::fs::write(f.path(), before).unwrap();
+            let err = set_at(f.path(), "dirs.audit", "/vol/audit").unwrap_err().to_string();
+            assert!(err.contains("`darkmux config set audit.dir '/vol/audit'`"), "{err}");
+            assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before, "nothing was written");
+            set_at(f.path(), "audit.dir", "/vol/audit").unwrap();
+        }
     }
 
     /// Canary for the secret-in-file tests. Not a credential — it exists so an

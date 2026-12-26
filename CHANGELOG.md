@@ -18,6 +18,10 @@ darkmux release.
 
 - **A fresh `darkmux init` can dispatch again.** Since 5.9.0, the sample hosted endpoint in a new `profiles.json` failed the endpoint host check, so every dispatch, mission launch and lab run refused to start until the sample was deleted. An endpoint whose `url` still has a `<your-...>` slot now refuses only the work that uses it, on existing installs too (#4010).
 - **`darkmux init` no longer picks the utility model as the worker** because darkmux had it loaded (#4010).
+- **`flow integrity-check` no longer passes when it checked nothing (#3987).** It exits 1 when the audit folder cannot be read, and when auditing is on and the folder holds no audit files (nothing recorded yet, files moved, a volume not mounted). Both exited 0 before. `darkmux doctor` now says so too, instead of calling auditing opt-in.
+- **`dirs.audit` is retired: `audit.dir` is the one setting that moves the audit folder (#3724).** `dirs.audit` was accepted but never read. `config set dirs.audit` is now refused and names the command to use. A config that already holds the key still works: doctor and each command warn with that command. No existing audit trail moves.
+- **`config set hooks.rules` refuses a rule with an unknown or repeated key (#3723)** and leaves the file unchanged. Before, a rule with an unknown key was written, and every command that starts work then refused to run; a repeated key silently kept its last value.
+- **A named pipe where a preview recipe should be no longer freezes every preview (#3788).** It is refused, and a slow recipe no longer holds up other previews. Stopping a preview while its recipe is still being read now stops it.
 
 ## [5.15.0] - 2026-12-24
 

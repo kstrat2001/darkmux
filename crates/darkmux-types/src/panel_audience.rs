@@ -59,7 +59,6 @@ pub const CONFIG_WITHHELD: &[(&str, Kind)] = &[
     ("engines.flint.bin", Kind::Path),
     ("lmstudio_url", Kind::Url),
     ("dirs", Kind::Path),
-    ("dirs.audit", Kind::Path),
     ("dirs.findings", Kind::Path),
     ("dirs.fleet_file", Kind::Path),
     ("dirs.flows", Kind::Path),
