@@ -2696,10 +2696,9 @@ fn check_generation_checkpoint_interval() -> Check {
     } else {
         "default"
     };
-    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (10000),
-    // which this crate cannot import: keep them in sync by hand.
+    // Mirrors the runtime's `GENERATION_CHECKPOINT_INTERVAL` (4000) and `MAX_TOKENS_PER_CALL` (32000). Why: #3991.
     const RUNTIME_BUILTIN_DEFAULT: u32 = 4000;
-    const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = 10_000;
+    const ANSWER_BOUND_BUILTIN_DEFAULT: u32 = darkmux_types::config_access::DEFAULT_MAX_TOKENS_PER_CALL;
     // A deliberately slow floor: #2171 measured 10 to 20 tok/s on an M1 Max.
     const CONSERVATIVE_TOKENS_PER_SECOND: f64 = 10.0;
     let tokens = darkmux_types::config_access::generation_checkpoint_interval_tokens()
@@ -8678,6 +8677,36 @@ mod tests {
         }
     }
 
+    /// Why: #3991.
+    #[serial_test::serial]
+    #[test]
+    fn check_generation_checkpoint_interval_is_disabled_only_from_the_runtimes_default_cap_up() {
+        const KEYS: [&str; 3] = [
+            "DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL",
+            "DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL",
+            "DARKMUX_INACTIVITY_TIMEOUT_SECONDS",
+        ];
+        let prev = KEYS.map(|k| std::env::var(k).ok());
+        unsafe {
+            std::env::remove_var(KEYS[1]);
+            std::env::set_var(KEYS[2], "0");
+        }
+        let said = ["10000", "31999", "32000"].map(|interval| {
+            unsafe { std::env::set_var(KEYS[0], interval) };
+            check_generation_checkpoint_interval()
+        });
+        for (k, v) in KEYS.iter().zip(prev) {
+            unsafe {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+        assert_eq!(said.each_ref().map(|c| c.status), [Status::Pass, Status::Pass, Status::Warn], "{said:?}");
+        assert!(said[2].message.contains("silently disabled"), "{}", said[2].message);
+    }
+
     /// At a conservative floor of 10 tokens per second. Why: #2171.
     #[serial_test::serial]
     #[test]
@@ -8688,7 +8717,7 @@ mod tests {
         unsafe {
             // 6000 tokens / 10 tok/s = 600s, >= a 300s inactivity budget.
             std::env::set_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL", "6000");
-            std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL"); // built-in 10000, well above 6000
+            std::env::remove_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL"); // built-in 32000, well above 6000
             std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "300");
         }
         let check = check_generation_checkpoint_interval();

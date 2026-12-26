@@ -5049,6 +5049,22 @@ struct Placed {
     edited: Option<EditedFile>,
 }
 
+/// Puts `url` over the text the edit found, and records what it replaced.
+fn place_link(wc: &WorkCopy, (file, (start, end), text): &EditHit, url: &str, placed: &mut Placed) -> Result<(), String> {
+    let prior = index_entries(wc, file)
+        .map_err(|e| format!("darkmux didn't edit {file}: {e}"))?;
+    let edited = format!("{}{}{}", &text[..*start], url, &text[*end..]);
+    crate::client_preview::at::replace_regular(&wc.work_tree, file, text.as_bytes(), edited.as_bytes())
+        .map_err(|e| format!("darkmux didn't edit {file}: {e}"))?;
+    placed.edited = Some(EditedFile {
+        file: file.clone(),
+        prior,
+        original: text.as_bytes().to_vec(),
+        edited: edited.into_bytes(),
+    });
+    Ok(())
+}
+
 fn place_and_commit(
     wc: &WorkCopy,
     (image, kind): (&Image, &str),
@@ -5067,19 +5083,9 @@ fn place_and_commit(
     let path = stage_image(wc, image, placed)?;
     let url = image_url(&path);
     let mut files = vec![path.clone()];
-    if let Some((file, (start, end), text)) = hit {
-        let prior = index_entries(wc, file)
-            .map_err(|e| format!("darkmux didn't edit {file}: {e}"))?;
-        let edited = format!("{}{}{}", &text[..*start], url, &text[*end..]);
-        at::replace_regular(&wc.work_tree, file, text.as_bytes(), edited.as_bytes())
-            .map_err(|e| format!("darkmux didn't edit {file}: {e}"))?;
-        placed.edited = Some(EditedFile {
-            file: file.clone(),
-            prior,
-            original: text.as_bytes().to_vec(),
-            edited: edited.into_bytes(),
-        });
-        files.push(file.clone());
+    if let Some(hit) = hit {
+        place_link(wc, hit, &url, placed)?;
+        files.push(hit.0.clone());
     }
     let (changes, changes_error) = match changes_since(wc, &baseline) {
         Ok(c) => (Some(c), None),

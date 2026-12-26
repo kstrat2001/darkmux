@@ -3,8 +3,11 @@
 
 use crate::{FlowAction, FlowRecord};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub fn parse_value(line: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(line).ok()?;
@@ -91,9 +94,57 @@ fn is_day_stem(stem: &str) -> bool {
         && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
+/// Said once per file per process, since a daemon reads the same file every few seconds; `true` when said now: #3988.
+pub fn say_undecodable_line(path: &Path) -> bool {
+    static SAID: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let first = SAID.lock().unwrap_or_else(|p| p.into_inner()).insert(path.to_path_buf());
+    if first {
+        darkmux_types::diag_eprintln!("flow: skipping a line that is not UTF-8 in {}", path.display());
+    }
+    first
+}
+
+/// `None` for a line cut inside a character, which costs that line and not the rest of its file: #3988.
+pub fn utf8_line<'a>(path: &Path, raw: &'a [u8]) -> Option<&'a str> {
+    let line = std::str::from_utf8(raw).ok();
+    if line.is_none() {
+        say_undecodable_line(path);
+    }
+    line
+}
+
+/// Every UTF-8 line of a day file, without its newline; `Break` once `visit` breaks, an error when it cannot be read.
+/// Why: #3988.
+pub fn for_each_utf8_line(path: &Path, mut visit: impl FnMut(&str) -> ControlFlow<()>) -> std::io::Result<ControlFlow<()>> {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf)? > 0 {
+        let raw = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if utf8_line(path, raw).is_some_and(|line| visit(line).is_break()) {
+            return Ok(ControlFlow::Break(()));
+        }
+        buf.clear();
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// Every record of a day file, its schema header left out. Why: #3988.
+pub fn for_each_record(path: &Path, mut visit: impl FnMut(&Value) -> ControlFlow<()>) -> std::io::Result<ControlFlow<()>> {
+    for_each_utf8_line(path, |line| match parse_value(line) {
+        Some(v) if v.get("_type").and_then(Value::as_str) != Some("schema") => visit(&v),
+        _ => ControlFlow::Continue(()),
+    })
+}
+
+/// Empty when the file cannot be read.
 pub fn day_file_records(path: &Path) -> Vec<Value> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
-    text.lines().filter_map(parse_value).collect()
+    let mut records = Vec::new();
+    let _ = for_each_utf8_line(path, |line| {
+        records.extend(parse_value(line));
+        ControlFlow::Continue(())
+    });
+    records
 }
 
 /// Reads only the id's mint day and its neighbors, however old the id: #3895.
@@ -101,23 +152,33 @@ pub fn session_of_execution(dir: &Path, execution: &darkmux_types::execution_id:
     let minted = execution.minted_at_secs()?;
     [0, 1, -1].into_iter().find_map(|day_offset| {
         let path = dir.join(format!("{}.jsonl", crate::day_utc_at(minted + day_offset * 86_400)));
-        let text = std::fs::read_to_string(path).ok()?;
-        text.lines().filter(|line| line.contains(execution.as_str())).filter_map(parse_value).find_map(|r| {
-            let of_it = r.get("execution_id").and_then(Value::as_str) == Some(execution.as_str());
-            (of_it && action_of(&r) == Some(FlowAction::DispatchStart))
-                .then(|| r.get("session_id").and_then(Value::as_str).map(str::to_string))
-                .flatten()
-        })
+        let mut found = None;
+        let _ = for_each_utf8_line(&path, |line| {
+            found = started_session(line, execution);
+            if found.is_some() { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+        });
+        found
     })
+}
+
+fn started_session(line: &str, execution: &darkmux_types::execution_id::ExecutionId) -> Option<String> {
+    if !line.contains(execution.as_str()) {
+        return None;
+    }
+    let r = parse_value(line)?;
+    let of_it = r.get("execution_id").and_then(Value::as_str) == Some(execution.as_str());
+    (of_it && action_of(&r) == Some(FlowAction::DispatchStart)).then(|| r.get("session_id")?.as_str().map(str::to_string)).flatten()
 }
 
 pub fn unknown_actions_in(dir: &Path, days: usize) -> UnknownActions {
     let mut tally = UnknownActions::default();
     for path in recent_day_files(dir, days) {
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        for wire in text.lines().filter_map(action_field) {
-            tally.observe_wire(&wire);
-        }
+        let _ = for_each_utf8_line(&path, |line| {
+            if let Some(wire) = action_field(line) {
+                tally.observe_wire(&wire);
+            }
+            ControlFlow::Continue(())
+        });
     }
     tally
 }
@@ -169,6 +230,22 @@ mod tests {
 
         assert_eq!(session_of_execution(dir.path(), &mine).as_deref(), Some("run-b.adhoc.coder.mine"));
         assert_eq!(session_of_execution(dir.path(), &exec_at(now, 3)), None, "an unknown execution");
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn an_execution_and_an_unknown_action_are_found_past_an_undecodable_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = exec_at(1_790_564_400, 1);
+        let body = [
+            b"\xff\xfe\n\n".as_slice(),
+            start_line(&mine, "dispatch.start", "run-b.adhoc.coder.mine").as_bytes(),
+            b"\n{\"action\":\"probe.unheard-of\"}\n",
+        ]
+        .concat();
+        std::fs::write(dir.path().join(format!("{}.jsonl", crate::day_utc_at(1_790_564_400))), body).unwrap();
+        assert_eq!(session_of_execution(dir.path(), &mine).as_deref(), Some("run-b.adhoc.coder.mine"));
+        assert_eq!(unknown_actions_in(dir.path(), 1).total(), 1);
     }
 
     #[test]
@@ -285,5 +362,32 @@ mod tests {
         assert_eq!(action_of(&json!({"_type": "schema", "version": "1.0.0"})), None, "no action: absent, not unknown");
         tally.observe(&json!({"_type": "schema"}));
         assert_eq!(tally.total(), 3);
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn day_file_records_skips_undecodable_utf8_line_and_reads_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = dir.path().join("2026-12-26.jsonl");
+        let mut bytes = br#"{"action":"dispatch.start","session_id":"s1"}"#.to_vec();
+        bytes.extend_from_slice(b"\n\xff\xfe\n");
+        bytes.extend_from_slice(br#"{"action":"dispatch.complete","session_id":"s2"}"#);
+        bytes.push(b'\n');
+        std::fs::write(&day, &bytes).unwrap();
+
+        let records = day_file_records(&day);
+        assert_eq!(records.len(), 2, "records before and after bad UTF-8 line must survive: {records:?}");
+        assert_eq!(records[0]["session_id"], "s1");
+        assert_eq!(records[1]["session_id"], "s2");
+        assert!(!say_undecodable_line(&day), "the read already said so");
+        assert!(say_undecodable_line(&dir.path().join("2026-12-27.jsonl")), "another file is said on its own");
+    }
+
+    /// Why: #3988.
+    #[test]
+    fn a_day_file_that_cannot_be_read_is_an_error_not_an_empty_day() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(for_each_utf8_line(&dir.path().join("none.jsonl"), |_| ControlFlow::Continue(())).is_err());
+        assert!(for_each_utf8_line(dir.path(), |_| ControlFlow::Continue(())).is_err());
     }
 }
