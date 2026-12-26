@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 // The loaded `config.json`, production only: a test build's `config()` is empty (#811).
 #[cfg(not(any(test, feature = "test-support")))]
-static CONFIG: OnceLock<DarkmuxConfig> = OnceLock::new();
+static CONFIG: OnceLock<(DarkmuxConfig, Option<String>)> = OnceLock::new();
 
 // (#811) The empty config a test or test-support build returns.
 #[cfg(any(test, feature = "test-support"))]
@@ -38,7 +38,39 @@ pub(crate) fn config() -> &'static DarkmuxConfig {
         EMPTY_CONFIG.get_or_init(DarkmuxConfig::default)
     }
     #[cfg(not(any(test, feature = "test-support")))]
-    CONFIG.get_or_init(DarkmuxConfig::load_resolved)
+    &loaded_config_json().0
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn loaded_config_json() -> &'static (DarkmuxConfig, Option<String>) {
+    CONFIG.get_or_init(read_config_json)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn read_config_json() -> (DarkmuxConfig, Option<String>) {
+    DarkmuxConfig::load_with_text(&crate::paths::resolve(crate::paths::ResolveScope::ForceUser).config)
+}
+
+/// [`config`], and whether its file was usable when this process read it. Why: #3770.
+pub(crate) fn config_json_at_load() -> (&'static DarkmuxConfig, bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    return (config(), true);
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let (cfg, text) = loaded_config_json();
+        (cfg, DarkmuxConfig::text_is_usable(text.as_deref()))
+    }
+}
+
+/// The resolved `config.json` as it is on disk now; this process keeps running on [`config`].
+pub(crate) fn config_json_now() -> (DarkmuxConfig, bool) {
+    #[cfg(any(test, feature = "test-support"))]
+    return (config().clone(), true);
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let (cfg, text) = read_config_json();
+        (cfg, DarkmuxConfig::text_is_usable(text.as_deref()))
+    }
 }
 
 /// (#2498) Restores the config tier this guard displaced, on unwind too. Bind it to a named variable; the test and every
@@ -400,8 +432,11 @@ pub fn lmstudio_url() -> String {
     lmstudio_url_with_source().0
 }
 pub fn lmstudio_url_with_source() -> (String, Source) {
+    lmstudio_url_in(config())
+}
+fn lmstudio_url_in(cfg: &DarkmuxConfig) -> (String, Source) {
     // A trailing `/` is trimmed so a caller's `/v1/...` cannot double up.
-    let (value, source) = pick_string_with_source(LMSTUDIO_URL_ENV, config().lmstudio_url.as_deref(), Some(LMSTUDIO_URL_DEFAULT));
+    let (value, source) = pick_string_with_source(LMSTUDIO_URL_ENV, cfg.lmstudio_url.as_deref(), Some(LMSTUDIO_URL_DEFAULT));
     (value.unwrap_or_else(|| LMSTUDIO_URL_DEFAULT.to_string()).trim_end_matches('/').to_string(), source)
 }
 
@@ -412,7 +447,10 @@ pub const LMSTUDIO_URL_DEFAULT: &str = "http://localhost:1234";
 
 /// (#3827) `lmstudio_url` as an operator problem when it cannot be dialed as written.
 pub fn lmstudio_url_problem() -> Option<crate::config_enum::InvalidSetting> {
-    let (value, source) = lmstudio_url_with_source();
+    lmstudio_url_problem_in(config())
+}
+pub(crate) fn lmstudio_url_problem_in(cfg: &DarkmuxConfig) -> Option<crate::config_enum::InvalidSetting> {
+    let (value, source) = lmstudio_url_in(cfg);
     lmstudio_url_problem_of(&value, source)
 }
 /// A problem unless `value` is `scheme://host[:port]` ([`crate::endpoint::url_host`]). Never quotes the value: a URL
@@ -1159,14 +1197,20 @@ pub fn sandbox_memory() -> String {
     sandbox_memory_with_source().0
 }
 pub fn sandbox_memory_with_source() -> (String, Source) {
-    let written = config().sandbox.as_ref().and_then(|s| s.memory.as_deref());
+    sandbox_memory_in(config())
+}
+fn sandbox_memory_in(cfg: &DarkmuxConfig) -> (String, Source) {
+    let written = cfg.sandbox.as_ref().and_then(|s| s.memory.as_deref());
     let (value, source) = pick_string_with_source(SANDBOX_MEMORY_ENV, written, Some(SANDBOX_MEMORY_DEFAULT));
     (value.unwrap_or_else(|| SANDBOX_MEMORY_DEFAULT.to_string()), source)
 }
 
 /// (#3112) `sandbox.memory` as an operator problem when it is not a memory limit.
 pub fn sandbox_memory_problem() -> Option<crate::config_enum::InvalidSetting> {
-    let (value, source) = sandbox_memory_with_source();
+    sandbox_memory_problem_in(config())
+}
+pub(crate) fn sandbox_memory_problem_in(cfg: &DarkmuxConfig) -> Option<crate::config_enum::InvalidSetting> {
+    let (value, source) = sandbox_memory_in(cfg);
     sandbox_memory_problem_of(&value, source)
 }
 pub fn sandbox_memory_problem_of(value: &str, source: Source) -> Option<crate::config_enum::InvalidSetting> {
@@ -1831,6 +1875,8 @@ mod location_guard {
 
     /// Accessors that return text but name no location, each with why.
     const NOT_LOCATIONS: &[(&str, &str)] = &[
+        ("config_json_at_load", "the whole config, for a preflight; every value in it is read through its own accessor"),
+        ("config_json_now", "the whole config as the file has it now, for the same preflight"),
         ("SERVE_BIND_DEFAULT", "the default bind, public in the source; the bind in effect is read through `serve_bind`"),
         ("FLEET_BUSY_POLICY_DEFAULT", "the default busy policy token, public in the source (the policy in effect is withheld where printed)"),
         ("FLEET_IDENTITY_PROVIDER_DEFAULT", "the default provider's name"),
@@ -1844,10 +1890,12 @@ mod location_guard {
         ("sandbox_memory", "a memory size"),
         ("sandbox_memory_with_source", "a memory size and its tier"),
         ("sandbox_memory_problem", "a bad memory size, where it was set and the accepted form"),
+        ("sandbox_memory_problem_in", "a bad memory size, where it was set and the accepted form"),
         ("sandbox_memory_problem_of", "a bad memory size, where it was set and the accepted form"),
         ("LMSTUDIO_URL_DEFAULT", "the default LM Studio address, public in the source; the address in effect is read through `lmstudio_url`"),
         ("LMSTUDIO_URL_ENV", "an env var's name"),
         ("lmstudio_url_problem", "where `lmstudio_url` was set and the accepted form, never the value"),
+        ("lmstudio_url_problem_in", "where `lmstudio_url` was set and the accepted form, never the value"),
         ("lmstudio_url_problem_of", "where `lmstudio_url` was set and the accepted form, never the value"),
         ("relative_skills_dir_problem_for", "the same check over values it is given; the message for the values in effect is read through `relative_skills_dir_problem`"),
         ("fleet_mode", "an enum value"),

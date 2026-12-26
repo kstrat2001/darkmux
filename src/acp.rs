@@ -351,6 +351,7 @@ struct SeatCalls {
 }
 
 pub fn run() -> Result<i32> {
+    darkmux_types::config_enum::name_this_process("the editor's darkmux agent (`darkmux acp`)");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

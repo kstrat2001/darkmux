@@ -37,6 +37,10 @@ darkmux release.
 - **`darkmux init --with-hook` writes a session hook Claude Code runs (#3983).** Claude Code skipped the entry older versions wrote. Running it again repairs that entry, with no `--force`, and `--force` now removes only darkmux's own handler, not the other hooks beside it.
 - **`darkmux doctor` ends when the Keychain does not answer (#3781).** It asks about each item once, for at most 8 seconds in all, and says "timed out" or "could not be read", with how to unlock the Keychain, instead of calling the item missing.
 - **A lab run records the hash of the eval document it loaded (#3776)**, not of the file as it is when the run ends.
+- **`role list` and `role show` now see a role you added, changed or deleted**, and a `roles/<id>.md` prompt you added or removed. Before, they showed the roles as they were at the last darkmux upgrade, while a dispatch used the new ones (#3796). One role file that cannot be read is now skipped with a warning.
+- **A damaged `index.db` no longer breaks `role list` and `role show` for good.** The file only holds what darkmux can read elsewhere, so it is replaced and rebuilt, and one line says so. One that is only locked or read-only is kept, and the error says which (#3797).
+- **One bad skill or crew file no longer makes every `role list` and `role show` fail.** A keyword, skill or crew member listed twice, a crew member whose role does not exist, and a second crew with the same id are each skipped with a warning that names the file. Of two crews with one id, the file named after the id is used, then the first by name (#3798).
+- **`darkmux acp` and `darkmux serve` say when they need a restart to use a `config.json` you fixed.** If the file had a wrong-typed or unknown value when they started, fixing it left the old refusal in place, or let work run on the built-in defaults. They now refuse work and name what to restart. A change to a file that was good never causes a refusal (#3770).
 
 ## [5.15.1] - 2026-12-26
 
