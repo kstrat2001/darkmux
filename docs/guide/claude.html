@@ -32,7 +32,7 @@
   <div class="wrap">
     <div class="label">10 <span class="dot">·</span> hosted seat</div>
     <h1>Claude endpoints: a cached seat</h1>
-    <p class="lede">Any role can be staffed by Claude through Anthropic's API. On <code>api.anthropic.com</code> darkmux speaks Anthropic's native Messages API, so for a role with tools, prompt caching covers every turn of the agent loop: each turn reads the conversation before it from the cache instead of sending it again at full price. darkmux reports tokens; the rate is between you and Anthropic.</p>
+    <p class="lede">Any role can be staffed by Claude through Anthropic's API. On <code>api.anthropic.com</code> darkmux speaks Anthropic's native Messages API, so when a role has tools, prompt caching covers every turn of its agent loop: each turn reads the conversation before it from the cache instead of sending it again at full price. darkmux reports tokens; the rate is between you and Anthropic.</p>
   </div>
 </header>
 
@@ -62,7 +62,7 @@
 <section>
   <div class="wrap">
     <h2>What is cached</h2>
-    <p>For a role with tools, two things, both automatic. The system prompt and the tool definitions carry their own cache breakpoint, so every dispatch of a role shares them. The conversation is cached as it grows, so each turn of a dispatch reads everything before it from the cache and pays full input price only for what is new. An agent loop resends its whole conversation every turn, which is why the second part is most of the effect. A role with no tools (such as <code>pr-reviewer</code>) makes one call, and nothing is cached.</p>
+    <p>For a role with tools, two things are cached, both automatically. The system prompt and the tool definitions carry their own cache breakpoint, so every dispatch of a role shares them. The conversation is cached as it grows, so each turn of a dispatch reads everything before it from the cache and pays full input price only for what is new. An agent loop resends its whole conversation every turn, which is why the second part is most of the effect. A role with no tools (such as <code>pr-reviewer</code>) makes one call, and nothing is cached.</p>
     <p>Anthropic keeps an entry for five minutes after its last use, so turns and dispatches that follow each other closely keep reading it. A long pause starts a fresh entry.</p>
   </div>
 </section>

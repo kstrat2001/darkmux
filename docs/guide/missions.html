@@ -42,7 +42,7 @@
     <p>If you're driving darkmux as a CLI for personal model loadout management, you don't need this. The mission/phase/crew layer is for operators using darkmux as the local-AI tier of an agentic workflow, where a frontier orchestrator (Claude, GPT, etc.) is delegating routine implementation work to local models.</p>
     <p>Specifically, this section is useful if you want:</p>
     <ul>
-      <li><strong>Named local-AI roles</strong> with specific tool palettes and system prompts (a "coder" that can edit files; a "code-reviewer" that reads and runs commands but has no edit tools; a "crawler" that reads a tree and records findings).</li>
+      <li><strong>Named local-AI roles</strong> with specific tool palettes and system prompts (a "coder" that can edit files; a "code-reviewer" that reads files and runs commands but has no edit tools; a "crawler" that reads a tree and records findings).</li>
       <li><strong>Multi-step plans with structure</strong>: missions that contain phases, dependencies, lifecycle state (planned/running/complete/abandoned).</li>
       <li><strong>QA-by-default discipline</strong>: every implementation phase should pass through the review mission (<code>mission launch review</code>), which dispatches a reviewer crew against the diff.</li>
       <li><strong>Visible orchestration in the viewer</strong>: <code>mission.start</code>, phase transitions, <code>dispatch.start</code>/<code>dispatch.complete</code>, the review verdict, all rendered as a timeline in the <code>darkmux serve</code> viewer.</li>
@@ -77,13 +77,13 @@ darkmux role show coder          <span class="comment"># full details for one ro
     <ol>
       <li>darkmux loads the role manifest + the <code>.md</code> system prompt.</li>
       <li><strong>Pre-flight</strong>: checks the sandbox <code>runtime.sandbox</code> names can run here. Under Docker, it verifies Docker is reachable and resolves a runtime image built for this darkmux: a local <code>darkmux-runtime:latest</code> only when its version label matches, otherwise the version-pinned GHCR image, pulled on first use. An image built for another version, or with no label, is never run; if nothing matching can be had, it refuses before starting a container and names the fix.</li>
-      <li>Isolates each dispatch in the sandbox <code>runtime.sandbox</code> names, with its own workspace folder: macOS Seatbelt by default on a Mac, Landlock on a recent Linux, or a fresh <code>darkmux-runtime</code> container under <code>docker</code>. No context leaks from one task to the next.</li>
+      <li>Runs each dispatch in the sandbox <code>runtime.sandbox</code> names (macOS Seatbelt by default on a Mac, Landlock on a recent Linux, or a fresh <code>darkmux-runtime</code> container under <code>docker</code>), with its own workspace folder. No context leaks from one task to the next.</li>
       <li>Streams the model's reasoning and tool calls via the in-house Rust loop; emits <code>dispatch.turn</code>, <code>dispatch.tool</code>, and <code>dispatch.reasoning</code> flow records as they happen.</li>
       <li>Emits a final <code>dispatch.complete</code> or <code>dispatch.error</code> record.</li>
     </ol>
     <div class="callout">
       <strong>Verification boundary.</strong>
-      <p style="margin: 8px 0 0;">The <code>coder</code>, <code>code-reviewer</code>, and <code>test-designer</code> roles run the project's own build and test tools when the sandbox has them, and are told not to install missing toolchains. When they can't run a check, they name the command for you to run. Treat a "tests passed" report as something to check again: verification is your step (or your frontier orchestrator's), by design.</p>
+      <p style="margin: 8px 0 0;">The <code>coder</code>, <code>code-reviewer</code>, and <code>test-designer</code> roles run the project's own build and test tools when the sandbox has them, and are told not to install missing toolchains. When they can't run a check, they name the command for you to run. Treat "tests passed" in a report as a claim to recheck: verification is your step (or your frontier orchestrator's), by design.</p>
     </div>
 
     <p>The internal runtime reads role manifests directly from disk on each dispatch; there's no separate registry to sync.</p>
@@ -98,7 +98,7 @@ darkmux role show coder          <span class="comment"># full details for one ro
     <p class="muted"><em>Note for operators with existing state:</em> 5.0 reads only the current layout, and says nothing about the old ones. State under <code>~/.darkmux/crew/</code>, a mission's legacy <code>sprints/</code> directory and the original flat <code>~/.darkmux/missions/&lt;id&gt;.json</code> + <code>~/.darkmux/phases/&lt;id&gt;.json</code> shape are not read, and <code>darkmux doctor</code> no longer names them (a <code>mission.json</code> that still says <code>sprint_ids</code> loads as a mission with no phases). Step 6 of the <a href="https://github.com/kstrat2001/darkmux/blob/main/docs/upgrade/darkmux-upgrade/SKILL.md">one-time upgrade skill</a> lists where each one moves; keep the old mission files, since nothing can migrate them in place any more.</p>
 
     <h3>Authoring a mission</h3>
-    <p>A mission starts from a mission <strong>config</strong>: the built-in ones (<code>darkmux mission config list</code> shows them, <code>darkmux mission config show &lt;id&gt;</code> renders one's graph and the model each role resolves to), or one you write at <code>~/.darkmux/mission-configs/&lt;id&gt;.json</code>. Then <code>darkmux mission launch &lt;id&gt;</code> mints a running mission instance from it and drives it as a task graph. It stops for your sign-off only where the graph has a gate: <code>coder-phase</code>, or a step with <code>"gate": "operator"</code>.</p>
+    <p>A mission starts from a mission <strong>config</strong>: the built-in ones (<code>darkmux mission config list</code> shows them, <code>darkmux mission config show &lt;id&gt;</code> renders one's graph and the model each role resolves to), or one you write at <code>~/.darkmux/mission-configs/&lt;id&gt;.json</code>. Then <code>darkmux mission launch &lt;id&gt;</code> mints a running mission instance from it and drives it as a task graph. It stops for your sign-off only where the graph has a gate: the one in <code>coder-phase</code>, or any step with <code>"gate": "operator"</code>.</p>
     <p>Turning unstructured intent (a pasted issue, a page, some notes) into a config is your frontier orchestrator's job, not darkmux's: hand it the text and the config schema below, and review what it writes before launching. (The <code>mission propose</code> verb that used to dispatch a local utility model for this was removed in 5.0, #2912: it emitted the pre-graph mission shape, which nothing could launch.)</p>
 
     <h3>Authoring a mission config by hand</h3>
@@ -235,7 +235,7 @@ darkmux mission show review-1785589698-5d6a0c --json</code></pre>
     <pre><code><span class="comment"># …do the work, by hand or via `darkmux dispatch coder ...`…</span>
 
 darkmux mission finalize draft-blog-post-1785589698-3f9a1c   <span class="comment"># the id the launch printed</span></code></pre>
-    <p>Every transition emits a flow record. Run <code>darkmux serve</code> and open the viewer it prints to watch the lifecycle move.</p>
+    <p>Every transition emits a flow record. Run <code>darkmux serve</code> and open the viewer address it prints to watch the lifecycle move.</p>
 
     <h3>Mission without phases (duration container)</h3>
     <p>You can omit phases entirely. A config with <code>phases: []</code> is valid: launching it is just a start/close timestamp container for an engagement-level chunk of work that isn't decomposable.</p>
@@ -317,7 +317,7 @@ darkmux mission finalize draft-blog-post-1785589698-3f9a1c   <span class="commen
 darkmux mission launch &lt;config&gt;   <span class="comment"># mint + start the instance → Active (stamps started_ts)</span>
 darkmux mission finalize &lt;id&gt;     <span class="comment"># → Finalized (success terminal: phases → Complete, clean worktrees removed)</span>
 darkmux mission abort &lt;id&gt;        <span class="comment"># → Aborted (teardown terminal: phases → Abandoned, worktrees torn down)</span></code></pre>
-    <p>There's no manual per-phase lifecycle any more: the mission graph derives each phase's status, and the whole-mission terminals (<code>finalize</code>/<code>abort</code>) reconcile the phases for you. Every transition emits a flow record. Keep your <code>darkmux serve</code> viewer open as you run these to see them in order.</p>
+    <p>There's no manual per-phase lifecycle any more: the mission graph derives each phase's status, and the whole-mission terminals (<code>finalize</code>/<code>abort</code>) reconcile the phases for you. Every transition emits a flow record. Keep your <code>darkmux serve</code> viewer open as you run these to see the records arrive in order.</p>
   </div>
 </section>
 
@@ -396,17 +396,17 @@ darkmux mission launch review-lean --param diff_file=&lt;diff&gt; --param worksp
 <section>
   <div class="wrap">
     <h2>Standalone QA: the review pipeline</h2>
-    <p><code>darkmux mission launch review</code> reviews a unified diff you pass as <code>diff_file</code>, against the checkout a <code>workspace</code> spec names. It is an ordinary on-disk mission config — no bespoke pipeline code, just the same generic launcher every other mission runs through — with five phases: <code>plan</code>, <code>review</code>, <code>summarize</code>, <code>create-mods</code>, and <code>deliver</code>.</p>
+    <p><code>darkmux mission launch review</code> reviews the unified diff you pass as <code>diff_file</code> against the checkout your <code>workspace</code> spec names. It is an ordinary on-disk mission config — no bespoke pipeline code, just the same generic launcher every other mission runs through — with five phases: <code>plan</code>, <code>review</code>, <code>summarize</code>, <code>create-mods</code>, and <code>deliver</code>.</p>
     <pre><code>darkmux radio "review this branch"   <span class="comment"># radio makes the diff and workspace from this checkout, then asks</span>
 darkmux mission launch review --param diff_file=&lt;diff&gt; --param workspace=&lt;spec&gt;   <span class="comment"># or name both yourself</span></code></pre>
 
-    <p><code>plan</code> mints one planning task per review rule (intent-vs-diff, existing-solution, shared-symbol-callers, union-vs-enum, test-gap, swallowed-error, unnamed-predicate), each scoped to the diff. <code>review</code> dispatches the <code>reviewer</code> role once per planned site to actually look for that rule's finding shape. <code>summarize</code> totals the run. <code>create-mods</code> gates each finding: it waits (bounded, off by default via <code>--param mod_wait_seconds=&lt;N&gt;</code> for an attended run where an orchestrator session is watching for the finding hook) for a frontier-written fix, then runs your <code>test_command</code> against a patched copy of the checkout, inside <code>--param gate_image=&lt;image&gt;</code> (or on this machine with <code>gate_on_host=true</code>). Without both a command and a place to run it, no mod passes. <code>deliver</code> renders the result as a GitHub review — a finding whose mod passed the gate becomes an inline suggestion; everything else (no mod, or a mod that failed the gate) renders as a question instead of a silent drop.</p>
+    <p><code>plan</code> mints one planning task per review rule (intent-vs-diff, existing-solution, shared-symbol-callers, union-vs-enum, test-gap, swallowed-error, unnamed-predicate), each scoped to the diff. <code>review</code> dispatches the <code>reviewer</code> role once per planned site to actually look for that rule's finding shape. <code>summarize</code> totals the run's units, findings and tokens. <code>create-mods</code> gates each finding: it waits (bounded, off by default via <code>--param mod_wait_seconds=&lt;N&gt;</code> for an attended run where an orchestrator session is watching for the finding hook) for a frontier-written fix, then runs your <code>test_command</code> against a patched copy of the checkout, in the image you pass as <code>--param gate_image=&lt;image&gt;</code> (or on this machine with <code>gate_on_host=true</code>). Without both a command and a place to run it, no mod passes. <code>deliver</code> renders the result as a GitHub review — a finding whose mod passed the gate becomes an inline suggestion; everything else (no mod, or a mod that failed the gate) renders as a question instead of a silent drop.</p>
 
     <p><strong>Staffing the <code>reviewer</code> seat.</strong> Every rule runs through the same one <code>reviewer</code> seat, so which model you bind to it is the single biggest lever on review quality. A fresh install runs it on <code>default_profile</code>; bind a dedicated profile once you know which model you want reading diffs:</p>
     <pre><code>darkmux config set role_profiles.reviewer &lt;profile&gt;</code></pre>
     <p>Three shapes worth trying, each a profile you add to your own <code>profiles.json</code> pointing at a model you have downloaded. A <strong>dense wide-instruct</strong> model (Devstral-class, Qwen 27B-class) reads a diff in one pass with no reasoning trace and is the cheapest seat that works. An <strong>MoE reasoner</strong> (Qwen 35B-A3B-class) costs more per unit but produces a reasoning trace, which helps on rules like <code>intent-vs-diff</code> where the finding depends on judgment rather than pattern. A <strong>hosted endpoint</strong> is the highest-recall option and the one to reach for on a public repository — note the data boundary: an endpoint seat sends the diff and the source it names off your machine, so keep it to code you are willing to transmit.</p>
 
-    <p><code>deliver</code> writes a JSON payload whose <code>mode</code> is <code>review</code> (there is something to say), <code>noop</code> (the whole diff was covered and nothing was found) or <code>degraded</code> (the run was incomplete). The command exits 0 even when there are findings, so a CI gate has to read <code>mode</code>, not the exit code.</p>
+    <p><code>deliver</code> writes a JSON payload whose <code>mode</code> is <code>review</code> (there is something to report), <code>noop</code> (the whole diff was covered and nothing was found) or <code>degraded</code> (the run was incomplete). The command exits 0 even when there are findings, so a CI gate must read <code>mode</code>, not the exit code.</p>
 
     <p>Watch the viewer during a review run to see the plan → review → summarize → create-mods → deliver phases progress.</p>
   </div>
@@ -435,14 +435,14 @@ git push ...
 gh pr create ...
 gh pr merge ...                            <span class="comment"># merge when CI is green</span>
 darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close out darkmux-side state</span></code></pre>
-    <p><code>mission finalize</code> is the success terminal: it drives the mission's non-terminal phases to <code>Complete</code>, tears down the worktrees and branches the run created (one with uncommitted or unpushed work is kept, with a warning), and flips the mission to <code>Finalized</code>.</p>
+    <p><code>mission finalize</code> is the success terminal: it drives the mission's non-terminal phases to <code>Complete</code>, tears down the worktrees and branches the run created (a worktree with uncommitted or unpushed work is kept, with a warning), and flips the mission to <code>Finalized</code>.</p>
 
     <h3><code>mission abort</code>: clean teardown</h3>
     <p>Decided not to ship a gate-held run's work? <code>darkmux mission abort &lt;mission&gt;</code> is the kill terminal and the counterpart to <code>mission finalize</code>: by default it tears down every worktree and branch the mission created, flips all non-terminal phases to <code>Abandoned</code>, and closes the mission. Scope it to a single gate-held coder run with <code>--phase &lt;id&gt;</code>, which removes just that phase's worktree and branch and flips only that phase to <code>Abandoned</code>. Either way, a backed-out run doesn't leave an orphan worktree on disk.</p>
 
     <div class="callout">
       <strong>Under the hood: Task/Step.</strong>
-      <p style="margin: 8px 0 0;">As of darkmux #1230, the coder-phase loop executes through a generic Task/Step dependency-graph scheduler (worktree → dispatch → QA → gate, each a Step within a Task) rather than hardcoded control flow, the same engine the PR-review pipeline runs on. You write Task/Step graphs yourself in a mission config (see <a href="#task-step-graphs">above</a>), and the viewer's mission graph lens draws them.</p>
+      <p style="margin: 8px 0 0;">As of darkmux #1230, the coder-phase loop executes through a generic Task/Step dependency-graph scheduler (worktree → dispatch → QA → gate, each a Step within a Task) rather than hardcoded control flow, the same engine the PR-review pipeline runs on. You can write your own Task/Step graphs in a mission config (see <a href="#task-step-graphs">above</a>), and the viewer's mission graph lens draws them.</p>
     </div>
 
     <h3>Fleet fan-out: <code>dispatch --profile &lt;p&gt;@&lt;machine&gt;</code></h3>
@@ -457,12 +457,12 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close o
     <ol>
       <li>Write a mission config describing what you're trying to do, with the phases planned.</li>
       <li><code>darkmux mission launch &lt;config&gt;</code>: mints + starts the mission; its records land in the viewer.</li>
-      <li>Dispatch the work: <code>darkmux dispatch coder "&lt;phase task&gt;"</code>: start and complete records, with the model that ran it.</li>
+      <li>Dispatch the work: <code>darkmux dispatch coder "&lt;phase task&gt;"</code>: writes start and complete records that name the model that ran it.</li>
       <li><code>darkmux mission launch review --param diff_file=&lt;diff&gt; --param workspace=&lt;spec&gt;</code> (or <code>darkmux radio "review this branch"</code>): QA pass. Address the findings.</li>
       <li>Ship the git work by hand: commit, push, <code>gh pr create</code>, and <code>gh pr merge</code> once the findings are settled.</li>
       <li><code>darkmux mission finalize &lt;m&gt;</code> when the plan is done.</li>
     </ol>
-    <p>The automated equivalent of steps 2–5 above: a <code>coder-phase</code> copy carrying your task, then adjudicate the QA findings it surfaces, ship the git work by hand, then <code>darkmux mission finalize &lt;m&gt;</code>. See the previous section.</p>
+    <p>The automated equivalent of steps 2–5 above: launch a <code>coder-phase</code> copy carrying your task, adjudicate the QA findings it surfaces, ship the git work by hand, then <code>darkmux mission finalize &lt;m&gt;</code>. See the previous section.</p>
     <p>Every step writes a flow record. The viewer renders them as a timeline.</p>
   </div>
 </section>
@@ -470,8 +470,8 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close o
 <section>
   <div class="wrap">
     <h2>Operator sovereignty (a note)</h2>
-    <p>darkmux's mission/phase/crew model is intentionally <em>operator-owned</em>: you write the mission configs. <code>mission launch</code> creates the mission and phase files from them, and a graph run settles its own phases: completed, or abandoned if the work failed. The orchestrator is expected to propose structure (<em>"this looks like 3 phases; want me to scaffold them?"</em>), but you accept or modify before files land.</p>
-    <p>If a phase sits in <code>Running</code> status for hours, that's not a bug in darkmux; it's the operator deciding to leave it open. <code>darkmux mission status</code> lists it so you can finalize or abort it.</p>
+    <p>darkmux's mission/phase/crew model is intentionally <em>operator-owned</em>: you write the mission configs. <code>mission launch</code> creates the mission and phase files from them, and a graph run closes its own phases: complete, or abandoned if the work failed. The orchestrator is expected to propose structure (<em>"this looks like 3 phases; want me to scaffold them?"</em>), but you accept or modify before files land.</p>
+    <p>If a phase sits in <code>Running</code> status for hours, that's not a bug in darkmux; it's the operator deciding to leave it open. <code>darkmux mission status</code> lists the mission so you can finalize or abort it.</p>
   </div>
 </section>
 

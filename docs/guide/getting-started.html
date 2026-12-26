@@ -45,7 +45,7 @@
       <tbody>
         <tr><td><a href="https://brew.sh">Homebrew</a></td><td>How darkmux installs.</td></tr>
         <tr><td><a href="https://lmstudio.ai">LM Studio</a>, with at least one model downloaded and its command-line tool enabled (<code>~/.lmstudio/bin/lms bootstrap</code>)</td><td>darkmux loads and unloads models through <code>lms</code>. <code>init</code> picks your first worker model from what you have downloaded. This page uses LM Studio; for Tensorfold, Flint or your own server, see <code>darkmux init --help</code>.</td></tr>
-        <tr><td>Docker: optional on macOS</td><td>On a Mac, <code>dispatch</code>, <code>lab run</code>, and missions run in macOS’s own sandbox (Seatbelt), which needs nothing installed. Docker is the opt-in: <code>darkmux config set runtime.sandbox docker</code> runs each dispatch in a small <code>darkmux-runtime</code> container, pulled on first use, with Docker running. It is the default only on a Linux without Landlock (kernels before 6.12). Client previews run in whichever sandbox is selected. <code>radio</code>, <code>doctor</code>, and the viewer need no sandbox at all.</td></tr>
+        <tr><td>Docker: optional on macOS</td><td>On a Mac, <code>dispatch</code>, <code>lab run</code>, and missions run in macOS’s own sandbox (Seatbelt), which needs nothing installed. Docker is the opt-in: <code>darkmux config set runtime.sandbox docker</code> runs each dispatch in a small <code>darkmux-runtime</code> container, pulled on first use, with Docker running. On Linux it is the default only where the Landlock sandbox can’t run: that needs kernel 6.12 or later with unprivileged user namespaces. Client previews run in whichever sandbox is selected. <code>radio</code>, <code>doctor</code>, and the viewer need no sandbox at all.</td></tr>
       </tbody>
     </table>
     <p>darkmux is developed and tested on Apple Silicon. Everything below was run on one.</p>
@@ -72,7 +72,7 @@ Next steps:
   3. A first dispatch, in macOS's own sandbox (no Docker needed): <code>darkmux dispatch code-reviewer "What do you do?"</code></div>
     </div>
     <p class="session-caption">Captured 2026-08-28 on an M5 Max from a home directory with no <code>~/.darkmux</code>, LM Studio installed with a few models downloaded; the next steps are this release’s wording on a Mac. Under <code>runtime.sandbox docker</code> the third step asks for Docker running.</p>
-    <p>If Homebrew refuses the tap as untrusted, run <code>brew trust kstrat2001/tap</code> once and install again. Update later with <code>brew upgrade darkmux</code>. <code>init</code> is safe to re-run: it refreshes a skill it can prove it wrote itself, leaves an edited one alone, and never overwrites a registry or config you have edited. When an existing <code>config.json</code> lacks default settings, <code>init</code> names them and asks at the terminal before adding any; with no terminal it leaves the file alone and says how many are missing. A skill installed before darkmux 3.10 carries no such proof and is reported as kept: <code>darkmux init --force</code> takes the new version and discards any edits.</p>
+    <p>If Homebrew refuses the tap as untrusted, run <code>brew trust kstrat2001/tap</code> once and install again. Update later with <code>brew upgrade darkmux</code>. <code>init</code> is safe to re-run: it refreshes a skill it can prove it wrote itself, leaves an edited one alone, and never overwrites a registry or config you have edited. When an existing <code>config.json</code> lacks default settings, <code>init</code> names them and asks at the terminal before adding any; with no terminal it leaves the file alone and says how many are missing. A skill installed before darkmux 3.10 carries no such proof and is reported as kept; <code>darkmux init --force</code> replaces it with the new version and discards any edits.</p>
   </div>
 </section>
 
@@ -184,11 +184,11 @@ wall:              2933ms</div>
 <section>
   <div class="wrap">
     <h2>Your first mission</h2>
-    <p>A dispatch runs one role once. A mission runs a task graph: a crew of roles works the phases and the graph is live in the viewer as it goes. The built-in <code>review</code> reads the committed changes on your branch against a set of rules. Run this inside a git repo of your own, on a branch with a commit or two:</p>
+    <p>A dispatch runs one role once. A mission runs a task graph: a crew of roles works the phases and the graph is live in the viewer as it goes. The built-in <code>review</code> checks the committed changes on your branch against a set of rules. Run this inside a git repo of your own, on a branch with a commit or two:</p>
     <div class="session">
       <div class="cmd-line"><span class="prompt">$ </span><span class="cmd">darkmux radio "review this branch"</span><button class="copy-btn" data-copy="darkmux radio &quot;review this branch&quot;" aria-label="Copy command" title="Copy"><svg class="copy-btn__copy" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><svg class="copy-btn__ok" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div>
     </div>
-    <p class="session-caption">radio prints the command and asks before it runs. A mission drives real dispatches for minutes, so its output is yours to generate; watch the graph in the viewer. Another built-in, <code>coder-phase</code>, makes a code change and stops for you before anything ships: <a href="missions.html#coder-phase">how to give it a task</a>.</p>
+    <p class="session-caption">radio prints the command and asks before running it. A mission runs real dispatches for minutes, so no sample output is shown here; watch the graph in the viewer. Another built-in, <code>coder-phase</code>, makes a code change and stops for you before anything ships: <a href="missions.html#coder-phase">how to give it a task</a>.</p>
   </div>
 </section>
 

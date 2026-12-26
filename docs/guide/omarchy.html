@@ -111,7 +111,7 @@ curl -s http://127.0.0.1:8080/v1/models</code></pre>
 <section>
   <div class="wrap">
     <h2>Roles with tools</h2>
-    <p>Roles with tools (coder, reviewer, lab workloads) run in darkmux's Landlock sandbox on kernel 6.12 or later: no Docker, and the endpoint stays <code>http://127.0.0.1:8080/v1</code>. A role with tools compacts against the model's context window, which an OpenAI-compatible engine doesn't report, so the profile declares it: add <code>"n_ctx": 32768</code> (or the model's real window) to the profile's model.</p>
+    <p>Roles with tools (coder, reviewer, lab workloads) run in darkmux's Landlock sandbox on kernel 6.12 or later with unprivileged user namespaces, with no Docker, and the endpoint stays <code>http://127.0.0.1:8080/v1</code>. A role with tools compacts a long conversation to fit the model's context window. An OpenAI-compatible engine doesn't report that window, so declare it: add <code>"n_ctx": 32768</code> (or the model's real window) to the profile's model.</p>
     <pre><code>darkmux dispatch code-reviewer --profile mlx-small "Use the exec tool to run: echo hello-from-the-sandbox. Then reply with the output in one sentence."</code></pre>
     <h3>If you use Docker instead</h3>
     <p>On an older kernel, or after <code>darkmux config set runtime.sandbox docker</code>, those roles run in the <code>darkmux-runtime</code> container. Docker Desktop on macOS hides two differences that Docker Engine on Linux doesn't, and darkmux handles both:</p>
@@ -208,7 +208,7 @@ UNIT
 systemctl --user daemon-reload
 systemctl --user enable --now darkmux-viewer-tailnet.socket
 sudo ufw allow in on tailscale0 to any port 8090 proto tcp</code></pre>
-    <p>Then open <code>http://&lt;runner&gt;:8090/</code> on any device with Tailscale connected. <code>FreeBind</code> lets the socket start before Tailscale has its address up. A browser's request through this forward counts as remote, so its panels withhold this machine's addresses and paths; fleet cards and runs show in full. The forward adds no headers of its own, so a tool that sends <code>Host: localhost:8765</code> is treated as this machine: use it only on a tailnet where you trust every device.</p>
+    <p>Then open <code>http://&lt;runner&gt;:8090/</code> on any device with Tailscale connected. <code>FreeBind</code> lets the socket start before Tailscale has its address up. A browser's request through this forward counts as remote, so its panels withhold this machine's addresses and paths; fleet cards and runs show in full. The forward adds no headers of its own, so a tool that sends <code>Host: localhost:8765</code> is treated as this machine. Use the forward only on a tailnet where you trust every device.</p>
   </div>
 </section>
 
@@ -270,7 +270,7 @@ brightnessctl -d apple-panel-bl set 50%</code></pre>
   <div class="wrap">
     <h2>What does not work yet</h2>
     <ul>
-      <li><strong>Machine telemetry is partial.</strong> CPU, the Performance and Efficiency clusters, memory, battery and cluster MHz read on Linux. Package power records too; GPU use and thermal state read "not reported". The residency planner sees no memory pools (it only manages LM Studio models).</li>
+      <li><strong>Machine telemetry is partial.</strong> CPU, the Performance and Efficiency clusters, memory, battery and cluster MHz read on Linux, and package power is recorded. GPU use and thermal state read "not reported". The residency planner sees no memory pools (it only manages LM Studio models).</li>
       <li><strong>GPU utilization</strong> has no source: the Asahi GPU driver reports neither a device-wide busy figure nor per-process usage in <code>fdinfo</code>, so the lens shows "—".</li>
       <li><strong>A model on an OpenAI-compatible engine</strong> counts as "other" memory on the Machine tab: darkmux attributes only the models it loads itself, on LM Studio.</li>
       <li><strong><code>darkmux doctor</code></strong> fails <code>lms binary</code> while <code>profiles.json</code> has LM Studio profiles, and warns on rows whose probes are macOS-only.</li>

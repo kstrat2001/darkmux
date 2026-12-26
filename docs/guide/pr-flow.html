@@ -87,7 +87,7 @@ darkmux config set cmd.allowed pr-list,pr-info,pr-approve,pr-merge</code></pre>
     <ul>
       <li><strong>CI by conclusion, not completion.</strong> A check can be <code>status: COMPLETED</code> with <code>conclusion: FAILURE</code>; the gather step counts failed/pending checks separately and reports <code>FAILURE</code>/<code>PENDING</code>/<code>SUCCESS</code> accordingly, never conflating "finished" with "passed."</li>
       <li><strong>The review verdict.</strong> The most recent pull request review headed <code>### darkmux review</code>, or "none" if darkmux never reviewed this PR.</li>
-      <li><strong>The adjudication state.</strong> Whether that review carries an "Advisory, not a merge gate" line. darkmux adds no tagline of its own; launch the review with <code>--param attribution="Advisory, not a merge gate."</code> to get one, or adjust this check to your own convention.</li>
+      <li><strong>The adjudication state.</strong> Whether that review carries an "Advisory, not a merge gate" line. darkmux doesn't add that line itself: launch the review with <code>--param attribution="Advisory, not a merge gate."</code> to get one, or adjust this check to your own convention.</li>
       <li><strong>PR/branch provenance.</strong> Number, head branch, base branch, URL.</li>
     </ul>
   </div>
