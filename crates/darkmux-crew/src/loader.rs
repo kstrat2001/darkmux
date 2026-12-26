@@ -125,23 +125,31 @@ pub fn user_roles_dir() -> PathBuf {
 /// (#2912) The user-tier manifest declaring `role_id`, or `None` for a builtin-only role. The body `id` is
 /// authoritative (#892), so a misnamed file is still found.
 pub fn user_role_manifest_path(role_id: &str) -> Option<PathBuf> {
+    user_manifest_path(&roles_dir(), role_id)
+}
+
+pub(crate) fn user_skill_manifest_path(skill_id: &str) -> Option<PathBuf> {
+    user_manifest_path(&skills_dir(), skill_id)
+}
+
+/// The file named after the id wins, then the first by name.
+fn user_manifest_path(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
     #[derive(serde::Deserialize)]
     struct IdOnly {
         id: String,
     }
-    let dir = roles_dir();
     let id_of = |p: &std::path::Path| read_json::<IdOnly>(p).ok().map(|r| r.id);
-    let direct = dir.join(format!("{role_id}.json"));
-    if direct.is_file() && id_of(&direct).as_deref() == Some(role_id) {
+    let direct = dir.join(format!("{id}.json"));
+    if direct.is_file() && id_of(&direct).as_deref() == Some(id) {
         return Some(direct);
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "json"))
         .collect();
     entries.sort();
-    entries.into_iter().find(|p| id_of(p).as_deref() == Some(role_id))
+    entries.into_iter().find(|p| id_of(p).as_deref() == Some(id))
 }
 
 pub fn missions_dir() -> PathBuf {
@@ -381,9 +389,12 @@ pub(crate) fn validate_role_family(role: &Role, source: RoleSource) -> Result<()
     }
 }
 
-pub(crate) fn load_crews() -> Result<Vec<Crew>> {
-    let user_dir = crews_dir();
-    Ok(read_all_json::<Crew>(&user_dir)?.into_iter().map(|(_, c)| c).collect())
+/// Each crew and its file, the one that wins a shared id first ([`user_manifest_path`]'s rule). Why: #3798.
+pub(crate) fn load_crews() -> Result<Vec<(PathBuf, Crew)>> {
+    let dir = crews_dir();
+    let mut crews = read_all_json::<Crew>(&dir)?;
+    crews.sort_by(|(a, x), (b, y)| (*a != x.id, a).cmp(&(*b != y.id, b)));
+    Ok(crews.into_iter().map(|(stem, c)| (dir.join(format!("{stem}.json")), c)).collect())
 }
 
 /// Each `<root>/missions/<id>/mission.json`; a plain file there is skipped, and doctor fails a pre-#148 flat one.

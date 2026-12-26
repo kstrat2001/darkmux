@@ -1,4 +1,4 @@
-use crate::crew::index::{default_index_path, ensure_fresh_index, open_index};
+use crate::crew::index::{default_index_path, read_fresh};
 use crate::cli_json;
 use anyhow::{Context, Result, bail};
 use darkmux_crew::types::{EscalationKind, ToolPalette};
@@ -115,11 +115,7 @@ fn print_role_table(rows: &[RoleListRow]) {
 
 pub(crate) fn role_list_at(path: &Path, json: bool) -> Result<i32> {
     // Built on demand when missing or stale. Why: #914.
-    ensure_fresh_index(path)?;
-
-    let conn = open_index(path)?;
-
-    let rows = load_role_rows(&conn)?;
+    let rows = read_fresh(path, load_role_rows)?;
 
     if json {
         cli_json::emit(&RoleList { roles: rows })?;
@@ -136,73 +132,55 @@ pub(crate) fn role_list_at(path: &Path, json: bool) -> Result<i32> {
 }
 
 pub(crate) fn role_show_at(path: &Path, role_id: &str, json: bool) -> Result<i32> {
-    ensure_fresh_index(path)?;
-
-    let conn = open_index(path)?;
-
-    let row: Option<(String, String, Option<String>, String)> = conn
-        .query_row(
-            "SELECT id, description, prompt_path, escalation_contract_tag FROM roles WHERE id = ?1",
-            params![role_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-
-    let (id, description, prompt_path, escalation_tag) = match row {
-        Some(r) => r,
-        None => {
-            bail!(
-                "role '{}' not found — no manifest under the crew root defines it \
-                 (the index was just rebuilt from the manifests on disk)",
-                role_id
-            );
-        }
-    };
-
-    let mut skill_stmt = conn.prepare(
-        "SELECT skill_id FROM role_skills WHERE role_id = ?1 ORDER BY skill_id"
-    )?;
-    let mut skills: Vec<String> = Vec::new();
-    for row in skill_stmt.query_map(params![role_id], |r| r.get::<_, String>(0))? {
-        skills.push(row?);
-    }
-
-    let tool_palette_json: String = conn.query_row(
-        "SELECT tool_palette_json FROM roles WHERE id = ?1",
-        params![role_id],
-        |r| r.get(0),
-    )?;
-
-    let palette: ToolPalette = serde_json::from_str(&tool_palette_json)
-        .context("parsing tool_palette_json")?;
-    let escalation = escalation_of(&escalation_tag)?;
-
-    // A missing target row surfaces as a note, not a raw query error. Why: #894.
-    let escalation_target: Option<String> = if escalation == EscalationKind::HandOffTo {
-        conn.query_row(
-            "SELECT target_role_id FROM role_escalation_targets WHERE role_id = ?1",
-            params![role_id],
-            |r| r.get(0),
-        )
-        .optional()?
-    } else {
-        None
-    };
-
-    let show = RoleShow { id, description, prompt_path, skills, tool_palette: palette, escalation, escalation_target };
+    let show = read_fresh(path, |conn| load_role_show(conn, role_id))?;
     if json {
         cli_json::emit(&show)?;
         return Ok(0);
     }
     print_role_show(&show);
     Ok(0)
+}
+
+fn load_role_show(conn: &rusqlite::Connection, role_id: &str) -> Result<RoleShow> {
+    let row: Option<(String, Option<String>, String, String)> = conn
+        .query_row(
+            "SELECT description, prompt_path, escalation_contract_tag, tool_palette_json FROM roles WHERE id = ?1",
+            params![role_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((description, prompt_path, escalation_tag, tool_palette_json)) = row else {
+        bail!(
+            "role '{role_id}' not found: no built-in role and no file in {} defines it",
+            crate::crew::loader::user_roles_dir().display()
+        );
+    };
+    let tool_palette: ToolPalette = serde_json::from_str(&tool_palette_json).context("parsing tool_palette_json")?;
+    let escalation = escalation_of(&escalation_tag)?;
+    Ok(RoleShow {
+        id: role_id.to_string(),
+        description,
+        prompt_path,
+        skills: load_role_skills(conn, role_id)?,
+        tool_palette,
+        escalation,
+        escalation_target: load_hand_off_target(conn, role_id, escalation)?,
+    })
+}
+
+fn load_role_skills(conn: &rusqlite::Connection, role_id: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT skill_id FROM role_skills WHERE role_id = ?1 ORDER BY skill_id")?;
+    let skills = stmt.query_map(params![role_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(skills)
+}
+
+/// A missing target row surfaces as a note, not a raw query error. Why: #894.
+fn load_hand_off_target(conn: &rusqlite::Connection, role_id: &str, escalation: EscalationKind) -> Result<Option<String>> {
+    if escalation != EscalationKind::HandOffTo {
+        return Ok(None);
+    }
+    let sql = "SELECT target_role_id FROM role_escalation_targets WHERE role_id = ?1";
+    Ok(conn.query_row(sql, params![role_id], |r| r.get(0)).optional()?)
 }
 
 fn print_role_show(show: &RoleShow) {
@@ -248,7 +226,7 @@ fn print_role_show(show: &RoleShow) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crew::index::rebuild_at;
+    use crate::crew::index::{open_index, rebuild_at};
     use std::env;
     use tempfile::TempDir;
 
@@ -489,5 +467,40 @@ mod tests {
 
         let result = role_show_at(&idx, "supervisor", true);
         assert!(result.is_ok(), "role_show_at json mode should succeed: {:?}", result);
+    }
+
+    /// The file opens and reads as fresh, but its roles page is garbage. Why: #3797.
+    #[serial_test::serial]
+    #[test]
+    fn role_verbs_recover_from_an_index_damaged_under_their_own_read() {
+        use std::os::unix::fs::FileExt;
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        let damage = || {
+            let conn = open_index(&idx).unwrap();
+            let page: u32 = conn.query_row("SELECT rootpage FROM sqlite_master WHERE name = 'roles'", [], |r| r.get(0)).unwrap();
+            let size: u32 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            drop(conn);
+            let file = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
+            file.write_all_at(&vec![0xDE; size as usize], u64::from((page - 1) * size)).unwrap();
+            assert!(load_role_rows(&open_index(&idx).unwrap()).is_err(), "the fixture is damaged");
+        };
+        rebuild_at(&idx).unwrap();
+        damage();
+        role_list_at(&idx, true).unwrap();
+        damage();
+        role_show_at(&idx, "coder", true).unwrap();
+        assert!(load_role_rows(&open_index(&idx).unwrap()).unwrap().iter().any(|r| r.id == "coder"));
+    }
+
+    /// Why: #3796.
+    #[serial_test::serial]
+    #[test]
+    fn a_missing_role_never_claims_a_rebuild_that_did_not_run() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        rebuild_at(&idx).unwrap();
+        let said = role_show_at(&idx, "nonexistent", false).unwrap_err().to_string();
+        assert!(said.contains("not found") && !said.contains("rebuilt"), "{said}");
     }
 }

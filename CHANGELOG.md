@@ -32,6 +32,10 @@ darkmux release.
 - **The agent's `write` and `edit` tools no longer empty a file when the disk is full or the run is killed mid-write.** The new text goes to a temp file that then replaces the old one, so extended attributes and ACLs on a replaced file are dropped, as `git` and most editors do. A file with a second hard link, or in a folder that takes no new file, is still written in place (#3985).
 - **A preview whose sandbox could not be made, or took too long, no longer leaves its folder behind**, which could hold the preview's environment values (#3971).
 - **`darkmux doctor` and an endpoint's per-dispatch token limit now use the real default of 32,000 tokens per call**, not 10,000. Doctor no longer calls a checkpoint interval from 10,000 to 31,999 disabled, and a turn that reports no usage is charged 32,000 (#3991).
+- **`role list` and `role show` now see a role you added, changed or deleted**, and a `roles/<id>.md` prompt you added or removed. Before, they showed the roles as they were at the last darkmux upgrade, while a dispatch used the new ones (#3796). One role file that cannot be read is now skipped with a warning.
+- **A damaged `index.db` no longer breaks `role list` and `role show` for good.** The file only holds what darkmux can read elsewhere, so it is replaced and rebuilt, and one line says so. One that is only locked or read-only is kept, and the error says which (#3797).
+- **One bad skill or crew file no longer makes every `role list` and `role show` fail.** A keyword, skill or crew member listed twice, a crew member whose role does not exist, and a second crew with the same id are each skipped with a warning that names the file. Of two crews with one id, the file named after the id is used, then the first by name (#3798).
+- **`darkmux acp` and `darkmux serve` say when they need a restart to use a `config.json` you fixed.** If the file had a wrong-typed or unknown value when they started, fixing it left the old refusal in place, or let work run on the built-in defaults. They now refuse work and name what to restart. A change to a file that was good never causes a refusal (#3770).
 
 ## [5.15.1] - 2026-12-26
 
