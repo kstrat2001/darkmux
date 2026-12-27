@@ -47,6 +47,8 @@ darkmux release.
 - **`workspace_changes` counts a tracked file that an ignore rule matches (#3727).** An edit to one was reported as no change, and a tracked file was reported as removed when a run added a rule that matched it. Untracked ignored files are still not counted.
 - **`darkmux run compare` says how each run ended (#3761).** It prints both outcomes (dispatch result, verify result, or the status and error of a run that did not finish), and a note when they differ. Before, a run that failed after 5 seconds read as a large speedup.
 - **A stuck `lms` no longer holds a dispatch or leaves processes behind (#3730).** The check of which models are loaded, and the LM Studio version check, now end after 30 seconds, or sooner when what asked has less time.
+- **A run started from the CLI no longer disappears from other machines after a short hub outage (#3736).** After three failed writes the process stops sending to the hub until it ends, and what it recorded from then on, including how the run ended, never reached the fleet. This machine's `darkmux serve` now sends those records once the hub answers.
+- **`darkmux mission abort` stops a dispatch that is running or paused, within a few seconds (#3763).** One paused for heat, battery or an operator hold never saw the abort, and kept its sandbox and model until its process was killed by hand. `mission finalize` still lets a running dispatch end by itself.
 
 ## [5.15.1] - 2026-12-26
 

@@ -870,3 +870,19 @@ fn disabled_one_shot_sink_does_not_watermark_telemetry_or_lab_records() {
         "telemetry and lab records are never backfilled and must not arm hub-outage.json"
     );
 }
+
+/// Why: #3736.
+#[test]
+fn a_record_skipped_while_a_backfill_runs_keeps_the_outage_open() {
+    let dir = TempDir::new().unwrap();
+    let hub = Hub::start();
+    let cli = sink(&hub, &dir, SinkPolicy::OneShot);
+    cli.disabled.store(true, Ordering::Release);
+    write(&cli, &dir, &rec("first", 20));
+    let w = hub_link::OutageWatermark::new(watermark_file(&dir));
+    let read_by_the_backfill = w.load().unwrap();
+    write(&cli, &dir, &rec("during", 10));
+    w.clear_if(read_by_the_backfill.seq).unwrap();
+    let kept = w.load().expect("the record skipped meanwhile is still owed");
+    assert_eq!(kept.since, read_by_the_backfill.since, "and the start never moves forward");
+}

@@ -479,9 +479,18 @@ fn status_at(path: &Path) -> Option<String> {
 
 /// Why a run was stopped, read from what `darkmux mission abort` / `finalize` write.
 pub fn run_stop_reason(mission_id: Option<&str>, phase_id: Option<&str>) -> Option<String> {
+    ended_reason(mission_id, phase_id, &["aborted", "finalized"])
+}
+
+/// Only what `abort` writes: a running dispatch outlives `finalize`, a budget wait does not. Why: #3763.
+pub(crate) fn run_abort_reason(mission_id: Option<&str>, phase_id: Option<&str>) -> Option<String> {
+    ended_reason(mission_id, phase_id, &["aborted"])
+}
+
+fn ended_reason(mission_id: Option<&str>, phase_id: Option<&str>, mission_ends: &[&str]) -> Option<String> {
     let mid = mission_id?;
     if let Some(status) = status_at(&crate::lifecycle::mission_path(mid)) {
-        if matches!(status.as_str(), "aborted" | "finalized") {
+        if mission_ends.contains(&status.as_str()) {
             return Some(format!("mission `{mid}` is {status}"));
         }
     }

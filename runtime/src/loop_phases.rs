@@ -467,10 +467,6 @@ impl<'a> AgentLoop<'a> {
             "darkmux-runtime: compacted after the resume catch-up pass ({before_count} → \
              {after_count} messages) before the first post-resume request. (#2114)"
         );
-        // Feed the detector so an unproductive resume catch-up counts toward the streak (#3764).
-        let tools_bytes = serde_json::to_string(&self.tool_defs).map(|t| t.len()).unwrap_or(0);
-        let detector_tokens_after = ((sys_chars_after + prompt_chars_after + tools_bytes) / 4) as u32;
-        self.unproductive_compactions.record(detector_tokens_after, self.cfg.effective_trigger_tokens());
         // The same consequences as a main-loop compaction (`compact_thread`): #2114.
         self.feedback_injector.queue_post_compaction(self.state.turns);
     }
@@ -1264,17 +1260,6 @@ impl<'a> AgentLoop<'a> {
 
     /// The context check after a tool turn. `Some` ends the dispatch.
     fn compact_if_needed(&mut self) -> Option<LoopOutcome> {
-        // Confirm a compaction whose local estimate was below trigger against the next turn's real prompt count (#3764).
-        if let Some(reported) = self.state.prev_prompt_tokens {
-            let trigger = self.cfg.effective_trigger_tokens();
-            if let Some(consecutive) =
-                self.unproductive_compactions.observe_post_compaction_prompt(reported, trigger)
-            {
-                if unproductive_compactions_escalate(consecutive) {
-                    return Some(self.escalate_unproductive_compaction(consecutive, reported, trigger));
-                }
-            }
-        }
         // Why the estimate is computed every turn and the larger count decides: #854, #2792.
         let effective_prompt_tokens =
             effective_prompt_occupancy(&self.messages, self.state.latest_prompt_tokens, self.state.prompt_anchor);
@@ -1444,15 +1429,13 @@ impl<'a> AgentLoop<'a> {
             tokens_before,
             tokens_after,
         );
-        // Include tool schemas in the detector estimate; the next turn's real usage reconciles any gap (#2793, #3764).
+        // Why a compaction that stays above its trigger is unproductive: #2793.
         let trigger = self.cfg.effective_trigger_tokens();
-        let tools_bytes = serde_json::to_string(&self.tool_defs).map(|t| t.len()).unwrap_or(0);
-        let detector_tokens_after = ((sys_chars + prompt_chars + tools_bytes) / 4) as u32;
         let consecutive_unproductive_compactions =
-            self.unproductive_compactions.record(detector_tokens_after, trigger);
+            self.unproductive_compactions.record(tokens_after, trigger);
         // Why no latch: #2805.
         if unproductive_compactions_escalate(consecutive_unproductive_compactions) {
-            return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, detector_tokens_after, trigger));
+            return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, tokens_after, trigger));
         }
         // Why a successful compaction can still be a loop: #3013.
         self.compaction_repeat.compacted();

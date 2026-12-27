@@ -232,6 +232,7 @@ mod tests {
         let run = |args: &[&str]| {
             let status = Command::new("git")
                 .current_dir(dir.path())
+                .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
                 .args(args)
                 .env("GIT_AUTHOR_NAME", "t")
                 .env("GIT_AUTHOR_EMAIL", "t@t")

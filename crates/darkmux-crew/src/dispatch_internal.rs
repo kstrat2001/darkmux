@@ -7860,13 +7860,10 @@ impl DispatchSampler {
         self.machine_telemetry_tick(at_ms, &sample);
     }
 
-    /// Stop this dispatch when its mission or phase has ended, even without a budget pacer (#3763).
+    /// Checked on every tick, so an abort reaches a dispatch any pause has parked. Why: #3763.
     fn check_run_stop(&self, records: &SamplerRecords) {
-        if self.local_stop.is_requested() {
-            return;
-        }
         if let Some(reason) =
-            crate::budget::run_stop_reason(records.session.mission_id(), records.phase_id.as_deref())
+            crate::budget::run_abort_reason(records.session.mission_id(), records.phase_id.as_deref())
         {
             self.local_stop.request(reason);
         }
