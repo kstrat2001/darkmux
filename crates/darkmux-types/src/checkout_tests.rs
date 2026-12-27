@@ -31,7 +31,7 @@ fn every_worktree_and_folder_of_a_repository_names_the_main_one() {
     for here in ["main", "main/src/deep", "linked", "linked/src"] {
         assert_eq!(repo_checkout(&repos.at(here)), Some(repos.at("main")), "from {here}");
     }
-    assert_eq!(all_checkouts(&repos.at("linked")), [repos.at("main"), repos.at("linked")]);
+    assert_eq!(Checkouts::around(&repos.at("linked")).unwrap().all, [repos.at("main"), repos.at("linked")]);
     assert_eq!(current_checkout(&repos.at("linked/src")), Some(repos.at("linked")));
 }
 
@@ -62,7 +62,7 @@ fn a_bare_repository_and_a_separate_git_dir_name_the_current_worktree() {
     for here in ["of-bare", "of-dotgit", "sep"] {
         assert_eq!(repo_checkout(&repos.at(here)), Some(repos.at(here)), "from {here}");
     }
-    assert_eq!(all_checkouts(&repos.at("of-bare")), [repos.at("of-bare")], "the bare repository is no checkout");
+    assert_eq!(Checkouts::around(&repos.at("of-bare")).unwrap().all, [repos.at("of-bare")], "the bare repository is no checkout");
 }
 
 /// Why: #3800.
@@ -75,6 +75,23 @@ fn a_git_directory_is_never_a_checkout() {
     }
     assert_eq!(repo_checkout(&repos.at("bare.git")), None);
     assert_eq!(repo_checkout(&repos.root), None, "no repository at all");
+}
+
+/// Why: #3800, #3743.
+#[test]
+fn the_repository_a_mission_uses_is_the_bare_one_from_every_worktree_of_it() {
+    let repos = Repos::new();
+    git(&repos.root, &["clone", "-q", "--bare", "main", "bare.git"]);
+    git(&repos.at("bare.git"), &["worktree", "add", "-q", "../of-bare"]);
+    std::fs::create_dir_all(repos.at("proj")).unwrap();
+    std::fs::write(repos.at("proj/.git"), "gitdir: ../bare.git\n").unwrap();
+    for here in ["proj", "bare.git/refs", "of-bare"] {
+        assert_eq!(main_repository(&repos.at(here)), Some(repos.at("bare.git")), "from {here}");
+    }
+    for here in ["main", "linked"] {
+        assert_eq!(main_repository(&repos.at(here)), Some(repos.at("main")), "from {here}");
+    }
+    assert_eq!(main_repository(&repos.root), None);
 }
 
 /// Why: #907.

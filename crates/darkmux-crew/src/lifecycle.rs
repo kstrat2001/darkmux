@@ -26,6 +26,34 @@ pub fn envelope_path(mission_id: &str) -> PathBuf {
     mission_dir(mission_id).join("envelope.json")
 }
 
+/// Held by the `mission launch` process for its whole life; the OS frees it however that ends. Why: #3743.
+fn launch_lock_path(mission_id: &str) -> PathBuf {
+    mission_dir(mission_id).join("launch.lock")
+}
+
+pub fn hold_launch_lock(mission_id: &str) -> Result<Option<darkmux_types::flock::FlockGuard>> {
+    darkmux_types::flock::try_lock_exclusive(&launch_lock_path(mission_id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchState {
+    Running,
+    Ended,
+    /// A launch by a darkmux from before the lock, or a lock that cannot be read.
+    Unknown,
+}
+
+pub fn launch_state(mission_id: &str) -> LaunchState {
+    if !launch_lock_path(mission_id).exists() {
+        return LaunchState::Unknown;
+    }
+    match hold_launch_lock(mission_id) {
+        Ok(Some(_)) => LaunchState::Ended,
+        Ok(None) => LaunchState::Running,
+        Err(_) => LaunchState::Unknown,
+    }
+}
+
 /// (#1284) Persisted so a viewer reads a mission's last-run outcome without re-deriving it from flow records.
 pub fn save_envelope(mission_id: &str, envelope: &crate::envelope::MissionEnvelope) -> Result<()> {
     save_json(&envelope_path(mission_id), envelope)
@@ -854,6 +882,19 @@ mod tests {
     /// (#2697) An alias over the one isolation guard, which pins every darkmux write destination; callers hold
     /// `#[serial_test::serial]`.
     type CrewGuard = darkmux_types::test_isolation::IsolatedState;
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_reads_as_running_only_while_its_lock_is_held() {
+        let _g = CrewGuard::new();
+        assert_eq!(launch_state("m-lock"), LaunchState::Unknown);
+        assert!(!launch_lock_path("m-lock").exists(), "asking makes no file");
+        let held = hold_launch_lock("m-lock").unwrap();
+        assert_eq!(launch_state("m-lock"), LaunchState::Running);
+        drop(held);
+        assert_eq!(launch_state("m-lock"), LaunchState::Ended);
+    }
 
     fn seed_phase(id: &str, status: PhaseStatus) -> Phase {
         let s = Phase {

@@ -12098,59 +12098,468 @@ fn a_lessons_store_from_a_newer_darkmux_is_refused_not_read_as_empty() {
     }
 }
 
+/// Repositories under one `$HOME`, with `$DARKMUX_HOME` unset as on a real machine. Why: #3800.
+#[cfg(unix)]
+struct LessonHome {
+    _tmp: TempDir,
+    root: std::path::PathBuf,
+    recorded: std::cell::Cell<i64>,
+}
+
+#[cfg(unix)]
+impl LessonHome {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Self { _tmp: tmp, root, recorded: std::cell::Cell::new(0) }
+    }
+
+    fn repo(&self, rel: &str) -> std::path::PathBuf {
+        let repo = self.root.join(rel);
+        std::fs::create_dir_all(&repo).unwrap();
+        self.git(&repo, &["init", "-q"]);
+        self.git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        repo
+    }
+
+    fn git(&self, dir: &std::path::Path, args: &[&str]) {
+        darkmux_types::host_git::fixture::git(dir, args);
+    }
+
+    fn output(&self, dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        let mut cmd = darkmux_cmd();
+        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).args(["memory", "lesson"]).args(args);
+        cmd.output().unwrap()
+    }
+
+    /// stdout and stderr of a command that must succeed.
+    fn run(&self, dir: &std::path::Path, args: &[&str]) -> (String, String) {
+        let out = self.output(dir, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    /// As an older darkmux did, in the folder's own store, and each at a time of its own.
+    fn record_in(&self, dir: &std::path::Path, title: &str) -> std::path::PathBuf {
+        let store = dir.join(".darkmux");
+        let mut cmd = darkmux_cmd();
+        cmd.current_dir(dir).env("DARKMUX_HOME", &store).env("HOME", &self.root);
+        cmd.args(["memory", "lesson", "add", "--title", title, "--body", "b"]).assert().success();
+        self.recorded.set(self.recorded.get() + 1);
+        let earlier = format!("UPDATE lessons SET created_ts = {} WHERE title = '{title}'", self.recorded.get());
+        self.sql(&store.join("lessons.db"), &earlier);
+        store.join("lessons.db")
+    }
+
+    /// A change that no digest records, as an older darkmux makes it.
+    fn sql(&self, store: &std::path::Path, sql: &str) {
+        rusqlite::Connection::open(store).unwrap().execute_batch(sql).unwrap();
+    }
+
+    fn launch(&self, dir: &std::path::Path) -> std::process::Command {
+        let mut cmd = darkmux_std_cmd();
+        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).args(["lab", "loop", "quick-q", "--ab"]);
+        cmd
+    }
+
+    /// What work that loads lessons says as it starts.
+    fn said_at_launch(&self, dir: &std::path::Path) -> String {
+        String::from_utf8(self.launch(dir).output().unwrap().stderr).unwrap()
+    }
+
+    fn sh(&self, dir: &std::path::Path, line: &str) -> String {
+        let bin = std::path::PathBuf::from(darkmux_cmd().get_program());
+        let mut path = bin.parent().unwrap().as_os_str().to_owned();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", line]).current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).env("PATH", path);
+        let out = sh.output().unwrap();
+        assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The titles in each tier, and the notice.
+    fn listed(&self, dir: &std::path::Path) -> (Vec<String>, Vec<String>, String) {
+        let (json, note) = self.run(dir, &["list", "--json"]);
+        let listed: serde_json::Value = serde_json::from_str(&json).expect("stdout stays JSON");
+        let titles = |tier: &str| {
+            let mut titles: Vec<String> =
+                listed[tier].as_array().unwrap().iter().map(|l| l["title"].as_str().unwrap().to_string()).collect();
+            titles.sort();
+            titles
+        };
+        (titles("repo"), titles("global"), note)
+    }
+
+    fn id_of(&self, dir: &std::path::Path, title: &str) -> String {
+        let listed: serde_json::Value = serde_json::from_str(&self.run(dir, &["list", "--json"]).0).unwrap();
+        let found = listed["repo"].as_array().unwrap().iter().find(|l| l["title"] == title).unwrap();
+        found["id"].to_string()
+    }
+}
+
 /// The printed command is run as printed, with lessons of the same ids on both sides. Why: #3800.
 #[cfg(unix)]
 #[test]
 fn lessons_left_in_a_linked_worktree_are_named_and_the_printed_command_carries_them_over() {
-    use darkmux_types::host_git::fixture::git;
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let (main, linked) = (root.join("main"), root.join("it's linked"));
-    std::fs::create_dir_all(&main).unwrap();
-    git(&main, &["init", "-q"]);
-    git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
-    let run = |dir: &std::path::Path, home: Option<std::path::PathBuf>, args: &[&str]| {
-        let mut cmd = darkmux_cmd();
-        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &root).args(["memory", "lesson"]).args(args);
-        if let Some(home) = home {
-            cmd.env("DARKMUX_HOME", home);
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
-    };
-    // What an older darkmux recorded from the linked worktree.
-    run(&linked, Some(linked.join(".darkmux")), &["add", "--title", "old one", "--body", "b"]);
-    run(&main, None, &["add", "--title", "main one", "--body", "b"]);
+    let home = LessonHome::new();
+    let (main, linked) = (home.repo("main"), home.root.join("it's linked"));
+    home.git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let old = home.record_in(&linked, "old one");
+    home.record_in(&linked, "old two");
+    home.run(&main, &["add", "--title", "main one", "--body", "b"]);
 
-    let (json, note) = run(&linked, None, &["list", "--json"]);
-    let listed: serde_json::Value = serde_json::from_str(&json).expect("stdout stays JSON");
-    assert_eq!(listed["repo"][0]["title"], "main one");
-    assert!(note.contains(&format!("{} holds 1 lesson(s)", linked.join(".darkmux/lessons.db").display())), "{note}");
+    let (repo, _, note) = home.listed(&linked);
+    assert_eq!(repo, ["main one"]);
+    assert!(note.contains(&format!("{} holds lessons darkmux no longer reads: 2 are not in", old.display())), "{note}");
+    assert!(note.contains(&format!("rename or delete {}", old.display())), "how to end it without copying: {note}");
+    let (warning, command) = (note.find("you may have removed"), note.find("to copy them here"));
+    assert!(warning.is_some() && warning < command, "said before the command: {note}");
 
     let printed = note.lines().find_map(|l| l.trim().strip_prefix("to copy them here: ")).expect("a command to run");
-    let bin = std::path::PathBuf::from(darkmux_cmd().get_program());
-    let mut path = bin.parent().unwrap().as_os_str().to_owned();
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap());
-    let sh = std::process::Command::new("sh")
-        .args(["-c", printed])
-        .current_dir(&linked)
-        .env_remove("DARKMUX_HOME")
-        .env("HOME", &root)
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    assert!(sh.status.success(), "{printed}: {}", String::from_utf8_lossy(&sh.stderr));
+    home.sh(&linked, printed);
+    let (repo, _, note) = home.listed(&main);
+    assert_eq!(repo, ["main one", "old one", "old two"], "copied, and nothing overwritten");
+    assert_eq!(note, "", "the notice ends");
+    assert!(old.is_file(), "the old store is left alone");
 
-    let (json, note) = run(&main, None, &["list", "--json"]);
-    let listed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let titles: std::collections::BTreeSet<&str> =
-        listed["repo"].as_array().unwrap().iter().map(|l| l["title"].as_str().unwrap()).collect();
-    assert_eq!(titles, ["main one", "old one"].into(), "copied, and nothing overwritten");
-    assert!(!note.contains("no longer reads"), "the notice ends: {note}");
-    assert!(linked.join(".darkmux/lessons.db").is_file(), "the old store is left alone");
+    // The copies are the user's now: neither the notice nor its command brings the old text back.
+    home.run(&main, &["edit", &home.id_of(&main, "old one"), "--title", "corrected"]);
+    home.run(&main, &["remove", &home.id_of(&main, "old two")]);
+    home.sh(&main, printed);
+    let (repo, _, note) = home.listed(&main);
+    assert_eq!((repo, note.as_str()), (vec!["corrected".to_string(), "main one".to_string()], ""));
+}
+
+/// The store is kept in git, so a worktree has it as it was before an older darkmux edited it. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn an_edit_an_older_darkmux_made_is_never_undone_and_a_removal_is_asked_about() {
+    let home = LessonHome::new();
+    let (main, linked) = (home.repo("main"), home.root.join("linked"));
+    home.git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let store = home.record_in(&main, "edited");
+    home.record_in(&main, "removed");
+    home.sql(&store, "PRAGMA wal_checkpoint(TRUNCATE); DROP TABLE replaced_lessons;");
+    let old = linked.join(".darkmux/lessons.db");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::copy(&store, &old).unwrap();
+    home.sql(&store, "UPDATE lessons SET body = 'corrected' WHERE title = 'edited'; DELETE FROM lessons WHERE title = 'removed';");
+
+    let note = home.listed(&main).2;
+    assert!(note.contains("1 differs from yours: \"edited\""), "{note}");
+    assert!(note.contains("1 is not in this repository's store: \"removed\"") && note.contains("you may have removed"), "{note}");
+    let printed = note.lines().find_map(|l| l.trim().strip_prefix("to copy them here: ")).expect("a command to run");
+    home.sh(&main, printed);
+    let (repo, _, note) = home.listed(&main);
+    assert_eq!((repo, note.as_str()), (vec!["edited".to_string(), "removed".to_string()], ""), "asked for, and settled");
+    assert!(home.run(&main, &["export"]).0.contains("corrected"));
+
+    // Copied by this darkmux, then edited and removed by an older one: that is recorded, and needs no question.
+    home.sql(&store, "UPDATE lessons SET body = 'again' WHERE title = 'removed'; DELETE FROM lessons WHERE title = 'edited';");
+    assert_eq!(home.listed(&main).2, "");
+}
+
+/// One lesson in two worktrees, edited in one; the first copy gives it a new id. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn two_wordings_of_one_lesson_are_not_both_copied() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    home.record_in(&main, "mine");
+    let (one, two) = (home.root.join("one"), home.root.join("two"));
+    for tree in [&one, &two] {
+        let name = tree.file_name().unwrap().to_str().unwrap();
+        home.git(&main, &["worktree", "add", "-q", "-b", name, tree.to_str().unwrap()]);
+    }
+    let first = home.record_in(&one, "first wording");
+    home.sql(&first, "PRAGMA wal_checkpoint(TRUNCATE);");
+    std::fs::create_dir_all(two.join(".darkmux")).unwrap();
+    std::fs::copy(&first, two.join(".darkmux/lessons.db")).unwrap();
+    home.sql(&two.join(".darkmux/lessons.db"), "UPDATE lessons SET title = 'second wording';");
+
+    let note = home.listed(&main).2;
+    let printed: Vec<&str> = note.lines().filter_map(|l| l.trim().strip_prefix("to copy them here: ")).collect();
+    assert_eq!(printed.len(), 2, "{note}");
+    assert!(home.sh(&main, printed[0]).contains("1 inserted"));
+    let out = home.sh(&main, printed[1]);
+    assert!(out.contains("0 inserted") && out.contains("1 left out that differs from yours: \"second wording\""), "{out}");
+    assert_eq!(home.listed(&main), (vec!["first wording".to_string(), "mine".to_string()], vec![], String::new()));
+}
+
+/// With nothing to copy, the command only settles the difference. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn a_lesson_that_only_differs_is_kept_as_it_is_here() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    let store = home.record_in(&main, "mine");
+    let old = home.record_in(&main.join("src"), "theirs");
+    home.sql(&old, "UPDATE lessons SET created_ts = 1");
+    let note = home.listed(&main.join("src")).2;
+    assert!(note.contains("1 differs from yours: \"theirs\"") && !note.contains("you may have removed"), "{note}");
+    let printed = note.lines().find_map(|l| l.trim().strip_prefix("to keep yours and end this notice: ")).expect("a command");
+    let out = home.sh(&main.join("src"), printed);
+    assert!(out.contains("1 left out that differs from yours: \"theirs\""), "{out}");
+    assert_eq!(home.listed(&main.join("src")), (vec!["mine".to_string()], vec![], String::new()));
+    assert!(store.is_file() && old.is_file());
+}
+
+/// Deleting a store nobody could read is never the advice. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn a_store_that_could_not_be_read_gets_the_remedy_for_its_own_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = LessonHome::new();
+    let (main, src) = (home.repo("main"), home.root.join("main/src"));
+    std::fs::create_dir_all(&src).unwrap();
+    let old = home.record_in(&src, "older");
+    let good = std::fs::read(&old).unwrap();
+    let remedy = |expected: &str| {
+        let note = home.listed(&src).2;
+        assert!(note.contains("could not be read") && note.contains(expected), "{expected}: {note}");
+        assert!(!note.contains("delete") && !note.contains("to copy them"), "{note}");
+    };
+    home.sql(&old, "PRAGMA user_version = 99;");
+    remedy("upgrade darkmux");
+    std::fs::write(&old, "not a database, and long enough to be read as a header").unwrap();
+    remedy("rename it");
+    std::fs::write(&old, &good).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&old).is_err() {
+        remedy("access");
+    }
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let writer = rusqlite::Connection::open(&old).unwrap();
+    writer.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM lessons;").unwrap();
+    remedy("another process");
+    let said = home.said_at_launch(&src);
+    assert!(said.contains("nothing to inject") && !said.contains("no longer reads"), "a launch skips it: {said}");
+    drop(writer);
+    assert!(home.said_at_launch(&src).contains("no longer reads"));
+    assert!(main.is_dir());
+}
+
+/// Counted, not timed: an old store costs a launch no git process, whatever it holds. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn old_stores_start_no_git_at_launch() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    let calls = home.root.join("calls");
+    let shim = home.root.join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
+    std::fs::write(shim.join("git"), format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", calls.display(), real.display())).unwrap();
+    std::fs::set_permissions(shim.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let launch = || {
+        let _ = std::fs::remove_file(&calls);
+        let out = home.launch(&main).env("PATH", &path).output().unwrap();
+        (std::fs::read_to_string(&calls).unwrap().lines().count(), String::from_utf8(out.stderr).unwrap())
+    };
+    for n in 0..4 {
+        let linked = home.root.join(format!("linked{n}"));
+        home.git(&main, &["worktree", "add", "-q", "-b", &format!("b{n}"), linked.to_str().unwrap()]);
+    }
+    let (none, _) = launch();
+    for n in 0..4 {
+        home.record_in(&home.root.join(format!("linked{n}")), &format!("old {n}"));
+    }
+    let (unsettled, said) = launch();
+    assert!(said.contains("(and 3 more like it)"), "{said}");
+    assert_eq!(unsettled, none);
+}
+
+/// `lab loop --ab` composes the brief's lessons, then stops here with none. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn work_that_loads_lessons_says_once_which_it_goes_without() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    let said = home.said_at_launch(&main.join("src"));
+    assert!(said.contains("nothing to inject") && !said.contains("no longer reads"), "quiet when nothing is left out: {said}");
+    let old = home.record_in(&main.join("src"), "older");
+    let said = home.said_at_launch(&main.join("src"));
+    assert_eq!(said.matches(&format!("{} is a lessons store darkmux no longer reads", old.display())).count(), 1, "{said}");
+    assert!(said.contains("darkmux memory lesson list"), "{said}");
+}
+
+/// A dotfiles repository at `$HOME` has its `.darkmux` where the global store is. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn a_lesson_for_a_repository_at_home_never_goes_to_the_global_store() {
+    let home = LessonHome::new();
+    home.repo(".");
+    let other = home.repo("code/other");
+    let notes = home.root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    home.run(&notes, &["add", "--title", "for notes", "--body", "b"]);
+    assert!(!home.root.join(".darkmux/lessons.db").exists(), "the global store is untouched");
+    assert_eq!(home.listed(&notes), (vec!["for notes".to_string()], vec![], String::new()));
+    assert_eq!(home.listed(&other), (vec![], vec![], String::new()));
+
+    let refused = home.output(&home.root, &["add", "--title", "t", "--body", "b"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && said.contains("--global"), "{said}");
+    assert!(!home.root.join(".darkmux/lessons.db").exists());
+    home.run(&home.root, &["add", "--global", "--title", "for all", "--body", "b"]);
+    assert_eq!(home.listed(&other), (vec![], vec!["for all".to_string()], String::new()));
+
+    // Only what could put a repository's lesson there by mistake is refused.
+    let (export, _) = home.run(&home.root, &["export"]);
+    assert!(export.contains("for all"));
+    std::fs::write(home.root.join("export.json"), export).unwrap();
+    let refused = home.output(&home.root, &["import", "--file", "export.json"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("--global"));
+    assert!(home.run(&home.root, &["edit", "1", "--title", "for everyone"]).0.contains("(global)"));
+    assert_eq!(home.listed(&home.root), (vec![], vec!["for everyone".to_string()], String::new()));
+    home.run(&home.root, &["remove", "1"]);
+}
+
+/// With no repository at `$HOME`, all of it works there, on the global store. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn a_home_that_is_no_repository_works_on_the_global_store_and_says_so() {
+    let home = LessonHome::new();
+    assert!(home.run(&home.root, &["add", "--title", "one", "--body", "b"]).0.contains("(global)"));
+    let (export, _) = home.run(&home.root, &["export"]);
+    std::fs::write(home.root.join("export.json"), export).unwrap();
+    assert!(home.run(&home.root, &["import", "--file", "export.json"]).0.contains("imported into global"));
+    assert_eq!(home.listed(&home.root), (vec![], vec!["one".to_string()], String::new()));
+    let (shown, _) = home.run(&home.root, &["list"]);
+    assert!(shown.contains("global (all engagements)") && !shown.contains("this engagement"), "{shown}");
+    assert!(home.run(&home.root, &["edit", "1", "--title", "uno"]).0.contains("(global)"));
+    assert!(home.run(&home.root, &["remove", "1"]).0.contains("(global)"));
+}
+
+/// With a bare repository there is no main checkout, so each worktree keeps its own store. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn a_store_another_worktree_of_a_bare_repository_reads_is_not_called_unread() {
+    let home = LessonHome::new();
+    home.repo("seed");
+    home.git(&home.root, &["clone", "-q", "--bare", "seed", "hub.git"]);
+    let (one, two) = (home.root.join("one"), home.root.join("two"));
+    for tree in [&one, &two] {
+        let name = tree.file_name().unwrap().to_str().unwrap();
+        home.git(&home.root.join("hub.git"), &["worktree", "add", "-q", "-b", name, tree.to_str().unwrap()]);
+        home.run(tree, &["add", "--title", name, "--body", "b"]);
+    }
+    assert_eq!(home.listed(&one), (vec!["one".to_string()], vec![], String::new()));
+    assert_eq!(home.listed(&two), (vec!["two".to_string()], vec![], String::new()));
+
+    // One that no folder reads is still named.
+    std::fs::create_dir_all(one.join("src")).unwrap();
+    let old = home.record_in(&one.join("src"), "older");
+    let note = home.listed(&one.join("src")).2;
+    assert!(note.contains(&format!("{} holds lessons darkmux no longer reads", old.display())), "{note}");
+}
+
+/// A store may be kept in git, in a checkout the user is not in. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn looking_at_lessons_changes_no_store_in_any_worktree() {
+    let home = LessonHome::new();
+    let (main, linked) = (home.repo("main"), home.root.join("100% ?linked#"));
+    home.git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let stores = [home.record_in(&main, "in use"), home.record_in(&linked, "old")];
+    home.record_in(&linked, "in use");
+    // The store in use as 5.15.1 leaves it, and one that is neither in WAL mode nor stamped with a version.
+    let change = |store, sql| rusqlite::Connection::open(store).unwrap().execute_batch(sql).unwrap();
+    change(&stores[0], "DROP TABLE replaced_lessons;");
+    change(&stores[1], "PRAGMA journal_mode = DELETE; PRAGMA user_version = 0;");
+    let files = || {
+        let mut seen = Vec::new();
+        for store in &stores {
+            for entry in std::fs::read_dir(store.parent().unwrap()).unwrap() {
+                let path = entry.unwrap().path();
+                seen.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+        seen.sort();
+        seen
+    };
+    let before = files();
+    for dir in [&main, &linked] {
+        let (repo, _, note) = home.listed(dir);
+        assert_eq!(repo, ["in use"]);
+        assert!(note.contains("holds lessons darkmux no longer reads: 1 is not in"), "{note}");
+        home.run(dir, &["recall", "--term", "use"]);
+        home.run(dir, &["export"]);
+    }
+    assert!(files() == before, "a read changed a store, or left a file beside it");
+}
+
+/// The write end, once a process has the pipe open for reading.
+#[cfg(unix)]
+fn pipe_read_by_another(path: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = || std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path).ok();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    std::iter::repeat_with(|| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        open()
+    })
+    .take_while(|_| std::time::Instant::now() < until)
+    .find_map(|opened| opened)
+    .expect("nothing read the pipe")
+}
+
+/// A pipe in the flows folder holds the first process inside its rebuild for as long as the test wants. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn processes_that_read_roles_during_a_rebuild_all_see_every_role() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join(".darkmux");
+    std::fs::create_dir_all(home.join("flows")).unwrap();
+    let start = |args: &[&str]| {
+        let mut cmd = darkmux_std_cmd();
+        cmd.current_dir(dir.path()).env("DARKMUX_HOME", &home).env("DARKMUX_FLOWS_DIR", home.join("flows")).args(args);
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let finish = |child: std::process::Child| {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let every_role = finish(start(&["role", "list", "--json"]));
+    let one_role = finish(start(&["role", "show", "coder", "--json"]));
+    assert!(every_role.contains("\"coder\""), "{every_role}");
+
+    // As an upgrade leaves it: every process now finds the index out of date.
+    let index = rusqlite::Connection::open(home.join("index.db")).unwrap();
+    index.execute_batch("UPDATE meta_kv SET value = '0.0.0' WHERE key = 'darkmux_version'").unwrap();
+    let pipe = home.join("flows/2026-01-01.jsonl");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+
+    let rebuilding = start(&["role", "list", "--json"]);
+    let hold = pipe_read_by_another(&pipe);
+    let roles: i64 = index.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0)).expect("a reader is not locked out");
+    assert!(roles > 0, "the old rows stay until the new ones are in");
+    let mut waiting: Vec<_> = (0..3)
+        .flat_map(|_| [(start(&["role", "list", "--json"]), &every_role), (start(&["role", "show", "coder", "--json"]), &one_role)])
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    drop(hold);
+    assert_eq!(finish(rebuilding), every_role);
+
+    // One that rebuilt again would wait on the pipe, which nobody writes now.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while waiting.iter_mut().any(|(child, _)| child.try_wait().unwrap().is_none()) {
+        if std::time::Instant::now() > until {
+            waiting.iter_mut().for_each(|(child, _)| drop(child.kill()));
+            panic!("a waiting process rebuilt the index again");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for (child, expected) in waiting {
+        assert_eq!(&finish(child), expected);
+    }
 }
 
 #[cfg(unix)]
@@ -14195,4 +14604,213 @@ fn client_serve_refuses_a_request_finished_after_the_stop_began() {
     let (_, status) = exits_within(&mut child, std::time::Duration::from_secs(20)).expect("client serve exits");
     assert_eq!(status.code(), Some(0), "{}", said());
     assert!(said().contains("previews stopped"), "the shutdown cleanup ran: {}", said());
+}
+
+/// A repository and a state root for `mission launch coder-phase`, whose coder step fails: docker refuses it.
+struct FailingCoder {
+    _tmp: TempDir,
+    root: std::path::PathBuf,
+}
+
+impl FailingCoder {
+    fn new() -> Self {
+        use darkmux_types::host_git::fixture::git;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let this = Self { _tmp: tmp, root };
+        fs::create_dir_all(this.at("repo")).unwrap();
+        fs::create_dir_all(this.at("state")).unwrap();
+        git(&this.at("repo"), &["init", "-q"]);
+        git(&this.at("repo"), &["commit", "-q", "--allow-empty", "-m", "init"]);
+        fs::write(this.at("state/profiles.json"), responding_endpoint_profiles_json(9)).unwrap();
+        this
+    }
+
+    fn at(&self, rel: &str) -> std::path::PathBuf {
+        self.root.join(rel)
+    }
+
+    fn command(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = darkmux_std_cmd();
+        cmd.current_dir(self.at("repo"))
+            .env("DARKMUX_HOME", self.at("state"))
+            .env("DARKMUX_PROFILES", self.at("state/profiles.json"))
+            .args(args);
+        cmd
+    }
+
+    fn launch(&self) -> std::process::Command {
+        self.launch_at(&self.at("wt").display().to_string())
+    }
+
+    /// `docker` first on `cmd`'s PATH.
+    fn under(&self, mut cmd: std::process::Command, docker: &str) -> std::process::Command {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(self.at("bin")).unwrap();
+        fs::write(self.at("bin/docker"), docker.replace("@root@", &self.root.display().to_string()).replace("@version@", env!("CARGO_PKG_VERSION"))).unwrap();
+        fs::set_permissions(self.at("bin/docker"), fs::Permissions::from_mode(0o755)).unwrap();
+        cmd.env("PATH", format!("{}:{}", self.at("bin").display(), std::env::var("PATH").unwrap()));
+        cmd
+    }
+
+    fn launch_under(&self, docker: &str) -> std::process::Command {
+        let mut launch = self.under(self.launch(), docker);
+        launch.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        launch
+    }
+
+    fn launch_at(&self, workdir: &str) -> std::process::Command {
+        let workdir = format!("workdir={workdir}");
+        self.command(&["mission", "launch", "coder-phase", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"])
+    }
+
+    fn mission(&self) -> String {
+        fs::read_dir(self.at("state/missions")).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap()
+    }
+
+    fn record(&self, file: &str) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(self.at("state/missions").join(self.mission()).join(file)).unwrap()).unwrap()
+    }
+}
+
+fn ran(mut cmd: std::process::Command) -> (bool, String) {
+    let out = cmd.output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// Why: #3743.
+#[test]
+fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
+    use darkmux_types::host_git::fixture::git;
+    for whole_mission in [false, true] {
+        let f = FailingCoder::new();
+        let (ok, said) = ran(f.launch());
+        assert!(!ok && f.at("wt").exists(), "the coder failed in a worktree it made: {said}");
+        let (mission, before) = (f.mission(), f.record("envelope.json"));
+        assert_eq!(before["status"], "error", "{before}");
+        let phase = before["phases"][0]["phase_id"].as_str().unwrap().to_string();
+        assert_eq!(f.record(&format!("phases/{phase}.json"))["status"], "complete", "the launch closed it so: {said}");
+        let abort = |args: &[&str]| {
+            let all: Vec<&str> = ["mission", "abort", &mission].into_iter().chain(args.iter().copied()).collect();
+            ran(f.command(&all))
+        };
+        let scope: Vec<&str> = if whole_mission { vec![] } else { vec!["--phase", &phase] };
+
+        fs::write(f.at("wt/by-hand"), "x").unwrap();
+        let (ok, said) = abort(&scope);
+        assert!(ok && f.at("wt/by-hand").exists(), "work found nowhere else was deleted: {said}");
+        let delete = said.split('`').find(|s| s.contains("worktree remove --force")).expect("the command that deletes it");
+        assert!(delete.contains("branch -D feat/x"), "{said}");
+        assert!(!said.contains("left to tear down"), "{said}");
+
+        fs::remove_file(f.at("wt/by-hand")).unwrap();
+        let tip = git(&f.at("repo"), &["rev-parse", "feat/x"]);
+        let (ok, said) = abort(&scope);
+        assert!(ok && !f.at("wt").exists(), "the worktree is still there: {said}");
+        assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
+        assert!(said.contains(tip.trim()), "it names the commit the branch was at: {said}");
+        assert_eq!(f.record("envelope.json"), before, "the mission's recorded outcome changed");
+    }
+}
+
+/// Why: #3743.
+#[test]
+fn a_relative_workdir_is_recorded_as_the_one_path_the_worktree_is_at() {
+    let f = FailingCoder::new();
+    fs::create_dir(f.at("repo/src")).unwrap();
+    let mut launch = f.launch_at("../../wt");
+    launch.current_dir(f.at("repo/src"));
+    let (_, said) = ran(launch);
+    assert!(f.at("wt").exists(), "read from the folder the launch ran in: {said}");
+    let mission = f.mission();
+    let tasks = f.at("state/missions").join(&mission).join("tasks");
+    let recorded: Vec<String> = walk_json(&tasks).iter().filter_map(|t| t["workdir"].as_str().map(String::from)).collect();
+    assert!(!recorded.is_empty() && recorded.iter().all(|w| *w == f.at("wt").display().to_string()), "{recorded:?}");
+    let mut abort = f.command(&["mission", "abort", &mission]);
+    abort.current_dir(f.at("repo/src"));
+    let (ok, said) = ran(abort);
+    assert!(ok && !f.at("wt").exists(), "{said}");
+}
+
+fn walk_json(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let paths = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    paths.flat_map(|p| if p.is_dir() { walk_json(&p) } else { vec![serde_json::from_slice(&fs::read(&p).unwrap()).unwrap()] }).collect()
+}
+
+/// `docker run` holds until `go`; `ps` lists what `run` started, with its labels, until `kill`. Why: #3743.
+const LASTING_DOCKER: &str = r##"#!/bin/sh
+cd '@root@' || exit 1
+case "$1" in
+  image) printf 'sha256:%064d|@version@\n' 1 ;;
+  run)
+    n= pid= start= machine= ns= last=
+    for a in "$@"; do
+      [ "$last" = --name ] && n=$a
+      case "$a" in
+        darkmux.dispatch.host-pid=*) pid=${a#*=} ;;
+        darkmux.dispatch.host-start=*) start=${a#*=} ;;
+        darkmux.dispatch.host-machine=*) machine=${a#*=} ;;
+        darkmux.dispatch.host-pid-ns=*) ns=${a#*=} ;;
+      esac
+      last=$a
+    done
+    printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$pid" "$start" "$machine" "$ns" > listed
+    i=0; while [ ! -e go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+    exit 97 ;;
+  ps) [ -e go ] || cat listed 2>/dev/null; exit 0 ;;
+  kill) [ -e stubborn ] && exit 1; [ -d wt ] && echo "$2" >> killed-first; touch go ;;
+esac
+"##;
+
+/// Its sandbox outlives a launch killed with -9, and would go on writing where the worktree was. Why: #3743.
+#[test]
+fn an_abort_after_a_killed_launch_stops_its_sandbox_before_it_deletes() {
+    let f = FailingCoder::new();
+    let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mission = f.mission();
+    let ours = fs::read_to_string(f.at("listed")).unwrap();
+    fs::write(f.at("listed"), format!("{}{ours}", ours.replace(&mission, "another"))).unwrap();
+    let (ok, said) = ran(f.under(f.command(&["mission", "abort", &mission]), LASTING_DOCKER));
+    let killed = fs::read_to_string(f.at("killed-first")).expect("the sandbox was killed while the worktree was there");
+    assert_eq!(killed.trim(), ours.split('\t').next().unwrap(), "only its own");
+    assert!(ok && !f.at("wt").exists(), "{said}");
+}
+
+/// Why: #3743.
+#[test]
+fn an_abort_that_cannot_stop_the_sandbox_keeps_the_worktree() {
+    let f = FailingCoder::new();
+    let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::write(f.at("stubborn"), "").unwrap();
+    let (ok, said) = ran(f.under(f.command(&["mission", "abort", &f.mission()]), LASTING_DOCKER));
+    fs::write(f.at("go"), "").unwrap();
+    assert!(ok && f.at("wt").exists() && said.contains("could not be stopped"), "{said}");
+}
+
+fn wait_for(there: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !there() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(there(), "it never came");
+}
+
+/// The docker here waits for the test, so the launch is caught while its coder step runs. Why: #3743.
+#[test]
+fn a_launch_holds_its_lock_until_it_exits() {
+    let f = FailingCoder::new();
+    let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
+    let lock = f.at("state/missions").join(f.mission()).join("launch.lock");
+    let while_running = darkmux_types::flock::try_lock_exclusive(&lock).unwrap().is_some();
+    fs::write(f.at("go"), "").unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(!while_running, "the lock was free while the launch ran");
+    assert!(darkmux_types::flock::try_lock_exclusive(&lock).unwrap().is_some(), "the lock outlived the launch");
 }

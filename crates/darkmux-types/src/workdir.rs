@@ -27,20 +27,41 @@ pub fn is_macos_firmlink(p: &Path) -> bool {
     matches!(p.to_str(), Some("/tmp" | "/var" | "/etc"))
 }
 
+/// `path` read from `base`, with every link and `..` before its last part resolved. The last part stays as named, so a
+/// link there is still seen as one; parts that do not exist yet are kept. Why: #3743.
+pub fn absolute_in(base: &Path, path: &Path) -> PathBuf {
+    let joined = base.join(path);
+    match (joined.parent(), joined.file_name()) {
+        (Some(parent), Some(name)) => real_path(parent).join(name),
+        _ => real_path(&joined),
+    }
+}
+
+fn real_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(part);
+            out = out.canonicalize().unwrap_or(out);
+        }
+    }
+    out
+}
+
+/// The one path of a workdir a launch is about to make, for its records and every later command. Refuses the
+/// operator-named symlink [`validate_workdir`] would refuse once it is made. Why: #3743.
+pub fn new_workdir(path: &Path) -> Result<PathBuf> {
+    let here = std::env::current_dir().context("reading the current folder")?;
+    refuse_user_symlink(&here.join(path))?;
+    Ok(absolute_in(&here, path))
+}
+
 /// Refuse an operator-named symlink, canonicalize, confirm a directory; returns the canonical path.
 /// Messages name the workdir, never a flag. Why: #227, #2302.
 pub fn validate_workdir(path: &Path) -> Result<PathBuf> {
-    if let Some(offending) = first_user_symlink_in(path)
-        .with_context(|| format!("checking the workdir for symlinks: {}", path.display()))?
-    {
-        bail!(
-            "workdir traverses an operator-named symlink at {} — refusing to follow.\n  \
-             Use the real directory path directly to prevent unintended r/w. \
-             (macOS firmlinks /tmp, /var, /etc are tolerated; user-named symlinks anywhere \
-             in the path are not.)",
-            offending.display()
-        );
-    }
+    refuse_user_symlink(path)?;
     let resolved = path.canonicalize().with_context(|| {
         format!(
             "workdir path does not exist or cannot be resolved: {} \
@@ -56,6 +77,21 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(resolved)
+}
+
+fn refuse_user_symlink(path: &Path) -> Result<()> {
+    if let Some(offending) = first_user_symlink_in(path)
+        .with_context(|| format!("checking the workdir for symlinks: {}", path.display()))?
+    {
+        bail!(
+            "workdir traverses an operator-named symlink at {} — refusing to follow.\n  \
+             Use the real directory path directly to prevent unintended r/w. \
+             (macOS firmlinks /tmp, /var, /etc are tolerated; user-named symlinks anywhere \
+             in the path are not.)",
+            offending.display()
+        );
+    }
+    Ok(())
 }
 
 /// The `gitdir:` target of `workdir/.git` when it is a pointer file, verbatim; `None` otherwise.
@@ -288,6 +324,29 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
+
+    /// Why: #3743.
+    #[test]
+    fn a_path_has_one_absolute_form_whatever_exists_of_it() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("real/sub"), root.join("link")).unwrap();
+        for (path, want) in [
+            ("new", "new"),
+            ("./new/", "new"),
+            ("real/sub/../new", "real/new"),
+            ("link/../new", "real/new"),
+            ("no/such/../new", "no/new"),
+            ("link", "link"),
+            ("real/sub/..", "real"),
+        ] {
+            assert_eq!(absolute_in(&root, Path::new(path)), root.join(want), "{path}");
+        }
+        assert_eq!(absolute_in(Path::new("/elsewhere"), &root.join("new")), root.join("new"));
+        assert!(new_workdir(&root.join("real/new")).is_ok());
+        assert!(new_workdir(&root.join("link/new")).unwrap_err().to_string().contains("symlink"));
+    }
 
     #[test]
     fn first_user_symlink_in_returns_none_for_real_path() {
