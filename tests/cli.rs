@@ -9155,6 +9155,61 @@ fn an_abandoned_declared_step_makes_the_run_degraded_never_clean() {
     );
 }
 
+/// `n-handler` runs only on an error `m-ok` never has, so what depends on it can never start. Why: #3742.
+fn launch_undelivered(deliver: &str, phases: &str) -> (Option<i32>, serde_json::Value, BTreeMap<String, (String, String)>) {
+    let (home, flows) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let config_dir = home.path().join("mission-configs");
+    fs::create_dir_all(&config_dir).unwrap();
+    let config = format!(r#"{{"id":"und","name":"Und","schema_version":"3.4","outcome_from":"{deliver}","phases":{phases}}}"#);
+    fs::write(config_dir.join("und.json"), config).unwrap();
+    let out = darkmux_cmd()
+        .env("DARKMUX_HOME", home.path())
+        .env("DARKMUX_FLOWS_DIR", flows.path())
+        .env("DARKMUX_LMS_BIN", "/usr/bin/true")
+        .args(["mission", "launch", "und"])
+        .output()
+        .unwrap();
+    let dir = one_mission_dir(&home);
+    let envelope = serde_json::from_str(&fs::read_to_string(dir.join("envelope.json")).unwrap()).unwrap();
+    (out.status.code(), envelope, probe_steps(&dir))
+}
+
+const UNDELIVERED_REST: &str = r#"
+    { "id": "m-ok", "steps": [{ "id": "s-ok", "kind": "procedural.noop", "config": {} }] },
+    { "id": "n-handler", "depends_on": ["m-ok"], "run_on": ["error"],
+      "steps": [{ "id": "s-handler", "kind": "procedural.noop", "config": {} }] }"#;
+
+fn deliver_task(id: &str) -> String {
+    format!(
+        r#"{{ "id": "{id}", "depends_on": ["n-handler"],
+              "steps": [{{ "id": "s-deliver", "kind": "procedural.noop", "config": {{}} }}] }}"#
+    )
+}
+
+/// Why: #3742.
+#[test]
+fn a_mission_that_never_delivered_exits_1_however_its_task_ids_sort() {
+    for deliver in ["a-deliver", "z-deliver"] {
+        let phases = format!(r#"[{{ "id": "p1", "tasks": [{UNDELIVERED_REST}, {}] }}]"#, deliver_task(deliver));
+        let (code, envelope, steps) = launch_undelivered(deliver, &phases);
+        assert_eq!((code, &envelope["status"]), (Some(1), &serde_json::json!("error")), "{deliver}: {envelope}");
+        let (status, why) = &steps["s-deliver"];
+        assert_eq!(status, "abandoned", "{deliver}");
+        assert!(why.starts_with("dependency `n-handler` ended Abandoned"), "{deliver}: {why}");
+    }
+}
+
+/// The sweep covers one phase's tasks, so this delivery is still planned when the run ends. Why: #3742.
+#[test]
+fn a_delivery_waiting_on_a_later_phase_that_never_ran_exits_1() {
+    let phases = format!(
+        r#"[{{ "id": "p1", "tasks": [{}] }}, {{ "id": "p2", "tasks": [{UNDELIVERED_REST}] }}]"#,
+        deliver_task("a-deliver")
+    );
+    let (code, envelope, _) = launch_undelivered("a-deliver", &phases);
+    assert_eq!((code, &envelope["status"]), (Some(1), &serde_json::json!("error")), "{envelope}");
+}
+
 /// Why: #2310.
 #[test]
 fn fail_probe_envelope_counts_its_abandoned_steps_too() {
@@ -11619,7 +11674,8 @@ fn lab_run_inspect_list_and_compare_render_recorded_runs() {
         .unwrap();
     let (stdout, stderr) = out_text(&out);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
-    assert!(!stdout.is_empty());
+    let ends = "\noutcome: dispatch completed, verify passed → dispatch completed, verify failed\n";
+    assert!(stdout.contains(&format!("{ends}note: the runs did not end the same way")), "{stdout}");
 }
 
 /// Why: #2986.
@@ -11645,6 +11701,9 @@ fn lab_run_inspect_shows_an_errored_runs_error() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stdout.contains("verify:      not checked\n"), "{stdout}");
     assert!(stdout.contains("  - status: error\n  - error: unknown workload provider: \"no-such-provider\""), "{stdout}");
+    let out = lab.cmd().args(["run", "compare", &id, &id]).output().unwrap();
+    let (stdout, _) = out_text(&out);
+    assert!(stdout.contains("\noutcome: error: unknown workload provider: \"no-such-provider\""), "{stdout}");
 }
 
 #[test]

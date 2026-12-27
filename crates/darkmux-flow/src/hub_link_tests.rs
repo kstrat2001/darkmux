@@ -814,3 +814,75 @@ fn a_lost_state_file_does_not_restart_the_generation() {
     let after_corrupt = w.load().unwrap().seq;
     assert!(after_corrupt > after_missing, "generation {after_corrupt} after a corrupt file must be past {after_missing}");
 }
+
+/// Why: #3736.
+#[test]
+fn disabled_one_shot_sink_watermarks_later_records_for_daemon_backfill() {
+    let dir = TempDir::new().unwrap();
+    let mut hub = Hub::start();
+    let cli = sink(&hub, &dir, SinkPolicy::OneShot);
+    let daemon = sink(&hub, &dir, SinkPolicy::LongLived);
+
+    hub.down();
+    for (h, s) in [("g1", 50), ("g2", 45), ("g3", 40)] {
+        write(&cli, &dir, &rec(h, s));
+    }
+    assert!(cli.is_disabled(), "OneShot sink disables after 3 failures");
+
+    hub.up();
+    daemon.tick();
+    assert_eq!(handles(&hub.entries_on(STREAM)), ["g1", "g2", "g3"]);
+    assert!(hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_none());
+
+    // Disabled CLI keeps writing after the daemon cleared the first watermark.
+    for (h, s) in [("late1", 20), ("late2", 15)] {
+        write(&cli, &dir, &rec(h, s));
+    }
+    assert!(
+        hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_some(),
+        "skipped records from a disabled OneShot sink must re-arm the watermark"
+    );
+    daemon.tick();
+    assert_eq!(handles(&hub.entries_on(STREAM)), ["g1", "g2", "g3", "late1", "late2"]);
+    assert!(hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_none());
+}
+
+/// Why: #3736.
+#[test]
+fn disabled_one_shot_sink_does_not_watermark_telemetry_or_lab_records() {
+    let dir = TempDir::new().unwrap();
+    let hub = Hub::start();
+    let cli = sink(&hub, &dir, SinkPolicy::OneShot).with_telemetry(TELEMETRY_STREAM, Some(500));
+    cli.disabled.store(true, Ordering::Release);
+
+    write(&cli, &dir, &telemetry_rec("sample", 5));
+    let mut lab = rec("lab-only", 4);
+    let lab_session = darkmux_types::session_id::SessionId::adhoc(
+        darkmux_types::session_id::RunId::lab("lab-run-1").unwrap(),
+        "coder",
+        "n",
+    );
+    lab.session_id = Some(lab_session.to_string());
+    write(&cli, &dir, &lab);
+
+    assert!(
+        hub_link::OutageWatermark::new(watermark_file(&dir)).load().is_none(),
+        "telemetry and lab records are never backfilled and must not arm hub-outage.json"
+    );
+}
+
+/// Why: #3736.
+#[test]
+fn a_record_skipped_while_a_backfill_runs_keeps_the_outage_open() {
+    let dir = TempDir::new().unwrap();
+    let hub = Hub::start();
+    let cli = sink(&hub, &dir, SinkPolicy::OneShot);
+    cli.disabled.store(true, Ordering::Release);
+    write(&cli, &dir, &rec("first", 20));
+    let w = hub_link::OutageWatermark::new(watermark_file(&dir));
+    let read_by_the_backfill = w.load().unwrap();
+    write(&cli, &dir, &rec("during", 10));
+    w.clear_if(read_by_the_backfill.seq).unwrap();
+    let kept = w.load().expect("the record skipped meanwhile is still owed");
+    assert_eq!(kept.since, read_by_the_backfill.since, "and the start never moves forward");
+}

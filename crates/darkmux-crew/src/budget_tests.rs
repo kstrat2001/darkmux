@@ -578,6 +578,8 @@ fn an_aborted_mission_on_disk_stops_its_waiter_without_sending() {
     let active = run_stop_reason(Some("m1"), Some("p1"));
     write(crate::lifecycle::phase_path("m1", "p1"), "abandoned");
     let abandoned = run_stop_reason(Some("m1"), Some("p1"));
+    write(crate::lifecycle::mission_path("m1"), "finalized");
+    let finalized = run_stop_reason(Some("m1"), None);
     write(crate::lifecycle::mission_path("m1"), "aborted");
     let aborted = run_stop_reason(Some("m1"), None);
     // The waiter itself, end to end on the real disk read.
@@ -592,6 +594,7 @@ fn an_aborted_mission_on_disk_stops_its_waiter_without_sending() {
         }
     }
     assert_eq!(active, None);
+    assert_eq!(finalized.as_deref(), Some("mission `m1` is finalized"), "a budget wait ends on finalize too");
     assert_eq!(abandoned.as_deref(), Some("phase `p1` of mission `m1` is abandoned"));
     assert_eq!(aborted.as_deref(), Some("mission `m1` is aborted"));
     let err = res.unwrap_err().to_string();

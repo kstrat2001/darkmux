@@ -21493,5 +21493,83 @@ mod workspace_changes_wiring {
     }
 }
 
+mod sampler_run_stop {
+    fn dispatch_for_stop_check(
+        out: &std::path::Path,
+        mission_id: Option<&str>,
+        phase_id: Option<&str>,
+    ) -> (crate::dispatch_internal::DispatchSampler, crate::dispatch_internal::DispatchStop, crate::dispatch_internal::SamplerRecords) {
+        use darkmux_types::session_id::{RunId, SessionId};
+        let run = match mission_id {
+            Some(m) => RunId::mission(m).unwrap(),
+            None => RunId::standalone("s-3763").unwrap(),
+        };
+        let records = crate::dispatch_internal::SamplerRecords {
+            role_id: "coder".to_string(),
+            session: SessionId::adhoc(run, "coder", "n"),
+            execution: darkmux_types::execution_id::ExecutionId::mint(),
+            model: "test-model".to_string(),
+            phase_id: phase_id.map(str::to_string),
+            record_context: None,
+        };
+        let stop = crate::dispatch_internal::DispatchStop::new(super::docker_sandbox("sb-3763"));
+        let sampler = crate::dispatch_internal::DispatchSampler::start(
+            &records,
+            [None, None],
+            out.to_path_buf(),
+            crate::thermal_governor::ThermalGovernorConfig::from_env().unwrap(),
+            None, // no endpoint budget, so no pacer looks for a stop
+            stop.clone(),
+            false,
+        );
+        (sampler, stop, records)
+    }
+
+    /// Why: #3763. `finalize` stops a budget wait only, as before.
+    #[test]
+    #[serial_test::serial]
+    fn a_sampler_tick_stops_a_dispatch_whose_mission_or_phase_was_aborted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prev = std::env::var_os("DARKMUX_HOME");
+        unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()) };
+        let mission_file = crate::lifecycle::mission_path("m-3763");
+        let phase_file = crate::lifecycle::phase_path("m-3763", "p-3763");
+        std::fs::create_dir_all(phase_file.parent().unwrap()).unwrap();
+
+        let tick_with = |mission_json: &str, phase_json: &str, mission_id: Option<&str>| {
+            std::fs::write(&mission_file, mission_json).unwrap();
+            std::fs::write(&phase_file, phase_json).unwrap();
+            let (mut sampler, stop, records) = dispatch_for_stop_check(tmp.path(), mission_id, Some("p-3763"));
+            sampler.tick(&records);
+            stop.reason()
+        };
+        let (m, active, running) = (Some("m-3763"), r#"{"status":"active"}"#, r#"{"status":"running"}"#);
+        let live = tick_with(active, running, m);
+        let aborted = tick_with(r#"{"status":"aborted"}"#, running, m);
+        let abandoned = tick_with(active, r#"{"status":"abandoned"}"#, m);
+        let finalized = tick_with(r#"{"status":"finalized"}"#, r#"{"status":"complete"}"#, m);
+        let torn = tick_with(r#"{"status":"abor"#, "", m);
+        let standalone = tick_with(r#"{"status":"aborted"}"#, r#"{"status":"abandoned"}"#, None);
+        std::fs::remove_file(&mission_file).unwrap();
+        std::fs::remove_file(&phase_file).unwrap();
+        let (mut sampler, stop, records) = dispatch_for_stop_check(tmp.path(), m, Some("p-3763"));
+        sampler.tick(&records);
+        let missing = stop.reason();
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_HOME", v),
+                None => std::env::remove_var("DARKMUX_HOME"),
+            }
+        }
+
+        assert_eq!(aborted.as_deref(), Some("mission `m-3763` is aborted"));
+        assert_eq!(abandoned.as_deref(), Some("phase `p-3763` of mission `m-3763` is abandoned"));
+        assert_eq!(live, None, "a live mission runs on");
+        assert_eq!(finalized, None, "`mission finalize` lets a running dispatch end by itself");
+        assert_eq!((torn, missing), (None, None), "state that cannot be read never stops a run");
+        assert_eq!(standalone, None, "a dispatch outside a mission has none to stop with");
+    }
+}
+
 #[path = "hosted_key_tests.rs"]
 mod hosted_key_tests;

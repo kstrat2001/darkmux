@@ -29,6 +29,8 @@ Output shape:
 
 ```
 <run-A-id> → <run-B-id>
+outcome: <how A ended> → <how B ended>
+note: the runs did not end the same way, ...     (only when they differ)
 wall: <Xs> → <Ys> (+/-Ns, +/-N.N%)
 turns: <X> → <Y>
 compactions: <X> → <Y>
@@ -37,7 +39,9 @@ mode: <X> → <Y>     (when applicable)
 
 ## Step 2 — Interpret
 
-The single most useful framing for the user:
+Read `outcome` first. If either run failed, escalated, was interrupted or failed its verify, say so before any number: its deltas measure a run that did not do the work.
+
+Then, the single most useful framing for the user:
 
 - **If A and B used the same config**: the deltas reflect intrinsic variance in the agent's tool-loop. Check whether the runs landed in the same mode (both fast, both slow, or split).
 - **If A and B used different configs (single-variable A/B)**: the deltas attribute to that variable. Significant wall / compaction / turn changes are the signal; small ones may just be noise.
