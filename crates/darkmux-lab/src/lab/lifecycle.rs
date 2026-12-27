@@ -43,6 +43,11 @@ pub enum LifecycleStatus {
 }
 
 impl LifecycleStatus {
+    /// The word the record spells it with.
+    pub fn word(self) -> String {
+        serde_json::to_value(self).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+    }
+
     /// `Running` may still be live and `Unknown` must not be interpreted, so neither is terminal.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Complete | Self::Error | Self::Interrupted)
