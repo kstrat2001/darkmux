@@ -41,6 +41,7 @@ mod run_list;
 mod run_records;
 mod mission_config_cli;
 mod coder_phase;
+mod phase_teardown;
 mod preflight;
 mod mission_launch;
 mod launch_guard;
@@ -250,11 +251,7 @@ fn cmd_lessons(sub: LessonCmd) -> Result<i32> {
 
 fn lessons_add(title: &str, body: &str, file: Option<&str>, global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, tier) = if global {
-            (lessons::global_db_path(), "global")
-        } else {
-            (lessons::repo_db_path()?, "repo")
-        };
+        let (path, tier) = lessons_tier_to_add_to(global)?;
         let conn = lessons::open_at(&path)?;
         lessons::add(&conn, title, body, file, None)?;
         println!(
@@ -270,7 +267,7 @@ fn lessons_list(json: bool) -> Result<i32> {
         // Strict: a store this build cannot read (one a newer darkmux wrote)
         // is an error here, never "no lessons recorded yet".
         let (repo, global) = lessons_by_tier(lessons::load_entries)?;
-        warn_stranded_lessons();
+        warn_stranded_lessons()?;
 
         if json {
             cli_json::emit(&cli_json::LessonTiers { repo, global })?;
@@ -290,23 +287,31 @@ fn lessons_list(json: bool) -> Result<i32> {
         Ok(0)
 }
 
-/// The repo's lessons, then the global ones. When `$DARKMUX_HOME` collapses both tiers to one root the paths are
+/// The repo's lessons, then the global ones; at `$HOME` only those. When `$DARKMUX_HOME` collapses both tiers to one root the paths are
 /// identical: read once, don't double-display the same entries.
 fn lessons_by_tier(
     read: impl Fn(&std::path::Path) -> Result<Vec<darkmux_crew::lessons::Lesson>>,
 ) -> Result<(Vec<darkmux_crew::lessons::Lesson>, Vec<darkmux_crew::lessons::Lesson>)> {
-    let (repo, global) = (darkmux_crew::lessons::repo_db_path()?, darkmux_crew::lessons::global_db_path());
-    Ok((read(&repo)?, if global == repo { Vec::new() } else { read(&global)? }))
+    let (repo, global) = (darkmux_crew::lessons::RepoStore::here()?, darkmux_crew::lessons::global_db_path());
+    Ok((
+        if repo.is_global() { Vec::new() } else { read(&repo.path)? },
+        if global == repo.path && !repo.is_global() { Vec::new() } else { read(&global)? },
+    ))
 }
 
 /// On stderr, so `--json` stays JSON. Why: #3800.
-fn warn_stranded_lessons() {
-    for store in darkmux_crew::lessons_stranded::stranded_stores() {
+fn warn_stranded_lessons() -> Result<()> {
+    for store in darkmux_crew::lessons_stranded::stranded_stores()? {
         eprintln!("{}", darkmux_types::style::warn(&store.describe()));
-        if let Some(copy) = store.copy_command() {
-            eprintln!("  to copy them here: {copy}");
+        if let Some(caution) = store.caution() {
+            eprintln!("  {caution}");
         }
+        if let Some((purpose, copy)) = store.copy_purpose().zip(store.copy_command()) {
+            eprintln!("  {purpose}: {copy}");
+        }
+        eprintln!("  {}", store.otherwise());
     }
+    Ok(())
 }
 
 fn lessons_edit(
@@ -378,7 +383,7 @@ fn lessons_export(global: bool) -> Result<i32> {
 
 fn lessons_import(file: Option<std::path::PathBuf>, as_new: bool, global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, tier) = lessons_tier(global)?;
+        let (path, tier) = lessons_tier_to_add_to(global)?;
         let data = match file {
             Some(p) => std::fs::read_to_string(&p)
                 .with_context(|| format!("reading {}", p.display()))?,
@@ -393,8 +398,7 @@ fn lessons_import(file: Option<std::path::PathBuf>, as_new: bool, global: bool) 
         };
         let mut conn = lessons::open_at(&path)?;
         let done = if as_new {
-            let added = lessons::import_as_new(&mut conn, &data)?;
-            format!("{} inserted, {} already there", added.inserted, added.already_here)
+            added_as_new(&lessons::import_as_new(&mut conn, &data)?)
         } else {
             let stats = lessons::import_json(&mut conn, &data)?;
             format!("{} inserted, {} updated", stats.inserted, stats.updated)
@@ -403,14 +407,22 @@ fn lessons_import(file: Option<std::path::PathBuf>, as_new: bool, global: bool) 
         Ok(0)
 }
 
+fn added_as_new(added: &darkmux_crew::lessons::AddedAsNew) -> String {
+    let mut said = format!(
+        "{} inserted, {} already there, {} left out because they were edited or removed here",
+        added.inserted, added.already_here, added.settled_here
+    );
+    if !added.differs.is_empty() {
+        let verb = if added.differs.len() == 1 { "differs" } else { "differ" };
+        let titles = darkmux_crew::lessons_stranded::quoted_titles(&added.differs);
+        said.push_str(&format!(", {} left out that {verb} from yours: {titles}", added.differs.len()));
+    }
+    said
+}
+
 fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (repo, global) = lessons_by_tier(|path| {
-            if !path.exists() {
-                return Ok(Vec::new());
-            }
-            lessons::recall(&lessons::open_at(path)?, term, file)
-        })?;
+        let (repo, global) = lessons_by_tier(|path| lessons::read_store(path, |conn| lessons::recall(conn, term, file)))?;
         if json {
             cli_json::emit(&cli_json::LessonTiers { repo, global })?;
             return Ok(0);
@@ -425,8 +437,24 @@ fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<
 }
 
 fn lessons_tier(global: bool) -> Result<(std::path::PathBuf, &'static str)> {
-    use darkmux_crew::lessons;
-    Ok(if global { (lessons::global_db_path(), "global") } else { (lessons::repo_db_path()?, "repo") })
+    if global {
+        return Ok((darkmux_crew::lessons::global_db_path(), "global"));
+    }
+    Ok(tier_of(darkmux_crew::lessons::RepoStore::here()?))
+}
+
+fn tier_of(store: darkmux_crew::lessons::RepoStore) -> (std::path::PathBuf, &'static str) {
+    let tier = if store.is_global() { "global" } else { "repo" };
+    (store.path, tier)
+}
+
+fn lessons_tier_to_add_to(global: bool) -> Result<(std::path::PathBuf, &'static str)> {
+    if global {
+        return lessons_tier(global);
+    }
+    let store = darkmux_crew::lessons::RepoStore::here()?;
+    store.refuse_if_shared()?;
+    Ok(tier_of(store))
 }
 
 fn correction_phase_sessions(mid: &str) -> Result<crew::corrections::PhaseSessions> {
