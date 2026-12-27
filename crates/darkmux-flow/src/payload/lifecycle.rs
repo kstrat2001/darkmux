@@ -77,6 +77,11 @@ pub struct StepErrorPayload {
     pub stop_reason: Option<String>,
 }
 
+/// The keys hidden outside a URL, whole and exact: `session=abc` or `signal=9` in an error is to be read.
+const SECRET_KEYS: [&str; 10] = [
+    "token", "access_token", "api_key", "x_api_key", "apikey", "key", "sig", "signature", "secret", "password",
+];
+
 /// The one place a step error's cause is cleaned; `redact_url_creds` keeps the username, which
 /// for `https://token@host` is the secret: #3038 (finding F9).
 fn redact_credentials(text: &str) -> String {
@@ -103,17 +108,22 @@ fn redact_word(word: &str) -> String {
     use darkmux_types::url_authority::{redact_query, UrlAuthority};
     match UrlAuthority::parse(word) {
         Some(url) => redact_query(&format!("{}://{}", url.scheme, url.host_and_tail)),
-        None if counts_tokens(word) => word.to_string(),
-        None => redact_query(word),
+        None => word.split_inclusive(['?', '&', '#']).map(redact_pair).collect(),
     }
 }
 
-/// `max_tokens=4096` in an error is a setting to read, not a secret.
-fn counts_tokens(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(key, value)| {
-        let value = value.trim_end_matches([',', '.', ')', ';']);
-        key.ends_with("tokens") && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
-    })
+fn redact_pair(piece: &str) -> String {
+    let pair = piece.trim_end_matches(['?', '&', '#']);
+    match pair.split_once('=') {
+        Some((key, _)) if SECRET_KEYS.contains(&normalized_key(key).as_str()) => {
+            format!("{key}={}{}", darkmux_types::url_authority::REDACTED, &piece[pair.len()..])
+        }
+        _ => piece.to_string(),
+    }
+}
+
+fn normalized_key(key: &str) -> String {
+    key.to_ascii_lowercase().replace("%5f", "_").replace("%2d", "_").replace('-', "_")
 }
 
 impl StepErrorPayload {
@@ -814,9 +824,14 @@ mod step_error_tests {
     }
 
     #[test]
-    fn step_error_cause_keeps_a_count_of_tokens() {
-        let p = StepErrorPayload::from_message("refused (max_tokens=4096, tokens=abc, token=77) at 5");
-        assert_eq!(p.cause, "refused (max_tokens=4096, tokens=redacted-by-darkmux token=redacted-by-darkmux at 5");
+    fn step_error_cause_hides_the_names_it_always_did_in_free_text_and_no_other() {
+        let kept = "refused (max_tokens=4096, tokens=abc) session=abc signal=9 author=k design=x my-key=1 code=5 a#session=b";
+        assert_eq!(StepErrorPayload::from_message(kept).cause, kept);
+        let p = StepErrorPayload::from_message("token=77, PassWord=a X-Api-Key=b&n=1 ?a=1&api%5Fkey=c#sig=d");
+        const R: &str = "redacted-by-darkmux";
+        assert_eq!(p.cause, format!("token={R} PassWord={R} X-Api-Key={R}&n=1 ?a=1&api%5Fkey={R}#sig={R}"));
+        let p = StepErrorPayload::from_message("GET http://h/e?session=abc&signal=9");
+        assert_eq!(p.cause, format!("GET http://h/e?session={R}&signal=9"));
     }
 
     /// Why: #3074.

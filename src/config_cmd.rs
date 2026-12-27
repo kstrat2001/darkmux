@@ -360,7 +360,9 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     };
     // One message: anyhow's Display shows only the top context.
     let parsed = parse_value(ty, value).map_err(|e| anyhow!("invalid value for `{key}`: {e}"))?;
-    refuse_redacted(key, value)?;
+    if is_the_printed_value(path, key, value)? {
+        return Ok(format!("`{key}` is left as it is in {}: this is what `darkmux config get` prints for it", path.display()));
+    }
     check_value(key, value)?;
 
     let written = update_config(path, |root| {
@@ -390,17 +392,21 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     ))
 }
 
-/// What `config get` printed, edited and set again, would replace a credential with its placeholder. Why: #3726.
-fn refuse_redacted(key: &str, value: &str) -> Result<()> {
-    let parsed = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
-    if any_string(&parsed, &darkmux_types::url_authority::holds_redacted) {
+/// Whether `value` is what `config get` prints for `key`, with something hidden in it. Edited, it is refused:
+/// it would replace a credential with its placeholder. Why: #3726.
+fn is_the_printed_value(path: &Path, key: &str, value: &str) -> Result<bool> {
+    let given = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
+    if !any_string(&given, &darkmux_types::url_authority::holds_redacted) {
+        return Ok(false);
+    }
+    if load_object(path).ok().and_then(|root| shown_at(&root, key)) != Some(given) {
         bail!(
             "invalid value for `{key}`: it holds a value `darkmux config` printed as redacted, and writing it would \
              replace the real one. Put the real value back (a hook header can name a Keychain item instead: \
              {{\"keychain_item\": \"<item>\"}})"
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether `test` holds for a string or a key name of `v`, at any depth.
@@ -1950,17 +1956,37 @@ mod tests {
         }
     }
 
-    /// `config get hooks.rules`, an edit, `config set`: the placeholder would replace the real value.
+    /// `config get hooks.rules`, an edit, `config set`: the placeholder would replace the real value. Copied
+    /// back unedited, it says to change nothing.
     #[test]
-    fn config_set_refuses_a_redacted_value_it_printed() {
+    fn config_set_refuses_an_edited_value_it_printed_and_leaves_an_unedited_one_alone() {
         let f = tmp();
         write_cfg_with_credentials(f.path());
         let before = std::fs::read_to_string(f.path()).unwrap();
-        for key in ["hooks.rules", "lmstudio_url"] {
+        for (key, from, to) in [("hooks.rules", "8790", "8791"), ("lmstudio_url", ":1234", ":1235")] {
             let printed = get_at(f.path(), key).unwrap();
-            let err = set_at(f.path(), key, printed.trim_matches('"')).unwrap_err().to_string();
+            let printed = printed.trim_matches('"');
+            let said = set_at(f.path(), key, printed).unwrap();
+            assert!(said.contains("left as it is") && said.contains(key) && !said.contains(CANARY), "{said}");
+            assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
+            let edited = printed.replace(from, to);
+            assert_ne!(edited, printed);
+            let err = set_at(f.path(), key, &edited).unwrap_err().to_string();
             assert!(err.contains("redacted") && err.contains(key), "{err}");
         }
+        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
+    }
+
+    /// A `/` before an `@` can be part of a password, so the address is hidden, but the rule can be set again.
+    #[test]
+    fn an_address_hidden_for_an_at_in_its_path_can_be_copied_back() {
+        let f = tmp();
+        let rules = r#"[{"match":{"action":"run.*"},"http":"http://127.0.0.1:1/models@q4"}]"#;
+        set_at(f.path(), "hooks.rules", rules).unwrap();
+        let before = std::fs::read_to_string(f.path()).unwrap();
+        let printed = get_at(f.path(), "hooks.rules").unwrap();
+        assert!(printed.contains(REDACTED), "{printed}");
+        set_at(f.path(), "hooks.rules", &printed).unwrap();
         assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
     }
 

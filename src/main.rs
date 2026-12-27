@@ -2045,7 +2045,7 @@ mod tests {
     #[test]
     fn profile_list_json_holds_no_credential_from_an_endpoint() {
         let registry: types::ProfileRegistry = serde_json::from_str(
-            r#"{"profiles":{"p":{"models":[{"id":"a","endpoint":"e"}]}},"endpoints":{"e":{"url":"http://kain:s3cret@h:1/v1"}}}"#,
+            r#"{"profiles":{"p":{"models":[{"id":"a","endpoint":"e","api_key":"s3cret"}]}},"endpoints":{"e":{"url":"http://kain:s3cret@h:1/v1"}}}"#,
         )
         .unwrap();
         let shown = cli_json::render(&profile_list(&registry, std::path::Path::new("/r.json"), None)).unwrap();

@@ -66,6 +66,21 @@ fn an_endpoint_that_echoes_the_key_never_puts_it_in_the_error() {
     }
 }
 
+/// Why: #3726.
+#[test]
+fn an_endpoint_that_echoes_the_request_never_puts_the_urls_credentials_in_the_error() {
+    for status in [200u16, 401] {
+        let url = serve(move |r| {
+            let of_url = |l: &&str| l.starts_with("POST") || l.to_ascii_lowercase().starts_with("authorization");
+            let said: Vec<&str> = r.lines().filter(of_url).collect();
+            answer(status, &serde_json::json!({"error": {"message": said.join(" "), "code": 400}}).to_string())
+        });
+        let url = format!("{}?a=1&access_token={KEY}", url.replace("http://", "http://kain:s3cret%21pass@"));
+        let text = format!("{:#}", call(&url, "X-Other", "x"));
+        assert!(text.contains("?a=1&[redacted key]") && text.contains("Basic [redacted key]"), "{status}: {text}");
+    }
+}
+
 /// The body quote is cut at 200 characters: a cut key must not leave its first half behind.
 #[test]
 fn a_key_the_quote_cuts_in_half_is_redacted_whole() {
@@ -73,8 +88,10 @@ fn a_key_the_quote_cuts_in_half_is_redacted_whole() {
         assert!(r.contains(KEY));
         answer(502, &format!("{}{KEY} tail", "x".repeat(180)))
     });
-    let text = format!("{:#}", call(&url, "api-key", KEY));
-    assert!(!text.contains("made-up-key"), "{text}");
+    for (url, key) in [(url.clone(), KEY), (format!("{url}?token={KEY}"), "x")] {
+        let text = format!("{:#}", call(&url, "api-key", key));
+        assert!(text.contains("xxx") && !text.contains("made-up-key"), "{text}");
+    }
 }
 
 /// The key arrives spelled with JSON escapes, so it appears only once the body is parsed.

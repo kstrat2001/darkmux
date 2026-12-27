@@ -44,19 +44,22 @@ impl<'a> UrlAuthority<'a> {
 /// value is known again when it comes back. Why: #3726.
 pub const REDACTED: &str = "redacted-by-darkmux";
 
-/// A query name holding one of these names a credential, whatever is around it.
-const SECRET_WORDS: [&str; 13] = [
-    "token", "secret", "pass", "pwd", "key", "sig", "auth", "cred", "jwt", "session", "bearer", "cookie", "otp",
+/// A query name with one of these as a whole word names a credential: `X-Api-Key` does, `keyboard` does not.
+const SECRET_WORDS: [&str; 37] = [
+    "token", "accesstoken", "apitoken", "authtoken", "idtoken", "refreshtoken", "sessiontoken", "secret", "secrets", "clientsecret",
+    "pass", "passwd", "password", "passphrase", "passcode", "pwd", "key", "apikey", "accesskey", "authkey", "privatekey",
+    "secretkey", "sig", "signature", "auth", "oauth", "authorization", "cred", "creds", "credential", "credentials", "jwt",
+    "session", "sessionid", "bearer", "cookie", "otp",
 ];
 
-/// Too short or too common to look for inside another name.
+/// Too short or too common to look for beside another word.
 const SECRET_NAMES: [&str; 4] = ["code", "sas", "pw", "sid"];
 
 /// What an ssh clone URL always holds, on every host.
 const PUBLIC_USER: &str = "git@";
 
 /// `%41` as `A`, until nothing changes: a value may be encoded twice.
-fn percent_decoded(text: &str) -> String {
+pub(crate) fn percent_decoded(text: &str) -> String {
     let mut text = text.to_string();
     while let Some(next) = decode_once(&text) {
         text = next;
@@ -84,13 +87,38 @@ fn decode_once(text: &str) -> Option<String> {
 }
 
 fn names_a_secret(key: &str) -> bool {
-    let name: String = percent_decoded(key).to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
-    SECRET_WORDS.iter().any(|w| name.contains(w)) || SECRET_NAMES.contains(&name.as_str())
+    let name = percent_decoded(key);
+    let mut parts = name.split(|c: char| !c.is_alphabetic());
+    let is_secret = |word: &str| SECRET_WORDS.contains(&word.to_lowercase().as_str());
+    parts.any(|part| is_secret(part) || cased_words(part).iter().any(|word| is_secret(word)))
+        || SECRET_NAMES.contains(&name.to_lowercase().trim_matches(|c: char| !c.is_alphabetic()))
+}
+
+/// `AWSAccessKey` as `AWS`, `Access`, `Key`.
+fn cased_words(part: &str) -> Vec<String> {
+    let chars: Vec<char> = part.chars().collect();
+    let mut words = vec![String::new()];
+    for (at, c) in chars.iter().enumerate() {
+        let after_lower = at > 0 && chars[at - 1].is_lowercase();
+        let before_lower = chars.get(at + 1).is_some_and(|next| next.is_lowercase());
+        if c.is_uppercase() && (after_lower || before_lower) {
+            words.push(String::new());
+        }
+        words.last_mut().expect("never empty").push(*c);
+    }
+    words
 }
 
 /// Whether `text` holds the placeholder, percent-encoded or in another case included.
 pub fn holds_redacted(text: &str) -> bool {
     percent_decoded(text).to_ascii_lowercase().contains(REDACTED)
+}
+
+/// Every `name=value` of `url`'s query whose name says it is a credential.
+pub(crate) fn secret_pairs(url: &str) -> impl Iterator<Item = (&str, &str)> {
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let named = |pair| str::split_once(pair, '=').filter(|(name, _)| names_a_secret(name));
+    query.split(['&', '#']).filter_map(named)
 }
 
 /// `text` with the value of every credential in a query or fragment withheld, up to the next `&`: a `?`, `;`
@@ -170,11 +198,14 @@ mod tests {
     #[test]
     fn a_query_name_that_holds_a_secret_word_hides_its_value() {
         for name in ["private_token", "access_token", "api-key", "X-Api-Key", "x_goog_signature", "client_secret", "passwd",
-            "PassWord", "code", "sas", "pw", "sid", "sig", "%74oken", "%2574oken", "api%5Fkey", "to%6Ben", "auth[token]"] {
+            "PassWord", "code", "sas", "pw", "sid", "sig", "%74oken", "%2574oken", "api%5Fkey", "to%6Ben", "auth[token]",
+            "apikey", "APIKEY", "APIKey", "accessToken", "accesstoken", "AWSAccessKeyId", "X-Amz-Credential", "session", "sessionid", "auth",
+            "key2", "user.password", "ToKeN", "userTOKEN", "SASToken", "apitoken"] {
             let shown = redact_url(&format!("http://h/e?a=1&{name}=s3cret"));
             assert_eq!(shown, format!("http://h/e?a=1&{name}={REDACTED}"));
         }
-        for name in ["room", "api-version", "encoding", "page", "100%"] {
+        for name in ["room", "api-version", "encoding", "page", "100%", "signal", "design", "author", "keyboard", "passage", "monkey",
+            "max_tokens", "error_code", ""] {
             let url = format!("http://h/e?{name}=5");
             assert_eq!(redact_url(&url), url);
         }

@@ -3041,7 +3041,7 @@ fn remote_chat_attempt(
         return Err(e);
     }
     let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok();
-    let key = AuthKey::of_header(auth_header.map(|(_, v)| v.as_str()));
+    let key = AuthKey::of_header(auth_header.map(|(_, v)| v.as_str())).and_url(url);
     finish_keyed_reply(&key, streams, messages, status, response)
 }
 
