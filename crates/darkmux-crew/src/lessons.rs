@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS lessons (
     updated_ts  INTEGER NOT NULL
 );
 
--- Lessons settled here, as digests of their words: edited, removed or copied, so an older store has nothing to add (#3801).
+-- Lessons settled here, as digests of their words: edited, removed or copied, so an older store has nothing to add.
+-- And `<id>@<created_ts>` in its first store for each one copied, to know another wording of it (#3801).
 CREATE TABLE IF NOT EXISTS replaced_lessons (digest TEXT PRIMARY KEY);
 "#;
 
@@ -60,9 +61,10 @@ impl Lesson {
         blake3::hash(words.to_string().as_bytes()).to_hex().to_string()
     }
 
-    /// What copies of one lesson share after an edit. Not the id alone: every store numbers from 1. Why: #3801.
-    fn origin(&self) -> (Option<i64>, i64) {
-        (self.id, self.created_ts)
+    /// What copies of one lesson share after an edit. Not the id alone: every store numbers from 1.
+    /// `None` for one written by hand, which no store numbered. Why: #3801.
+    fn origin(&self) -> Option<String> {
+        self.id.filter(|_| self.created_ts > 0).map(|id| format!("{id}@{}", self.created_ts))
     }
 }
 
@@ -373,7 +375,8 @@ fn parse_export(data: &str) -> Result<LessonsExport> {
 pub(crate) struct KnownLessons {
     held: HashSet<String>,
     settled: HashSet<String>,
-    origins: HashSet<(Option<i64>, i64)>,
+    /// Of the lessons held here; a copied one has its first store's in `settled`.
+    origins: HashSet<String>,
 }
 
 /// What a store knows of another store's lesson.
@@ -382,7 +385,8 @@ pub(crate) enum Standing {
     Held,
     /// Edited or removed here, or copied here before.
     Settled,
-    /// Held here with other words, by an edit that no digest records: an older darkmux made it. Why: #3801.
+    /// Held here with other words, by an edit that no digest records: made by an older darkmux, or in another store.
+    /// Why: #3801.
     Differs,
     Absent,
 }
@@ -394,7 +398,7 @@ impl KnownLessons {
             true => conn.prepare("SELECT digest FROM replaced_lessons")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
             false => HashSet::new(),
         };
-        Ok(Self { held: here.iter().map(Lesson::digest).collect(), settled, origins: here.iter().map(Lesson::origin).collect() })
+        Ok(Self { held: here.iter().map(Lesson::digest).collect(), settled, origins: here.iter().filter_map(Lesson::origin).collect() })
     }
 
     pub(crate) fn standing(&self, lesson: &Lesson) -> Standing {
@@ -403,7 +407,7 @@ impl KnownLessons {
             Standing::Held
         } else if self.settled.contains(&digest) {
             Standing::Settled
-        } else if self.origins.contains(&lesson.origin()) {
+        } else if lesson.origin().is_some_and(|origin| self.origins.contains(&origin) || self.settled.contains(&origin)) {
             Standing::Differs
         } else {
             Standing::Absent
@@ -435,6 +439,7 @@ pub fn import_as_new(conn: &mut Connection, data: &str) -> Result<AddedAsNew> {
         settle(&tx, &lesson.digest())?;
         if standing == Standing::Absent {
             known.held.insert(lesson.digest());
+            lesson.origin().map_or(Ok(()), |origin| settle(&tx, &origin))?;
             import_one(&tx, Lesson { id: None, ..lesson }, now)?;
         }
     }
@@ -907,10 +912,21 @@ mod tests {
             id: Some(id), title: "t".into(), body: body.into(), file: None, source: None, created_ts, updated_ts: 0,
         };
         let here = [lesson(1, 10, "corrected")];
-        let known = KnownLessons { origins: here.iter().map(Lesson::origin).collect(), ..Default::default() };
+        let known = KnownLessons { origins: here.iter().filter_map(Lesson::origin).collect(), ..Default::default() };
         assert_eq!(known.standing(&lesson(1, 10, "old")), Standing::Differs);
         assert_eq!(known.standing(&lesson(1, 11, "another store's first")), Standing::Absent);
         assert_eq!(known.standing(&lesson(2, 10, "same second")), Standing::Absent);
+    }
+
+    /// They have no id and no time to share. Why: #3801.
+    #[test]
+    fn lessons_written_by_hand_are_never_wordings_of_each_other() {
+        let tmp = TempDir::new().unwrap();
+        let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
+        for title in ["one", "two"] {
+            let data = format!(r#"{{"schema_version":1,"lessons":[{{"title":"{title}","body":"b"}}]}}"#);
+            assert_eq!(import_as_new(&mut conn, &data).unwrap().inserted, 1, "{title}");
+        }
     }
 
     /// Its other files are beside the store itself. Why: #3801.
