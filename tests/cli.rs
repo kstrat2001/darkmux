@@ -14137,3 +14137,47 @@ fn client_serve_refuses_a_request_finished_after_the_stop_began() {
     assert_eq!(status.code(), Some(0), "{}", said());
     assert!(said().contains("previews stopped"), "the shutdown cleanup ran: {}", said());
 }
+
+/// The docker shim refuses the sandbox, so the coder step fails after the worktree step succeeded. Why: #3743.
+#[test]
+fn aborting_the_phase_of_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
+    use darkmux_types::host_git::fixture::git;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (repo, wt, state) = (root.join("repo"), root.join("wt"), root.join("state"));
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    fs::write(state.join("profiles.json"), responding_endpoint_profiles_json(9)).unwrap();
+    let run = |args: &[&str]| {
+        let out = darkmux_cmd()
+            .current_dir(&repo)
+            .env("DARKMUX_HOME", &state)
+            .env("DARKMUX_PROFILES", state.join("profiles.json"))
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+
+    let workdir = format!("workdir={}", wt.display());
+    let (ok, said) =
+        run(&["mission", "launch", "coder-phase", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"]);
+    assert!(!ok && wt.exists(), "the coder failed in a worktree it made: {said}");
+    let missions = state.join("missions");
+    let mission = fs::read_dir(&missions).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    let record = |file: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(missions.join(&mission).join(file)).unwrap()).unwrap()
+    };
+    let before = record("envelope.json");
+    assert_eq!(before["status"], "error", "{before}");
+    let phase = before["phases"][0]["phase_id"].as_str().unwrap().to_string();
+    assert_eq!(record(&format!("phases/{phase}.json"))["status"], "complete", "the launch closed it so: {said}");
+
+    let (ok, said) = run(&["mission", "abort", &mission, "--phase", &phase]);
+    assert!(ok, "{said}");
+    assert!(!wt.exists(), "the worktree is still there: {said}");
+    assert!(git(&repo, &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
+    assert_eq!(record("envelope.json"), before, "the mission's recorded outcome changed");
+}

@@ -700,7 +700,8 @@ pub(crate) enum MissionCmd {
     },
     /// Finalize a mission: the SUCCESS terminal. Drives every
     /// non-terminal phase to `Complete`, tears down each phase's worktree +
-    /// branch, and transitions the mission to `Finalized` (stamps
+    /// branch (keeping unsaved or unpushed work, with a warning), and
+    /// transitions the mission to `Finalized` (stamps
     /// `finalized_ts=now()`). The frontier orchestrator does the git/gh work by
     /// hand (commit/push/PR/merge: its native job), then calls this to close
     /// out the darkmux-side state. The clear opposite of `abort` (which records
@@ -844,7 +845,9 @@ pub(crate) enum MissionCmd {
         mission_id: String,
         /// Scope the teardown to one phase (the narrow single-run abort).
         /// When omitted, the WHOLE mission is aborted: every non-terminal
-        /// phase torn down + Abandoned, the mission closed.
+        /// phase torn down + Abandoned, the mission closed. On a phase that
+        /// already ended, it removes only what a run whose coder did not
+        /// finish left behind, and changes no recorded outcome.
         #[arg(long, value_name = "ID")]
         phase: Option<String>,
     },

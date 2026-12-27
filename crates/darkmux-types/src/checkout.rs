@@ -16,6 +16,12 @@ pub fn repo_checkout(here: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The bare repository around `here`, which may be the folder whose `.git` file points at it; `None` for any other.
+/// Why: #3800.
+pub fn bare_repository(here: &Path) -> Option<PathBuf> {
+    parse_worktrees(&worktree_list(here)?).into_iter().next().filter(|w| w.bare).map(|w| w.path)
+}
+
 /// Every checkout of the repository around `here` that is still on disk.
 pub fn all_checkouts(here: &Path) -> Vec<PathBuf> {
     let listed = worktree_list(here).map(|raw| parse_worktrees(&raw)).unwrap_or_default();

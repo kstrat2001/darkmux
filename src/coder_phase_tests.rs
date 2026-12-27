@@ -2307,6 +2307,165 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(!abort_leaves(PhaseStatus::Running, None), "a phase from before steps were recorded");
     }
 
+    fn seed_coder_step(status: crew::types::NodeStatus) {
+        let mut step = crew::lifecycle::load_step("m", "p1", "p1-worktree-step").unwrap();
+        step.id = "p1-any-id".to_string();
+        step.kind = "mission.coder".to_string();
+        step.status = status;
+        crew::lifecycle::save_step("m", "p1", &step).unwrap();
+    }
+
+    fn seed_launch_envelope(outcome: crew::envelope::PhaseOutcomeKind) {
+        use crew::envelope::{MissionEnvelope, MissionOutcomeStatus, PhaseOutcome};
+        let mut envelope = MissionEnvelope::new("m", MissionOutcomeStatus::Error, &[]);
+        envelope.phases = vec![PhaseOutcome { phase_id: "p1".to_string(), outcome, reason: None }];
+        crew::lifecycle::save_envelope("m", &envelope).unwrap();
+    }
+
+    /// Whether `abort m --phase p1` left the worktree of a phase whose coder step ended `coder`.
+    fn abort_after_coder_leaves(
+        phase: PhaseStatus,
+        coder: Option<crew::types::NodeStatus>,
+        recorded: Option<crew::envelope::PhaseOutcomeKind>,
+    ) -> bool {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let _cwd = CwdGuard::enter(&f.repo);
+        seed_worktree_phase(&f, phase, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        if let Some(status) = coder {
+            seed_coder_step(status);
+        }
+        if let Some(outcome) = recorded {
+            seed_launch_envelope(outcome);
+        }
+        assert_eq!(abort("m", Some("p1")).unwrap(), 0);
+        assert_eq!(f.wt.exists(), f.branch_exists("phase"));
+        f.wt.exists()
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn abort_of_a_finished_phase_goes_by_how_its_coder_step_ended() {
+        use crew::envelope::PhaseOutcomeKind::{Complete as Recorded, Degraded};
+        use crew::types::NodeStatus::{Abandoned, Complete, Error};
+        for coder in [Error, Abandoned] {
+            assert!(!abort_after_coder_leaves(PhaseStatus::Complete, Some(coder), Some(Degraded)), "{coder:?}: a failed launch");
+            assert!(!abort_after_coder_leaves(PhaseStatus::Abandoned, Some(coder), None), "{coder:?}: an abandoned run");
+            assert!(abort_after_coder_leaves(PhaseStatus::Complete, Some(coder), None), "{coder:?}: the operator finalized it");
+            assert!(abort_after_coder_leaves(PhaseStatus::Complete, Some(coder), Some(Recorded)), "{coder:?}: recorded as complete");
+        }
+        for phase in [PhaseStatus::Complete, PhaseStatus::Abandoned] {
+            assert!(abort_after_coder_leaves(phase, Some(Complete), Some(Degraded)), "{phase:?}: the coder finished, a later step failed");
+        }
+        assert!(abort_after_coder_leaves(PhaseStatus::Complete, None, Some(Degraded)), "a graph with no coder step");
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn abort_phase_leaves_the_record_of_a_finished_mission_alone() {
+        use crew::types::MissionStatus::{Aborted, Finalized};
+        for (status, phase) in [(Finalized, PhaseStatus::Complete), (Aborted, PhaseStatus::Abandoned), (Finalized, PhaseStatus::Running)] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            let _cwd = CwdGuard::enter(&f.repo);
+            seed_worktree_phase(&f, phase, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+            seed_launch_envelope(crew::envelope::PhaseOutcomeKind::Degraded);
+            let mut m = mission("m", "finished");
+            m.phase_ids = vec!["p1".to_string()];
+            m.status = status;
+            crew::lifecycle::save_mission(&m).unwrap();
+            assert_eq!(abort("m", Some("p1")).unwrap(), 0);
+            let envelope = crew::lifecycle::load_envelope("m").unwrap().unwrap();
+            assert_eq!(envelope.status, crew::envelope::MissionOutcomeStatus::Error, "{status:?} {phase:?}");
+            assert_eq!(mission_status_now("m"), status);
+        }
+    }
+
+    /// `finalize` or `abort` of a running phase whose worktree is already gone and whose branch holds one new
+    /// commit, after `prepare`: whether the branch is still there.
+    fn branch_survives(kind: MissionTerminal, prepare: fn(&PlantedWorktree)) -> bool {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        prepare(&f);
+        if f.wt.exists() {
+            git(&f.repo, &["worktree", "remove", "--force", f.wt.to_str().unwrap()]);
+        }
+        let _cwd = CwdGuard::enter(&f.repo);
+        assert_eq!(terminate_mission("m", kind, None).unwrap(), 0);
+        f.branch_exists("phase")
+    }
+
+    fn track_phase_branch(f: &PlantedWorktree) {
+        darkmux_types::host_git::fixture::git(&f.repo, &["update-ref", "refs/remotes/origin/phase", "phase"]);
+    }
+
+    /// Why: #1463.
+    #[test]
+    #[serial_test::serial]
+    fn finalize_keeps_a_branch_with_the_only_copy_of_its_commits() {
+        use darkmux_types::host_git::fixture::git;
+        use MissionTerminal::{Abort, Finalize};
+        assert!(branch_survives(Finalize, |_| {}), "no remote and no other branch has the commit");
+        assert!(!branch_survives(Finalize, track_phase_branch), "it was pushed");
+        assert!(!branch_survives(Finalize, |f| { git(&f.repo, &["merge", "-q", "phase"]); }), "it was merged locally, no remote");
+        assert!(
+            branch_survives(Finalize, |f| {
+                track_phase_branch(f);
+                git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "after the push"]);
+            }),
+            "one commit is past what was pushed"
+        );
+        assert!(!branch_survives(Abort, |_| {}), "abort destroys by intent");
+        let f = PlantedWorktree::new();
+        assert!(!holds_the_only_copy(&f.repo, "no-such-branch"));
+    }
+
+    /// The worktree is clean and pushed, but its recorded branch is not what it has checked out. Why: #1463.
+    #[test]
+    #[serial_test::serial]
+    fn finalize_keeps_an_unpushed_branch_the_worktree_switched_away_from() {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        git(&f.repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        git(&f.wt, &["checkout", "-q", "--detach", "main"]);
+        let _cwd = CwdGuard::enter(&f.repo);
+        assert_eq!(finalize("m", None).unwrap(), 0);
+        assert!(!f.wt.exists(), "a clean, pushed worktree is removed");
+        assert!(f.branch_exists("phase"));
+    }
+
+    /// `proj/.bare` with `proj/.git` pointing at it: no main checkout, and `proj` is where the operator works. Why: #3800.
+    #[test]
+    #[serial_test::serial]
+    fn a_bare_layout_launches_from_the_folder_that_holds_it() {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let proj = f.root.join("proj");
+        std::fs::create_dir_all(proj.join("notes")).unwrap();
+        git(&f.root, &["clone", "-q", "--bare", "repo", "proj/.bare"]);
+        std::fs::write(proj.join(".git"), "gitdir: ./.bare\n").unwrap();
+        let wt = f.root.join("bare-wt");
+        for here in [proj.clone(), proj.join("notes"), proj.join(".bare")] {
+            let _cwd = CwdGuard::enter(&here);
+            let root = launch_repo_root(&wt).unwrap();
+            add_worktree(&root, &wt, "feat/bare", "main").unwrap();
+            assert!(worktree_admin_dir(&root, &wt).is_ok());
+            remove_phase_worktree(&root, &wt, None);
+            delete_phase_branch(&root, &wt, true, Some("feat/bare"), "feat/bare");
+            assert!(!wt.exists(), "from {}", here.display());
+            assert!(git(&proj, &["branch", "--list", "feat/bare"]).trim().is_empty());
+        }
+    }
+
     /// Why: #3743.
     #[test]
     #[serial_test::serial]

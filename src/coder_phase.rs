@@ -40,12 +40,13 @@ pub(crate) fn emit_step_result(
 }
 
 /// Never `--show-toplevel`: inside a phase worktree that is the phase dir, and launch and teardown must agree on
-/// the repo name. Why: #846, #3800.
+/// the repo name. A bare repository with no checkout around `here` is its own root. Why: #846, #3800.
 pub(crate) fn repo_root() -> Result<PathBuf> {
+    use darkmux_types::checkout::{bare_repository, repo_checkout};
     let here = std::env::current_dir().context("reading the current directory")?;
-    darkmux_types::checkout::repo_checkout(&here).ok_or_else(|| {
+    repo_checkout(&here).or_else(|| bare_repository(&here)).ok_or_else(|| {
         anyhow!(
-            "`darkmux mission` must be invoked from inside a checkout of a git repository. cd into the engagement's \
+            "`darkmux mission` must be invoked from inside a git repository. cd into the engagement's \
              repo first."
         )
     })
@@ -434,9 +435,9 @@ impl StepKind for MissionCoderStepKind {
             eprintln!(
                 "{}",
                 style::error(&format!(
-                    "✗ coder dispatch exited {exit_code}: see stderr above. The phase stays \
-                     Running and the worktree is left at {} for inspection. Re-launching \
-                     `darkmux mission launch coder-phase` will refuse until you tear it down: \
+                    "✗ coder dispatch exited {exit_code}: see stderr above. The worktree is left \
+                     at {} for inspection. Re-launching `darkmux mission launch coder-phase` \
+                     into it will refuse until you tear it down: \
                      `darkmux mission abort {} --phase {}`.",
                     ctx.wt_path.display(),
                     ctx.mission_id,
@@ -768,12 +769,22 @@ fn restore_worktree_pointer(wt_path: &Path, admin: &Path) -> std::io::Result<()>
     std::fs::write(&dot_git, format!("gitdir: {}\n", admin.display()))
 }
 
+fn mission_ended(mission_id: &str) -> bool {
+    use crew::types::MissionStatus::{Aborted, Finalized};
+    let missions = crew::loader::load_missions().unwrap_or_default();
+    missions.iter().any(|m| m.id == mission_id && matches!(m.status, Finalized | Aborted))
+}
+
 /// Closes the mission only when every phase is terminal, each outcome from its on-disk status. Best-effort. Why: #1433.
 /// Not routed through `RunOutcome`: it has no route to `Error` yet, so that would change a status. Why: #1877.
+/// A mission that already ended keeps its recorded outcome. Why: #3743.
 fn finalize_mission_if_complete(mission_id: &str) {
     use crew::envelope::{MissionEnvelope, MissionOutcomeStatus, PhaseOutcome, PhaseOutcomeKind};
     use crew::types::PhaseStatus;
 
+    if mission_ended(mission_id) {
+        return;
+    }
     let phases = match crew::loader::load_phases() {
         Ok(p) => p,
         Err(_) => return,
@@ -875,7 +886,8 @@ fn left_alone(phase: &crew::types::Phase, repo: &Path, wt: &Path) {
     println!(
         "{}",
         style::warn(&format!(
-            "phase {} ({:?}): left the worktree at {} alone, because it may not be this run's. If nothing needs it: \
+            "phase {} ({:?}): left the worktree at {} alone, because it may not be this run's or may hold \
+             its finished work. If nothing needs it: \
              `git -C {} worktree remove {}`",
             phase.id,
             phase.status,
@@ -887,15 +899,34 @@ fn left_alone(phase: &crew::types::Phase, repo: &Path, wt: &Path) {
 }
 
 fn nothing_left(phase: &crew::types::Phase, mission_id: &str, root: &Path) {
-    let branch = resolve_run_branch(mission_id, &phase.id)
-        .filter(|b| HostGit::trusted(root).stdout(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_some());
+    let branch = resolve_run_branch(mission_id, &phase.id).filter(|b| local_branch_exists(root, b));
     let still = branch.map_or(String::new(), |b| {
         format!(". The branch {b} still exists; if nothing needs it: `git -C {} branch -D {b}`", root.display())
     });
     println!("{}", style::dim(&format!("phase {} is already {:?}: no worktree to tear down{still}", phase.id, phase.status)));
 }
 
-/// `abort --phase` on a finished phase removes only what an abandoned run made and left behind. Why: #3743.
+/// Whether the phase ended without its coder finishing. The launch closes a failed coder's phase `Complete`, so its
+/// envelope tells that from one the operator finalized. Why: #3743.
+fn coder_did_not_finish(mission_id: &str, phase: &crew::types::Phase) -> bool {
+    use crew::types::{NodeStatus, PhaseStatus};
+    let steps = crew::lifecycle::load_steps_for_phase(mission_id, &phase.id).unwrap_or_default();
+    let coder: Vec<NodeStatus> =
+        steps.iter().filter(|s| s.kind == ConfigKind::MissionCoder.id()).map(|s| s.status).collect();
+    if coder.contains(&NodeStatus::Complete) {
+        return false;
+    }
+    phase.status == PhaseStatus::Abandoned || (!coder.is_empty() && launch_recorded_a_failure(mission_id, &phase.id))
+}
+
+fn launch_recorded_a_failure(mission_id: &str, phase_id: &str) -> bool {
+    let envelope = crew::lifecycle::load_envelope(mission_id).ok().flatten();
+    envelope.is_some_and(|e| {
+        e.phases.iter().any(|p| p.phase_id == phase_id && p.outcome == crew::envelope::PhaseOutcomeKind::Degraded)
+    })
+}
+
+/// `abort --phase` on a finished phase removes only what a failed or abandoned run made and left behind. Why: #3743.
 fn clean_up_finished_phase(root: &Path, mission: &crew::types::Mission, phase: &crew::types::Phase, conv: Option<&crate::conventions::Conventions>) {
     let target = teardown_target(&mission.id, &phase.id, Some(root));
     let Some((repo, wt)) = target.as_ref().filter(|(_, wt)| wt.exists()) else {
@@ -905,7 +936,7 @@ fn clean_up_finished_phase(root: &Path, mission: &crew::types::Mission, phase: &
         WorktreeRecord::MadeAt(Some(at)) => worktree_added_at(repo, wt).is_some_and(|added| added <= at),
         _ => false,
     };
-    if ours && phase.status == crew::types::PhaseStatus::Abandoned {
+    if ours && coder_did_not_finish(&mission.id, phase) {
         teardown_phase_git(Some(root), mission, phase, conv, MissionTerminal::Abort);
     } else {
         left_alone(phase, repo, wt);
@@ -962,7 +993,10 @@ fn teardown_phase_git(
             None => println!("{}", style::dim(&format!("worktree {} already gone", wt_path.display()))),
         }
 
-        delete_phase_branch(root, &wt_path, wt_exists, confirmed.as_deref(), &b);
+        match confirmed.as_deref().filter(|b| kind == MissionTerminal::Finalize && holds_the_only_copy(root, b)) {
+            Some(b) => branch_kept(root, &wt_path, b),
+            None => delete_phase_branch(root, &wt_path, wt_exists, confirmed.as_deref(), &b),
+        }
     }
     (Some(b), Some(wt_path.display().to_string()))
 }
@@ -2051,6 +2085,31 @@ pub(crate) fn print_unverified_banner(failed: &[FailedExec]) {
              orchestrator now does the merge itself: this banner is the only remaining backstop, \
              so treat an unproven SIGNOFF as unverified until you have checked it yourself."
         )
+    );
+}
+
+fn local_branch_exists(root: &Path, branch: &str) -> bool {
+    HostGit::trusted(root).stdout(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_some()
+}
+
+/// Whether the branch has a commit no remote-tracking branch and no other local branch reaches. With no remote, only
+/// a local merge saves it. A git error on a branch that exists counts as holding one. Why: #1463.
+fn holds_the_only_copy(root: &Path, branch: &str) -> bool {
+    let (tip, itself) = (format!("refs/heads/{branch}"), format!("--exclude={branch}"));
+    let only_here = ["rev-list", "--max-count=1", &tip, "--not", "--remotes", &itself, "--branches"];
+    local_branch_exists(root, branch) && HostGit::trusted(root).stdout(&only_here).as_deref() != Some("")
+}
+
+fn branch_kept(root: &Path, wt_path: &Path, branch: &str) {
+    eprintln!(
+        "{}",
+        style::warn(&format!(
+            "kept branch {branch}: it has commits that are on no remote-tracking branch and no other local branch. \
+             If nothing needs them: `git -C {root} branch -D {branch}`. If git says a worktree still uses it, first \
+             `git -C {root} worktree remove {}`",
+            wt_path.display(),
+            root = root.display()
+        ))
     );
 }
 

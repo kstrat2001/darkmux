@@ -75,6 +75,11 @@ fn a_git_directory_is_never_a_checkout() {
     }
     assert_eq!(repo_checkout(&repos.at("bare.git")), None);
     assert_eq!(repo_checkout(&repos.root), None, "no repository at all");
+    std::fs::create_dir_all(repos.at("proj")).unwrap();
+    std::fs::write(repos.at("proj/.git"), "gitdir: ../bare.git\n").unwrap();
+    for (here, bare) in [("proj", true), ("bare.git/refs", true), ("main", false), ("linked", false), ("", false)] {
+        assert_eq!(bare_repository(&repos.at(here)), bare.then(|| repos.at("bare.git")), "{here}");
+    }
 }
 
 /// Why: #907.
