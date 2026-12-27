@@ -767,6 +767,10 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("workspace hcr is in use"), "{err}");
         drop(in_use);
+        std::fs::write(here.base.join("hcr/draft.txt"), "x\n").unwrap();
+        let (code, _, err) = verb(&here, rm("hcr"), "");
+        assert!(code == 1 && err.contains("uncommitted work") && err.contains("draft.txt") && err.contains("force"), "{err}");
+        std::fs::remove_file(here.base.join("hcr/draft.txt")).unwrap();
         let (code, out, err) = verb(&here, rm("hcr"), "");
         assert_eq!((code, out.as_str()), (0, "removed clone workspace hcr; branch mux/app-abc123 removed\n"), "{err}");
         assert!(!here.base.join("hcr").exists() && !here.base.join(".hcr.git").exists());

@@ -1762,13 +1762,14 @@ pub enum ClientWorkspaceCmd {
     /// made for it: its folder, its records, a clone's repository, a
     /// worktree's admin directory in your checkout, and that worktree's
     /// `mux/` branch once another branch holds its commits. Refused while
-    /// a run, an Undo or a live preview is in it. Your own branches are
-    /// never touched.
+    /// a run, an Undo or a live preview is in it, and while it holds
+    /// uncommitted work, or commits nothing else does. Your own branches
+    /// are never touched.
     Rm {
         /// The workspace's name (a folder under the worktrees base).
         name: String,
-        /// Also remove a `mux/` branch nothing else holds, and a clone or
-        /// template project whose commits are nowhere else.
+        /// Also remove a `mux/` branch nothing else holds, and a workspace
+        /// that holds uncommitted work or commits that are nowhere else.
         #[arg(long)]
         force: bool,
     },
