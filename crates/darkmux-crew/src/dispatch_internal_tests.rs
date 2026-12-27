@@ -1056,7 +1056,7 @@
         {
             let _guard = AutoWorkspaceCleanup {
                 workspace: Some(workspace.clone()),
-                armed: true,
+                reclaim: Reclaim::Always,
             };
         } // drop here
         assert!(!workspace.exists(), "armed guard must reclaim the workspace on drop");
@@ -1070,7 +1070,7 @@
         {
             let mut guard = AutoWorkspaceCleanup {
                 workspace: Some(workspace.clone()),
-                armed: true,
+                reclaim: Reclaim::Always,
             };
             guard.disarm();
         } // drop here
@@ -1085,10 +1085,57 @@
         {
             let _guard = AutoWorkspaceCleanup {
                 workspace: None,
-                armed: true,
+                reclaim: Reclaim::Always,
             };
         } // drop here — must NOT touch anything
         assert!(operator_workdir.exists(), "operator --workdir must never be cleaned");
+    }
+
+    /// A panic or an early `?` in a started run drops the guard with nobody to decide for it.
+    #[test]
+    fn a_started_runs_workspace_goes_only_when_it_is_empty() {
+        let tmp = TempDir::new().unwrap();
+        for (is_lab, wrote, stays) in [(false, true, true), (false, false, false), (true, true, false)] {
+            let workspace = tmp.path().join(format!("darkmux-dispatch-coder-{is_lab}-{wrote}"));
+            std::fs::create_dir(&workspace).unwrap();
+            let mut guard = AutoWorkspaceCleanup { workspace: Some(workspace.clone()), reclaim: Reclaim::Always };
+            guard.run_started(is_lab);
+            if wrote {
+                std::fs::write(workspace.join("report.md"), "partial").unwrap();
+            }
+            assert_eq!(guard.kept().is_some(), stays, "lab {is_lab}, wrote {wrote}");
+            drop(guard);
+            assert_eq!(workspace.exists(), stays, "lab {is_lab}, wrote {wrote}");
+        }
+    }
+
+    #[test]
+    fn a_resume_command_keeps_an_empty_workspace_but_never_a_lab_runs() {
+        let tmp = TempDir::new().unwrap();
+        for is_lab in [false, true] {
+            let workspace = tmp.path().join(format!("darkmux-dispatch-coder-{is_lab}"));
+            std::fs::create_dir(&workspace).unwrap();
+            let mut guard = AutoWorkspaceCleanup { workspace: Some(workspace.clone()), reclaim: Reclaim::Always };
+            guard.run_started(is_lab);
+            guard.keep_for_resume();
+            drop(guard);
+            assert_eq!(workspace.exists(), !is_lab);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_that_cannot_be_listed_is_not_called_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = std::fs::read_dir(&locked).is_ok();
+        let empty = is_empty_or_gone(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(empty, listed, "only a reader no permission stops sees it empty");
+        assert!(is_empty_or_gone(&tmp.path().join("gone")));
     }
 
 

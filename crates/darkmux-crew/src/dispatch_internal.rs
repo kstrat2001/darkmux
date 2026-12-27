@@ -2178,28 +2178,76 @@ impl<'a> DispatchBookendGuard<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reclaim {
+    Always,
+    /// A started run may have written: only an empty folder goes. Why: #3728.
+    IfEmpty,
+    Never,
+}
+
 /// (#888) Reclaims the auto-allocated workspace on an error or panic exit. Never an operator `--workdir`, and never
-/// `host_out` (kept for forensics). On a panic the container may still be live: an accepted race for a `/tmp` tree.
+/// `host_out` (kept for forensics).
 struct AutoWorkspaceCleanup {
     workspace: Option<PathBuf>,
-    armed: bool,
+    reclaim: Reclaim,
 }
 
 impl AutoWorkspaceCleanup {
     fn disarm(&mut self) {
-        self.armed = false;
+        self.reclaim = Reclaim::Never;
+    }
+
+    /// A lab run's workspace is scratch: a stopped one is reclaimed whatever it holds. Why: #3728.
+    fn run_started(&mut self, is_lab: bool) {
+        if !is_lab {
+            self.reclaim = Reclaim::IfEmpty;
+        }
+    }
+
+    /// A pause that printed a resume command named this folder, so it stays even empty. Why: #3728.
+    fn keep_for_resume(&mut self) {
+        if self.reclaim == Reclaim::IfEmpty {
+            self.reclaim = Reclaim::Never;
+        }
+    }
+
+    fn kept(&self) -> Option<&Path> {
+        let path = self.workspace.as_deref()?;
+        match self.reclaim {
+            Reclaim::Always => None,
+            Reclaim::IfEmpty => (!is_empty_or_gone(path)).then_some(path),
+            Reclaim::Never => Some(path),
+        }
+    }
+
+    /// `err`, naming the workspace a stopped run leaves behind.
+    fn named_in(&self, err: anyhow::Error) -> anyhow::Error {
+        match self.kept() {
+            Some(path) => anyhow!("{err:#}; its workspace is kept at {}", path.display()),
+            None => err,
+        }
+    }
+}
+
+/// An unreadable folder is not known to be empty, so it is not.
+fn is_empty_or_gone(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
 impl Drop for AutoWorkspaceCleanup {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if let Some(path) = &self.workspace {
-            // Best effort: a cleanup failure must not mask the original error or panic.
-            let _ = fs::remove_dir_all(path);
-        }
+        let Some(path) = &self.workspace else { return };
+        // Best effort: a cleanup failure must not mask the original error or panic.
+        let _ = match self.reclaim {
+            Reclaim::Always => fs::remove_dir_all(path),
+            // `remove_dir` refuses a folder that holds anything.
+            Reclaim::IfEmpty => fs::remove_dir(path),
+            Reclaim::Never => Ok(()),
+        };
     }
 }
 
@@ -3881,6 +3929,8 @@ struct DispatchStop {
     sandbox: darkmux_sandbox::SandboxHandle,
     /// Set when this stop's own kill fails, so a stuck container is never left to an inactivity timeout that may be off.
     watchdog_handoff: Arc<AtomicBool>,
+    /// Set when a pause printed a command that resumes this run in its workspace. Why: #3728.
+    resume_named: Arc<AtomicBool>,
 }
 
 impl DispatchStop {
@@ -3889,7 +3939,16 @@ impl DispatchStop {
             reason: Arc::new(Mutex::new(None)),
             sandbox,
             watchdog_handoff: Arc::new(AtomicBool::new(false)),
+            resume_named: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn name_resume(&self) {
+        self.resume_named.store(true, Ordering::SeqCst);
+    }
+
+    fn resume_was_named(&self) -> bool {
+        self.resume_named.load(Ordering::SeqCst)
     }
 
     fn request(&self, reason: String) {
@@ -4837,7 +4896,7 @@ fn route_hosted_or_container(
 
 struct ContainerRun {
     // Field order is drop order: the workspace cleanup, then the execution lock.
-    /// (#888) Disarmed once the terminal record is written.
+    /// (#888, #3728) What becomes of the auto workspace on each exit.
     workspace_cleanup: AutoWorkspaceCleanup,
     _execution_lock: ExecutionLock,
     brain: ContainerBrain,
@@ -5477,7 +5536,7 @@ fn record_split_gitdirs(
     }
 }
 
-/// (#206) An operator `--workdir`, or a fresh tempdir; neither is auto-cleaned, so the operator can inspect the run.
+/// (#206) An operator `--workdir`, or a fresh tempdir ([`AutoWorkspaceCleanup`] says when that one is reclaimed).
 fn create_workspace(
     opts: &DispatchOpts,
     validated_workdir: Option<PathBuf>,
@@ -5518,10 +5577,10 @@ fn materialize_dirs(
     let (image_arg, kind) = image;
     let workspace = create_workspace(opts, workspace_plan.validated_workdir, &workspace_plan.intended_workspace)?;
 
-    // (#888) Only the no-`--workdir` tempdir; disarmed at the terminal record.
+    // (#888) Only the no-`--workdir` tempdir.
     let workspace_cleanup = AutoWorkspaceCleanup {
         workspace: opts.workdir.is_none().then(|| workspace.clone()),
-        armed: true,
+        reclaim: Reclaim::Always,
     };
     let host_out = prepare_host_out(
         opts,
@@ -5737,6 +5796,7 @@ fn supervise_container(
     session_emitter: &mut Option<darkmux_flow::session_presence::SessionEmitter>,
     dispatch_start_instant: std::time::Instant,
 ) -> Result<DispatchResult> {
+    run.workspace_cleanup.run_started(opts.lab_inputs.is_some());
     // (#3121) A run that ended mid-way closes with the error that ended it
     // and the turns it finished, never the guard's "early return or panic".
     let close_ended_mid_run =
@@ -5799,6 +5859,7 @@ fn supervise_container(
             }
             // (#3236) The sandbox is running and is stopped on the way out,
             // so its workspace is not read now: the record says so.
+            let err = run.workspace_cleanup.named_in(err);
             close_unread(bookend, &err);
             return Err(err);
         }
@@ -5818,6 +5879,7 @@ fn supervise_container(
             // and kill it by name, before surfacing the error.
             let trajectory_summary = threads.teardown(Some(&launched.sandbox));
             let err = anyhow::Error::from(e).context("waiting for darkmux-runtime container");
+            let err = run.workspace_cleanup.named_in(err);
             close_ended_mid_run(bookend, &err, &trajectory_summary);
             // (#2131) No explicit deregister: the registration's Drop covers this return.
             return Err(err);
@@ -5836,7 +5898,10 @@ fn supervise_container(
         let trajectory_summary = threads.teardown(launched.container_kill_guard.owned());
         stop_session_emitter(session_emitter.take());
         // (#2925) A stop scoped to this dispatch is reported as itself, not as a run-wide signal.
-        let err = killed_mid_run_error(&launched.sandbox, &local_stop);
+        if local_stop.resume_was_named() {
+            run.workspace_cleanup.keep_for_resume();
+        }
+        let err = run.workspace_cleanup.named_in(killed_mid_run_error(&launched.sandbox, &local_stop));
         close_ended_mid_run(bookend, &err, &trajectory_summary);
         return Err(err);
     }
@@ -6572,7 +6637,7 @@ fn close_container_run(
         phase_id.as_deref(),
         dispatch_complete_payload,
     ));
-    // (#888) A run that reached its terminal record keeps its auto workspace; only earlier exits reclaim it.
+    // (#888) A run that ended by itself or timed out keeps its auto workspace.
     run.workspace_cleanup.disarm();
     // A clean exit completes the execution: a resume of it, or of the one it resumed, is refused. Why: #3914.
     complete_execution_on_success(exit_code, host_out, opts.resume_from.as_deref());
@@ -7922,6 +7987,7 @@ impl DispatchSampler {
         // (#2774) Built from this dispatch's own origin record, the file the resume gate reads, so darkmux accepts it.
         let resume_hint =
             resume_hint_from_origin(&self.host_out, &records.role_id);
+        self.local_stop.name_resume();
         // (#2774) "This mission": the episode count is mission-scoped, so one unit can legitimately print "2 time(s)".
         eprintln!(
             "darkmux: this machine reached `serious` {episode} time(s) this mission — \
