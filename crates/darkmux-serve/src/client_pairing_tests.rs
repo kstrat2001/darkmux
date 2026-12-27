@@ -11004,6 +11004,9 @@ fn futures_body(resp: axum::response::Response) -> Value {
 #[path = "client_preview_proxy_tests.rs"]
 mod preview_proxy;
 
+#[path = "client_git_flow_tests.rs"]
+mod git_flow;
+
 // ─── The git route (#3681) ───────────────────────────────────────────────
 
 fn git_call(name: &str, token: &str, verb: &str, args: Value) -> Request<Body> {

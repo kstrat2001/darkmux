@@ -49,6 +49,7 @@ darkmux release.
 - **A stuck `lms` no longer holds a dispatch or leaves processes behind (#3730).** The check of which models are loaded, and the LM Studio version check, now end after 30 seconds, or sooner when what asked has less time.
 - **A run started from the CLI no longer disappears from other machines after a short hub outage (#3736).** After three failed writes the process stops sending to the hub until it ends, and what it recorded from then on, including how the run ended, never reached the fleet. This machine's `darkmux serve` now sends those records once the hub answers.
 - **`darkmux mission abort` stops a dispatch that is running or paused, within a few seconds (#3763).** One paused for heat, battery or an operator hold never saw the abort, and kept its sandbox and model until its process was killed by hand. `mission finalize` still lets a running dispatch end by itself.
+- **A paired app's `new_task` works after `merge_main` brought the merged main in (#3718).** It was refused `conflict` on every call, so the workspace stayed on the merged branch. It now carries only the branch's own commits, skips a change the merged main already holds, and carries nothing when what came after the merge was undone. A merge with changes of its own, made by hand, is refused by name instead of being dropped; checking one needs git 2.38.
 
 ## [5.15.1] - 2026-12-26
 

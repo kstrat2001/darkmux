@@ -704,11 +704,12 @@ fn new_task(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs) 
     if is_dirty(wc) {
         return Err(coded(ClientCode::Dirty, "the work copy has uncommitted changes, so it wasn't moved"));
     }
-    let later = made_after(wc, &a.merged_head);
+    let later = to_carry(wc, &a.merged_head, &main)?;
+    cp::ensure_identity(wc).map_err(internal)?;
     let new = next_branch(st, name)?;
     client_git::quiet(wc, &["switch", "--quiet", "--no-track", "-c", &new, &main]).map_err(|e| conflict(format!("couldn't start the next task: {e}")))?;
-    carry(wc, &later, &old, &new)?;
-    Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried: later.len() as u64 })
+    let carried = carry(wc, &later, &old, &new)?;
+    Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
 }
 
 fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
@@ -718,10 +719,46 @@ fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
     Ok(())
 }
 
-fn made_after(wc: &WorkCopy, merged_head: &str) -> Vec<String> {
-    line(wc, &["rev-list", "--reverse", &format!("{merged_head}..HEAD")])
-        .map(|l| l.lines().map(str::to_string).collect())
-        .unwrap_or_default()
+/// The branch's own commits, oldest first: neither what the review held nor what main holds. Why: #3718.
+fn to_carry(wc: &WorkCopy, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
+    let merges = own_commits(wc, "--merges", merged, main)?;
+    if same_files(wc, main) || (merges.is_empty() && same_files(wc, merged)) {
+        return Ok(Vec::new());
+    }
+    merges.iter().try_for_each(|m| check_only_joins(wc, m))?;
+    own_commits(wc, "--no-merges", merged, main)
+}
+
+/// What came after was undone, or is in already: carrying it could only conflict. Why: #3718.
+fn same_files(wc: &WorkCopy, there: &str) -> bool {
+    client_git::run(wc, None, &["diff", "--quiet", there, "HEAD"]).is_some()
+}
+
+fn own_commits(wc: &WorkCopy, which: &str, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
+    let args = ["rev-list", "--topo-order", "--reverse", which, "HEAD", &format!("^{merged}"), &format!("^{main}")];
+    let out = client_git::run_or_why(wc, None, &args).map_err(|e| conflict(format!("couldn't read the changes made after the merge: {e}")))?;
+    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
+}
+
+/// A merge is not carried, so one that is more than git's own join of its two sides would be lost. Why: #3718.
+fn check_only_joins(wc: &WorkCopy, merge: &str) -> Result<(), Refused> {
+    let short = &merge[..merge.len().min(7)];
+    let sides = line(wc, &["rev-list", "--parents", "-n", "1", merge]).unwrap_or_default();
+    let joined = match sides.split_whitespace().collect::<Vec<_>>()[..] {
+        [_, ours, theirs] => client_git::run_or_why(wc, None, &["merge-tree", "--write-tree", ours, theirs]),
+        _ => Err("it has more than two sides".to_string()),
+    };
+    let joined = joined.map_err(|e| {
+        conflict(format!(
+            "not moved: couldn't check that merge {short} holds no changes of its own, which would be lost (git 2.38 or newer checks it): {e}"
+        ))
+    })?;
+    match line(wc, &["rev-parse", &format!("{merge}^{{tree}}")]) {
+        Some(tree) if String::from_utf8_lossy(&joined.stdout).trim() == tree => Ok(()),
+        _ => Err(conflict(format!(
+            "not moved: merge {short} holds changes of its own, which would be lost; push this branch and merge it first"
+        ))),
+    }
 }
 
 fn next_branch(st: &ClientServerState, name: &str) -> Result<String, Refused> {
@@ -729,17 +766,36 @@ fn next_branch(st: &ClientServerState, name: &str) -> Result<String, Refused> {
     cp::new_bot_branch(&cp::bot_slug(crate::client_workspace::bot_of(&base, name).as_deref()))
 }
 
-/// On the first that does not apply, everything is put back ([`back_to`]).
-fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<(), Refused> {
-    cp::ensure_identity(wc).map_err(internal)?;
+/// How many landed. On the first that does not apply, everything is put back ([`back_to`]).
+fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<u64, Refused> {
+    let mut landed = 0;
     for commit in later {
-        if let Err(e) = client_git::run_or_why(wc, None, &["cherry-pick", "--allow-empty", commit]) {
-            let paths: Vec<String> = line(wc, &["diff", "--name-only", "--diff-filter=U"]).map(|l| l.lines().map(str::to_string).collect()).unwrap_or_default();
-            back_to(wc, old, new);
-            return Err(carry_refusal(e, paths));
+        match pick(wc, commit) {
+            Ok(true) => landed += 1,
+            Ok(false) => {}
+            Err(e) => {
+                let paths: Vec<String> = line(wc, &["diff", "--name-only", "--diff-filter=U"]).map(|l| l.lines().map(str::to_string).collect()).unwrap_or_default();
+                back_to(wc, old, new);
+                return Err(carry_refusal(e, paths));
+            }
         }
     }
-    Ok(())
+    Ok(landed)
+}
+
+/// `false` when the merged main already holds the change: nothing is left to commit, so it is skipped. Why: #3718.
+fn pick(wc: &WorkCopy, commit: &str) -> Result<bool, String> {
+    match client_git::run_or_why(wc, None, &["cherry-pick", "--allow-empty", commit]) {
+        Ok(_) => Ok(true),
+        Err(_) if held_already(wc, commit) => client_git::quiet(wc, &["cherry-pick", "--skip"]).map(|()| false),
+        Err(e) => Err(e),
+    }
+}
+
+/// git stopped at this very commit with neither the index nor a file changed.
+fn held_already(wc: &WorkCopy, commit: &str) -> bool {
+    line(wc, &["rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD"]).as_deref() == Some(commit)
+        && client_git::run(wc, None, &["diff", "--quiet", "HEAD"]).is_some()
 }
 
 fn carry_refusal(e: String, paths: Vec<String>) -> Refused {
