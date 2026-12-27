@@ -256,6 +256,10 @@ async fn new_task_skips_one_change_main_holds_and_carries_the_next() {
     let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
     moved(code, &v, 1);
     assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha);
+    r.sent();
+    // A merge driver can empty a pick too, so the skipped commit is not called saved. Why: #3718.
+    let (code, v) = remove_ws(&h, &token, "site", None).await;
+    assert!(refused(code, &v, "unsaved_commits").contains(TASK), "{v}");
 }
 
 /// Pushed again after its merge, with and without the merged main in it: it is still the merged task's branch.

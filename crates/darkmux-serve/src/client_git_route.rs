@@ -417,21 +417,8 @@ fn why(out: &crate::client_workspace::NetOutput, token: Option<&GitToken>) -> St
 
 /// Text git or the remote wrote, safe to show: one bounded line, with no control character and no credential. Why: #3719.
 fn told(text: &str, token: Option<&GitToken>) -> String {
-    let shown = without_userinfo(&scrub(&darkmux_platform::display_safe(text), token));
+    let shown = darkmux_types::url_authority::redact_urls_in(&scrub(&darkmux_platform::display_safe(text), token));
     darkmux_fleet::truncate_chars(&shown, MAX_TOLD)
-}
-
-/// `https://user:secret@host/x` as `https://host/x`, for every address in `text`.
-fn without_userinfo(text: &str) -> String {
-    let mut parts = text.split("://");
-    let mut out = parts.next().unwrap_or_default().to_string();
-    for rest in parts {
-        let host_ends = rest.find(|c: char| c.is_whitespace() || "/?#'\"<>".contains(c)).unwrap_or(rest.len());
-        let from = rest[..host_ends].rfind('@').map_or(0, |at| at + 1);
-        out.push_str("://");
-        out.push_str(&rest[from..]);
-    }
-    out
 }
 
 fn net_ok(
@@ -907,7 +894,8 @@ fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (
     let new = next_branch(st, name)?;
     client_git::quiet(wc, &["switch", "--quiet", "--no-track", "-c", &new, main]).map_err(|e| conflict(format!("couldn't start the next task: {e}")))?;
     let carried = carry(wc, &later, &task.branch, &new)?;
-    if let Some(tip) = left {
+    // An empty pick is no proof that main holds the change: a merge driver can empty one too. Why: #3718.
+    if let Some(tip) = left.filter(|_| carried == later.len() as u64) {
         crate::client_workspace::record_left(&(st.worktrees_base)().map_err(internal)?, name, &tip);
     }
     Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
