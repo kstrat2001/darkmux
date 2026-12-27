@@ -164,12 +164,12 @@ mod tests {
         let dir = tmp.path().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         if let Some(rest) = manifest {
-            let body = format!(r#"{{"workload":"refresh-rotation","provider":"coding-task","profile":"p","run_id":"{name}","duration_ms":600000{rest}}}"#);
+            let body = format!(r#"{{"workload":"quick-coding","provider":"coding-task","profile":"p","run_id":"{name}","duration_ms":600000{rest}}}"#);
             std::fs::write(dir.join("manifest.json"), body).unwrap();
         }
         if let Some((status, rest)) = lifecycle {
             let body = format!(
-                r#"{{"schema_version":"1.1","run_id":"{name}","kind":"lab","workload":"refresh-rotation","profile":"p","started_at_ms":1000,"ended_at_ms":6000,"status":"{status}"{rest}}}"#
+                r#"{{"schema_version":"1.1","run_id":"{name}","kind":"lab","workload":"quick-coding","profile":"p","started_at_ms":1000,"ended_at_ms":6000,"status":"{status}"{rest}}}"#
             );
             std::fs::write(dir.join("lifecycle.json"), body).unwrap();
         }
