@@ -19,22 +19,23 @@ pub(crate) enum AtPath {
 }
 
 pub(crate) fn what_is_at(root: &Path, wt: &Path) -> AtPath {
+    if let Some(not_a_folder) = not_a_folder(wt) {
+        return not_a_folder;
+    }
+    match worktree_admin_dir(root, wt) {
+        Ok(admin) if points_at(wt, &admin) => AtPath::Ours { admin, git_replaced: false },
+        Ok(admin) if git_made_folder(wt, &admin) => AtPath::Ours { admin, git_replaced: true },
+        Ok(_) => AtPath::NotOurs("the folder there now is not the one git made for this mission".to_string()),
+        Err(e) => AtPath::NotOurs(format!("{e:#}")),
+    }
+}
+
+fn not_a_folder(wt: &Path) -> Option<AtPath> {
     match std::fs::symlink_metadata(wt) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AtPath::Nothing,
-        Err(e) => return AtPath::NotOurs(format!("it cannot be read: {e}")),
-        Ok(m) if !m.is_dir() => return AtPath::NotOurs("it is a link or a file, not the folder git made".to_string()),
-        Ok(_) => {}
-    }
-    let admin = match worktree_admin_dir(root, wt) {
-        Ok(admin) => admin,
-        Err(e) => return AtPath::NotOurs(format!("{e:#}")),
-    };
-    if points_at(wt, &admin) {
-        return AtPath::Ours { admin, git_replaced: false };
-    }
-    match git_made_folder(wt, &admin) {
-        true => AtPath::Ours { admin, git_replaced: true },
-        false => AtPath::NotOurs("the folder there now is not the one git made for this mission".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(AtPath::Nothing),
+        Err(e) => Some(AtPath::NotOurs(format!("it cannot be read: {e}"))),
+        Ok(m) if !m.is_dir() => Some(AtPath::NotOurs("it is a link or a file, not the folder git made".to_string())),
+        Ok(_) => None,
     }
 }
 
@@ -170,12 +171,7 @@ fn named(what: &str, files: &[&str]) -> Option<String> {
 
 /// `path` as one word of a command to paste.
 pub(crate) fn shell_word(path: &Path) -> String {
-    let text = path.display().to_string();
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c);
-    match !text.is_empty() && text.chars().all(plain) {
-        true => text,
-        false => darkmux_sandbox::seatbelt::sh_quote(&text),
-    }
+    darkmux_types::shell::quote(&path.to_string_lossy())
 }
 
 /// `git worktree remove` of a worktree proven ours; `what_is_lost` goes in the line that reports it.
