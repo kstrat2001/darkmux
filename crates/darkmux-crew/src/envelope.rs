@@ -50,7 +50,7 @@ pub struct RunTally {
     pub never_ran: usize,
     pub degraded: usize,
     pub growth: GrowthTally,
-    /// The `outcome_from` task ended `Error`/`Abandoned`: a run that delivered nothing is not a success.
+    /// The `outcome_from` task did not complete: a run that delivered nothing is not a success. Why: #3742.
     pub delivery_failed: bool,
     /// Never cleaner than `Degraded`, but any real `Error` still wins.
     pub wall_clock_bound: bool,
