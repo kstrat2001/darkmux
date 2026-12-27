@@ -4129,7 +4129,7 @@ pub(crate) async fn workspace_remove_handler(
 #[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveBody {
-    /// Also remove what holds commits nothing else does.
+    /// Also remove what holds commits nothing else does, or uncommitted work.
     #[serde(default)]
     force: bool,
 }
@@ -4173,7 +4173,7 @@ pub(crate) fn status_of_code(code: ClientCode) -> StatusCode {
         ClientCode::BadRequest => StatusCode::BAD_REQUEST,
         ClientCode::NotFound => StatusCode::NOT_FOUND,
         ClientCode::Forbidden => StatusCode::FORBIDDEN,
-        ClientCode::Conflict | ClientCode::UnsavedCommits => StatusCode::CONFLICT,
+        ClientCode::Conflict | ClientCode::UnsavedCommits | ClientCode::Dirty => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

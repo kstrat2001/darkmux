@@ -150,7 +150,9 @@ pub enum ClientCode {
     /// aborted the merge, so nothing changed; `paths` names the files.
     MergeConflict,
     /// (#3681) The work copy has uncommitted changes to tracked files (409),
-    /// so darkmux changed nothing.
+    /// so darkmux changed nothing. (#3721) Removing a workspace is refused
+    /// for untracked files too, unless an ignore rule matches them: `error`
+    /// names a few; save them, then remove it with `force`.
     Dirty,
     /// (#3681) The work copy has no remote yet (a project made from a
     /// template that was never pushed; 409).

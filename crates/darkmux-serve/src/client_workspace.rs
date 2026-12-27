@@ -687,6 +687,7 @@ fn source_record(base: &Path, name: &str) -> PathBuf {
 pub fn record_source(base: &Path, name: &str, checkout: &Path) -> Result<(), String> {
     use std::io::Write;
     // Why: #3571.
+    crate::client_unsaved::forget_copied(base, name);
     forget_template_commit(base, name);
     forget_cloned(base, name);
     let path = source_record(base, name);
@@ -700,6 +701,7 @@ pub fn record_source(base: &Path, name: &str, checkout: &Path) -> Result<(), Str
 }
 
 pub fn forget_source(base: &Path, name: &str) {
+    crate::client_unsaved::forget_copied(base, name);
     let _ = std::fs::remove_file(source_record(base, name));
     let _ = std::fs::remove_file(template_record(base, name));
     forget_cloned(base, name);
@@ -1258,7 +1260,7 @@ fn checked_removable(base: &Path, name: &str, force: bool) -> Result<(crate::cli
     let wc = removable(base, name, &base.join(name))?;
     let kind = kind_of(base, name, &wc)?;
     if !force {
-        crate::client_unsaved::refuse_unsaved(base, name, kind, &wc)?;
+        crate::client_unsaved::refuse_loss(base, name, kind, &wc)?;
     }
     Ok((wc, kind))
 }

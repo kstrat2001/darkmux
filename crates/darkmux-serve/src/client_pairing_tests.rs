@@ -4765,7 +4765,9 @@ async fn removing_a_workspace_stops_its_preview_first() {
     use crate::client_workspace::{try_hold, Hold};
     let h = harness();
     let token = paired(&h).await;
-    let (mine, name, _ws) = served_workspace(&h, &token).await;
+    let (mine, name, ws) = served_workspace(&h, &token).await;
+    run_git(Some(&ws), &["add", "index.html"]);
+    run_git(Some(&ws), &["commit", "--quiet", "-m", "a page"]);
     recipe(&mine, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}, "ready": {"http": "/"}}));
     let removing = try_hold(&h.base, &name, Hold::Sole).unwrap().unwrap();
     let (code, refused) = start_preview(&h, &token, &name).await;

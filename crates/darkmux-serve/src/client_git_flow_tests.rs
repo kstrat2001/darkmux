@@ -568,3 +568,139 @@ async fn a_worktrees_commits_on_no_branch_are_unsaved() {
     let (code, v) = remove_ws(&h, &token, &name, None).await;
     assert_eq!(code, 200, "a branch holds them: {v}");
 }
+
+// ─── #3721: uncommitted work ─────────────────────────────────────────────
+
+/// One clone and one worktree, each removable as it stands.
+async fn both_kinds(h: &Harness, token: &str) -> Vec<(String, PathBuf)> {
+    let (_mine, tree, ws) = checkout_workspace(h, token).await;
+    let (code, v) = call(h, post("/client/workspaces", Some(token), serde_json::json!({"repo_url": HCR}))).await;
+    assert_eq!(code, 201, "{v}");
+    let clone = v["workspace"].as_str().unwrap().to_string();
+    let at = h.base.join(&clone);
+    vec![(tree, ws), (clone, at)]
+}
+
+#[tokio::test]
+async fn removing_a_workspace_with_uncommitted_work_is_refused_until_forced() {
+    let h = harness();
+    let token = paired(&h).await;
+    for (name, ws) in both_kinds(&h, &token).await {
+        std::fs::write(ws.join("README.md"), "edited by hand\n").unwrap();
+        std::fs::write(ws.join("draft\u{1b}[31m.txt"), "new\n").unwrap();
+        let (code, v) = remove_ws(&h, &token, &name, None).await;
+        let said = refused(code, &v, "dirty");
+        assert!(said.contains("2 files") && said.contains("README.md") && said.contains("force"), "{said}");
+        assert!(said.contains("draft") && !said.contains('\u{1b}'), "a name cannot move a cursor: {said:?}");
+        assert_eq!(std::fs::read_to_string(ws.join("README.md")).unwrap(), "edited by hand\n", "nothing was removed");
+        let (code, v) = remove_ws(&h, &token, &name, Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(code, 200, "{v}");
+        assert!(!ws.exists());
+    }
+}
+
+#[tokio::test]
+async fn removing_a_workspace_ignores_what_the_project_ignores() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (mine, _, _) = checkout_workspace(&h, &token).await;
+    std::fs::write(mine.join(".gitignore"), "node_modules/\n").unwrap();
+    run_git(Some(&mine), &["add", ".gitignore"]);
+    run_git(Some(&mine), &["commit", "--quiet", "-m", "ignore"]);
+    let (code, v) = call(&h, post("/client/workspaces", Some(&token), serde_json::json!({"source_path": mine.to_str(), "bot": "c"}))).await;
+    assert_eq!(code, 201, "{v}");
+    let name = v["workspace"].as_str().unwrap();
+    std::fs::create_dir_all(h.base.join(name).join("node_modules/x")).unwrap();
+    std::fs::write(h.base.join(name).join("node_modules/x/index.js"), "x").unwrap();
+    let (code, v) = remove_ws(&h, &token, name, None).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// The one file a preview puts in a workspace, beside work of the owner's.
+#[tokio::test]
+async fn an_env_file_a_preview_copied_in_does_not_refuse_the_removal() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (mine, name, ws) = checkout_workspace(&h, &token).await;
+    std::fs::write(mine.join(".env"), "SECRET=from-source\n").unwrap();
+    recipe(&mine, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}, "env_from_source": [".env"]}));
+    start_preview(&h, &token, &name).await;
+    assert_eq!(preview_until(&h, &token, &name, &["ready", "failed"]).await["status"], "ready");
+    std::fs::write(ws.join(".env"), "SECRET=edited-here\n").unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    let said = refused(code, &v, "dirty");
+    assert!(said.contains("1 file") && said.contains(".env"), "an edited copy is work: {said}");
+    std::fs::write(ws.join(".env"), "SECRET=from-source\n").unwrap();
+    // The owner's own copy may change since; darkmux's is still what it wrote.
+    std::fs::write(mine.join(".env"), "SECRET=rotated\n").unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(kept_for(&h, &name), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_unreadable_status_refuses_the_removal() {
+    let h = harness();
+    let token = paired(&h).await;
+    for (name, ws) in both_kinds(&h, &token).await {
+        let wc = work_copy_for(&h.state, &ws.canonicalize().unwrap()).unwrap();
+        std::fs::write(wc.git_dir.join("index"), "not an index").unwrap();
+        let (code, v) = remove_ws(&h, &token, &name, None).await;
+        let said = refused(code, &v, "conflict");
+        assert!(said.contains("could not read") && said.contains("force"), "{said}");
+        assert!(ws.join("README.md").exists(), "nothing was removed");
+        let (code, v) = remove_ws(&h, &token, &name, Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(code, 200, "{v}");
+    }
+}
+
+/// Work written after the first look, while the removal waits for the name, is seen by the second.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_written_while_a_removal_waits_is_kept() {
+    use crate::client_workspace::{remove_workspace_within, try_hold, Hold};
+    let h = harness();
+    let token = paired(&h).await;
+    for (name, ws) in both_kinds(&h, &token).await {
+        let held = try_hold(&h.base, &name, Hold::Shared).unwrap().unwrap();
+        let (base, n) = (h.base.clone(), name.clone());
+        let removing = std::thread::spawn(move || remove_workspace_within(&base, &n, false, std::time::Duration::from_secs(20)));
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert!(!removing.is_finished(), "it waits for the name");
+        std::fs::write(ws.join("late.txt"), "late\n").unwrap();
+        drop(held);
+        let refused = removing.join().unwrap().unwrap_err();
+        assert_eq!(refused.code(), ClientCode::Dirty, "{refused}");
+        assert!(ws.join("late.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn unsaved_commits_say_when_uncommitted_work_would_go_too() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = a_clone(&h, &token).await;
+    let _ = run_in(&h, &token, &name, "edit").await;
+    std::fs::write(ws.join("draft.txt"), "new\n").unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    let said = refused(code, &v, "unsaved_commits");
+    assert!(said.contains("1 file") && said.contains("draft.txt"), "agreeing to force is agreeing to both: {said}");
+}
+
+/// darkmux runs no git inside a submodule, so it cannot say what one holds.
+#[tokio::test]
+async fn a_populated_submodule_is_not_called_clean() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (_mine, name, ws) = checkout_workspace(&h, &token).await;
+    let head = run_git(Some(&ws), &["rev-parse", "HEAD"]);
+    run_git(Some(&ws), &["update-index", "--add", "--cacheinfo", &format!("160000,{head},lib")]);
+    run_git(Some(&ws), &["commit", "--quiet", "-m", "lib"]);
+    std::fs::create_dir_all(ws.join("lib")).unwrap();
+    std::fs::write(ws.join("lib/work.txt"), "x\n").unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    let said = refused(code, &v, "conflict");
+    assert!(said.contains("submodule") && said.contains("lib"), "{said}");
+    std::fs::remove_file(ws.join("lib/work.txt")).unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    assert_eq!(code, 200, "one never checked out holds nothing: {v}");
+}
