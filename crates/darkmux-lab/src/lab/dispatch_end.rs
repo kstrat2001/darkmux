@@ -22,6 +22,15 @@ impl DispatchEnd {
         }
     }
 
+    /// From what a run recorded: `ok` is false for an escalation and an error alike. Why: #3039.
+    pub fn recorded(escalation: Option<&str>, ok: bool) -> Self {
+        match (escalation, ok) {
+            (Some(reason), _) => Self::Escalated { reason: reason.to_string() },
+            (None, true) => Self::Completed,
+            (None, false) => Self::Failed,
+        }
+    }
+
     /// An escalation is not `ok`, and it is not an error either. Why: #3039.
     pub fn ok(&self) -> bool {
         matches!(self, Self::Completed)

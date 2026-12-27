@@ -215,7 +215,7 @@ impl GitCalls<'_> {
 
     fn run(&self, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
         use crate::bounded_command::{run_bounded_with_cuts, Bounded};
-        let sub = args.first().copied().unwrap_or("(no subcommand)");
+        let sub = darkmux_types::host_git::subcommand_of(args).unwrap_or("(no subcommand)");
         let cmd = self.command(index, args)?;
         match run_bounded_with_cuts(cmd, self.left(sub)?) {
             (

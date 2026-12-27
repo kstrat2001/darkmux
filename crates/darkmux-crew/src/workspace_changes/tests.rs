@@ -1051,3 +1051,168 @@ fn workspace_changes_cost_probe() {
     git(dir.path(), &["commit", "-q", "-m", "base"]);
     timed("git", Some(&dir.path().join(".git")));
 }
+
+/// `repo()` plus `vendor/kept.txt` and `vendor.log`, both tracked and both matched by an ignore rule.
+fn repo_with_ignored_tracked_files() -> TempDir {
+    let dir = repo();
+    write(dir.path(), ".gitignore", b"*.log\nvendor/\n");
+    write(dir.path(), "vendor.log", b"a\nb\n");
+    write(dir.path(), "vendor/kept.txt", b"a\n");
+    git(dir.path(), &["add", ".gitignore"]);
+    git(dir.path(), &["add", "-f", "vendor.log", "vendor/kept.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "vendored"]);
+    dir
+}
+
+/// What the git method lists after `run`, as `path:change`.
+fn listed_after(dir: &TempDir, run: impl FnOnce(&Path)) -> Vec<String> {
+    let baseline = WorkspaceBaseline::take(dir.path(), Some(&dir.path().join(".git")));
+    run(dir.path());
+    let m = baseline.measure();
+    assert_eq!((m.summary.method, &m.summary.not_measured), (WorkspaceMethod::Git, &None));
+    m.files.iter().map(|f| format!("{}:{:?}", f.path, f.change)).collect()
+}
+
+/// Why: #3727.
+#[test]
+fn an_edit_or_delete_of_a_tracked_file_an_ignore_rule_matches_is_counted() {
+    let dir = repo_with_ignored_tracked_files();
+    let listed = listed_after(&dir, |r| {
+        write(r, "vendor.log", b"a\nB\n");
+        fs::remove_file(r.join("vendor/kept.txt")).unwrap();
+        write(r, "build.log", b"untracked and ignored, so never counted\n");
+    });
+    assert_eq!(listed, ["vendor.log:Modified", "vendor/kept.txt:Removed"]);
+}
+
+/// Why: #3727.
+#[test]
+fn a_tracked_file_the_run_makes_ignored_is_not_removed_and_its_edit_is_one() {
+    let dir = repo();
+    let listed = listed_after(&dir, |r| {
+        write(r, "calc.py", b"changed\n");
+        write(r, ".gitignore", b"*.log\n*.py\n*.md\n");
+    });
+    assert_eq!(listed, [".gitignore:Modified", "calc.py:Modified"]);
+    let undone = listed_after(&dir, |r| write(r, ".gitignore", b"*.log\n"));
+    assert_eq!(undone, [".gitignore:Modified"], "a rule that stops matching adds nothing");
+}
+
+/// Why: #3727.
+#[test]
+fn a_rule_in_info_exclude_is_read_like_one_in_gitignore() {
+    let dir = repo();
+    write(dir.path(), ".git/info/exclude", b"*.md\n");
+    assert_eq!(listed_after(&dir, |r| write(r, "notes.md", b"x\n")), ["notes.md:Modified"]);
+    let listed = listed_after(&dir, |r| write(r, ".git/info/exclude", b"*.md\n*.py\n"));
+    assert!(listed.is_empty(), "{listed:?}");
+}
+
+/// Why: #3727.
+#[cfg(unix)]
+#[test]
+fn a_tracked_folder_replaced_by_a_symlink_is_measured() {
+    let dir = repo_with_ignored_tracked_files();
+    write(dir.path(), "src/a.txt", b"a\n");
+    git(dir.path(), &["add", "-A"]);
+    let listed = listed_after(&dir, |r| {
+        for name in ["src", "vendor"] {
+            fs::rename(r.join(name), r.join(format!("{name}2"))).unwrap();
+            std::os::unix::fs::symlink(format!("{name}2"), r.join(name)).unwrap();
+        }
+    });
+    // `vendor/` matches folders only, so the link itself is an untracked file git counts.
+    assert_eq!(
+        listed,
+        ["src:Added", "src/a.txt:Removed", "src2/a.txt:Added", "vendor:Added", "vendor/kept.txt:Removed", "vendor2/kept.txt:Added"]
+    );
+    assert_eq!(listed_after(&dir, |r| write(r, "calc.py", b"x\n")), ["calc.py:Modified"], "links in place before the run");
+}
+
+/// Why: #3727, #3236.
+#[test]
+fn a_tracked_folder_the_run_makes_a_repository_is_measured_without_entering_it() {
+    let dir = repo_with_ignored_tracked_files();
+    write(dir.path(), "src/a.txt", b"a\n");
+    git(dir.path(), &["add", "-A"]);
+    let listed = listed_after(&dir, |r| {
+        for name in ["src", "vendor"] {
+            let inner = r.join(name);
+            git(&inner, &["init", "-q"]);
+            git(&inner, &["add", "-A"]);
+            git(&inner, &["commit", "-q", "-m", "inner"]);
+        }
+    });
+    assert_eq!(listed, ["src:Added", "src/a.txt:Removed", "vendor/kept.txt:Removed"]);
+}
+
+/// Git takes the new repository as one entry, and fails on a path named inside it. Why: #3727.
+#[test]
+fn an_ignored_tracked_file_in_a_folder_the_run_makes_a_repository_is_measured() {
+    let dir = repo();
+    write(dir.path(), "src/a.txt", b"a\n");
+    write(dir.path(), "src/a.log", b"a\n");
+    git(dir.path(), &["add", "-f", "src"]);
+    let listed = listed_after(&dir, |r| {
+        let inner = r.join("src");
+        git(&inner, &["init", "-q"]);
+        git(&inner, &["add", "-A"]);
+        git(&inner, &["commit", "-q", "-m", "inner"]);
+    });
+    assert_eq!(listed, ["src:Added", "src/a.log:Removed", "src/a.txt:Removed"]);
+}
+
+/// Why: #3727.
+#[test]
+fn an_ignored_tracked_file_replaced_by_a_folder_adds_none_of_its_ignored_contents() {
+    let dir = repo_with_ignored_tracked_files();
+    let listed = listed_after(&dir, |r| {
+        fs::remove_file(r.join("vendor.log")).unwrap();
+        write(r, "vendor.log/inner.txt", b"x\n");
+    });
+    assert_eq!(listed, ["vendor.log:Removed"]);
+}
+
+/// Why: #3727.
+#[test]
+fn an_ignored_tracked_name_git_could_read_as_a_pattern_is_taken_literally() {
+    let names = ["*.log", "-x.log", ":(top)y.log", "new\nline.log", "pages/[id].log"];
+    let dir = repo();
+    for n in names {
+        write(dir.path(), n, b"a\n");
+        git(dir.path(), &["add", "-f", "--", &format!(":(literal){n}")]);
+    }
+    let listed = listed_after(&dir, |r| names.iter().for_each(|n| write(r, n, b"b\n")));
+    assert_eq!(listed, names.map(|n| format!("{n}:Modified")));
+}
+
+/// Why: #3727.
+#[test]
+fn an_ignored_tracked_file_outside_the_sparse_checkout_is_measured() {
+    let dir = repo_with_ignored_tracked_files();
+    write(dir.path(), "in/a.txt", b"a\n");
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "in"]);
+    git(dir.path(), &["sparse-checkout", "set", "in"]);
+    let listed = listed_after(&dir, |r| write(r, "vendor/kept.txt", b"b\n"));
+    assert_eq!(listed, ["vendor/kept.txt:Added"]);
+}
+
+/// Why: #3727.
+#[test]
+fn a_case_only_rename_of_an_ignored_tracked_file_is_measured() {
+    let dir = repo_with_ignored_tracked_files();
+    let listed = listed_after(&dir, |r| fs::rename(r.join("vendor.log"), r.join("Vendor.log")).unwrap());
+    assert_eq!(listed, ["vendor.log:Removed"], "the new name is an untracked ignored file");
+}
+
+/// Why: #3727.
+#[test]
+fn a_failed_add_with_a_setting_before_it_is_named_add() {
+    let dir = repo();
+    let objects = TempDir::new().unwrap();
+    let git_dir = dir.path().join(".git");
+    let calls = GitCalls { root: dir.path(), git_dir: &git_dir, objects: objects.path(), deadline: None };
+    let err = calls.run(None, &["-c", "core.sparseCheckout=false", "add", "--no-such-option"]).unwrap_err();
+    assert!(err.starts_with("git add failed"), "{err}");
+}
