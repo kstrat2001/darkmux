@@ -7,6 +7,7 @@ use darkmux_profiles::registry_write::{self, WriteError};
 use darkmux_types::config::DarkmuxConfig;
 use darkmux_types::config_enum::{self, EnumSetting};
 use darkmux_types::paths::{ResolveScope, resolve};
+use darkmux_types::url_authority::REDACTED as URL_REDACTED;
 use serde_json::Value;
 use std::path::Path;
 
@@ -33,7 +34,8 @@ pub enum ConfigCmd {
         /// what the key accepts.
         value: Option<String>,
     },
-    /// Print a key's value as stored in config.json (the durable setting).
+    /// Print a key's value as stored in config.json (the durable setting),
+    /// with a hook header's value or a URL's credentials redacted.
     /// `darkmux doctor` shows the fully RESOLVED value with provenance
     /// (env > config.json > built-in default).
     Get {
@@ -41,7 +43,7 @@ pub enum ConfigCmd {
         key: String,
     },
     /// Print the full config.json (the durable settings on this machine),
-    /// then, at a terminal (on stderr, so the JSON on stdout stays
+    /// redacted as in `get`; then, at a terminal (on stderr, so the JSON on stdout stays
     /// parseable), every enum-valued setting with its valid values and
     /// their meanings.
     #[command(after_long_help = config_enum::help_block())]
@@ -232,6 +234,14 @@ fn list_warned(path: &Path, remote: bool) -> Result<String> {
     list_for(path, remote)
 }
 
+/// One key's value as a command prints it: [`redact`]ed at its place in the file.
+fn shown_at(root: &Value, key: &str) -> Option<Value> {
+    let mut only = Value::Object(Default::default());
+    set_path(&mut only, key, get_path(root, key)?.clone());
+    redact(&mut only);
+    get_path(&only, key).cloned()
+}
+
 /// The `role_profiles.<role>` map is dynamic: only its shape is checked here; [`check_role_binding`] checks
 /// the role and the profile. Why: #1475.
 fn key_type(key: &str) -> Option<Ty> {
@@ -257,13 +267,18 @@ fn all_keys() -> Vec<(&'static str, Ty)> {
         .collect()
 }
 
+fn shown_stored(path: &Path, key: &str) -> String {
+    let shown = load_object(path).ok().and_then(|root| shown_at(&root, key));
+    shown.map_or_else(|| "(unset)".to_string(), |v| v.to_string())
+}
+
 /// For an enum key: every valid value with its meaning, its env var and the shipped default. Why: #2947.
 fn describe_key_at(path: &Path, key: &str) -> Result<String> {
     let Some(ty) = key_type(key) else {
-        bail!("unknown config key `{key}`{}", suggestion(key));
+        return Err(unknown_key(key));
     };
     let stored_value = load_object(path).ok().and_then(|root| get_path(&root, key).cloned());
-    let stored = stored_value.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "(unset)".to_string());
+    let stored = shown_stored(path, key);
     Ok(match ty {
         Ty::Enum(s) => {
             let stored = match stored_value.as_ref() {
@@ -341,13 +356,14 @@ fn create_private_parent(path: &Path) -> Result<()> {
 pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
     refuse_unsettable_key(key, value)?;
     let Some(ty) = key_type(key) else {
-        bail!("unknown config key `{key}`{}", suggestion(key));
+        return Err(unknown_key(key));
     };
     // One message: anyhow's Display shows only the top context.
     let parsed = parse_value(ty, value).map_err(|e| anyhow!("invalid value for `{key}`: {e}"))?;
+    refuse_redacted(key, value)?;
     check_value(key, value)?;
 
-    update_config(path, |root| {
+    let written = update_config(path, |root| {
         set_path(root, key, parsed.clone());
 
         // The result must still deserialize, so a write never produces a config the loader rejects.
@@ -364,13 +380,26 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
         if !bad.is_empty() {
             bail!("invalid value for `{key}`:\n  {}", bad.join("\n  "));
         }
-        Ok(Some(()))
+        Ok(Some(shown_at(root, key)))
     })?;
 
     Ok(format!(
-        "set `{key}` = {parsed} in {}\n{RESTART_CLAUSE}",
+        "set `{key}` = {} in {}\n{RESTART_CLAUSE}",
+        written.flatten().unwrap_or_default(),
         path.display()
     ))
+}
+
+/// What `config get` printed, edited and set again, would replace a credential with its placeholder. Why: #3726.
+fn refuse_redacted(key: &str, value: &str) -> Result<()> {
+    if value.contains(REDACTED) || value.contains(URL_REDACTED) {
+        bail!(
+            "invalid value for `{key}`: it holds a value `darkmux config` printed as redacted, and writing it would \
+             replace the real one. Put the real value back (a hook header can name a Keychain item instead: \
+             {{\"keychain_item\": \"<item>\"}})"
+        );
+    }
+    Ok(())
 }
 
 /// A `<profile>@<machine>` value is parsed where it is written, not found when the seat is first used.
@@ -575,10 +604,10 @@ fn get_at(path: &Path, key: &str) -> Result<String> {
         });
     }
     if key_type(key).is_none() {
-        bail!("unknown config key `{key}`{}", suggestion(key));
+        return Err(unknown_key(key));
     }
     let root = load_object(path)?;
-    Ok(match get_path(&root, key) {
+    Ok(match shown_at(&root, key) {
         Some(v) => format!("{v}"),
         None => format!(
             "(unset — falls through to env/built-in default; `darkmux doctor` shows the resolved value for `{key}`)"
@@ -600,15 +629,55 @@ fn list_for(path: &Path, remote: bool) -> Result<String> {
         ));
     }
     let mut root = load_object(path)?;
-    redact_secret_keys(&mut root);
+    redact(&mut root);
     if remote {
         darkmux_types::panel_audience::shape_config_json(&mut root);
     }
     serde_json::to_string_pretty(&root).context("serializing config.json")
 }
 
-/// A hand edit can put a secret in the file; redacted here so `config list` and the radio grounding are both
-/// covered. The key stays visible; only the value is withheld. Why: #1845.
+const REDACTED: &str = "(redacted — secrets belong in the Keychain, not here)";
+
+/// Every credential a hand edit or a `config set` can put in the file, withheld from every command that prints it.
+/// Why: #1845, #3726.
+fn redact(root: &mut Value) {
+    redact_secret_keys(root);
+    if let Some(hooks) = root.get_mut("hooks") {
+        redact_headers(hooks);
+    }
+    redact_urls(root);
+}
+
+/// A header keeps its name, and its value only when that names a Keychain item.
+fn redact_headers(v: &mut Value) {
+    let withhold = |v: &mut Value| *v = Value::String(REDACTED.into());
+    match v {
+        Value::Object(map) => map.iter_mut().for_each(|(k, child)| match child {
+            Value::Object(headers) if k == "headers" => {
+                headers.values_mut().filter(|h| !is_keychain_reference(h)).for_each(withhold)
+            }
+            _ if k == "headers" => withhold(child),
+            _ => redact_headers(child),
+        }),
+        Value::Array(items) => items.iter_mut().for_each(redact_headers),
+        _ => {}
+    }
+}
+
+fn is_keychain_reference(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.len() == 1 && o.get("keychain_item").is_some_and(Value::is_string))
+}
+
+fn redact_urls(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains("://") => *s = darkmux_types::url_authority::redact_url(s),
+        Value::Object(map) => map.values_mut().for_each(redact_urls),
+        Value::Array(items) => items.iter_mut().for_each(redact_urls),
+        _ => {}
+    }
+}
+
+/// The key stays visible; only the value is withheld. Why: #1845.
 fn redact_secret_keys(root: &mut Value) {
     for (key, _) in SECRET_KEYS {
         let mut cur: &mut Value = root;
@@ -617,7 +686,7 @@ fn redact_secret_keys(root: &mut Value) {
             if parts.peek().is_none() {
                 if let Some(obj) = cur.as_object_mut() {
                     if let Some(slot) = obj.get_mut(part) {
-                        *slot = Value::String("(redacted — secrets belong in the Keychain, not here)".into());
+                        *slot = Value::String(REDACTED.into());
                     }
                 }
                 break;
@@ -792,6 +861,14 @@ fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
         cur = cur.get(seg)?;
     }
     Some(cur)
+}
+
+/// A retired key names what replaced it, never a near miss. Why: #3724.
+fn unknown_key(key: &str) -> anyhow::Error {
+    match darkmux_types::user_files::config_retired(key) {
+        Some(line) => anyhow!("`{key}`: {line}"),
+        None => anyhow!("unknown config key `{key}`{}", suggestion(key)),
+    }
 }
 
 fn suggestion(key: &str) -> String {
@@ -1789,6 +1866,19 @@ mod tests {
 
     /// Why: #3724.
     #[test]
+    fn asking_about_a_retired_key_names_what_replaced_it() {
+        let f = tmp();
+        std::fs::write(f.path(), r#"{"dirs":{"audit":"/vol/audit"}}"#).unwrap();
+        for err in [get_at(f.path(), "dirs.audit").unwrap_err(), describe_key_at(f.path(), "dirs.audit").unwrap_err()] {
+            let err = err.to_string();
+            assert!(err.contains("`dirs.audit`") && err.contains("darkmux config set audit.dir"), "{err}");
+            assert!(!err.contains("did you mean") && !err.contains("unknown config key"), "{err}");
+        }
+        let err = get_at(f.path(), "dirs.mosd").unwrap_err().to_string();
+        assert!(err.contains("unknown config key") && err.contains("did you mean `dirs.mods`"), "{err}");
+    }
+
+    #[test]
     fn config_set_refuses_dirs_audit_with_the_command_that_works() {
         let from_init = serde_json::to_string(&DarkmuxConfig::with_defaults()).unwrap();
         for before in [from_init.as_str(), "{}"] {
@@ -1847,6 +1937,82 @@ mod tests {
         assert!(!out.contains(CANARY), "the value must never reach stdout: {out}");
         assert!(out.contains("redacted"), "the key is still shown, marked: {out}");
         assert!(out.contains("machine_id"), "the rest of the config still renders: {out}");
+    }
+
+    /// A header typed as text, one from the Keychain, and an endpoint and a receiver whose URLs carry a credential.
+    fn write_cfg_with_credentials(p: &Path) -> String {
+        let rules = format!(
+            r#"[{{"match":{{"action":"run.*"}},"http":"http://127.0.0.1:8790/e?room=5&token={CANARY}","headers":{{"Authorization":"Bearer {CANARY}","X-Jira":{{"keychain_item":"darkmux-hook-jira"}}}},"signing_secret_keychain_item":"darkmux-hook-sign"}}]"#
+        );
+        std::fs::write(
+            p,
+            format!(r#"{{"machine_id":"testbox","lmstudio_url":"http://kain:{CANARY}@10.0.0.2:1234","hooks":{{"enabled":true,"rules":{rules}}}}}"#),
+        )
+        .unwrap();
+        rules
+    }
+
+    fn names_the_credentials_and_prints_none(view: &str, out: &str) {
+        assert!(!out.contains(CANARY), "{view} printed it: {out}");
+        for kept in ["Authorization", REDACTED, "X-Jira", "darkmux-hook-jira", "darkmux-hook-sign", "http://127.0.0.1:8790/e?room=5&token=<redacted>"] {
+            assert!(out.contains(kept), "{view} still says {kept}: {out}");
+        }
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn a_credential_in_a_hook_rule_or_a_url_is_printed_by_no_config_command() {
+        let f = tmp();
+        let rules = write_cfg_with_credentials(f.path());
+        names_the_credentials_and_prints_none("list", &list_at(f.path()).unwrap());
+        names_the_credentials_and_prints_none("get", &get_at(f.path(), "hooks.rules").unwrap());
+        names_the_credentials_and_prints_none("set with no value", &describe_key_at(f.path(), "hooks.rules").unwrap());
+        names_the_credentials_and_prints_none("set", &set_at(f.path(), "hooks.rules", &rules).unwrap());
+        assert!(std::fs::read_to_string(f.path()).unwrap().contains(&format!("Bearer {CANARY}")), "the file holds the value as given");
+        assert!(!list_for(f.path(), true).unwrap().contains(CANARY));
+
+        let url = format!("http://kain:{CANARY}@10.0.0.2:1234");
+        for out in [
+            list_at(f.path()).unwrap(),
+            get_at(f.path(), "lmstudio_url").unwrap(),
+            describe_key_at(f.path(), "lmstudio_url").unwrap(),
+            set_at(f.path(), "lmstudio_url", &url).unwrap(),
+        ] {
+            assert!(!out.contains(CANARY) && out.contains("http://<redacted>@10.0.0.2:1234"), "{out}");
+        }
+    }
+
+    /// A shape the schema refuses is still printed by `list`, so anything but a Keychain reference is withheld.
+    #[test]
+    fn a_malformed_headers_block_is_redacted_whole() {
+        let f = tmp();
+        for headers in [
+            format!(r#""Bearer {CANARY}""#),
+            format!(r#"["Authorization: {CANARY}"]"#),
+            format!(r#"{{"Authorization":{{"keychain_itm":"{CANARY}"}}}}"#),
+            format!(r#"{{"Authorization":{{"keychain_item":"x","value":"{CANARY}"}}}}"#),
+            format!(r#"{{"Authorization":["{CANARY}"]}}"#),
+        ] {
+            for rules in [format!(r#"[{{"headers":{headers}}}]"#), format!(r#"{{"headers":{headers}}}"#)] {
+                std::fs::write(f.path(), format!(r#"{{"hooks":{{"rules":{rules}}}}}"#)).unwrap();
+                let out = list_at(f.path()).unwrap();
+                assert!(!out.contains(CANARY) && out.contains(REDACTED), "{out}");
+            }
+        }
+    }
+
+    /// `config get hooks.rules`, an edit, `config set`: the placeholder would replace the real value.
+    #[test]
+    fn config_set_refuses_a_redacted_value_it_printed() {
+        let f = tmp();
+        write_cfg_with_credentials(f.path());
+        let before = std::fs::read_to_string(f.path()).unwrap();
+        for key in ["hooks.rules", "lmstudio_url"] {
+            let printed = get_at(f.path(), key).unwrap();
+            let err = set_at(f.path(), key, printed.trim_matches('"')).unwrap_err().to_string();
+            assert!(err.contains("redacted") && err.contains(key), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
     }
 
     /// Why: #2774.

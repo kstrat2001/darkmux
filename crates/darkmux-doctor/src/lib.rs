@@ -2001,6 +2001,7 @@ fn normalize_openai_base(s: &str) -> String {
 }
 
 fn classify_openai_base_url(base: Option<&str>, lms_url: &str) -> (Status, String, Option<String>) {
+    use darkmux_types::url_authority::redact_url;
     match base {
         None => (
             Status::Pass,
@@ -2009,12 +2010,12 @@ fn classify_openai_base_url(base: Option<&str>, lms_url: &str) -> (Status, Strin
         ),
         Some(b) if normalize_openai_base(b) == normalize_openai_base(lms_url) => (
             Status::Pass,
-            format!("OPENAI_BASE_URL points at darkmux's LMStudio ({lms_url}) — darkmux's loaded models reach downstream agents"),
+            format!("OPENAI_BASE_URL points at darkmux's LMStudio ({}) — darkmux's loaded models reach downstream agents", redact_url(lms_url)),
             None,
         ),
         Some(b) => (
             Status::Warn,
-            format!("OPENAI_BASE_URL={b} does not point at darkmux's LMStudio ({lms_url})"),
+            format!("OPENAI_BASE_URL={} does not point at darkmux's LMStudio ({})", redact_url(b), redact_url(lms_url)),
             Some(
                 "darkmux doesn't set or manage OPENAI_BASE_URL — darkmux loads models into the LMStudio at lmstudio_url. OpenAI-compatible agents reading this env var talk to the other endpoint, so they won't see the models darkmux loaded. Point OPENAI_BASE_URL at darkmux's LMStudio (or unset it) if you want those agents to reach darkmux's models. (If it's a reverse proxy fronting the SAME LMStudio, this warning is benign.) (#5)".into(),
             ),
@@ -14661,6 +14662,16 @@ mod lmstudio_url_row_tests {
         assert_eq!(good.status, Status::Pass, "{good:?}");
         assert!(good.message.contains("the built-in default"), "{}", good.message);
         assert_eq!(lmstudio_url_row("http://h:1", Source::Config).status, Status::Pass);
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn a_credential_in_either_url_never_appears_in_the_openai_row() {
+        let lms = "http://user:s3cret@10.0.0.2:1234";
+        for base in ["http://user:s3cret@10.0.0.2:1234/v1", "https://h.example/v1?api_key=s3cret"] {
+            let row = classify_openai_base_url(Some(base), lms);
+            assert!(!format!("{row:?}").contains("s3cret") && row.1.contains("http://<redacted>@10.0.0.2:1234"), "{row:?}");
+        }
     }
 
     /// Why: #3827.

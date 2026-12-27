@@ -1083,6 +1083,22 @@ mod hooks_status_tests {
         assert!(!fine.contains("REFUSED"), "{fine}");
     }
 
+    /// Why: #3726.
+    #[test]
+    fn a_credential_in_a_rules_url_reaches_no_flow_status_view() {
+        for (url, shown) in [
+            ("http://127.0.0.1:8790/e?token=s3cret", "http://127.0.0.1:8790/e?token=<redacted>"),
+            ("http://kain:s3cret@127.0.0.1:8790/e", "http://<redacted>@127.0.0.1:8790/e"),
+        ] {
+            let rules = [hook_rule(Some(url), None)];
+            let human = render_hook_rules(&rules);
+            assert!(human.contains(shown) && !human.contains("s3cret"), "{human}");
+            let tmp = tempfile::TempDir::new().unwrap();
+            let json = serde_json::to_string(&build_hooks_status(true, tmp.path(), &rules)).unwrap();
+            assert!(json.contains(shown) && !json.contains("s3cret"), "{json}");
+        }
+    }
+
     /// Why: #2273. Pins both the `--json` field and the human line.
     #[test]
     fn flow_status_surfaces_the_receiver_rejection_count() {

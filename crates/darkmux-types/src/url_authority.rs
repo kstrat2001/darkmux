@@ -1,4 +1,4 @@
-//! The one URL authority parser both redactors split through, so they cannot disagree. Fail-closed:
+//! The one URL authority parser every redactor splits through, so they cannot disagree. Fail-closed:
 //! userinfo ends at the last `@`, except for an empty authority. Why: #3074.
 
 /// A URL split at `://` and at the last `@` (none for an empty authority).
@@ -39,9 +39,77 @@ impl<'a> UrlAuthority<'a> {
     }
 }
 
+/// Query keys whose values are credentials, compared after [`normalize_query_key`].
+const SECRET_QUERY_KEYS: [&str; 14] = [
+    "token", "access_token", "auth_token", "auth", "api_key", "x_api_key", "apikey", "key", "sig", "signature", "secret",
+    "client_secret", "password", "pass",
+];
+
+fn normalize_query_key(key: &str) -> String {
+    key.trim_start_matches('?')
+        .to_ascii_lowercase()
+        .replace("%5f", "_")
+        .replace("%2d", "_")
+        .replace('-', "_")
+}
+
+/// What a withheld part of a URL reads.
+pub const REDACTED: &str = "<redacted>";
+
+/// `text` with the value of every credential in a query or fragment read [`REDACTED`].
+pub fn redact_query(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at_key = true;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let end = rest.find(['?', '&', '#']).map_or(rest.len(), |i| i + 1);
+        let (piece, next) = rest.split_at(end);
+        let body = piece.trim_end_matches(['?', '&', '#']);
+        let delimiter = &piece[body.len()..];
+        match body.split_once('=') {
+            Some((key, _)) if at_key && SECRET_QUERY_KEYS.contains(&normalize_query_key(key).as_str()) => {
+                out.push_str(key);
+                out.push('=');
+                out.push_str(REDACTED);
+            }
+            _ => out.push_str(body),
+        }
+        out.push_str(delimiter);
+        at_key = !delimiter.is_empty();
+        rest = next;
+    }
+    out
+}
+
+/// A URL as a config view, a status or an error may print it. The whole userinfo goes: in
+/// `https://token@host` the name is the secret. Why: #3726.
+pub fn redact_url(url: &str) -> String {
+    match UrlAuthority::parse(url) {
+        Some(UrlAuthority { scheme, userinfo: Some(_), host_and_tail }) => {
+            format!("{scheme}://{REDACTED}@{}", redact_query(host_and_tail))
+        }
+        _ => redact_query(url),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: #3726.
+    #[test]
+    fn a_printed_url_keeps_its_address_and_loses_its_credentials() {
+        for (url, shown) in [
+            ("http://127.0.0.1:8790/events", "http://127.0.0.1:8790/events"),
+            ("http://127.0.0.1:8790/e?room=5&token=s3cret", "http://127.0.0.1:8790/e?room=5&token=<redacted>"),
+            ("http://127.0.0.1:8790?X-Api-Key=s3cret#top", "http://127.0.0.1:8790?X-Api-Key=<redacted>#top"),
+            ("http://kain:s3cret@10.0.0.2:1234/v1", "http://<redacted>@10.0.0.2:1234/v1"),
+            ("https://s3cret@h/x?auth=s3cret", "https://<redacted>@h/x?auth=<redacted>"),
+            ("file:///Users/k@in/out", "file:///Users/k@in/out"),
+        ] {
+            assert_eq!(redact_url(url), shown);
+        }
+    }
 
     #[test]
     fn splits_at_the_last_at_whatever_the_password_holds() {

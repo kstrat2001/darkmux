@@ -5,6 +5,7 @@ use crate::schema::{self, Category, FlowRecord, Level, Stage, Tier};
 use crate::{FlowSink, SinkInfo};
 use anyhow::{anyhow, bail, Context, Result};
 use darkmux_types::config::{HookMatch, HookRule};
+use darkmux_types::url_authority::redact_url;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write as _};
@@ -182,38 +183,39 @@ fn payload_value_at<'a>(payload: &'a serde_json::Value, dotted_path: &str) -> Op
 
 /// Why parse with `url::Url` and also compare the raw host spelling: #2093.
 pub fn validate_loopback_http_url(raw: &str) -> Result<()> {
+    let shown = redact_url(raw);
     if !raw.starts_with("http://") {
         bail!(
-            "hook URL `{raw}` must literally start with `http://` (lowercase, no leading \
+            "hook URL `{shown}` must literally start with `http://` (lowercase, no leading \
              whitespace) and target loopback — a token-bearing remote hook is a later packet"
         );
     }
-    let parsed = url::Url::parse(raw).with_context(|| format!("parsing hook URL `{raw}`"))?;
+    let parsed = url::Url::parse(raw).with_context(|| format!("parsing hook URL `{shown}`"))?;
     if parsed.scheme() != "http" {
-        bail!("hook URL `{raw}` must use http:// and target loopback");
+        bail!("hook URL `{shown}` must use http:// and target loopback");
     }
     if !parsed.username().is_empty() || parsed.password().is_some_and(|p| !p.is_empty()) {
         bail!(
-            "hook URL `{raw}` may not carry userinfo (username/password) in its authority — \
+            "hook URL `{shown}` may not carry userinfo (username/password) in its authority — \
              `user@host` is refused unconditionally, regardless of what host follows"
         );
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("hook URL `{raw}` has no host"))?
+        .ok_or_else(|| anyhow!("hook URL `{shown}` has no host"))?
         .to_ascii_lowercase();
     let is_loopback = host == "127.0.0.1" || host == "[::1]" || host == "localhost";
     if !is_loopback {
         bail!(
-            "hook URL `{raw}` targets non-loopback host `{host}` — only 127.0.0.1/[::1]/localhost \
+            "hook URL `{shown}` targets non-loopback host `{host}` — only 127.0.0.1/[::1]/localhost \
              are allowed; a token-bearing remote hook is a later packet"
         );
     }
     let raw_host = raw_authority_host(raw)
-        .with_context(|| format!("hook URL `{raw}` has a malformed authority"))?;
+        .with_context(|| format!("hook URL `{shown}` has a malformed authority"))?;
     if !raw_host.eq_ignore_ascii_case(&host) {
         bail!(
-            "hook URL `{raw}` spells its host as `{raw_host}`, which is not the canonical form \
+            "hook URL `{shown}` spells its host as `{raw_host}`, which is not the canonical form \
              `{host}` — only the exact canonical spelling of a loopback host is accepted, not an \
              alternate notation that merely resolves to it"
         );
@@ -242,35 +244,36 @@ fn is_tailnet_host(host: &str) -> bool {
 
 /// Why `http://` is still required on the tailnet: #2135.
 fn validate_tailnet_http_url(raw: &str) -> Result<()> {
+    let shown = redact_url(raw);
     if !raw.starts_with("http://") {
         bail!(
-            "hook URL `{raw}` must literally start with `http://` (lowercase, no leading \
+            "hook URL `{shown}` must literally start with `http://` (lowercase, no leading \
              whitespace) — https for a tailnet target is a later packet, WireGuard already \
              encrypts the wire"
         );
     }
-    let parsed = url::Url::parse(raw).with_context(|| format!("parsing hook URL `{raw}`"))?;
+    let parsed = url::Url::parse(raw).with_context(|| format!("parsing hook URL `{shown}`"))?;
     if parsed.scheme() != "http" {
-        bail!("hook URL `{raw}` must use http:// for a tailnet target");
+        bail!("hook URL `{shown}` must use http:// for a tailnet target");
     }
     if !parsed.username().is_empty() || parsed.password().is_some_and(|p| !p.is_empty()) {
         bail!(
-            "hook URL `{raw}` may not carry userinfo (username/password) in its authority — \
+            "hook URL `{shown}` may not carry userinfo (username/password) in its authority — \
              `user@host` is refused unconditionally, regardless of what host follows"
         );
     }
     let host = parsed
         .host_str()
-        .ok_or_else(|| anyhow!("hook URL `{raw}` has no host"))?
+        .ok_or_else(|| anyhow!("hook URL `{shown}` has no host"))?
         .to_ascii_lowercase();
     if !is_tailnet_host(&host) {
-        bail!("hook URL `{raw}` targets non-tailnet host `{host}`");
+        bail!("hook URL `{shown}` targets non-tailnet host `{host}`");
     }
     let raw_host = raw_authority_host(raw)
-        .with_context(|| format!("hook URL `{raw}` has a malformed authority"))?;
+        .with_context(|| format!("hook URL `{shown}` has a malformed authority"))?;
     if !raw_host.eq_ignore_ascii_case(&host) {
         bail!(
-            "hook URL `{raw}` spells its host as `{raw_host}`, which is not the canonical form \
+            "hook URL `{shown}` spells its host as `{raw_host}`, which is not the canonical form \
              `{host}` — only the exact canonical spelling of a tailnet host is accepted, not an \
              alternate notation that merely resolves to it"
         );
@@ -280,6 +283,7 @@ fn validate_tailnet_http_url(raw: &str) -> Result<()> {
 
 /// Loopback or tailnet, no config gate; doctor's per-rule row makes it visible: #2135.
 pub fn validate_hook_target_url(raw: &str) -> Result<HookTargetKind> {
+    let shown = redact_url(raw);
     if validate_loopback_http_url(raw).is_ok() {
         return Ok(HookTargetKind::Loopback);
     }
@@ -287,7 +291,7 @@ pub fn validate_hook_target_url(raw: &str) -> Result<HookTargetKind> {
         return Ok(HookTargetKind::Tailnet);
     }
     bail!(
-        "hook URL `{raw}` is neither a loopback target (127.0.0.1/[::1]/localhost) nor a genuine \
+        "hook URL `{shown}` is neither a loopback target (127.0.0.1/[::1]/localhost) nor a genuine \
          Tailscale address (an IPv4 in 100.64.0.0/10, or a hostname ending in `.ts.net`) — a \
          remote receiver outside your tailnet is a later packet and will require https + a \
          mandatory signature"
@@ -307,6 +311,14 @@ fn raw_authority_host(raw: &str) -> Result<String> {
         Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => Ok(host.to_string()),
         _ => Ok(authority.to_string()),
     }
+}
+
+/// The receiver as a flow record names it: no userinfo, path or query. Why: #3726.
+fn target_host(url: &str) -> String {
+    if !url.starts_with("http://") {
+        return String::new();
+    }
+    darkmux_types::endpoint::url_host(url).unwrap_or_default()
 }
 
 fn extract_host_port(raw: &str) -> Option<&str> {
@@ -678,10 +690,9 @@ impl StallReason {
                  minute"
                     .to_string()
             }
+            // `security`'s own prompt can keep only 128 characters (getpass(3)), so the value is piped in.
             Self::HeaderInvalid => {
-                "a header's Keychain item holds a value no header can carry, and nothing is sent without it; store \
-                 the complete value again (`security add-generic-password -U -a \"$USER\" -s <item> -w`); it is read again \
-                 about once a minute"
+                r#"a header's Keychain item holds a value no header can carry, and nothing is sent without it; copy the complete value, then store it again: `printf 'add-generic-password -U -a "%s" -s <item> -w "%s"\n' "$USER" "$(pbpaste)" | security -i`; it is read again about once a minute"#
                     .to_string()
             }
             Self::Unknown => "for a reason this version of darkmux does not know; a newer one recorded it".to_string(),
@@ -1014,6 +1025,7 @@ mod destination_tests {
 pub struct HookRuleSummary {
     pub index: usize,
     pub match_desc: String,
+    /// As printed: its credentials are redacted. Why: #3726.
     pub url: String,
     pub is_loopback: bool,
     pub is_tailnet: bool,
@@ -1117,7 +1129,7 @@ pub fn summarize_configured_rules(rules: &[HookRule], outbox_dir: &Path) -> Vec<
             HookRuleSummary {
                 index,
                 match_desc: describe_match(&m),
-                url,
+                url: redact_url(&url),
                 is_loopback,
                 is_tailnet,
                 is_refused,
@@ -1524,7 +1536,7 @@ fn build_delivery_headers(
     let mut extra = Vec::with_capacity(secrets.headers.len());
     let mut extra_shown = Vec::with_capacity(secrets.headers.len());
     for (name, is_secret, value) in &secrets.headers {
-        extra_shown.push((name.clone(), header_shown(*is_secret, value)));
+        extra_shown.push((name.clone(), header_shown(value)));
         if let crate::ResolvedHookSecret::Ready(v) = value {
             // Checked when it was read, so a secret goes out whole. Why: #3792.
             let sent = if *is_secret { v.expose_for_hmac().to_string() } else { sanitize_header_value(v.expose_for_hmac()) };
@@ -1566,11 +1578,9 @@ fn unreadable_shown(secret: &crate::ResolvedHookSecret) -> Option<String> {
     }
 }
 
-fn header_shown(is_secret: bool, value: &crate::ResolvedHookSecret) -> String {
-    match value {
-        crate::ResolvedHookSecret::Ready(v) if !is_secret => sanitize_header_value(v.expose_for_hmac()),
-        _ => unreadable_shown(value).unwrap_or_else(|| "<redacted>".to_string()),
-    }
+/// A value typed into config.json can be a secret too, so no value is shown. Why: #3726.
+fn header_shown(value: &crate::ResolvedHookSecret) -> String {
+    unreadable_shown(value).unwrap_or_else(|| darkmux_types::url_authority::REDACTED.to_string())
 }
 
 /// Why capped (untrusted receiver text): #2196.
@@ -1886,6 +1896,7 @@ fn wrap_to_display_width(s: &str, budget: usize) -> Vec<String> {
 
 /// Every stderr line here is flush-left with `flow::HookSink: `, so indented lines cannot forge one: #2196.
 fn receiver_rejection_stderr_lines(url: &str, n: u64, total: u64, reasons: &[String]) -> Vec<String> {
+    let url = redact_url(url);
     let mut lines = vec![format!(
         "flow::HookSink: receiver at {url} accepted the request but rejected {n} record(s) inside it \
          ({total} so far) — see hook.fired.receiver_rejected"
@@ -1975,7 +1986,7 @@ fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
-/// `headers` is the redacted view; a Keychain value never appears in a dump: #2183.
+/// `headers` is the redacted view; no configured header's value appears in a dump: #2183, #3726.
 fn write_file_delivery(dir: &Path, delivery_id: &str, target_would_be: &str, headers: &DeliveryHeaders, body: &str) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("creating file-transport dir {}", dir.display()))?;
     let mut headers_obj = serde_json::Map::new();
@@ -2250,7 +2261,7 @@ fn emit_hook_record_with(
         rt.non_record_lines.fetch_add(1, Ordering::Relaxed);
     }
     let hash = parsed.and_then(|v| v.get("hash")).and_then(|v| v.as_str()).map(str::to_string);
-    let host = extract_host_port(&rule.url).unwrap_or("").to_string();
+    let host = target_host(&rule.url);
 
     let rejected_count = receiver_rejected.filter(|n| *n > 0);
     let delivery = crate::payload::HookDeliveryPayload {
@@ -2359,7 +2370,7 @@ fn maybe_warn_dropped(rt: &RuleRuntime, report_sink: &dyn FlowSink, max_outbox_m
     }
     let reason =
         format!("outbox over the {max_outbox_mb} MiB cap — {dropped_count} write(s) dropped for this rule so far");
-    let host = extract_host_port(&rt.rule.url).unwrap_or("").to_string();
+    let host = target_host(&rt.rule.url);
     let rec = FlowRecord {
         ts: schema::ts_utc_now(),
         level: Level::Error,
@@ -2381,7 +2392,7 @@ fn maybe_warn_dropped(rt: &RuleRuntime, report_sink: &dyn FlowSink, max_outbox_m
         hash: None,
         payload: Some(crate::Payload::HookFailed(crate::payload::HookFailedPayload::Notice(crate::payload::HookNoticePayload {
             rule_index: rt.rule.index,
-            target_host: extract_host_port(&rt.rule.url).unwrap_or("").to_string(),
+            target_host: target_host(&rt.rule.url),
             error: reason,
             dropped_count: Some(dropped_count),
             orphaned_transforms: None,
@@ -2407,7 +2418,7 @@ fn maybe_warn_busy(rt: &RuleRuntime, report_sink: &dyn FlowSink, orphan_count: u
     }
     let reason = format!("transform backlogged: {orphan_count} timed-out evaluation(s) still running");
     write_last_status(rt, false, Some(&reason));
-    let host = extract_host_port(&rt.rule.url).unwrap_or("").to_string();
+    let host = target_host(&rt.rule.url);
     let rec = FlowRecord {
         ts: schema::ts_utc_now(),
         level: Level::Error,
@@ -2429,7 +2440,7 @@ fn maybe_warn_busy(rt: &RuleRuntime, report_sink: &dyn FlowSink, orphan_count: u
         hash: None,
         payload: Some(crate::Payload::HookFailed(crate::payload::HookFailedPayload::Notice(crate::payload::HookNoticePayload {
             rule_index: rt.rule.index,
-            target_host: extract_host_port(&rt.rule.url).unwrap_or("").to_string(),
+            target_host: target_host(&rt.rule.url),
             error: reason,
             dropped_count: None,
             orphaned_transforms: Some(orphan_count),
@@ -2892,7 +2903,7 @@ impl FlowSink for HookSink {
         config.insert("rules".to_string(), self.rules.len().to_string());
         for rt in &self.rules {
             let idx = rt.rule.index;
-            config.insert(format!("rule{idx}_url"), rt.rule.url.clone());
+            config.insert(format!("rule{idx}_url"), redact_url(&rt.rule.url));
             let cursor = read_cursor(&rt.rule.cursor_path);
             let undelivered = undelivered_line_count(&rt.rule.outbox_path, cursor);
             config.insert(format!("rule{idx}_undelivered"), undelivered.to_string());
@@ -3508,6 +3519,52 @@ mod tests {
     fn validate_hook_target_url_refuses_https_for_a_tailnet_target() {
         let err = validate_hook_target_url("https://100.64.1.2:8790/x").unwrap_err();
         assert!(format!("{err:#}").to_lowercase().contains("http"), "{err:#}");
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn a_refused_url_and_a_rejecting_receiver_are_named_without_their_credentials() {
+        for raw in ["http://kain:s3cret@127.0.0.1:1/x", "https://127.0.0.1/x?token=s3cret", "http://example.com/x?key=s3cret", "http://[::1/x?sig=s3cret"] {
+            for err in [
+                validate_loopback_http_url(raw).unwrap_err(),
+                validate_tailnet_http_url(raw).unwrap_err(),
+                validate_hook_target_url(raw).unwrap_err(),
+            ] {
+                let err = format!("{err:#}");
+                assert!(!err.contains("s3cret") && err.contains("<redacted>"), "{err}");
+            }
+        }
+        let lines = receiver_rejection_stderr_lines("http://127.0.0.1:1/x?token=s3cret", 1, 1, &[]).join("\n");
+        assert!(lines.contains("http://127.0.0.1:1/x?token=<redacted>") && !lines.contains("s3cret"), "{lines}");
+    }
+
+    /// `security`'s own `-w` prompt can cut a long value, and `-w <value>` puts it in the shell's history.
+    #[test]
+    fn a_header_no_request_can_carry_names_a_command_that_stores_a_long_one() {
+        let says = StallReason::HeaderInvalid.describe(0, 0);
+        assert!(says.contains(r#""$(pbpaste)" | security -i`"#), "{says}");
+        assert!(!says.contains("-w`"), "{says}");
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn a_record_names_the_receivers_host_alone() {
+        assert_eq!(target_host("http://127.0.0.1:8790/e?token=s3cret"), "127.0.0.1:8790");
+        assert_eq!(target_host("http://127.0.0.1:8790?token=s3cret"), "127.0.0.1:8790");
+        assert_eq!(target_host("http://kain:s3cret@[::1]:8790/e"), "[::1]:8790");
+        assert_eq!(target_host("file://out/dir"), "", "a file rule has no receiver");
+    }
+
+    #[test]
+    fn the_sink_info_names_a_rules_url_without_its_credentials() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rule = HookRule {
+            r#match: Some(HookMatch { action: Some("run.*".into()), ..Default::default() }),
+            http: Some("http://127.0.0.1:9/e?token=s3cret".into()),
+            ..Default::default()
+        };
+        let sink = HookSink::new(&[rule], tmp.path().to_path_buf(), Arc::new(NoopSink)).unwrap();
+        assert_eq!(sink.info().config["rule0_url"], "http://127.0.0.1:9/e?token=<redacted>");
     }
 
     #[test]
@@ -6883,7 +6940,7 @@ mod tests {
         assert_eq!(entries.len(), 1, "one dump file per delivery");
         let dump: serde_json::Value = serde_json::from_str(&fs::read_to_string(entries[0].path()).unwrap()).unwrap();
         assert_eq!(dump["body"], "{\"summary\":\"create_finding\"}");
-        assert_eq!(dump["headers"]["X-Literal"], "plain", "a literal header is NOT redacted");
+        assert_eq!(dump["headers"]["X-Literal"], "<redacted>", "a value typed into config.json can be a secret too");
         assert_eq!(
             dump["headers"]["Authorization"], "<not sent: keychain item `darkmux-hook-test-nonexistent` is unreadable>",
             "the operator sees it before going live"
@@ -7364,7 +7421,7 @@ mod tests {
         };
         let h = build_delivery_headers("{}", None, "d", &secrets, true);
         assert_eq!(h.extra, [("Authorization".to_string(), "header-value".to_string()), ("X-Plain".into(), "plain".into())]);
-        assert_eq!(h.extra_shown, [("Authorization".to_string(), "<redacted>".to_string()), ("X-Plain".into(), "plain".into())]);
+        assert_eq!(h.extra_shown, [("Authorization".to_string(), "<redacted>".to_string()), ("X-Plain".into(), "<redacted>".into())]);
         assert!(h.signature.as_deref().is_some_and(|s| s.starts_with("sha256=")));
         assert_eq!(h.signature_shown, h.signature);
     }

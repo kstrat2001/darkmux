@@ -928,6 +928,7 @@ fn a_leftover_dirs_audit_warns_with_the_command_that_sets_audit_dir() {
         let line = check.warnings[0].to_string();
         assert!(line.contains(command), "{written}: {line}");
         assert!(line.contains("stay where they are"), "{line}");
+        assert!(line.contains("delete `audit` from its `dirs` block by hand"), "the warning says how to end it: {line}");
     }
 }
 

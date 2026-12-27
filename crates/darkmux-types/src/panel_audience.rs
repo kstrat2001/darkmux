@@ -387,6 +387,8 @@ impl Withheld {
                 }
                 needles.push(part.to_string());
                 if part.contains("://") {
+                    // A verb prints the redacted form, which the value itself does not match. Why: #3726.
+                    needles.push(crate::url_authority::redact_url(part));
                     if let Some(hostport) = crate::url_authority::UrlAuthority::parse(part).map(|a| a.hostport()) {
                         let host = host_of(hostport);
                         needles.extend(
@@ -787,6 +789,12 @@ mod tests {
         let url = Withheld::from_values(["https://myres.example.com:8443/v1".to_string()]);
         assert_eq!(url.scrub("azure @ myres.example.com"), format!("azure @ {WITHHELD}"), "a URL's host goes too");
         assert_eq!(url.scrub("at myres.example.com:8443"), format!("at {WITHHELD}"));
+        let receiver = Withheld::from_values(["http://100.64.77.9:8790/inbox?token=s3cret".to_string()]);
+        assert_eq!(
+            receiver.scrub("-> http://100.64.77.9:8790/inbox?token=<redacted>"),
+            format!("-> {WITHHELD}"),
+            "the redacted form a verb prints goes whole too, path included (#3726)"
+        );
         let only_locations = Withheld::from_locations(["lms".to_string(), "/opt/lms".into(), "item-name".into()]);
         assert_eq!(only_locations.values(), ["/opt/lms"]);
     }

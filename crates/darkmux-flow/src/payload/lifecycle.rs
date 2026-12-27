@@ -77,20 +77,6 @@ pub struct StepErrorPayload {
     pub stop_reason: Option<String>,
 }
 
-/// Query keys whose values are credentials, compared case-insensitively after
-/// [`normalize_query_key`] (so `api-key` and `x-api-key` are the entries below).
-const SECRET_QUERY_KEYS: [&str; 10] = [
-    "token", "access_token", "api_key", "x_api_key", "apikey", "key", "sig", "signature", "secret", "password",
-];
-
-fn normalize_query_key(key: &str) -> String {
-    key.trim_start_matches('?')
-        .to_ascii_lowercase()
-        .replace("%5f", "_")
-        .replace("%2d", "_")
-        .replace('-', "_")
-}
-
 /// The one place a step error's cause is cleaned; `redact_url_creds` keeps the username, which
 /// for `https://token@host` is the secret: #3038 (finding F9).
 fn redact_credentials(text: &str) -> String {
@@ -114,30 +100,11 @@ fn redact_credentials(text: &str) -> String {
 }
 
 fn redact_word(word: &str) -> String {
-    let word = match darkmux_types::url_authority::UrlAuthority::parse(word) {
-        Some(url) => format!("{}://{}", url.scheme, url.host_and_tail),
-        None => word.to_string(),
-    };
-    let mut out = String::with_capacity(word.len());
-    let mut at_key = true;
-    let mut rest = word.as_str();
-    while !rest.is_empty() {
-        let end = rest.find(['?', '&', '#']).map_or(rest.len(), |i| i + 1);
-        let (piece, next) = rest.split_at(end);
-        let body = piece.trim_end_matches(['?', '&', '#']);
-        let delimiter = &piece[body.len()..];
-        match body.split_once('=') {
-            Some((key, _)) if at_key && SECRET_QUERY_KEYS.contains(&normalize_query_key(key).as_str()) => {
-                out.push_str(key);
-                out.push_str("=<redacted>");
-            }
-            _ => out.push_str(body),
-        }
-        out.push_str(delimiter);
-        at_key = !delimiter.is_empty();
-        rest = next;
+    use darkmux_types::url_authority::{redact_query, UrlAuthority};
+    match UrlAuthority::parse(word) {
+        Some(url) => redact_query(&format!("{}://{}", url.scheme, url.host_and_tail)),
+        None => redact_query(word),
     }
-    out
 }
 
 impl StepErrorPayload {
