@@ -54,6 +54,7 @@ darkmux release.
 - **A paired app's `new_task` and `merge_main` stop when git cannot say whether the workspace has uncommitted changes.** Both took that for "none", and a `new_task` that then ran into a conflict discarded the changes. `status` now reports such a workspace as `dirty`.
 - **A new workspace never deletes the history of one whose folder you moved away.** A cloned or template project keeps its repository beside its folder in `~/.darkmux/worktrees`, and a project of the same name then replaced it. A name now stays taken while its repository is there.
 - **Removing a workspace checks every branch and the stash for commits kept nowhere else, and refuses when it cannot read them.** Only the current branch was looked at, and one damaged by a crash counted as nothing to lose. A worktree with commits on no branch is refused too. A branch `new_task` left behind does not count when its changes are all in the current one.
+- **A push the remote declines says why (#3719).** When a ruleset, a hook or a secret scan declined it, a paired app was told `remote_moved` and to fetch first, which never helped. It now gets `push_failed` with the remote's own reason. Text from git or the remote is cut at 1,500 characters and carries no control character, address credential or token.
 
 ## [5.15.1] - 2026-12-26
 

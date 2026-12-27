@@ -131,7 +131,9 @@ pub enum ClientCode {
     /// commits this work copy lacks (409): fetch, bring them in, push again.
     /// darkmux never forces a push.
     RemoteMoved,
-    /// (#3681) The push failed for another reason (502); `error` says git's.
+    /// (#3681) The push failed for another reason (502): `error` says git's,
+    /// or the remote's own when it declined the push (a ruleset, a hook, a
+    /// secret scan), which fetching cannot help.
     PushFailed,
     /// (#3681) The remote refused the credential for a `push` or `fetch`
     /// (502): an expired or revoked token, or none for a private

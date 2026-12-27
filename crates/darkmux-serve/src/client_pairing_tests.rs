@@ -11095,6 +11095,19 @@ async fn git_push_never_forces_over_the_remotes_newer_commits() {
     assert_ne!(run_git(Some(&wt), &["rev-parse", "HEAD"]), theirs);
 }
 
+/// Why: #3719. The remote hides the branch's name from pushes, so it declines the update itself, as a ruleset does.
+#[tokio::test]
+async fn git_push_the_remote_declines_is_not_a_branch_that_moved() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (_, bare) = git_remote_workspace(&h, "site");
+    run_git(Some(&bare), &["config", "receive.hideRefs", "refs/heads/mux"]);
+    run_in(&h, &token, "site", "edit-readme").await;
+    let (code, v) = call(&h, git_call("site", &token, "push", serde_json::json!({}))).await;
+    assert_eq!((code, v["code"].as_str()), (502, Some("push_failed")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("github.com/o/site declined it: "), "{v}");
+}
+
 #[tokio::test]
 async fn git_fetch_then_merge_main_that_conflicts_leaves_the_tree_as_it_was() {
     let h = harness();

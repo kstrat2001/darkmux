@@ -395,6 +395,9 @@ fn net_git(
     ws::git_network(&net, &extra, &full, &env, NET_TIMEOUT).map_err(|e| coded(network_failure(what), format!("not {what}: {}", scrub(&e, token))))
 }
 
+/// Room for a ruleset's reason and its link, not for a log. Why: #3719.
+const MAX_TOLD: usize = 1500;
+
 const TARGET: &str = "\u{0}target";
 
 /// The remote refused the credential: the app renews its sign-in and tries once more. Why: #3681.
@@ -409,7 +412,26 @@ fn auth_failed(out: &crate::client_workspace::NetOutput) -> bool {
 fn why(out: &crate::client_workspace::NetOutput, token: Option<&GitToken>) -> String {
     let lines: Vec<&str> = out.stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let said = format!("git exited with {}", out.status);
-    scrub(&std::iter::once(said.as_str()).chain(lines).collect::<Vec<_>>().join("; "), token)
+    told(&std::iter::once(said.as_str()).chain(lines).collect::<Vec<_>>().join("; "), token)
+}
+
+/// Text git or the remote wrote, safe to show: one bounded line, with no control character and no credential. Why: #3719.
+fn told(text: &str, token: Option<&GitToken>) -> String {
+    let shown = without_userinfo(&scrub(&darkmux_platform::display_safe(text), token));
+    darkmux_fleet::truncate_chars(&shown, MAX_TOLD)
+}
+
+/// `https://user:secret@host/x` as `https://host/x`, for every address in `text`.
+fn without_userinfo(text: &str) -> String {
+    let mut parts = text.split("://");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for rest in parts {
+        let host_ends = rest.find(|c: char| c.is_whitespace() || "/?#'\"<>".contains(c)).unwrap_or(rest.len());
+        let from = rest[..host_ends].rfind('@').map_or(0, |at| at + 1);
+        out.push_str("://");
+        out.push_str(&rest[from..]);
+    }
+    out
 }
 
 fn net_ok(
@@ -508,15 +530,53 @@ fn check_empty_remote(st: &ClientServerState, wc: &WorkCopy, token: Option<&GitT
     }
 }
 
+/// What `git push --porcelain` says of the one ref it sent. Why: #3719.
+#[derive(Debug, PartialEq, Eq)]
+enum PushedRef<'a> {
+    /// git found commits on the remote's branch that this copy lacks.
+    Moved,
+    /// The remote took the push and declined it, in its own words: a ruleset, a hook, a secret scan.
+    Declined(&'a str),
+    /// It never got that far, or git gave a reason of its own.
+    Other,
+}
+
+/// From git's own words only, which it never translates here: `!<TAB><from>:<to><TAB><summary>`. What a remote says
+/// comes after `[remote rejected]`, so it cannot pass for git's.
+fn pushed_ref(stdout: &str) -> PushedRef<'_> {
+    let summary = stdout.lines().find_map(|l| l.strip_prefix("!\t")?.split_once('\t').map(|(_, s)| s.trim_end())).unwrap_or_default();
+    match summary {
+        "[rejected] (fetch first)" | "[rejected] (non-fast-forward)" => PushedRef::Moved,
+        _ => match summary.strip_prefix("[remote rejected]") {
+            Some(reason) => {
+                let reason = reason.trim();
+                PushedRef::Declined(reason.strip_prefix('(').and_then(|r| r.strip_suffix(')')).unwrap_or(reason))
+            }
+            None => PushedRef::Other,
+        },
+    }
+}
+
+/// The remote's reason, then the lines it sent with it (`remote: ...`), where GitHub names the rule.
+fn declined_words(reason: &str, stderr: &str) -> String {
+    let lines = stderr.split(['\n', '\r']).filter_map(|l| l.strip_prefix("remote:")).map(str::trim);
+    let lines = lines.filter(|l| !l.is_empty() && !l.starts_with("Resolving deltas"));
+    std::iter::once(reason).filter(|r| !r.is_empty()).chain(lines).collect::<Vec<_>>().join("; ")
+}
+
 fn push_refusal(out: &crate::client_workspace::NetOutput, token: Option<&GitToken>, branch: &str, remote: &str) -> Refused {
-    let moved = |l: &str| ["non-fast-forward", "fetch first", "rejected"].iter().any(|w| l.contains(w));
-    match out.stdout.lines().any(|l| l.starts_with('!') && moved(l)) {
-        true => coded(
+    match pushed_ref(&out.stdout) {
+        PushedRef::Moved => coded(
             ClientCode::RemoteMoved,
             format!("not pushed: {branch} on {remote} has commits this work copy doesn't; fetch and bring them in first"),
         ),
-        false if auth_failed(out) => coded(ClientCode::AuthFailed, format!("not pushed: GitHub refused the sign-in ({})", why(out, token))),
-        false => coded(ClientCode::PushFailed, format!("not pushed: {}", why(out, token))),
+        PushedRef::Declined(reason) => {
+            coded(ClientCode::PushFailed, format!("not pushed: {remote} declined it: {}", told(&declined_words(reason, &out.stderr), token)))
+        }
+        PushedRef::Other if auth_failed(out) => {
+            coded(ClientCode::AuthFailed, format!("not pushed: GitHub refused the sign-in ({})", why(out, token)))
+        }
+        PushedRef::Other => coded(ClientCode::PushFailed, format!("not pushed: {}", why(out, token))),
     }
 }
 
