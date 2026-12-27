@@ -95,11 +95,12 @@ fn dispatch_words(manifest: Option<&RunManifest>) -> String {
     if escalation.is_none() && ok.is_none() {
         return "dispatch result not recorded".to_string();
     }
-    match DispatchEnd::recorded(escalation, ok.unwrap_or(false)) {
-        DispatchEnd::Completed => "dispatch completed".to_string(),
-        DispatchEnd::Escalated { reason } => format!("dispatch escalated ({reason})"),
-        DispatchEnd::Failed => "dispatch failed".to_string(),
-    }
+    let ended = match DispatchEnd::recorded(escalation, ok.unwrap_or(false)) {
+        DispatchEnd::Completed => "completed".to_string(),
+        DispatchEnd::Escalated { reason } => format!("escalated ({reason})"),
+        DispatchEnd::Failed => "failed".to_string(),
+    };
+    format!("dispatch {ended}")
 }
 
 fn outcome_notes(a: &str, b: &str) -> Vec<String> {
