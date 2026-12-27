@@ -250,11 +250,7 @@ fn cmd_lessons(sub: LessonCmd) -> Result<i32> {
 
 fn lessons_add(title: &str, body: &str, file: Option<&str>, global: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (path, tier) = if global {
-            (lessons::global_db_path(), "global")
-        } else {
-            (lessons::repo_db_path()?, "repo")
-        };
+        let (path, tier) = lessons_tier(global)?;
         let conn = lessons::open_at(&path)?;
         lessons::add(&conn, title, body, file, None)?;
         println!(
@@ -306,6 +302,7 @@ fn warn_stranded_lessons() {
         if let Some(copy) = store.copy_command() {
             eprintln!("  to copy them here: {copy}");
         }
+        eprintln!("  {}", store.end_without_copying());
     }
 }
 
@@ -394,7 +391,10 @@ fn lessons_import(file: Option<std::path::PathBuf>, as_new: bool, global: bool) 
         let mut conn = lessons::open_at(&path)?;
         let done = if as_new {
             let added = lessons::import_as_new(&mut conn, &data)?;
-            format!("{} inserted, {} already there", added.inserted, added.already_here)
+            format!(
+                "{} inserted, {} already there, {} left out because they were edited or removed here",
+                added.inserted, added.already_here, added.replaced_here
+            )
         } else {
             let stats = lessons::import_json(&mut conn, &data)?;
             format!("{} inserted, {} updated", stats.inserted, stats.updated)
@@ -405,12 +405,7 @@ fn lessons_import(file: Option<std::path::PathBuf>, as_new: bool, global: bool) 
 
 fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<i32> {
     use darkmux_crew::lessons;
-        let (repo, global) = lessons_by_tier(|path| {
-            if !path.exists() {
-                return Ok(Vec::new());
-            }
-            lessons::recall(&lessons::open_at(path)?, term, file)
-        })?;
+        let (repo, global) = lessons_by_tier(|path| lessons::read_store(path, |conn| lessons::recall(conn, term, file)))?;
         if json {
             cli_json::emit(&cli_json::LessonTiers { repo, global })?;
             return Ok(0);
@@ -426,7 +421,7 @@ fn lessons_recall(term: Option<&str>, file: Option<&str>, json: bool) -> Result<
 
 fn lessons_tier(global: bool) -> Result<(std::path::PathBuf, &'static str)> {
     use darkmux_crew::lessons;
-    Ok(if global { (lessons::global_db_path(), "global") } else { (lessons::repo_db_path()?, "repo") })
+    Ok(if global { (lessons::global_db_path(), "global") } else { (lessons::repo_db_path_to_change()?, "repo") })
 }
 
 fn correction_phase_sessions(mid: &str) -> Result<crew::corrections::PhaseSessions> {

@@ -4,6 +4,7 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,9 @@ CREATE TABLE IF NOT EXISTS lessons (
     created_ts  INTEGER NOT NULL,
     updated_ts  INTEGER NOT NULL
 );
+
+-- What an edit or a removal took out, as digests of its words, so a copy from an older store cannot bring it back (#3801).
+CREATE TABLE IF NOT EXISTS replaced_lessons (digest TEXT PRIMARY KEY);
 "#;
 
 /// One authored lesson; the why lives in `body`. Zero timestamps read as "stamp now" on [`import_json`].
@@ -47,6 +51,15 @@ pub struct Lesson {
     pub updated_ts: i64,
 }
 
+impl Lesson {
+    /// Tells two stores' lessons apart by what they say: an id names a row only in the store that gave it out.
+    /// Why: #3800.
+    fn digest(&self) -> String {
+        let words = serde_json::json!([self.title, self.body, self.file]);
+        blake3::hash(words.to_string().as_bytes()).to_hex().to_string()
+    }
+}
+
 /// The [`export_json`]/[`import_json`] envelope: the schema version rides with the rows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct LessonsExport {
@@ -63,21 +76,52 @@ pub struct ImportStats {
 /// In the repository's one checkout, so every folder and worktree of it shares a store; the working directory
 /// outside a repository. `$DARKMUX_HOME` wins. Why: #994, #3800.
 pub fn repo_db_path() -> Result<PathBuf> {
-    let project = resolve(ResolveScope::ForceProject);
-    if project.scope == Scope::User {
-        return Ok(project.root.join("lessons.db"));
+    match one_store_for_both_tiers() {
+        Some(store) => Ok(store),
+        None => repo_db_path_from(&std::env::current_dir().context("reading the current directory")?),
     }
-    let here = std::env::current_dir().context("reading the current directory")?;
-    if let Some(root) = darkmux_types::checkout::repo_checkout(&here) {
-        return Ok(root.join(".darkmux").join("lessons.db"));
+}
+
+/// [`repo_db_path`], refused in the one folder whose own store is the global one. Why: #3800.
+pub fn repo_db_path_to_change() -> Result<PathBuf> {
+    let path = repo_db_path()?;
+    if path == global_db_path() && one_store_for_both_tiers().is_none() {
+        anyhow::bail!(
+            "{} is the store that every repository reads: pass --global to use it, or run this from a project's folder",
+            path.display()
+        );
     }
-    if darkmux_types::checkout::inside_git_dir(&here) {
+    Ok(path)
+}
+
+fn one_store_for_both_tiers() -> Option<PathBuf> {
+    let root = resolve(ResolveScope::ForceProject);
+    (root.scope == Scope::User).then(|| root.root.join("lessons.db"))
+}
+
+/// The store that lessons for work in `here` go to, with no `$DARKMUX_HOME`. A repository at `$HOME` has its
+/// `.darkmux` where the global store is, so there each folder keeps its own. Why: #3800.
+pub(crate) fn repo_db_path_from(here: &Path) -> Result<PathBuf> {
+    let checkout = darkmux_types::checkout::repo_checkout(here);
+    if checkout.is_none() && darkmux_types::checkout::inside_git_dir(here) {
         anyhow::bail!(
             "{} is inside a git directory, which holds no lessons: run this from a checkout of the repository",
             here.display()
         );
     }
-    Ok(project.root.join("lessons.db"))
+    let global = global_db_path();
+    let mut stores = checkout.as_deref().into_iter().chain([here]).map(store_in);
+    Ok(stores.find(|store| real_path(store) != real_path(&global)).unwrap_or(global))
+}
+
+pub(crate) fn store_in(folder: &Path) -> PathBuf {
+    folder.join(".darkmux").join("lessons.db")
+}
+
+/// `path` with its links resolved, whether or not its last parts exist yet.
+pub(crate) fn real_path(path: &Path) -> PathBuf {
+    let of_parent = || Some(real_path(path.parent()?).join(path.file_name()?));
+    path.canonicalize().ok().or_else(of_parent).unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Injected alongside the repo's lessons; a `$DARKMUX_HOME` root collapses both tiers into one. Why: #994.
@@ -92,6 +136,8 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+const WRITER_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+
 pub fn open_at(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -103,7 +149,7 @@ pub fn open_at(path: &Path) -> Result<Connection> {
         Connection::open(path).with_context(|| format!("opening lessons db {}", path.display()))?;
     // Wait out a concurrent writer instead of SQLITE_BUSY, or the inject silently reads no lessons; set before
     // the WAL pragma so that first lock waits too. Why: #994.
-    conn.busy_timeout(std::time::Duration::from_millis(2000))
+    conn.busy_timeout(WRITER_WAIT)
         .context("setting lessons db busy_timeout")?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("setting WAL journal mode")?;
@@ -111,7 +157,8 @@ pub fn open_at(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// `lessons` is a source table, never dropped, so each migration is an additive `ALTER`. Why: #3035.
+/// `lessons` is a source table, never dropped, so each migration is an additive `ALTER`. A store that is only read
+/// ([`read_store`]) is not migrated, so what reads a new column must cope without it. Why: #3035, #3801.
 const LESSONS_MIGRATIONS: &[(i32, &str)] = &[];
 
 fn init_schema(conn: &Connection) -> Result<()> {
@@ -120,15 +167,18 @@ fn init_schema(conn: &Connection) -> Result<()> {
 
 /// (#3035) A db stamped newer than `target` is refused, never re-stamped down over a shape this binary
 /// does not know.
-fn init_schema_with(conn: &Connection, target: i32, migrations: &[(i32, &str)]) -> Result<()> {
-    let current: i32 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap_or(0);
+fn readable_version(conn: &Connection, target: i32) -> Result<i32> {
+    let current: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).context("reading the lessons db")?;
     if current > target {
         anyhow::bail!(
             "lessons.db was written by a newer darkmux (v{current}; this binary reads v{target}). Upgrade darkmux."
         );
     }
+    Ok(current)
+}
+
+fn init_schema_with(conn: &Connection, target: i32, migrations: &[(i32, &str)]) -> Result<()> {
+    let current = readable_version(conn, target)?;
     conn.execute_batch(LESSONS_SCHEMA_SQL)
         .context("applying lessons schema")?;
     for (to, sql) in migrations.iter().filter(|(to, _)| *to > current) {
@@ -213,6 +263,7 @@ pub fn edit(
     if let Some(s) = source {
         l.source = Some(s.to_owned());
     }
+    remember_replaced(conn, id)?;
     conn.execute(
         "UPDATE lessons SET title=?1, body=?2, file=?3, source=?4, updated_ts=?5 WHERE id=?6",
         params![l.title, l.body, l.file, l.source, now_unix(), id],
@@ -221,7 +272,17 @@ pub fn edit(
     Ok(true)
 }
 
+/// Called before the lesson changes. A digest, so that a removed lesson's words are not kept here. Why: #3801.
+fn remember_replaced(conn: &Connection, id: i64) -> Result<()> {
+    if let Some(lesson) = get(conn, id)? {
+        conn.execute("INSERT OR IGNORE INTO replaced_lessons (digest) VALUES (?1)", params![lesson.digest()])
+            .context("recording the replaced lesson")?;
+    }
+    Ok(())
+}
+
 pub fn remove(conn: &Connection, id: i64) -> Result<bool> {
+    remember_replaced(conn, id)?;
     let n = conn
         .execute("DELETE FROM lessons WHERE id = ?1", params![id])
         .context("deleting lesson")?;
@@ -263,31 +324,53 @@ fn parse_export(data: &str) -> Result<LessonsExport> {
     Ok(env)
 }
 
-/// The id names a row only in the store that gave it out, so two stores' lessons are told apart by what they say.
-/// Why: #3800.
-pub fn same_lesson(a: &Lesson, b: &Lesson) -> bool {
-    (&a.title, &a.body, &a.file) == (&b.title, &b.body, &b.file)
+/// The lessons a store holds, and those it held until they were edited or removed there.
+#[derive(Debug, Default)]
+pub(crate) struct KnownLessons {
+    held: HashSet<String>,
+    replaced: HashSet<String>,
+}
+
+impl KnownLessons {
+    pub(crate) fn of(conn: &Connection) -> Result<Self> {
+        let held = list(conn)?.iter().map(Lesson::digest).collect();
+        let replaced = match has_table(conn, "replaced_lessons")? {
+            true => conn.prepare("SELECT digest FROM replaced_lessons")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
+            false => HashSet::new(),
+        };
+        Ok(Self { held, replaced })
+    }
+
+    pub(crate) fn contains(&self, lesson: &Lesson) -> bool {
+        let digest = lesson.digest();
+        self.held.contains(&digest) || self.replaced.contains(&digest)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AddedAsNew {
     pub inserted: usize,
     pub already_here: usize,
+    /// Edited or removed here since, so left out. Why: #3801.
+    pub replaced_here: usize,
 }
 
 /// Another store's ids are ignored, so nothing here is overwritten and a second import adds nothing. Why: #3800.
 pub fn import_as_new(conn: &mut Connection, data: &str) -> Result<AddedAsNew> {
-    let mut here = list(conn)?;
+    let mut known = KnownLessons::of(conn)?;
     let mut fresh = Vec::new();
     let mut stats = AddedAsNew::default();
     // An export is newest first; the oldest goes in first so ids keep that order.
     for lesson in parse_export(data)?.lessons.into_iter().rev() {
-        if here.iter().any(|l| same_lesson(l, &lesson)) {
+        let digest = lesson.digest();
+        if known.held.contains(&digest) {
             stats.already_here += 1;
-            continue;
+        } else if known.replaced.contains(&digest) {
+            stats.replaced_here += 1;
+        } else {
+            known.held.insert(digest);
+            fresh.push(Lesson { id: None, ..lesson });
         }
-        here.push(lesson.clone());
-        fresh.push(Lesson { id: None, ..lesson });
     }
     stats.inserted = insert_all(conn, fresh)?.inserted;
     Ok(stats)
@@ -321,6 +404,9 @@ fn import_one(tx: &Connection, l: Lesson, now: i64) -> Result<bool> {
     let given = |ts: i64| if ts > 0 { ts } else { now };
     let (created, updated) = (given(l.created_ts), given(l.updated_ts));
     let source = l.source.unwrap_or_else(|| "operator".to_string());
+    if let Some(id) = l.id {
+        remember_replaced(tx, id)?;
+    }
     let replaced = tx
         .execute(
             "UPDATE lessons SET title=?1, body=?2, file=?3, source=?4, created_ts=?5, updated_ts=?6 WHERE id=?7",
@@ -342,10 +428,59 @@ fn import_one(tx: &Connection, l: Lesson, now: i64) -> Result<bool> {
 /// A missing db reads as empty and is not created, but one that cannot be read is an error: reading a newer
 /// darkmux's db as empty would let `export` overwrite the operator's store. Why: #3035.
 pub fn load_entries(path: &Path) -> Result<Vec<Lesson>> {
+    read_store(path, list)
+}
+
+/// Runs `read` on a store and changes nothing on disk, not even a file beside it: the store may be kept in git, in a
+/// checkout the user is not in. Empty for a missing store or one with no lessons table. Why: #3801.
+pub fn read_store<T: Default>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(T::default());
     }
-    list(&open_at(path)?)
+    let before = at_rest(path);
+    if before.is_some() {
+        let found = read_opened(path, "&immutable=1", &read);
+        if at_rest(path) == before {
+            return found;
+        }
+    }
+    read_opened(path, "", &read)
+}
+
+/// The size and time of a store no process has open for writing, which can be read without SQLite's locks; reading a
+/// WAL store with them creates files.
+fn at_rest(path: &Path) -> Option<(u64, SystemTime)> {
+    let beside = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    if beside("-wal").exists() || beside("-journal").exists() {
+        return None;
+    }
+    let meta = path.metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn read_opened<T: Default>(path: &Path, mode: &str, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    use rusqlite::OpenFlags;
+    let uri = format!("file:{}?mode=ro{mode}", uri_escaped(path));
+    let conn = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
+        .with_context(|| format!("opening lessons db {}", path.display()))?;
+    conn.busy_timeout(WRITER_WAIT).context("setting lessons db busy_timeout")?;
+    readable_version(&conn, LESSONS_SCHEMA_VERSION)?;
+    if has_table(&conn, "lessons")? { read(&conn) } else { Ok(T::default()) }
+}
+
+/// `?`, `#` and `%` in a folder's name would end or change the path of a SQLite URI.
+fn uri_escaped(path: &Path) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b);
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.iter().map(|b| if plain(*b) { char::from(*b).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?.exists([name])
 }
 
 /// Best-effort: a missing or unreadable db degrades to empty rather than failing the dispatch. Why: #994.
@@ -617,12 +752,84 @@ mod tests {
         let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
         add(&conn, "mine", "id 1 here too", None, None).unwrap();
         add(&conn, "shared", "same words", Some("a.rs"), None).unwrap();
-        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 1, already_here: 1 });
-        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 0, already_here: 2 });
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 1, already_here: 1, replaced_here: 0 });
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 0, already_here: 2, replaced_here: 0 });
 
         let all = list(&conn).unwrap();
         let titles: std::collections::BTreeSet<&str> = all.iter().map(|l| l.title.as_str()).collect();
         assert_eq!((all.len(), titles), (3, ["mine", "shared", "theirs"].into()));
         assert_eq!(all.iter().find(|l| l.title == "theirs").unwrap().source.as_deref(), Some("orchestrator"));
+    }
+
+    /// Why: #3801.
+    #[test]
+    fn importing_as_new_leaves_out_what_was_edited_or_removed_here() {
+        let tmp = TempDir::new().unwrap();
+        let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
+        for title in ["edited", "removed", "restored over", "added again"] {
+            add(&conn, title, "secret words", None, None).unwrap();
+        }
+        let export = export_json(&conn).unwrap();
+        let id = |title: &str| list(&conn).unwrap().iter().find(|l| l.title == title).unwrap().id.unwrap();
+        edit(&conn, id("edited"), None, Some("better"), None, None).unwrap();
+        remove(&conn, id("removed")).unwrap();
+        remove(&conn, id("added again")).unwrap();
+        add(&conn, "added again", "secret words", None, None).unwrap();
+        let over = format!(r#"{{"schema_version":1,"lessons":[{{"id":{},"title":"other","body":"b"}}]}}"#, id("restored over"));
+        import_json(&mut conn, &over).unwrap();
+
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 0, already_here: 1, replaced_here: 3 });
+        let kept: Vec<String> = conn.prepare("SELECT digest FROM replaced_lessons").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert!(kept.iter().all(|d| !d.contains("secret")), "a removed lesson's words are not kept: {kept:?}");
+    }
+
+    /// A writer that is still open, or crashed, keeps its newest lessons in the `-wal` file. Why: #3801.
+    #[test]
+    fn a_read_sees_what_a_writer_has_not_yet_moved_into_the_store() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("lessons.db");
+        let writer = open_at(&path).unwrap();
+        assert!(at_rest(&path).is_none(), "its files are there while it is open");
+        add(&writer, "newest", "b", None, None).unwrap();
+        assert_eq!(load_entries(&path).unwrap().len(), 1);
+        drop(writer);
+        assert!(at_rest(&path).is_some());
+        assert_eq!(load_entries(&path).unwrap().len(), 1);
+    }
+
+    /// Reading without locks is only right while the store stays as it was. Why: #3801.
+    #[test]
+    fn a_store_that_changes_during_a_read_is_read_again() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("lessons.db");
+        add(&open_at(&path).unwrap(), "one", "b", None, None).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let found = read_store(&path, |conn| {
+            reads.set(reads.get() + 1);
+            let found = list(conn)?.len();
+            if reads.get() == 1 {
+                add(&open_at(&path)?, "two", "b".repeat(9000).as_str(), None, None)?;
+            }
+            Ok(found)
+        });
+        assert_eq!((found.unwrap(), reads.get()), (2, 2));
+    }
+
+    #[test]
+    fn a_file_with_no_lessons_table_holds_no_lessons() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("lessons.db");
+        std::fs::write(&path, "").unwrap();
+        assert!(load_entries(&path).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_path_follows_links_even_where_its_end_does_not_exist() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        assert_eq!(real_path(&root.join("link/.darkmux/lessons.db")), root.join("real/.darkmux/lessons.db"));
     }
 }

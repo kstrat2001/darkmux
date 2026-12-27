@@ -1,8 +1,9 @@
 //! Lessons recorded before the per-repo store moved to the main checkout, in a store no command reads now.
 //! Each is named with the command that copies it, and none is moved here. Why: #3800.
 
-use crate::lessons::{self, Lesson};
+use crate::lessons::{self, real_path, KnownLessons};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StrandedStore {
@@ -24,11 +25,34 @@ pub fn stranded_stores() -> Vec<StrandedStore> {
     if in_use == global {
         return Vec::new();
     }
-    let read = [canonical(&in_use), canonical(&global)];
+    let read = [real_path(&in_use), real_path(&global)];
     let mut stores = older_store_paths(&here);
-    stores.retain(|p| p.is_file() && !read.contains(&canonical(p)));
-    let known = lessons::load_entries(&in_use).unwrap_or_default();
+    stores.retain(|p| p.is_file() && !read.contains(&real_path(p)) && !read_from_its_folder(p));
+    let known = lessons::read_store(&in_use, KnownLessons::of).unwrap_or_default();
     stores.into_iter().filter_map(|path| stranded(path, &known)).collect()
+}
+
+/// Whether work in its own folder still uses it: there each worktree of a bare repository keeps its own, and so does
+/// each folder of a repository at `$HOME`. Why: #3800.
+fn read_from_its_folder(store: &Path) -> bool {
+    let folder = store.parent().and_then(Path::parent);
+    folder.is_some_and(|f| lessons::repo_db_path_from(f).is_ok_and(|used| real_path(&used) == real_path(store)))
+}
+
+static SAID_AT_LAUNCH: AtomicBool = AtomicBool::new(false);
+
+/// For work that loads lessons: one line, once a process, only when some are left out. Why: #3800.
+pub fn launch_notice() -> Option<String> {
+    if SAID_AT_LAUNCH.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    launch_line(&stranded_stores())
+}
+
+fn launch_line(stores: &[StrandedStore]) -> Option<String> {
+    let (first, rest) = stores.split_first()?;
+    let more = if rest.is_empty() { String::new() } else { format!(" (and {} more like it)", rest.len()) };
+    Some(format!("{}{more}, so this work goes without them: `darkmux memory lesson list` shows how to copy them", first.describe()))
 }
 
 impl StrandedStore {
@@ -40,6 +64,10 @@ impl StrandedStore {
             "DARKMUX_HOME={} darkmux memory lesson export | darkmux memory lesson import --as-new",
             darkmux_types::shell::quote(&home.to_string_lossy())
         ))
+    }
+
+    pub fn end_without_copying(&self) -> String {
+        format!("to end this notice without copying, delete {}", self.path.display())
     }
 
     pub fn describe(&self) -> String {
@@ -64,19 +92,13 @@ fn older_store_paths(here: &Path) -> Vec<PathBuf> {
             dirs.push(checkout);
         }
     }
-    dirs.into_iter().map(|d| d.join(".darkmux").join("lessons.db")).collect()
+    dirs.into_iter().map(|d| lessons::store_in(&d)).collect()
 }
 
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// `None` once every lesson is in the store in use, so copying them ends the notice.
-fn stranded(path: PathBuf, known: &[Lesson]) -> Option<StrandedStore> {
+/// `None` once the store in use has had every lesson, so copying them ends the notice for good.
+fn stranded(path: PathBuf, known: &KnownLessons) -> Option<StrandedStore> {
     let found = match lessons::load_entries(&path) {
-        Ok(theirs) => {
-            StrandedLessons::Missing(theirs.iter().filter(|t| !known.iter().any(|k| lessons::same_lesson(k, t))).count())
-        }
+        Ok(theirs) => StrandedLessons::Missing(theirs.iter().filter(|t| !known.contains(t)).count()),
         Err(e) => StrandedLessons::Unreadable(format!("{e:#}")),
     };
     (found != StrandedLessons::Missing(0)).then_some(StrandedStore { path, found })

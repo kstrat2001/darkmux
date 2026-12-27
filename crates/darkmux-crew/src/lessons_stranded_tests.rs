@@ -110,3 +110,48 @@ fn a_store_that_cannot_be_opened_is_named_with_the_reason() {
     assert!(found[0].describe().contains("could not be opened"));
     assert_eq!(found[0].copy_command(), None, "nothing to copy from it");
 }
+
+/// Why: #3800.
+#[test]
+fn a_launch_names_the_first_store_and_how_many_more_in_one_line() {
+    assert_eq!(launch_line(&[]), None);
+    let store = |path: &str| StrandedStore { path: path.into(), found: StrandedLessons::Missing(2) };
+    let one = launch_line(&[store("/a")]).unwrap();
+    assert!(one.starts_with("/a holds 2 lesson(s)") && !one.contains("more like it"), "{one}");
+    assert!(one.contains("darkmux memory lesson list") && !one.contains('\n'), "{one}");
+    assert!(launch_line(&[store("/a"), store("/b"), store("/c")]).unwrap().contains("(and 2 more like it)"));
+}
+
+/// Why: #3800.
+#[test]
+#[serial_test::serial]
+fn a_launch_says_it_once() {
+    darkmux_types::run_in_own_process!();
+    let repo = Repo::new();
+    repo.record("linked", "old");
+    repo.enter("main");
+    assert!(launch_notice().is_some());
+    assert_eq!(launch_notice(), None);
+}
+
+/// Why: #3800.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_repository_at_home_is_known_through_a_link_and_keeps_its_folders_apart() {
+    darkmux_types::run_in_own_process!();
+    let repo = Repo::new();
+    std::os::unix::fs::symlink(repo.root.join("main"), repo.root.join("home")).unwrap();
+    unsafe { std::env::set_var("HOME", repo.root.join("home")) };
+    repo.enter("main/src");
+    assert_eq!(lessons::repo_db_path().unwrap(), repo.store("main/src"));
+    assert_eq!(lessons::repo_db_path_to_change().unwrap(), repo.store("main/src"));
+    repo.record("main/src", "used from src");
+    std::fs::create_dir_all(repo.root.join("main/src/deep")).unwrap();
+    repo.enter("main/src/deep");
+    assert_eq!(stranded_stores(), [], "work in src still reads that store");
+
+    repo.enter("main");
+    assert_eq!(lessons::repo_db_path().unwrap(), lessons::global_db_path());
+    assert!(lessons::repo_db_path_to_change().unwrap_err().to_string().contains("pass --global"));
+}

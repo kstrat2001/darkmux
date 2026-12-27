@@ -12039,59 +12039,283 @@ fn a_lessons_store_from_a_newer_darkmux_is_refused_not_read_as_empty() {
     }
 }
 
+/// Repositories under one `$HOME`, with `$DARKMUX_HOME` unset as on a real machine. Why: #3800.
+#[cfg(unix)]
+struct LessonHome {
+    _tmp: TempDir,
+    root: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl LessonHome {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        Self { _tmp: tmp, root }
+    }
+
+    fn repo(&self, rel: &str) -> std::path::PathBuf {
+        let repo = self.root.join(rel);
+        std::fs::create_dir_all(&repo).unwrap();
+        self.git(&repo, &["init", "-q"]);
+        self.git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        repo
+    }
+
+    fn git(&self, dir: &std::path::Path, args: &[&str]) {
+        darkmux_types::host_git::fixture::git(dir, args);
+    }
+
+    fn output(&self, dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+        let mut cmd = darkmux_cmd();
+        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).args(["memory", "lesson"]).args(args);
+        cmd.output().unwrap()
+    }
+
+    /// stdout and stderr of a command that must succeed.
+    fn run(&self, dir: &std::path::Path, args: &[&str]) -> (String, String) {
+        let out = self.output(dir, args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    }
+
+    /// As an older darkmux did, in the folder's own store.
+    fn record_in(&self, dir: &std::path::Path, title: &str) -> std::path::PathBuf {
+        let store = dir.join(".darkmux");
+        let mut cmd = darkmux_cmd();
+        cmd.current_dir(dir).env("DARKMUX_HOME", &store).env("HOME", &self.root);
+        cmd.args(["memory", "lesson", "add", "--title", title, "--body", "b"]).assert().success();
+        store.join("lessons.db")
+    }
+
+    fn sh(&self, dir: &std::path::Path, line: &str) {
+        let bin = std::path::PathBuf::from(darkmux_cmd().get_program());
+        let mut path = bin.parent().unwrap().as_os_str().to_owned();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap());
+        let mut sh = std::process::Command::new("sh");
+        sh.args(["-c", line]).current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).env("PATH", path);
+        let out = sh.output().unwrap();
+        assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The titles in each tier, and the notice.
+    fn listed(&self, dir: &std::path::Path) -> (Vec<String>, Vec<String>, String) {
+        let (json, note) = self.run(dir, &["list", "--json"]);
+        let listed: serde_json::Value = serde_json::from_str(&json).expect("stdout stays JSON");
+        let titles = |tier: &str| {
+            let mut titles: Vec<String> =
+                listed[tier].as_array().unwrap().iter().map(|l| l["title"].as_str().unwrap().to_string()).collect();
+            titles.sort();
+            titles
+        };
+        (titles("repo"), titles("global"), note)
+    }
+
+    fn id_of(&self, dir: &std::path::Path, title: &str) -> String {
+        let listed: serde_json::Value = serde_json::from_str(&self.run(dir, &["list", "--json"]).0).unwrap();
+        let found = listed["repo"].as_array().unwrap().iter().find(|l| l["title"] == title).unwrap();
+        found["id"].to_string()
+    }
+}
+
 /// The printed command is run as printed, with lessons of the same ids on both sides. Why: #3800.
 #[cfg(unix)]
 #[test]
 fn lessons_left_in_a_linked_worktree_are_named_and_the_printed_command_carries_them_over() {
-    use darkmux_types::host_git::fixture::git;
-    let tmp = TempDir::new().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let (main, linked) = (root.join("main"), root.join("it's linked"));
-    std::fs::create_dir_all(&main).unwrap();
-    git(&main, &["init", "-q"]);
-    git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
-    git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
-    let run = |dir: &std::path::Path, home: Option<std::path::PathBuf>, args: &[&str]| {
-        let mut cmd = darkmux_cmd();
-        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &root).args(["memory", "lesson"]).args(args);
-        if let Some(home) = home {
-            cmd.env("DARKMUX_HOME", home);
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
-    };
-    // What an older darkmux recorded from the linked worktree.
-    run(&linked, Some(linked.join(".darkmux")), &["add", "--title", "old one", "--body", "b"]);
-    run(&main, None, &["add", "--title", "main one", "--body", "b"]);
+    let home = LessonHome::new();
+    let (main, linked) = (home.repo("main"), home.root.join("it's linked"));
+    home.git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let old = home.record_in(&linked, "old one");
+    home.record_in(&linked, "old two");
+    home.run(&main, &["add", "--title", "main one", "--body", "b"]);
 
-    let (json, note) = run(&linked, None, &["list", "--json"]);
-    let listed: serde_json::Value = serde_json::from_str(&json).expect("stdout stays JSON");
-    assert_eq!(listed["repo"][0]["title"], "main one");
-    assert!(note.contains(&format!("{} holds 1 lesson(s)", linked.join(".darkmux/lessons.db").display())), "{note}");
+    let (repo, _, note) = home.listed(&linked);
+    assert_eq!(repo, ["main one"]);
+    assert!(note.contains(&format!("{} holds 2 lesson(s)", old.display())), "{note}");
+    assert!(note.contains(&format!("delete {}", old.display())), "how to end it without copying: {note}");
 
     let printed = note.lines().find_map(|l| l.trim().strip_prefix("to copy them here: ")).expect("a command to run");
-    let bin = std::path::PathBuf::from(darkmux_cmd().get_program());
-    let mut path = bin.parent().unwrap().as_os_str().to_owned();
-    path.push(":");
-    path.push(std::env::var_os("PATH").unwrap());
-    let sh = std::process::Command::new("sh")
-        .args(["-c", printed])
-        .current_dir(&linked)
-        .env_remove("DARKMUX_HOME")
-        .env("HOME", &root)
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    assert!(sh.status.success(), "{printed}: {}", String::from_utf8_lossy(&sh.stderr));
+    home.sh(&linked, printed);
+    let (repo, _, note) = home.listed(&main);
+    assert_eq!(repo, ["main one", "old one", "old two"], "copied, and nothing overwritten");
+    assert_eq!(note, "", "the notice ends");
+    assert!(old.is_file(), "the old store is left alone");
 
-    let (json, note) = run(&main, None, &["list", "--json"]);
-    let listed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let titles: std::collections::BTreeSet<&str> =
-        listed["repo"].as_array().unwrap().iter().map(|l| l["title"].as_str().unwrap()).collect();
-    assert_eq!(titles, ["main one", "old one"].into(), "copied, and nothing overwritten");
-    assert!(!note.contains("no longer reads"), "the notice ends: {note}");
-    assert!(linked.join(".darkmux/lessons.db").is_file(), "the old store is left alone");
+    // The copies are the user's now: neither the notice nor its command brings the old text back.
+    home.run(&main, &["edit", &home.id_of(&main, "old one"), "--title", "corrected"]);
+    home.run(&main, &["remove", &home.id_of(&main, "old two")]);
+    home.sh(&main, printed);
+    let (repo, _, note) = home.listed(&main);
+    assert_eq!((repo, note.as_str()), (vec!["corrected".to_string(), "main one".to_string()], ""));
+}
+
+/// `lab loop --ab` composes the brief's lessons, then stops here with none. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn work_that_loads_lessons_says_once_which_it_goes_without() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    let compose = || {
+        let mut cmd = darkmux_cmd();
+        cmd.current_dir(main.join("src")).env_remove("DARKMUX_HOME").env("HOME", &home.root);
+        let out = cmd.args(["lab", "loop", "quick-q", "--ab"]).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    let said = compose();
+    assert!(said.contains("nothing to inject") && !said.contains("no longer reads"), "quiet when nothing is left out: {said}");
+    let old = home.record_in(&main.join("src"), "older");
+    let said = compose();
+    assert_eq!(said.matches(&format!("{} holds 1 lesson(s)", old.display())).count(), 1, "{said}");
+    assert!(said.contains("darkmux memory lesson list"), "{said}");
+}
+
+/// A dotfiles repository at `$HOME` has its `.darkmux` where the global store is. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn a_lesson_for_a_repository_at_home_never_goes_to_the_global_store() {
+    let home = LessonHome::new();
+    home.repo(".");
+    let other = home.repo("code/other");
+    let notes = home.root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    home.run(&notes, &["add", "--title", "for notes", "--body", "b"]);
+    assert!(!home.root.join(".darkmux/lessons.db").exists(), "the global store is untouched");
+    assert_eq!(home.listed(&notes), (vec!["for notes".to_string()], vec![], String::new()));
+    assert_eq!(home.listed(&other), (vec![], vec![], String::new()));
+
+    let refused = home.output(&home.root, &["add", "--title", "t", "--body", "b"]);
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && said.contains("--global"), "{said}");
+    assert!(!home.root.join(".darkmux/lessons.db").exists());
+    home.run(&home.root, &["add", "--global", "--title", "for all", "--body", "b"]);
+    assert_eq!(home.listed(&other), (vec![], vec!["for all".to_string()], String::new()));
+}
+
+/// With a bare repository there is no main checkout, so each worktree keeps its own store. Why: #3800.
+#[cfg(unix)]
+#[test]
+fn a_store_another_worktree_of_a_bare_repository_reads_is_not_called_unread() {
+    let home = LessonHome::new();
+    home.repo("seed");
+    home.git(&home.root, &["clone", "-q", "--bare", "seed", "hub.git"]);
+    let (one, two) = (home.root.join("one"), home.root.join("two"));
+    for tree in [&one, &two] {
+        let name = tree.file_name().unwrap().to_str().unwrap();
+        home.git(&home.root.join("hub.git"), &["worktree", "add", "-q", "-b", name, tree.to_str().unwrap()]);
+        home.run(tree, &["add", "--title", name, "--body", "b"]);
+    }
+    assert_eq!(home.listed(&one), (vec!["one".to_string()], vec![], String::new()));
+    assert_eq!(home.listed(&two), (vec!["two".to_string()], vec![], String::new()));
+
+    // One that no folder reads is still named.
+    std::fs::create_dir_all(one.join("src")).unwrap();
+    let old = home.record_in(&one.join("src"), "older");
+    let note = home.listed(&one.join("src")).2;
+    assert!(note.contains(&format!("{} holds 1 lesson(s)", old.display())), "{note}");
+}
+
+/// A store may be kept in git, in a checkout the user is not in. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn looking_at_lessons_changes_no_store_in_any_worktree() {
+    let home = LessonHome::new();
+    let (main, linked) = (home.repo("main"), home.root.join("100% ?linked#"));
+    home.git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let stores = [home.record_in(&main, "in use"), home.record_in(&linked, "old")];
+    home.record_in(&linked, "in use");
+    // The store in use as 5.15.1 leaves it, and one that is neither in WAL mode nor stamped with a version.
+    let change = |store, sql| rusqlite::Connection::open(store).unwrap().execute_batch(sql).unwrap();
+    change(&stores[0], "DROP TABLE replaced_lessons;");
+    change(&stores[1], "PRAGMA journal_mode = DELETE; PRAGMA user_version = 0;");
+    let files = || {
+        let mut seen = Vec::new();
+        for store in &stores {
+            for entry in std::fs::read_dir(store.parent().unwrap()).unwrap() {
+                let path = entry.unwrap().path();
+                seen.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+        seen.sort();
+        seen
+    };
+    let before = files();
+    for dir in [&main, &linked] {
+        let (repo, _, note) = home.listed(dir);
+        assert_eq!(repo, ["in use"]);
+        assert!(note.contains("holds 1 lesson(s)"), "{note}");
+        home.run(dir, &["recall", "--term", "use"]);
+        home.run(dir, &["export"]);
+    }
+    assert!(files() == before, "a read changed a store, or left a file beside it");
+}
+
+/// The write end, once a process has the pipe open for reading.
+#[cfg(unix)]
+fn pipe_read_by_another(path: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = || std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(path).ok();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    std::iter::repeat_with(|| {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        open()
+    })
+    .take_while(|_| std::time::Instant::now() < until)
+    .find_map(|opened| opened)
+    .expect("nothing read the pipe")
+}
+
+/// A pipe in the flows folder holds the first process inside its rebuild for as long as the test wants. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn processes_that_read_roles_during_a_rebuild_all_see_every_role() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join(".darkmux");
+    std::fs::create_dir_all(home.join("flows")).unwrap();
+    let start = |args: &[&str]| {
+        let mut cmd = darkmux_std_cmd();
+        cmd.current_dir(dir.path()).env("DARKMUX_HOME", &home).env("DARKMUX_FLOWS_DIR", home.join("flows")).args(args);
+        cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let finish = |child: std::process::Child| {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let every_role = finish(start(&["role", "list", "--json"]));
+    let one_role = finish(start(&["role", "show", "coder", "--json"]));
+    assert!(every_role.contains("\"coder\""), "{every_role}");
+
+    // As an upgrade leaves it: every process now finds the index out of date.
+    let index = rusqlite::Connection::open(home.join("index.db")).unwrap();
+    index.execute_batch("UPDATE meta_kv SET value = '0.0.0' WHERE key = 'darkmux_version'").unwrap();
+    let pipe = home.join("flows/2026-01-01.jsonl");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+
+    let rebuilding = start(&["role", "list", "--json"]);
+    let hold = pipe_read_by_another(&pipe);
+    let roles: i64 = index.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0)).expect("a reader is not locked out");
+    assert!(roles > 0, "the old rows stay until the new ones are in");
+    let mut waiting: Vec<_> = (0..3)
+        .flat_map(|_| [(start(&["role", "list", "--json"]), &every_role), (start(&["role", "show", "coder", "--json"]), &one_role)])
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    drop(hold);
+    assert_eq!(finish(rebuilding), every_role);
+
+    // One that rebuilt again would wait on the pipe, which nobody writes now.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while waiting.iter_mut().any(|(child, _)| child.try_wait().unwrap().is_none()) {
+        if std::time::Instant::now() > until {
+            waiting.iter_mut().for_each(|(child, _)| drop(child.kill()));
+            panic!("a waiting process rebuilt the index again");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for (child, expected) in waiting {
+        assert_eq!(&finish(child), expected);
+    }
 }
 
 #[cfg(unix)]

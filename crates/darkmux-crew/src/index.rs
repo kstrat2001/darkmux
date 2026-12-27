@@ -5,10 +5,10 @@ use crate::loader;
 use crate::types::*;
 use darkmux_types::paths::{resolve, ResolveScope};
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Bump on every derived-table shape change: the bump is the read path's staleness signal ([`ensure_fresh_index`]),
 /// and each rebuild recreates `REBUILD_TABLES` (#914). Per-version history: #448, #914, #999, #2142, #2954, #3796.
@@ -202,7 +202,7 @@ CREATE INDEX IF NOT EXISTS idx_cautions_file ON cautions(file);
 -- migration in `init_schema`.
 "#;
 
-/// Cleared and refilled by `rebuild()`: derived from manifests, and `cautions` from the flow stream (#994). Allocator
+/// Dropped and refilled by a rebuild: derived from manifests, and `cautions` from the flow stream (#994). Allocator
 /// tables and `meta_kv` hold runtime state and are preserved.
 const REBUILD_TABLES: &[&str] = &[
     "source_files",
@@ -215,8 +215,11 @@ const REBUILD_TABLES: &[&str] = &[
     "crews",
     "roles",
     "skills",
-    "cautions",
+    CAUTIONS_TABLE,
 ];
+
+/// Its refill reads every flow file, so a rebuild for an edited manifest keeps it. Why: #3801.
+const CAUTIONS_TABLE: &str = "cautions";
 
 /// `<paths.root>/index.db`, stable across releases: changing it silently invalidates every operator's index. Derived
 /// from user-scope state, so a bare `<cwd>/.darkmux/` does not relocate it; `DARKMUX_HOME` still wins.
@@ -287,6 +290,9 @@ fn phase_status_str(s: PhaseStatus) -> &'static str {
     }
 }
 
+/// A full rebuild reads every flow file under the lock, and what waits for it must outlast that. Why: #3801.
+const REBUILD_WAIT: Duration = Duration::from_secs(120);
+
 pub fn open_index(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -296,28 +302,17 @@ pub fn open_index(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)
         .with_context(|| format!("opening index db at {}", path.display()))?;
+    conn.busy_timeout(REBUILD_WAIT)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(conn)
 }
 
-fn init_schema(conn: &Connection) -> Result<()> {
-    // (#914) Drop and recreate every derived table each rebuild, since `CREATE TABLE IF NOT EXISTS` cannot add a column to
-    // an existing table. FKs are off for the drop so order is immaterial.
-    let mut drop_sql = String::from("PRAGMA foreign_keys = OFF;\n");
-    for tbl in REBUILD_TABLES {
-        drop_sql.push_str("DROP TABLE IF EXISTS ");
-        drop_sql.push_str(tbl);
-        drop_sql.push_str(";\n");
-    }
-    drop_sql.push_str("PRAGMA foreign_keys = ON;\n");
-    conn.execute_batch(&drop_sql)
-        .context("dropping derived tables for a clean rebuild (#914)")?;
-
-    conn.execute_batch(&rendered_schema_sql())
-        .context("applying index schema")?;
-    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
-        .context("setting user_version")?;
-    Ok(())
+/// (#914) Drops `tables` first: `CREATE TABLE IF NOT EXISTS` cannot add a column to a table that is there.
+fn init_schema(conn: &Connection, tables: &[&str]) -> Result<()> {
+    let drops: String = tables.iter().map(|table| format!("DROP TABLE IF EXISTS {table};")).collect();
+    conn.execute_batch(&drops).context("dropping derived tables for a clean rebuild (#914)")?;
+    conn.execute_batch(&rendered_schema_sql()).context("applying index schema")?;
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};")).context("setting user_version")
 }
 
 /// Every kind of operator file the index is built from, and its extension.
@@ -397,8 +392,10 @@ pub fn dangling_skill_refs() -> Result<Vec<DanglingSkillRef>> {
         .collect())
 }
 
-/// Refills every derived table, and returns the warnings about what it left out.
-fn populate(conn: &mut Connection) -> Result<Vec<String>> {
+/// Refills every table derived from the manifests, and returns the warnings about what it left out.
+fn populate(tx: &Connection) -> Result<Vec<String>> {
+    // Hashed before they are loaded: an edit in between then reads as drift, not as already indexed.
+    insert_source_files(tx)?;
     let roles = loader::load_roles()?;
     let skills = loader::load_skills()?;
     let crews = loader::load_crews()?;
@@ -406,29 +403,26 @@ fn populate(conn: &mut Connection) -> Result<Vec<String>> {
     let phases = loader::load_phases()?;
     let mut warnings = Vec::new();
 
-    let tx = conn.transaction()?;
-    clear_rebuilt_tables(&tx)?;
-
-    // Skills first (roles depend on skills via FK).
-    insert_skills(&tx, &skills, &mut warnings)?;
-    insert_roles(&tx, &roles, &skills, &mut warnings)?;
-    insert_crews(&tx, &crews, &roles, &mut warnings)?;
-    insert_missions(&tx, &missions, &phases)?;
-    insert_source_files(&tx)?;
-
-    // (#994) The per-day JSONL is the source of truth; this indexes its detector firings.
-    derive_cautions(&tx)?;
-
-    record_rebuild(&tx)?;
-
-    tx.commit()?;
+    // A dropped table fires no delete trigger, so the FTS mirror still holds the old rows.
+    tx.execute_batch("DELETE FROM skill_keywords_fts;")?;
+    insert_skills(tx, &skills, &mut warnings)?;
+    insert_roles(tx, &roles, &skills, &mut warnings)?;
+    insert_crews(tx, &crews, &roles, &mut warnings)?;
+    insert_missions(tx, &missions, &phases)?;
+    check_links(tx)?;
+    record_rebuild(tx)?;
     Ok(warnings)
 }
 
-fn clear_rebuilt_tables(conn: &Connection) -> rusqlite::Result<()> {
-    let deletes: String = REBUILD_TABLES.iter().map(|table| format!("DELETE FROM {table};")).collect();
-    // Belt and braces: the delete trigger already emptied the FTS mirror.
-    conn.execute_batch(&format!("PRAGMA defer_foreign_keys = ON; {deletes} DELETE FROM skill_keywords_fts;"))
+/// `PRAGMA foreign_keys` cannot be turned back on inside the rebuild's transaction. Why: #3801.
+fn check_links(tx: &Connection) -> Result<()> {
+    for table in REBUILD_TABLES {
+        let broken = tx.query_row(&format!("PRAGMA foreign_key_check({table})"), [], |r| r.get::<_, String>(2)).optional()?;
+        if let Some(parent) = broken {
+            anyhow::bail!("a row of `{table}` names one that `{parent}` does not hold");
+        }
+    }
+    Ok(())
 }
 
 fn record_rebuild(conn: &Connection) -> Result<()> {
@@ -828,24 +822,66 @@ fn check_index_healthy(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn rebuild_in_place(path: &Path) -> Result<Vec<String>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rebuild {
+    /// Everything, the cautions included.
+    Full,
+    /// What the index needs once the lock is held: another process may have rebuilt it meanwhile. Why: #3801.
+    IfStale,
+}
+
+/// The tables to drop and refill; empty for an index that is up to date.
+fn tables_to_refill(rebuild: Rebuild, conn: &Connection) -> Vec<&'static str> {
+    if rebuild == Rebuild::Full || !stamp_is_current(conn) {
+        return REBUILD_TABLES.to_vec();
+    }
+    if !user_manifests_drifted(conn) {
+        return Vec::new();
+    }
+    REBUILD_TABLES.iter().copied().filter(|table| *table != CAUTIONS_TABLE).collect()
+}
+
+/// One transaction, so another process reads the old index until the new one is whole. Why: #3801.
+fn rebuild_in_place(path: &Path, rebuild: Rebuild) -> Result<Vec<String>> {
     let mut conn = open_index(path)?;
     check_index_healthy(&conn)?;
-    init_schema(&conn)?;
-    populate(&mut conn)
+    // Without `cache_spill = OFF` a large rebuild shuts readers out before its commit.
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA cache_spill = OFF;")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let warnings = refill(&tx, &tables_to_refill(rebuild, &tx))?;
+    tx.commit()?;
+    Ok(warnings)
+}
+
+fn refill(tx: &Connection, tables: &[&str]) -> Result<Vec<String>> {
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    init_schema(tx, tables)?;
+    if tables.contains(&CAUTIONS_TABLE) {
+        derive_cautions(tx)?;
+    }
+    populate(tx)
+}
+
+fn rebuild_warning_at(path: &Path, rebuild: Rebuild) -> Result<()> {
+    let warnings = replacing_damage(path, || rebuild_in_place(path, rebuild))?;
+    warnings.iter().for_each(|line| eprintln!("{line}"));
+    Ok(())
 }
 
 pub fn rebuild_at(path: &Path) -> Result<()> {
-    let warnings = replacing_damage(path, || rebuild_in_place(path))?;
-    warnings.iter().for_each(|line| eprintln!("{line}"));
-    Ok(())
+    rebuild_warning_at(path, Rebuild::Full)
 }
 
 /// Reads an up to date index. The read itself can be what finds the damage. Why: #3797.
 pub fn read_fresh<T>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
     replacing_damage(path, || {
         ensure_fresh_index(path)?;
-        read(&open_index(path)?)
+        // One snapshot for every query of `read`, whatever another process commits meanwhile. Why: #3801.
+        let conn = open_index(path)?;
+        let snapshot = conn.unchecked_transaction()?;
+        read(&snapshot)
     })
 }
 
@@ -860,47 +896,29 @@ pub fn rebuild() -> Result<()> {
 /// (#914, #2144) Rebuilds when missing, stale, unreadable, or built from files that changed since (#3796). Also gates on
 /// `darkmux_version`: a new builtin role ships with the same `SCHEMA_VERSION` and would otherwise stay invisible.
 pub fn ensure_fresh_index(path: &Path) -> Result<()> {
-    let fresh = path.exists()
-        && populated_schema_version(path) == Some(SCHEMA_VERSION)
-        && populated_darkmux_version(path).as_deref() == Some(env!("CARGO_PKG_VERSION"))
-        && !user_manifests_drifted(path);
-    if !fresh {
-        rebuild_at(path).with_context(|| format!("the crew index {} is out of date and could not be refreshed", path.display()))?;
+    if !is_fresh(path) {
+        rebuild_warning_at(path, Rebuild::IfStale)
+            .with_context(|| format!("the crew index {} is out of date and could not be refreshed", path.display()))?;
     }
     Ok(())
 }
 
+fn is_fresh(path: &Path) -> bool {
+    path.exists() && open_index(path).is_ok_and(|conn| stamp_is_current(&conn) && !user_manifests_drifted(&conn))
+}
+
 /// Whether a file the index was built from was added, edited or deleted. Why: #3796.
-fn user_manifests_drifted(path: &Path) -> bool {
-    match status_at(path) {
+fn user_manifests_drifted(conn: &Connection) -> bool {
+    match status_of(conn) {
         Ok(r) => !r.added.is_empty() || !r.modified.is_empty() || !r.deleted.is_empty(),
         Err(_) => true,
     }
 }
 
-/// (#914) Deliberately not `PRAGMA user_version`, which `init_schema` bumps before `populate`: only a committed refill
-/// advances this row, so a failed populate reads as stale.
-fn populated_schema_version(path: &Path) -> Option<i32> {
-    let conn = Connection::open(path).ok()?;
-    let raw: String = conn
-        .query_row(
-            "SELECT value FROM meta_kv WHERE key = 'schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .ok()?;
-    raw.parse::<i32>().ok()
-}
-
-/// (#2144) Sibling of [`populated_schema_version`]; `None` reads as stale.
-fn populated_darkmux_version(path: &Path) -> Option<String> {
-    let conn = Connection::open(path).ok()?;
-    conn.query_row(
-        "SELECT value FROM meta_kv WHERE key = 'darkmux_version'",
-        [],
-        |r| r.get(0),
-    )
-    .ok()
+/// (#914, #2144) Whether this darkmux filled the index: `record_rebuild` writes both rows with the refill itself.
+fn stamp_is_current(conn: &Connection) -> bool {
+    let stamped = |key: &str, now: &str| read_meta(conn, key).is_ok_and(|v| v.as_deref() == Some(now));
+    stamped("schema_version", &SCHEMA_VERSION.to_string()) && stamped("darkmux_version", env!("CARGO_PKG_VERSION"))
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -922,76 +940,52 @@ fn status_at(path: &Path) -> Result<StatusReport> {
             path.display()
         );
     }
-    let conn = open_index(path)?;
+    status_of(&open_index(path)?)
+}
 
-    let last_rebuild_ts = read_meta(&conn, "last_rebuild_ts")?
-        .and_then(|s| s.parse::<i64>().ok());
-    let stored_darkmux_version = read_meta(&conn, "darkmux_version")?;
-    let stored_schema_version = read_meta(&conn, "schema_version")?
-        .and_then(|s| s.parse::<i32>().ok());
-
+fn status_of(conn: &Connection) -> Result<StatusReport> {
     let mut report = StatusReport {
-        last_rebuild_ts,
-        stored_darkmux_version,
-        stored_schema_version,
+        last_rebuild_ts: read_meta(conn, "last_rebuild_ts")?.and_then(|s| s.parse().ok()),
+        stored_darkmux_version: read_meta(conn, "darkmux_version")?,
+        stored_schema_version: read_meta(conn, "schema_version")?.and_then(|s| s.parse().ok()),
+        per_kind_counts: conn
+            .prepare("SELECT kind, COUNT(*) FROM source_files GROUP BY kind ORDER BY kind")?
+            .query_map([], |r| r.try_into())?
+            .collect::<rusqlite::Result<_>>()?,
+        caution_count: conn.query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0)).unwrap_or(0),
         ..Default::default()
     };
+    record_drift(&mut report, recorded_sources(conn)?)?;
+    Ok(report)
+}
 
-    let mut counts_stmt = conn.prepare(
-        "SELECT kind, COUNT(*) FROM source_files GROUP BY kind ORDER BY kind",
-    )?;
-    let count_rows = counts_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-    for row in count_rows {
-        report.per_kind_counts.push(row?);
-    }
+/// The kind and hash of each file the index was built from, by path.
+type RecordedSources = std::collections::BTreeMap<String, (String, String)>;
 
-    report.caution_count = conn
-        .query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0))
-        .unwrap_or(0);
-
-    let mut recorded_paths: std::collections::BTreeMap<String, (String, i64, String)> =
-        std::collections::BTreeMap::new();
-    {
-        let mut stmt = conn.prepare("SELECT path, kind, mtime, content_hash FROM source_files")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (path, kind, mtime, hash) = row?;
-            recorded_paths.insert(path, (kind, mtime, hash));
-        }
-    }
-
-    let mut seen_on_disk: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+/// Compares `recorded` with the files on disk now.
+fn record_drift(report: &mut StatusReport, mut recorded: RecordedSources) -> Result<()> {
     for (kind, ext) in SOURCE_KINDS {
-        for (path, cur_hash) in source_files(kind, ext)? {
-            let path_str = path.to_string_lossy().into_owned();
-            seen_on_disk.insert(path_str.clone());
-            match recorded_paths.get(&path_str) {
-                None => {
-                    report.added.push(((*kind).to_string(), path_str));
-                }
-                Some((_recorded_kind, _recorded_mtime, recorded_hash)) => {
-                    // (#891) Compare the hash unconditionally: an edit that does not advance mtime still changed the file.
-                    if &cur_hash != recorded_hash {
-                        report.modified.push(((*kind).to_string(), path_str));
-                    }
-                }
+        for (path, hash) in source_files(kind, ext)? {
+            let path = path.to_string_lossy().into_owned();
+            match recorded.remove(&path) {
+                None => report.added.push(((*kind).to_string(), path)),
+                // (#891) By hash alone: an edit that does not advance mtime still changed the file.
+                Some((_, was)) if was != hash => report.modified.push(((*kind).to_string(), path)),
+                Some(_) => {}
             }
         }
     }
-    let gone = recorded_paths.iter().filter(|(path, _)| !seen_on_disk.contains(*path));
-    report.deleted.extend(gone.map(|(path, (kind, _, _))| (kind.clone(), path.clone())));
+    report.deleted = recorded.into_iter().map(|(path, (kind, _))| (kind, path)).collect();
     report.added.sort();
     report.modified.sort();
     report.deleted.sort();
+    Ok(())
+}
 
-    Ok(report)
+fn recorded_sources(conn: &Connection) -> Result<RecordedSources> {
+    let mut stmt = conn.prepare("SELECT path, kind, content_hash FROM source_files")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn status() -> Result<()> {
@@ -1212,7 +1206,7 @@ mod tests {
         let crew = CrewDirGuard::new();
         crew.write_flow_day("2026-06-22.jsonl", &[detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, "x", None))]);
         let conn = open_index(&index_path(crew.path())).unwrap();
-        init_schema(&conn).unwrap();
+        init_schema(&conn, REBUILD_TABLES).unwrap();
         conn.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON cautions BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
         assert!(derive_cautions(&conn).is_err());
     }
@@ -1562,8 +1556,8 @@ mod tests {
         let guard = CrewDirGuard::new();
         let idx = index_path(guard.path());
         let conn = open_index(&idx).unwrap();
-        init_schema(&conn).unwrap();
-        init_schema(&conn).unwrap();
+        init_schema(&conn, REBUILD_TABLES).unwrap();
+        init_schema(&conn, REBUILD_TABLES).unwrap();
         let v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
@@ -2295,7 +2289,7 @@ mod tests {
         ensure_fresh_index(&idx).unwrap();
         assert_eq!(shown(), [prompt.to_string_lossy()]);
         fs::write(&prompt, "mine, edited").unwrap();
-        assert!(!user_manifests_drifted(&idx), "only the path is indexed, so an edit needs no rebuild");
+        assert!(!user_manifests_drifted(&open_index(&idx).unwrap()), "only the path is indexed, so an edit needs no rebuild");
         fs::remove_file(&prompt).unwrap();
         ensure_fresh_index(&idx).unwrap();
         assert!(shown().is_empty());
@@ -2315,7 +2309,7 @@ mod tests {
             return; // root reads it anyway
         }
         ensure_fresh_index(&idx).unwrap();
-        assert!(!user_manifests_drifted(&idx), "still unreadable: nothing changed");
+        assert!(!user_manifests_drifted(&open_index(&idx).unwrap()), "still unreadable: nothing changed");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
         ensure_fresh_index(&idx).unwrap();
         assert_eq!(rows(&idx, "SELECT id FROM roles WHERE id = 'mine'"), ["mine"]);
@@ -2335,7 +2329,7 @@ mod tests {
         let loser = write_manifest(root, "crews", "a-copy", r#"{"id":"team","description":"skipped","members":[]}"#);
 
         let idx = index_path(root);
-        let warnings = rebuild_in_place(&idx).unwrap();
+        let warnings = rebuild_in_place(&idx, Rebuild::Full).unwrap();
         assert_eq!(rows(&idx, "SELECT CAST(weight AS TEXT) FROM skill_keywords WHERE skill_id = 's'"), ["1.0"]);
         assert_eq!(rows(&idx, "SELECT skill_id FROM role_skills WHERE role_id = 'r'"), ["s"]);
         assert_eq!(rows(&idx, "SELECT description FROM crews"), ["kept"], "the file named after the id wins");
@@ -2441,5 +2435,134 @@ mod tests {
         assert!(said.contains("out of date and could not be refreshed") && said.contains("readonly"), "{said}");
         assert!(!said.contains("delete"), "{said}");
         assert!(idx.exists());
+    }
+
+    /// Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_rebuild_that_fails_leaves_the_old_index_whole() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        let before = rows(&idx, "SELECT id FROM roles ORDER BY id");
+        write_role(guard.path(), "bad", "d", &[], "hand-off-to", Some("no-such-role"));
+        assert!(rebuild_at(&idx).is_err(), "the fixture stops the refill");
+        assert_eq!(rows(&idx, "SELECT id FROM roles ORDER BY id"), before);
+    }
+
+    /// Only a changed darkmux or an explicit rebuild reads the flow files again. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_role_edit_keeps_the_cautions_and_does_not_read_the_flow_files() {
+        let guard = CrewDirGuard::new();
+        let line = detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, "looped", None));
+        guard.write_flow_day("2026-01-01.jsonl", std::slice::from_ref(&line));
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        let count = || rows(&idx, "SELECT CAST(COUNT(*) AS TEXT) FROM cautions");
+        assert_eq!(count(), ["1"]);
+
+        guard.write_flow_day("2026-01-01.jsonl", &[line.clone(), line]);
+        write_role(guard.path(), "new", "d", &[], "bail-with-explanation", None);
+        ensure_fresh_index(&idx).unwrap();
+        assert_eq!(rows(&idx, "SELECT id FROM roles WHERE id = 'new'"), ["new"]);
+        assert_eq!(count(), ["1"], "kept from the last full rebuild");
+        rebuild_at(&idx).unwrap();
+        assert_eq!(count(), ["2"]);
+    }
+
+    /// What an index table of an older darkmux refers to can be gone for good. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_row_in_a_table_no_longer_used_does_not_stop_a_rebuild() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        let conn = open_index(&idx).unwrap();
+        conn.execute_batch("CREATE TABLE retired (role_id TEXT REFERENCES roles(id)); INSERT INTO roles VALUES ('gone', 'd', NULL, '{}', 'bail-with-explanation'); INSERT INTO retired VALUES ('gone');").unwrap();
+        drop(conn);
+        rebuild_at(&idx).unwrap();
+        assert!(rows(&idx, "SELECT id FROM roles WHERE id = 'gone'").is_empty());
+    }
+
+    /// The rebuild runs with foreign keys off, so it looks for a broken link itself. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_link_to_a_missing_row_fails_the_rebuild() {
+        let guard = CrewDirGuard::new();
+        let conn = open_index(&index_path(guard.path())).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        init_schema(&conn, REBUILD_TABLES).unwrap();
+        conn.execute_batch("CREATE TRIGGER stray AFTER INSERT ON crews BEGIN INSERT INTO role_skills VALUES ('r', 's'); END;").unwrap();
+        write_manifest(guard.path(), "crews", "team", r#"{"id":"team","description":"d","members":[]}"#);
+        let said = populate(&conn).unwrap_err().to_string();
+        assert!(said.contains("role_skills"), "{said}");
+    }
+
+    /// Another process may have rebuilt it while this one waited for the lock. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn an_index_found_fresh_under_the_lock_is_left_alone() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        open_index(&idx).unwrap().execute("UPDATE roles SET description = 'marked'", []).unwrap();
+        let marked = || rows(&idx, "SELECT description FROM roles WHERE id = 'coder'") == ["marked"];
+        rebuild_in_place(&idx, Rebuild::IfStale).unwrap();
+        assert!(marked());
+        rebuild_in_place(&idx, Rebuild::Full).unwrap();
+        assert!(!marked());
+    }
+
+    /// Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn what_a_reader_sees_cannot_change_between_its_queries() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        let refused = read_fresh(&idx, |conn| {
+            conn.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get::<_, i64>(0))?;
+            let other = Connection::open(&idx)?;
+            other.busy_timeout(Duration::ZERO)?;
+            Ok(other.execute("UPDATE roles SET description = 'x'", []).is_err())
+        });
+        assert!(refused.unwrap(), "a rebuild commits only between two reads");
+    }
+
+    /// More changed pages than SQLite keeps in memory, which it would write early under an exclusive lock. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_large_rebuild_does_not_shut_readers_out_before_it_commits() {
+        use std::io::Write;
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        fs::create_dir_all(guard.path().join("flows")).unwrap();
+        let pipe = guard.path().join("flows/2026-01-01.jsonl");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let line = detector_line(darkmux_flow::FlowSource::Detector, finding(DetectorKind::Cycle, &"x".repeat(4000), None));
+        std::thread::scope(|scope| {
+            let rebuild = scope.spawn(|| rebuild_at(&idx));
+            let mut flows = fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+            for _ in 0..2000 {
+                writeln!(flows, "{line}").unwrap();
+            }
+            let reader = Connection::open(&idx).unwrap();
+            reader.busy_timeout(Duration::ZERO).unwrap();
+            let roles: i64 = reader.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get(0)).expect("readers are let in");
+            assert!(roles > 0);
+            drop((reader, flows));
+            rebuild.join().unwrap().unwrap();
+        });
+        assert_eq!(rows(&idx, "SELECT CAST(COUNT(*) AS TEXT) FROM cautions"), ["2000"]);
+    }
+
+    /// Longer than a real rebuild holds the lock; SQLite's Rust default of 5 seconds is not. Why: #3801.
+    #[test]
+    fn an_index_connection_waits_out_a_rebuild() {
+        let tmp = TempDir::new().unwrap();
+        let conn = open_index(&index_path(tmp.path())).unwrap();
+        let ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(ms, 120_000);
     }
 }

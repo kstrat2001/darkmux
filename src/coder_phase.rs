@@ -1646,6 +1646,9 @@ fn mission_cautions(
 /// Both tiers read straight from SQLite; a missing or locked store reads as no lessons, never an error. Why: #994.
 fn engagement_lessons(intent: &std::collections::HashSet<String>) -> Vec<String> {
     use crew::lessons;
+    if let Some(left_out) = crew::lessons_stranded::launch_notice() {
+        eprintln!("{}", style::warn(&left_out));
+    }
     let repo_path = lessons::repo_db_path().ok();
     let global_path = lessons::global_db_path();
     let mut entries = repo_path.as_deref().map(lessons::load_entries_best_effort).unwrap_or_default();
