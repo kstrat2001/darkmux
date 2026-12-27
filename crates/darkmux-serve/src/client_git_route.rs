@@ -823,9 +823,7 @@ fn standing(wc: &WorkCopy, task: &Task, a: &NewTaskArgs, main: &str) -> Standing
     if is_ancestor(wc, &a.merge_sha, sent.unwrap_or("HEAD")) {
         return Standing::MovedOn;
     }
-    // Sent, then moved on the remote before the merge: seen here once a fetch had the new head, or found the branch gone.
-    let behind_it = sent.is_some_and(|s| is_ancestor(wc, s, &a.merged_head));
-    match holds_it || behind_it || task.gone {
+    match holds_it || task.gone {
         true => Standing::Merged,
         false => Standing::Unclear,
     }

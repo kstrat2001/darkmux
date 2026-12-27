@@ -222,6 +222,65 @@ async fn new_task_refuses_to_drop_changes_made_inside_a_merge() {
     nothing_moved(&r, &before);
 }
 
+/// Main's own history is main's: a change it made and took back is not made again on the next task.
+#[tokio::test]
+async fn new_task_never_carries_mains_own_commits() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    r.merges(TASK, "--squash");
+    r.commits("main", "extra.txt", "tried\n");
+    let merge_sha = r.commits("main", "extra.txt", "not that\n");
+    done(&h, &token, "fetch").await;
+    done(&h, &token, "merge_main").await;
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha);
+}
+
+#[tokio::test]
+async fn new_task_skips_one_change_main_holds_and_carries_the_next() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    r.merges(TASK, "--squash");
+    let merge_sha = r.commits("main", "other.txt", "tweak\n");
+    run_in(&h, &token, "site", "edit-other").await;
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha);
+}
+
+/// Pushed again after its merge, with and without the merged main in it: it is still the merged task's branch.
+#[tokio::test]
+async fn new_task_moves_a_merged_branch_that_was_pushed_again() {
+    for (how, main_too) in [("--squash", true), ("--no-ff", false)] {
+        let h = harness();
+        let token = paired(&h).await;
+        let r = remote_of(&h, "site");
+        run_in(&h, &token, "site", "edit-readme").await;
+        let merged_head = r.sent();
+        let merge_sha = r.merges(TASK, how);
+        done(&h, &token, "fetch").await;
+        if main_too {
+            done(&h, &token, "merge_main").await;
+        }
+        run_in(&h, &token, "site", "edit-other").await;
+        r.sent();
+        done(&h, &token, "fetch").await;
+        let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+        moved(code, &v, 1);
+        assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha, "{how}");
+    }
+}
+
 // ─── #3720: the branch moved on GitHub, then went ────────────────────────
 
 /// Sent, then changed, squash-merged and deleted on the remote; the work copy never saw the change.
@@ -499,10 +558,12 @@ async fn commits_on_another_branch_or_in_the_stash_are_unsaved_too() {
     for stash in [false, true] {
         let (name, ws) = a_clone(&h, &token).await;
         let on = run_git(Some(&ws), &["branch", "--show-current"]);
-        std::fs::write(ws.join("README.md"), "an idea\n").unwrap();
         if stash {
-            run_git(Some(&ws), &["stash", "push", "--quiet"]);
+            // Only an untracked file: no comparison of what the stash changed would show it.
+            std::fs::write(ws.join("idea.txt"), "an idea\n").unwrap();
+            run_git(Some(&ws), &["stash", "push", "--quiet", "--include-untracked"]);
         } else {
+            std::fs::write(ws.join("README.md"), "an idea\n").unwrap();
             run_git(Some(&ws), &["switch", "--quiet", "-c", "idea"]);
             run_git(Some(&ws), &["commit", "--quiet", "-am", "an idea"]);
             run_git(Some(&ws), &["switch", "--quiet", &on]);
@@ -550,8 +611,33 @@ async fn a_branch_new_task_left_behind_does_not_hold_the_workspace() {
     let said = refused(code, &v, "unsaved_commits");
     assert!(!said.contains(TASK), "only the new branch holds anything: {said}");
     r.sent();
+    done(&h, &token, "fetch").await;
+    assert!(kept_for(&h, "site").iter().any(|f| f.ends_with(".sent")), "{:?}", kept_for(&h, "site"));
     let (code, v) = remove_ws(&h, &token, "site", None).await;
     assert_eq!(code, 200, "{v}");
+    assert_eq!(kept_for(&h, "site"), Vec::<String>::new());
+}
+
+/// git goes on past what it cannot read and only warns: a damaged branch, a folder it may not open.
+#[cfg(unix)]
+#[tokio::test]
+async fn what_git_only_warns_about_is_not_called_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = a_clone(&h, &token).await;
+    let git_dir = crate::client_git::clone_git_dir(&h.base, &name);
+    std::fs::write(git_dir.join("refs/heads/idea"), "").unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    assert!(refused(code, &v, "conflict").contains("idea"), "{v}");
+    std::fs::remove_file(git_dir.join("refs/heads/idea")).unwrap();
+    let closed = ws.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(closed.join("work.txt"), "x\n").unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(refused(code, &v, "conflict").contains("closed"), "{v}");
 }
 
 /// The commits of a worktree on no branch would go with it: nothing else in the owner's checkout names them.
