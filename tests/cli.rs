@@ -12261,6 +12261,33 @@ fn an_edit_an_older_darkmux_made_is_never_undone_and_a_removal_is_asked_about() 
     assert_eq!(home.listed(&main).2, "");
 }
 
+/// One lesson in two worktrees, edited in one; the first copy gives it a new id. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn two_wordings_of_one_lesson_are_not_both_copied() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    home.record_in(&main, "mine");
+    let (one, two) = (home.root.join("one"), home.root.join("two"));
+    for tree in [&one, &two] {
+        let name = tree.file_name().unwrap().to_str().unwrap();
+        home.git(&main, &["worktree", "add", "-q", "-b", name, tree.to_str().unwrap()]);
+    }
+    let first = home.record_in(&one, "first wording");
+    home.sql(&first, "PRAGMA wal_checkpoint(TRUNCATE);");
+    std::fs::create_dir_all(two.join(".darkmux")).unwrap();
+    std::fs::copy(&first, two.join(".darkmux/lessons.db")).unwrap();
+    home.sql(&two.join(".darkmux/lessons.db"), "UPDATE lessons SET title = 'second wording';");
+
+    let note = home.listed(&main).2;
+    let printed: Vec<&str> = note.lines().filter_map(|l| l.trim().strip_prefix("to copy them here: ")).collect();
+    assert_eq!(printed.len(), 2, "{note}");
+    assert!(home.sh(&main, printed[0]).contains("1 inserted"));
+    let out = home.sh(&main, printed[1]);
+    assert!(out.contains("0 inserted") && out.contains("1 left out that differs from yours: \"second wording\""), "{out}");
+    assert_eq!(home.listed(&main), (vec!["first wording".to_string(), "mine".to_string()], vec![], String::new()));
+}
+
 /// With nothing to copy, the command only settles the difference. Why: #3801.
 #[cfg(unix)]
 #[test]

@@ -808,15 +808,46 @@ fn remove_index_files(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Runs `op`, and once more on a fresh file when the index turns out damaged: it only holds what is on disk elsewhere.
+/// SQLite's words for a file another process removed, or whose tables an older darkmux dropped, while this one used it.
+/// A failing disk says some of them too.
+fn changed_meanwhile(e: &anyhow::Error) -> bool {
+    let codes = |cause: &rusqlite::Error| cause.sqlite_error().map(|found| (found.code, found.extended_code));
+    e.chain().filter_map(|cause| cause.downcast_ref().and_then(codes)).any(|(code, extended)| {
+        matches!(code, rusqlite::ErrorCode::SystemIoFailure | rusqlite::ErrorCode::SchemaChanged) || extended == rusqlite::ffi::SQLITE_READONLY_DBMOVED
+    })
+}
+
+/// More than two processes can get in each other's way at once.
+const INDEX_TRIES: usize = 5;
+
+/// Runs `op`, again on a fresh file when the index turns out damaged: it only holds what is on disk elsewhere. And again
+/// when another process changed the file meanwhile. Why: #3797, #3801.
 fn replacing_damage<T>(path: &Path, op: impl Fn() -> Result<T>) -> Result<T> {
-    let damage = match op() {
-        Err(e) if is_damage(&e) => e,
-        done => return done,
-    };
+    let mut replaced = false;
+    for _ in 1..INDEX_TRIES {
+        match op() {
+            Err(e) if is_damage(&e) && !replaced => {
+                replace_damaged(path, &e)?;
+                replaced = true;
+            }
+            Err(e) if changed_meanwhile(&e) => {}
+            done => return named_if(replaced, path, done),
+        }
+    }
+    named_if(replaced, path, op())
+}
+
+fn replace_damaged(path: &Path, damage: &anyhow::Error) -> Result<()> {
     remove_index_files(path)?;
     eprintln!("warning: the crew index {} was damaged ({}), so it was replaced and is rebuilt from your files (#3797)", path.display(), damage.root_cause());
-    op().with_context(|| format!("the crew index {} is still damaged after it was replaced", path.display()))
+    Ok(())
+}
+
+fn named_if<T>(replaced: bool, path: &Path, done: Result<T>) -> Result<T> {
+    match replaced {
+        true => done.with_context(|| format!("the crew index {} is still damaged after it was replaced", path.display())),
+        false => done,
+    }
 }
 
 fn check_index_healthy(conn: &Connection) -> Result<()> {
@@ -882,13 +913,32 @@ pub fn rebuild_at(path: &Path) -> Result<()> {
 
 /// Reads an up to date index. The read itself can be what finds the damage. Why: #3797.
 pub fn read_fresh<T>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
-    replacing_damage(path, || {
-        ensure_fresh_index(path)?;
-        // One snapshot for every query of `read`, whatever another process commits meanwhile. Why: #3801.
-        let conn = open_index(path)?;
-        let snapshot = conn.unchecked_transaction()?;
-        read(&snapshot)
+    replacing_damage(path, || match read_when(path, up_to_date, &read)? {
+        Some(found) => Ok(found),
+        None => read_rebuilt(path, || refresh(path), &read),
     })
+}
+
+/// An older darkmux can empty the index again right after `rebuild`, so what is read is checked too. Why: #3801.
+fn read_rebuilt<T>(path: &Path, rebuild: impl Fn() -> Result<()>, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    for _ in 0..INDEX_TRIES {
+        rebuild()?;
+        if let Some(found) = read_when(path, stamp_is_current, &read)? {
+            return Ok(found);
+        }
+    }
+    anyhow::bail!("another darkmux version keeps rebuilding the crew index {}: run this again when it has ended", path.display())
+}
+
+/// `None` unless `ready`, asked of the same snapshot as every query of `read`, whatever another process commits
+/// meanwhile. Why: #3801.
+fn read_when<T>(path: &Path, ready: impl Fn(&Connection) -> bool, read: impl Fn(&Connection) -> Result<T>) -> Result<Option<T>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = open_index(path)?;
+    let snapshot = conn.unchecked_transaction()?;
+    if ready(&snapshot) { read(&snapshot).map(Some) } else { Ok(None) }
 }
 
 /// (#914) `init_schema` drops and recreates the derived tables and `populate` refills them: idempotent and self-healing.
@@ -902,15 +952,20 @@ pub fn rebuild() -> Result<()> {
 /// (#914, #2144) Rebuilds when missing, stale, unreadable, or built from files that changed since (#3796). Also gates on
 /// `darkmux_version`: a new builtin role ships with the same `SCHEMA_VERSION` and would otherwise stay invisible.
 pub fn ensure_fresh_index(path: &Path) -> Result<()> {
-    if !is_fresh(path) {
-        rebuild_warning_at(path, Rebuild::IfStale)
-            .with_context(|| format!("the crew index {} is out of date and could not be refreshed", path.display()))?;
-    }
-    Ok(())
+    if is_fresh(path) { Ok(()) } else { refresh(path) }
 }
 
 fn is_fresh(path: &Path) -> bool {
-    path.exists() && open_index(path).is_ok_and(|conn| stamp_is_current(&conn) && !user_manifests_drifted(&conn))
+    path.exists() && open_index(path).is_ok_and(|conn| up_to_date(&conn))
+}
+
+fn up_to_date(conn: &Connection) -> bool {
+    stamp_is_current(conn) && !user_manifests_drifted(conn)
+}
+
+fn refresh(path: &Path) -> Result<()> {
+    rebuild_warning_at(path, Rebuild::IfStale)
+        .with_context(|| format!("the crew index {} is out of date and could not be refreshed", path.display()))
 }
 
 /// Whether a file the index was built from was added, edited or deleted. Why: #3796.
@@ -921,8 +976,19 @@ fn user_manifests_drifted(conn: &Connection) -> bool {
     }
 }
 
-/// (#914, #2144) Whether this darkmux filled the index: `record_rebuild` writes both rows with the refill itself.
+/// (#914, #2144) Whether this darkmux filled the index: `record_rebuild` writes both rows with the refill itself. An
+/// older darkmux empties the tables before it writes those rows, and sets `user_version` in between. Why: #3801.
 fn stamp_is_current(conn: &Connection) -> bool {
+    let version = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0));
+    version.is_ok_and(|v| v == SCHEMA_VERSION) && rebuild_is_recorded(conn) && holds_a_builtin_role(conn)
+}
+
+fn holds_a_builtin_role(conn: &Connection) -> bool {
+    let held = |id: &&str| conn.query_row("SELECT 1 FROM roles WHERE id = ?1", [id], |_| Ok(())).is_ok();
+    loader::builtin_roles_ids().iter().any(held)
+}
+
+fn rebuild_is_recorded(conn: &Connection) -> bool {
     let stamped = |key: &str, now: &str| read_meta(conn, key).is_ok_and(|v| v.as_deref() == Some(now));
     stamped("schema_version", &SCHEMA_VERSION.to_string()) && stamped("darkmux_version", env!("CARGO_PKG_VERSION"))
 }
@@ -2520,6 +2586,71 @@ mod tests {
         })
         .unwrap();
         assert!(user_manifests_drifted(&conn));
+    }
+
+    /// 5.15.1 empties the tables before it fills them, and leaves the stamp. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn an_index_an_older_darkmux_left_empty_is_not_fresh() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        let whole = rows(&idx, "SELECT id FROM roles ORDER BY id");
+        for left in [
+            "PRAGMA foreign_keys = OFF; DELETE FROM roles; PRAGMA user_version = 9;",
+            "PRAGMA foreign_keys = OFF; DELETE FROM roles;",
+            "PRAGMA foreign_keys = OFF; DROP TABLE roles;",
+            "PRAGMA user_version = 9;",
+        ] {
+            open_index(&idx).unwrap().execute_batch(left).unwrap();
+            assert!(!is_fresh(&idx), "{left}");
+            ensure_fresh_index(&idx).unwrap();
+            assert_eq!(rows(&idx, "SELECT id FROM roles ORDER BY id"), whole, "{left}");
+        }
+    }
+
+    /// An older darkmux can empty the index between this one's rebuild and its read. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_read_never_sees_an_index_emptied_since_the_rebuild() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        let empties = std::cell::Cell::new(2);
+        let rebuild = || {
+            rebuild_at(&idx)?;
+            if empties.get() > 0 {
+                empties.set(empties.get() - 1);
+                open_index(&idx)?.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM roles;")?;
+            }
+            Ok(())
+        };
+        let count = |conn: &Connection| Ok(conn.query_row("SELECT COUNT(*) FROM roles", [], |r| r.get::<_, i64>(0))?);
+        assert!(read_rebuilt(&idx, rebuild, count).unwrap() > 0);
+        assert_eq!(empties.get(), 0);
+
+        fs::remove_file(&idx).unwrap();
+        empties.set(usize::MAX);
+        assert!(read_rebuilt(&idx, rebuild, count).unwrap_err().to_string().contains("another darkmux"));
+    }
+
+    /// Two processes that find the same damage each replace the file, one under the other. Why: #3801.
+    #[test]
+    fn a_file_replaced_by_another_process_is_tried_again() {
+        let tmp = TempDir::new().unwrap();
+        let idx = index_path(tmp.path());
+        let failed = |code| Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into());
+        let run = |codes: &[i32]| {
+            let left = std::cell::RefCell::new(codes.to_vec());
+            replacing_damage(&idx, || left.borrow_mut().pop().map_or(Ok("read"), failed))
+        };
+        let (gone, moved, damaged) = (rusqlite::ffi::SQLITE_IOERR_DELETE_NOENT, rusqlite::ffi::SQLITE_READONLY_DBMOVED, rusqlite::ffi::SQLITE_NOTADB);
+        assert_eq!(run(&[gone]).unwrap(), "read");
+        assert_eq!(run(&[moved, damaged]).unwrap(), "read");
+        assert_eq!(run(&[gone, damaged, gone]).unwrap(), "read");
+        assert_eq!(run(&[rusqlite::ffi::SQLITE_SCHEMA]).unwrap(), "read");
+        assert!(run(&[damaged, damaged]).unwrap_err().to_string().contains("still damaged"));
+        assert!(run(&[gone; 50]).is_err(), "a disk that keeps failing is an error");
+        assert!(run(&[rusqlite::ffi::SQLITE_READONLY]).is_err(), "a read-only file is not tried again");
     }
 
     /// Another process may have rebuilt it while this one waited for the lock. Why: #3801.
