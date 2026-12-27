@@ -7,7 +7,7 @@ use darkmux_profiles::registry_write::{self, WriteError};
 use darkmux_types::config::DarkmuxConfig;
 use darkmux_types::config_enum::{self, EnumSetting};
 use darkmux_types::paths::{ResolveScope, resolve};
-use darkmux_types::url_authority::REDACTED as URL_REDACTED;
+use darkmux_types::panel_audience::withhold_credentials;
 use serde_json::Value;
 use std::path::Path;
 
@@ -234,11 +234,11 @@ fn list_warned(path: &Path, remote: bool) -> Result<String> {
     list_for(path, remote)
 }
 
-/// One key's value as a command prints it: [`redact`]ed at its place in the file.
+/// One key's value as a command prints it, judged at its place in the file.
 fn shown_at(root: &Value, key: &str) -> Option<Value> {
     let mut only = Value::Object(Default::default());
     set_path(&mut only, key, get_path(root, key)?.clone());
-    redact(&mut only);
+    withhold_credentials(&mut only);
     get_path(&only, key).cloned()
 }
 
@@ -392,7 +392,8 @@ pub(crate) fn set_at(path: &Path, key: &str, value: &str) -> Result<String> {
 
 /// What `config get` printed, edited and set again, would replace a credential with its placeholder. Why: #3726.
 fn refuse_redacted(key: &str, value: &str) -> Result<()> {
-    if value.contains(REDACTED) || value.contains(URL_REDACTED) {
+    let parsed = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
+    if any_string(&parsed, &darkmux_types::url_authority::holds_redacted) {
         bail!(
             "invalid value for `{key}`: it holds a value `darkmux config` printed as redacted, and writing it would \
              replace the real one. Put the real value back (a hook header can name a Keychain item instead: \
@@ -400,6 +401,16 @@ fn refuse_redacted(key: &str, value: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether `test` holds for a string or a key name of `v`, at any depth.
+fn any_string(v: &Value, test: &dyn Fn(&str) -> bool) -> bool {
+    match v {
+        Value::String(s) => test(s),
+        Value::Array(items) => items.iter().any(|item| any_string(item, test)),
+        Value::Object(map) => map.iter().any(|(k, child)| test(k) || any_string(child, test)),
+        _ => false,
+    }
 }
 
 /// A `<profile>@<machine>` value is parsed where it is written, not found when the seat is first used.
@@ -629,74 +640,11 @@ fn list_for(path: &Path, remote: bool) -> Result<String> {
         ));
     }
     let mut root = load_object(path)?;
-    redact(&mut root);
+    withhold_credentials(&mut root);
     if remote {
         darkmux_types::panel_audience::shape_config_json(&mut root);
     }
     serde_json::to_string_pretty(&root).context("serializing config.json")
-}
-
-const REDACTED: &str = "(redacted — secrets belong in the Keychain, not here)";
-
-/// Every credential a hand edit or a `config set` can put in the file, withheld from every command that prints it.
-/// Why: #1845, #3726.
-fn redact(root: &mut Value) {
-    redact_secret_keys(root);
-    if let Some(hooks) = root.get_mut("hooks") {
-        redact_headers(hooks);
-    }
-    redact_urls(root);
-}
-
-/// A header keeps its name, and its value only when that names a Keychain item.
-fn redact_headers(v: &mut Value) {
-    let withhold = |v: &mut Value| *v = Value::String(REDACTED.into());
-    match v {
-        Value::Object(map) => map.iter_mut().for_each(|(k, child)| match child {
-            Value::Object(headers) if k == "headers" => {
-                headers.values_mut().filter(|h| !is_keychain_reference(h)).for_each(withhold)
-            }
-            _ if k == "headers" => withhold(child),
-            _ => redact_headers(child),
-        }),
-        Value::Array(items) => items.iter_mut().for_each(redact_headers),
-        _ => {}
-    }
-}
-
-fn is_keychain_reference(v: &Value) -> bool {
-    v.as_object().is_some_and(|o| o.len() == 1 && o.get("keychain_item").is_some_and(Value::is_string))
-}
-
-fn redact_urls(v: &mut Value) {
-    match v {
-        Value::String(s) if s.contains("://") => *s = darkmux_types::url_authority::redact_url(s),
-        Value::Object(map) => map.values_mut().for_each(redact_urls),
-        Value::Array(items) => items.iter_mut().for_each(redact_urls),
-        _ => {}
-    }
-}
-
-/// The key stays visible; only the value is withheld. Why: #1845.
-fn redact_secret_keys(root: &mut Value) {
-    for (key, _) in SECRET_KEYS {
-        let mut cur: &mut Value = root;
-        let mut parts = key.split('.').peekable();
-        while let Some(part) = parts.next() {
-            if parts.peek().is_none() {
-                if let Some(obj) = cur.as_object_mut() {
-                    if let Some(slot) = obj.get_mut(part) {
-                        *slot = Value::String(REDACTED.into());
-                    }
-                }
-                break;
-            }
-            match cur.get_mut(part) {
-                Some(next) => cur = next,
-                None => break,
-            }
-        }
-    }
 }
 
 /// A malformed file is an error here, unlike the lenient load: `config set` must not clobber what it cannot read.
@@ -885,6 +833,7 @@ fn suggestion(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use darkmux_types::url_authority::REDACTED;
     use tempfile::NamedTempFile;
 
     fn tmp() -> NamedTempFile {
@@ -1954,7 +1903,7 @@ mod tests {
 
     fn names_the_credentials_and_prints_none(view: &str, out: &str) {
         assert!(!out.contains(CANARY), "{view} printed it: {out}");
-        for kept in ["Authorization", REDACTED, "X-Jira", "darkmux-hook-jira", "darkmux-hook-sign", "http://127.0.0.1:8790/e?room=5&token=<redacted>"] {
+        for kept in ["Authorization", REDACTED, "X-Jira", "darkmux-hook-jira", "darkmux-hook-sign", "http://127.0.0.1:8790/e?room=5&token=redacted-by-darkmux"] {
             assert!(out.contains(kept), "{view} still says {kept}: {out}");
         }
     }
@@ -1978,7 +1927,7 @@ mod tests {
             describe_key_at(f.path(), "lmstudio_url").unwrap(),
             set_at(f.path(), "lmstudio_url", &url).unwrap(),
         ] {
-            assert!(!out.contains(CANARY) && out.contains("http://<redacted>@10.0.0.2:1234"), "{out}");
+            assert!(!out.contains(CANARY) && out.contains("http://redacted-by-darkmux@10.0.0.2:1234"), "{out}");
         }
     }
 
@@ -2013,6 +1962,68 @@ mod tests {
             assert!(err.contains("redacted") && err.contains(key), "{err}");
         }
         assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
+    }
+
+    /// A tool between `get` and `set` may escape or percent-encode what it was given.
+    #[test]
+    fn a_redacted_value_is_known_again_after_another_encoder() {
+        let f = tmp();
+        write_cfg_with_credentials(f.path());
+        let before = std::fs::read_to_string(f.path()).unwrap();
+        let ascii = |s: &str| s.bytes().map(|b| format!("\\u{b:04x}")).collect::<String>();
+        let percent = |s: &str| s.bytes().map(|b| format!("%{b:02X}")).collect::<String>();
+        let rule = |http: &str, name: &str, value: &str| format!(r#"[{{"match":{{"action":"run.*"}},"http":"{http}","headers":{{"{name}":"{value}"}}}}]"#);
+        for rules in [
+            rule("http://h/e", "Authorization", &ascii(REDACTED)),
+            rule("http://h/e", &ascii(REDACTED), "x"),
+            rule(&format!("http://h/e?token={}", percent(REDACTED)), "X-A", "x"),
+            rule(&format!("http://{}@h/e", percent(&percent(REDACTED))), "X-A", "x"),
+        ] {
+            let err = set_at(f.path(), "hooks.rules", &rules).unwrap_err().to_string();
+            assert!(err.contains("printed as redacted"), "{rules}: {err}");
+        }
+        assert!(set_at(f.path(), "lmstudio_url", &format!("http://{}@h:1", percent(REDACTED))).is_err());
+        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
+        set_at(f.path(), "hooks.rules", &rule("http://h/e?token=real", "Authorization", "Bearer real")).unwrap();
+    }
+
+    /// When darkmux cannot tell what a value is, it hides it. Why: #3726.
+    #[test]
+    fn a_value_under_a_key_darkmux_does_not_know_is_hidden() {
+        let f = tmp();
+        for (doc, kept) in [
+            (format!(r#"{{"hooks":{{"rules":[{{"Headers":{{"Authorization":"{CANARY}"}}}}]}}}}"#), "Headers"),
+            (format!(r#"{{"hooks":{{"rules":[{{"header":"{CANARY}"}}]}}}}"#), "header"),
+            (format!(r#"{{"redis":{{"Password":"{CANARY}"}}}}"#), "Password"),
+            (format!(r#"{{"redis":{{"port":"{CANARY}"}}}}"#), "port"),
+            (format!(r#"{{"redis":"{CANARY}"}}"#), "redis"),
+            (format!(r#"{{"my_token":["{CANARY}"]}}"#), "my_token"),
+            (format!(r#"{{"fleet":{{"accept_work":{{"studio":{{"token":"{CANARY}"}}}}}}}}"#), "studio"),
+            (format!(r#"{{"lmstudio_url":"kain:{CANARY}@10.0.0.2:1234"}}"#), "@10.0.0.2:1234"),
+            (format!(r#"{{"redis":{{"host":"{CANARY}@10.0.0.2"}}}}"#), "@10.0.0.2"),
+            (format!(r#"{{"_comment":"see https://h/x?private_token={CANARY}"}}"#), "see https://h/x?private_token="),
+        ] {
+            std::fs::write(f.path(), &doc).unwrap();
+            let out = list_at(f.path()).unwrap();
+            assert!(!out.contains(CANARY) && out.contains(REDACTED) && out.contains(kept), "{doc}: {out}");
+        }
+        for loose in ["5", "true"] {
+            std::fs::write(f.path(), format!(r#"{{"redis":{{"port":{loose},"db":{loose},"pin":{loose}}}}}"#)).unwrap();
+            let out = list_at(f.path()).unwrap();
+            assert_eq!((out.matches(loose).count(), out.matches(REDACTED).count()), (2, 1), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_config_with_no_credential_is_printed_as_it_is() {
+        let f = tmp();
+        let doc = r#"{"_comment":"mine, me@example.com","machine_id":"laptop","lmstudio_url":"http://127.0.0.1:1234",
+            "role_profiles":{"coder":"flint@studio"},"redis":{"enabled":true,"host":"127.0.0.1","port":6379},
+            "fleet":{"accept_work":{"studio":{"node_id":"n1","repos":["git@github.com:o/r.git","https://github.com/o/r"]}}},
+            "hooks":{"rules":[{"match":{"action":"run.*","payload.count":2},"http":"http://h/e?room=5","headers":{"X-A":{"keychain_item":"i"}}}]}}"#;
+        std::fs::write(f.path(), doc).unwrap();
+        let shown: Value = serde_json::from_str(&list_at(f.path()).unwrap()).unwrap();
+        assert_eq!(shown, serde_json::from_str::<Value>(doc).unwrap());
     }
 
     /// Why: #2774.

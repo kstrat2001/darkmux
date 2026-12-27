@@ -2205,11 +2205,9 @@ impl AutoWorkspaceCleanup {
         }
     }
 
-    /// A pause that printed a resume command named this folder, so it stays even empty. Why: #3728.
+    /// A pause that printed a resume command named this folder, so it stays, empty or a lab run's. Why: #3728.
     fn keep_for_resume(&mut self) {
-        if self.reclaim == Reclaim::IfEmpty {
-            self.reclaim = Reclaim::Never;
-        }
+        self.reclaim = Reclaim::Never;
     }
 
     fn kept(&self) -> Option<&Path> {
@@ -2224,10 +2222,23 @@ impl AutoWorkspaceCleanup {
     /// `err`, naming the workspace a stopped run leaves behind.
     fn named_in(&self, err: anyhow::Error) -> anyhow::Error {
         match self.kept() {
-            Some(path) => anyhow!("{err:#}; its workspace is kept at {}", path.display()),
+            Some(path) => anyhow!("{err:#}; {}", kept_on_this_machine(path)),
             None => err,
         }
     }
+
+    /// `stderr`, naming the folder a run that failed by itself or timed out leaves behind. Why: #3728.
+    fn named_after_exit(&self, exit_code: i32, stderr: String) -> String {
+        let Some(path) = self.workspace.as_deref().filter(|_| exit_code != 0) else { return stderr };
+        let gap = if stderr.is_empty() || stderr.ends_with('\n') { "" } else { "\n" };
+        format!("{stderr}{gap}darkmux dispatch: {}\n", kept_on_this_machine(path))
+    }
+}
+
+/// Names the machine: a peer's job is read on the machine that sent it. Why: #3728.
+fn kept_on_this_machine(path: &Path) -> String {
+    let on = darkmux_flow::resolve_machine_id().map(|id| format!(" on {id}")).unwrap_or_default();
+    format!("its workspace is kept{on} at {}", path.display())
 }
 
 /// An unreadable folder is not known to be empty, so it is not.
@@ -2795,7 +2806,7 @@ pub(crate) fn remote_chat_completion(
             darkmux_types::interrupt::sleep(std::time::Duration::from_secs(delay));
         }
         if darkmux_types::interrupt::is_set() {
-            let shown = crate::hosted_proxy::shown_url(url);
+            let shown = darkmux_types::url_authority::redact_url(url);
             anyhow::bail!("{}: the request to {shown} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
         }
         let attempt = remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut());
@@ -3071,7 +3082,7 @@ fn failed_curl_exit(
     silenced: Option<Duration>,
     key_in_clear: bool,
 ) -> Option<HostedCallError> {
-    let shown = crate::hosted_proxy::shown_url(url);
+    let shown = darkmux_types::url_authority::redact_url(url);
     // (#2462) Only on a failed exit: a child killed by darkmux's own reap watchdog must not read as the endpoint
     // breaking. A successful reply is never reclassified.
     if darkmux_types::interrupt::is_set() && !out.status.success() {
@@ -5797,59 +5808,6 @@ fn supervise_container(
     dispatch_start_instant: std::time::Instant,
 ) -> Result<DispatchResult> {
     run.workspace_cleanup.run_started(opts.lab_inputs.is_some());
-    // (#3121) A run that ended mid-way closes with the error that ended it
-    // and the turns it finished, never the guard's "early return or panic".
-    let close_ended_mid_run =
-        |bookend: &mut DispatchBookendGuard<'_>, err: &anyhow::Error, summary: &TrajectorySummary| {
-            // (#3236) A run stopped mid-way can still have written: describe it.
-            let workspace = run.workspace_baseline.as_ref().map(|b| b.measure().summary);
-            let (mut payload, level) = ended_mid_run_terminal(
-                &format!("{err:#}"),
-                dispatch_start_instant.elapsed().as_millis() as u64,
-                summary,
-                run.unmanaged_endpoint_raw_label.as_deref(),
-                opts.resume_from.as_deref(),
-                workspace,
-            );
-            merge_record_context(&mut payload, &opts.record_context);
-            bookend.close(crate::dispatch::build_dispatch_record(
-                level,
-                &opts.role_id,
-                &opts.session,
-                execution,
-                Some(&run.model),
-                opts.phase_id.as_deref(),
-                payload,
-            ));
-        };
-
-    // (#3236) An exit before the sandbox's run is watched: the error that
-    // ended it, and a workspace block saying it was not read again.
-    let close_unread = |bookend: &mut DispatchBookendGuard<'_>, err: &anyhow::Error| {
-        let workspace = run
-            .workspace_baseline
-            .as_ref()
-            .map(|b| b.not_read("the dispatch ended before its workspace was read"));
-        let (mut payload, level) = ended_mid_run_terminal(
-            &format!("{err:#}"),
-            dispatch_start_instant.elapsed().as_millis() as u64,
-            &TrajectorySummary::default(),
-            run.unmanaged_endpoint_raw_label.as_deref(),
-            opts.resume_from.as_deref(),
-            workspace,
-        );
-        merge_record_context(&mut payload, &opts.record_context);
-        bookend.close(crate::dispatch::build_dispatch_record(
-            level,
-            &opts.role_id,
-            &opts.session,
-            execution,
-            Some(&run.model),
-            opts.phase_id.as_deref(),
-            payload,
-        ));
-    };
-
     let local_stop = DispatchStop::new(launched.sandbox.clone());
     let (_observer_guards, threads) = match spawn_observers(opts, execution, run, &launched, &local_stop) {
         Ok(observers) => observers,
@@ -5859,9 +5817,7 @@ fn supervise_container(
             }
             // (#3236) The sandbox is running and is stopped on the way out,
             // so its workspace is not read now: the record says so.
-            let err = run.workspace_cleanup.named_in(err);
-            close_unread(bookend, &err);
-            return Err(err);
+            return Err(close_with_error(opts, execution, run, bookend, dispatch_start_instant, err, None));
         }
     };
     // (#3559) Watched while it runs, ended right after the wait.
@@ -5879,10 +5835,8 @@ fn supervise_container(
             // and kill it by name, before surfacing the error.
             let trajectory_summary = threads.teardown(Some(&launched.sandbox));
             let err = anyhow::Error::from(e).context("waiting for darkmux-runtime container");
-            let err = run.workspace_cleanup.named_in(err);
-            close_ended_mid_run(bookend, &err, &trajectory_summary);
             // (#2131) No explicit deregister: the registration's Drop covers this return.
-            return Err(err);
+            return Err(close_with_error(opts, execution, run, bookend, dispatch_start_instant, err, Some(&trajectory_summary)));
         }
     };
 
@@ -5901,9 +5855,8 @@ fn supervise_container(
         if local_stop.resume_was_named() {
             run.workspace_cleanup.keep_for_resume();
         }
-        let err = run.workspace_cleanup.named_in(killed_mid_run_error(&launched.sandbox, &local_stop));
-        close_ended_mid_run(bookend, &err, &trajectory_summary);
-        return Err(err);
+        let err = killed_mid_run_error(&launched.sandbox, &local_stop);
+        return Err(close_with_error(opts, execution, run, bookend, dispatch_start_instant, err, Some(&trajectory_summary)));
     }
 
     let outcome = collect_container_outcome(
@@ -5917,6 +5870,43 @@ fn supervise_container(
     );
     let workspace = run.workspace_baseline.as_ref().map(crate::workspace_changes::WorkspaceBaseline::measure);
     close_container_run(opts, execution, run, bookend, outcome, workspace)
+}
+
+/// The one way out of a started run with no result: the record and the returned error name the workspace that
+/// stays. `seen` is `None` when the run was never watched. Why: #3121, #3236, #3728.
+fn close_with_error(
+    opts: &DispatchOpts,
+    execution: &ExecutionId,
+    run: &ContainerRun,
+    bookend: &mut DispatchBookendGuard<'_>,
+    started: std::time::Instant,
+    err: anyhow::Error,
+    seen: Option<&TrajectorySummary>,
+) -> anyhow::Error {
+    let err = run.workspace_cleanup.named_in(err);
+    let workspace = run.workspace_baseline.as_ref().map(|b| match seen {
+        Some(_) => b.measure().summary,
+        None => b.not_read("the dispatch ended before its workspace was read"),
+    });
+    let (mut payload, level) = ended_mid_run_terminal(
+        &format!("{err:#}"),
+        started.elapsed().as_millis() as u64,
+        seen.unwrap_or(&TrajectorySummary::default()),
+        run.unmanaged_endpoint_raw_label.as_deref(),
+        opts.resume_from.as_deref(),
+        workspace,
+    );
+    merge_record_context(&mut payload, &opts.record_context);
+    bookend.close(crate::dispatch::build_dispatch_record(
+        level,
+        &opts.role_id,
+        &opts.session,
+        execution,
+        Some(&run.model),
+        opts.phase_id.as_deref(),
+        payload,
+    ));
+    err
 }
 
 /// (#3236) The workspace's `.git` when it is a real directory the run could not write; anything else is
@@ -6590,6 +6580,7 @@ fn close_container_run(
         host_extras,
         thermal_ladder_summary,
     } = outcome;
+    let stderr = run.workspace_cleanup.named_after_exit(exit_code, stderr);
     let session = &opts.session;
     let phase_id = &opts.phase_id;
     let model = &run.model;

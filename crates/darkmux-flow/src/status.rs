@@ -1087,8 +1087,8 @@ mod hooks_status_tests {
     #[test]
     fn a_credential_in_a_rules_url_reaches_no_flow_status_view() {
         for (url, shown) in [
-            ("http://127.0.0.1:8790/e?token=s3cret", "http://127.0.0.1:8790/e?token=<redacted>"),
-            ("http://kain:s3cret@127.0.0.1:8790/e", "http://<redacted>@127.0.0.1:8790/e"),
+            ("http://127.0.0.1:8790/e?token=s3cret", "http://127.0.0.1:8790/e?token=redacted-by-darkmux"),
+            ("http://kain:s3cret@127.0.0.1:8790/e", "http://redacted-by-darkmux@127.0.0.1:8790/e"),
         ] {
             let rules = [hook_rule(Some(url), None)];
             let human = render_hook_rules(&rules);

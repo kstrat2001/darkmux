@@ -1814,14 +1814,18 @@ fn profile_matches(
     true
 }
 
+fn profile_list(registry: &types::ProfileRegistry, path: &std::path::Path, config: Option<&str>) -> cli_json::ProfileList {
+    cli_json::ProfileList {
+        registry_path: path.display().to_string(),
+        registry: registry.shown(),
+        availability: cli_json::ModelAvailability::of(registry, config),
+    }
+}
+
 fn cmd_profiles(config: Option<&str>, json: bool) -> Result<i32> {
     let loaded = profiles::load_registry(config)?;
     if json {
-        cli_json::emit(&cli_json::ProfileList {
-            registry_path: loaded.path.display().to_string(),
-            registry: &loaded.registry,
-            availability: cli_json::ModelAvailability::of(&loaded.registry, config),
-        })?;
+        cli_json::emit(&profile_list(&loaded.registry, &loaded.path, config))?;
         return Ok(0);
     }
     println!("{}", darkmux_types::style::header(&format!("registry: {}", loaded.path.display())));
@@ -2038,6 +2042,17 @@ mod tests {
     }
 
     /// Why: #2902.
+    #[test]
+    fn profile_list_json_holds_no_credential_from_an_endpoint() {
+        let registry: types::ProfileRegistry = serde_json::from_str(
+            r#"{"profiles":{"p":{"models":[{"id":"a","endpoint":"e"}]}},"endpoints":{"e":{"url":"http://kain:s3cret@h:1/v1"}}}"#,
+        )
+        .unwrap();
+        let shown = cli_json::render(&profile_list(&registry, std::path::Path::new("/r.json"), None)).unwrap();
+        assert!(!shown.contains("s3cret") && shown.contains("@h:1/v1"), "{shown}");
+        assert_eq!(registry.endpoints["e"].url.as_deref(), Some("http://kain:s3cret@h:1/v1"));
+    }
+
     #[test]
     fn profile_list_says_why_an_endpoint_id_cannot_be_used() {
         let tmp = tempfile::TempDir::new().unwrap();

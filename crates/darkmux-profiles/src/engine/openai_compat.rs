@@ -3,15 +3,17 @@
 
 use super::{Capabilities, CatalogFacts, Engine, Loading, ModelMeta, NotReported, Residency};
 use crate::model_ledger::ModelLedger;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use darkmux_gestalt::ModelHost;
+use darkmux_types::url_authority::{redact_url, redact_urls_in};
 use darkmux_types::LoadedModel;
 use std::time::Duration;
 
 /// The ledger's `lms` probe bound, for the same reason; not measured against a slow server yet.
 pub const MODELS_PROBE_BOUND: Duration = Duration::from_secs(5);
 
-/// `base_url` is the endpoint's `/v1` root; `name` is used in every message.
+/// `base_url` is the endpoint's `/v1` root; `name` is used in every message, so a URL given as one loses its
+/// credentials. Why: #3726.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiCompatible {
     name: String,
@@ -21,7 +23,7 @@ pub struct OpenAiCompatible {
 impl OpenAiCompatible {
     pub fn new(name: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
-            name: name.into(),
+            name: redact_urls_in(&name.into()),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
@@ -36,6 +38,7 @@ impl OpenAiCompatible {
 
     fn served_ids(&self) -> Result<Vec<String>> {
         let url = format!("{}/models", self.base_url);
+        let shown = redact_url(&url);
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(MODELS_PROBE_BOUND)
@@ -44,12 +47,13 @@ impl OpenAiCompatible {
             .get(&url)
             .timeout(MODELS_PROBE_BOUND)
             .call()
-            .with_context(|| format!("{}: GET {url}", self.name))?
+            .map_err(|e| anyhow!(redact_urls_in(&e.to_string())))
+            .with_context(|| format!("{}: GET {shown}", self.name))?
             .into_string()
-            .with_context(|| format!("{}: reading GET {url}", self.name))?;
+            .with_context(|| format!("{}: reading GET {shown}", self.name))?;
         let body: serde_json::Value = serde_json::from_str(&text)
-            .with_context(|| format!("{}: GET {url} did not return JSON", self.name))?;
-        parse_model_ids(&body).with_context(|| format!("{}: GET {url}", self.name))
+            .with_context(|| format!("{}: GET {shown} did not return JSON", self.name))?;
+        parse_model_ids(&body).with_context(|| format!("{}: GET {shown}", self.name))
     }
 }
 
@@ -175,6 +179,24 @@ mod tests {
             )
             .into_boxed_str(),
         )
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn no_listing_error_holds_the_urls_credentials() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (refusing, h1) = serve("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 1);
+        let (not_json, h2) = serve(ok_json("<html>"), 1);
+        let (no_models, h3) = serve(ok_json("{}"), 1);
+        for base in [format!("http://{closed}/v1"), refusing, not_json, no_models] {
+            let address = base.trim_start_matches("http://").to_string();
+            let url = format!("http://kain:s3cret@{address}");
+            let err = format!("{:#}", OpenAiCompatible::new(url.clone(), url).catalog().unwrap_err());
+            assert!(!err.contains("s3cret") && err.contains(&address), "{err}");
+        }
+        for h in [h1, h2, h3] {
+            h.join().unwrap();
+        }
     }
 
     /// The shape `mlx_lm.server` 0.32.1 answers: cached repos plus the started model's path.

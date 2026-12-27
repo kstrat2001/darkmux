@@ -38,9 +38,9 @@ pub(crate) struct CorrectionList {
 /// `profile list --json`: the registry and the path it was read from, and
 /// (#3466) whether darkmux can make each profile model resident.
 #[derive(Serialize, JsonSchema)]
-pub(crate) struct ProfileList<'a> {
+pub(crate) struct ProfileList {
     pub registry_path: String,
-    pub registry: &'a ProfileRegistry,
+    pub registry: ProfileRegistry,
     pub availability: Vec<ModelAvailability>,
 }
 
@@ -169,7 +169,7 @@ cli_outputs! {
     LessonTiers => ["memory lesson list", "memory lesson recall"],
     darkmux_crew::lessons::LessonsExport => ["memory lesson export"],
     CorrectionList => ["memory correction list"],
-    ProfileList<'_> => ["profile list"],
+    ProfileList => ["profile list"],
     crate::profile_remote::PeerProfileList => ["profile list --machine <peer>", "profile list --remote"],
     MachineStatusOutput<'_> => ["machine status"],
     darkmux_profiles::model_ledger::ModelLedger => ["machine resources"],

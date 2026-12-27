@@ -14670,7 +14670,7 @@ mod lmstudio_url_row_tests {
         let lms = "http://user:s3cret@10.0.0.2:1234";
         for base in ["http://user:s3cret@10.0.0.2:1234/v1", "https://h.example/v1?api_key=s3cret"] {
             let row = classify_openai_base_url(Some(base), lms);
-            assert!(!format!("{row:?}").contains("s3cret") && row.1.contains("http://<redacted>@10.0.0.2:1234"), "{row:?}");
+            assert!(!format!("{row:?}").contains("s3cret") && row.1.contains("http://redacted-by-darkmux@10.0.0.2:1234"), "{row:?}");
         }
     }
 

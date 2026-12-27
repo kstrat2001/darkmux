@@ -90,7 +90,7 @@ fn redact_credentials(text: &str) -> String {
             out.push(word.to_string());
         } else if redact_next && !word.is_empty() {
             redact_next = false;
-            out.push("<redacted>".to_string());
+            out.push(darkmux_types::url_authority::REDACTED.to_string());
         } else {
             redact_next = redact_next || lower == "bearer" || lower == "authorization:";
             out.push(redact_word(word));
@@ -103,8 +103,17 @@ fn redact_word(word: &str) -> String {
     use darkmux_types::url_authority::{redact_query, UrlAuthority};
     match UrlAuthority::parse(word) {
         Some(url) => redact_query(&format!("{}://{}", url.scheme, url.host_and_tail)),
+        None if counts_tokens(word) => word.to_string(),
         None => redact_query(word),
     }
+}
+
+/// `max_tokens=4096` in an error is a setting to read, not a secret.
+fn counts_tokens(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(key, value)| {
+        let value = value.trim_end_matches([',', '.', ')', ';']);
+        key.ends_with("tokens") && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 impl StepErrorPayload {
@@ -800,8 +809,14 @@ mod step_error_tests {
             assert!(!p.cause.contains(secret), "{secret} leaked: {}", p.cause);
         }
         assert!(p.cause.contains("https://github.com/x.git"), "{}", p.cause);
-        assert!(p.cause.contains("api_key=<redacted>&x=1"), "{}", p.cause);
+        assert!(p.cause.contains("api_key=redacted-by-darkmux&x=1"), "{}", p.cause);
         assert!(p.cause.contains("git@github.com:o/r.git"), "ssh form untouched: {}", p.cause);
+    }
+
+    #[test]
+    fn step_error_cause_keeps_a_count_of_tokens() {
+        let p = StepErrorPayload::from_message("refused (max_tokens=4096, tokens=abc, token=77) at 5");
+        assert_eq!(p.cause, "refused (max_tokens=4096, tokens=redacted-by-darkmux token=redacted-by-darkmux at 5");
     }
 
     /// Why: #3074.
@@ -829,7 +844,7 @@ mod step_error_tests {
     fn step_error_cause_redacts_a_key_split_by_a_zero_width_char() {
         let p = StepErrorPayload::from_message("GET https://h/v1?to\u{200b}ken=SECRET&x=1");
         assert!(!p.cause.contains("SECRET"), "{}", p.cause);
-        assert!(p.cause.contains("token=<redacted>&x=1"), "{}", p.cause);
+        assert!(p.cause.contains("token=redacted-by-darkmux&x=1"), "{}", p.cause);
     }
 
     /// Why: #3038 (finding F9).

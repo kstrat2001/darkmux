@@ -46,7 +46,7 @@ pub mod test_isolation;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod test_ports;
 pub mod style;
-pub mod url_authority;
+pub use darkmux_trajectory::url_authority;
 pub mod user_files;
 pub(crate) mod unicode_tables;
 pub mod workdir;
@@ -594,6 +594,12 @@ pub struct ProfileRegistry {
 }
 
 impl ProfileRegistry {
+    /// The registry as a command prints it: see [`ModelEndpoint::shown`]. Never written back.
+    pub fn shown(&self) -> Self {
+        let endpoints = self.endpoints.iter().map(|(id, ep)| (id.clone(), ep.shown())).collect();
+        ProfileRegistry { endpoints, ..self.clone() }
+    }
+
     /// The registered utility model id, trimmed; a blank value is unset, so nothing loads a bare `darkmux:`.
     /// Why: #590, #2571.
     pub fn utility_model_id(&self) -> Option<&str> {

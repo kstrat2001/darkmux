@@ -460,7 +460,11 @@ fn send_capturing_error(
                 "endpoint returned HTTP {code} on {phase} request: {body}"
             ))
         }
-        Err(e) => Err(anyhow!("{phase} request transport failure: {e}")),
+        // ureq names the whole URL, credentials included: #3726.
+        Err(e) => {
+            let error = darkmux_trajectory::url_authority::redact_urls_in(&e.to_string());
+            Err(anyhow!("{phase} request transport failure: {error}"))
+        }
     }
 }
 
@@ -1206,6 +1210,23 @@ mod tests {
 
 
     /// Why: #1444.
+    /// The dispatch.error record quotes this text. Why: #3726.
+    #[test]
+    fn a_transport_error_names_the_address_and_none_of_the_urls_credentials() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let local = LmStudioClient::with_base_url(format!("http://kain:s3cret@127.0.0.1:{port}/v1"));
+        let hosted = LmStudioClient::with_base_url("http://unused/v1")
+            .with_chat_url(format!("http://127.0.0.1:{port}/v1/chat/completions?access_token=s3cret"));
+        for client in [local, hosted] {
+            let req = one_line_req();
+            let errors = [client.chat(&req).unwrap_err(), client.chat_streaming(&req).err().unwrap()];
+            for err in errors.map(|e| format!("{e:#}")) {
+                assert!(err.contains("request transport failure") && err.contains(&format!("127.0.0.1:{port}")), "{err}");
+                assert!(!err.contains("s3cret"), "{err}");
+            }
+        }
+    }
+
     #[test]
     fn a_reply_whose_usage_omits_a_count_still_parses() {
         let resp: ChatResponse = serde_json::from_str(

@@ -10,6 +10,7 @@ use crate::init_registry_text::{
 use crate::skills;
 use anyhow::{Context, Result, anyhow};
 use darkmux_profiles::engine;
+use darkmux_types::url_authority::redact_url;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -422,10 +423,10 @@ fn ask_to_record(
     dry_run: bool,
     confirm: &mut dyn Confirm,
 ) -> std::result::Result<(), NotRecorded> {
-    let (Some(url), Some(writes)) = (outcome.url(), engine_writes(outcome, planned, files)) else {
+    let (Some(url), Some(writes)) = (outcome.shown_url(), engine_writes(outcome, planned, files)) else {
         return Ok(());
     };
-    let question = engine_question(url, &writes);
+    let question = engine_question(&url, &writes);
     let refused = |why| Err(NotRecorded { why, url_records_it: true });
     if dry_run {
         return refused(format!("a run on a terminal would ask first: {question}"));
@@ -813,7 +814,7 @@ fn models_engine(report: &InitReport, registry_path: &Path, config_path: &Path) 
     let text = fs::read_to_string(registry_path).unwrap_or_default();
     let models = match init_engine::endpoint_url(&text, &name) {
         Some(url) => init_engine::Probe::served(&init_engine::LiveProbe, &url).map_err(|e| {
-            format!("the default engine `{name}` did not answer `GET /models` at {url} ({e:#}). Start it, then re-run `darkmux init`.")
+            format!("the default engine `{name}` did not answer `GET /models` at {} ({e:#}). Start it, then re-run `darkmux init`.", redact_url(&url))
         }),
         None => Err(format!("the default engine `{name}` is not an endpoint in {}.", registry_path.display())),
     };

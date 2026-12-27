@@ -235,7 +235,7 @@ fn a_keyed_call_that_cannot_connect_says_why_no_proxy_was_used() {
     set_proxy_env(&[("http_proxy", proxy)]);
     let err = call(&format!("http://user:userpass@{closed}/v1/chat/completions"), "api-key", KEY);
     let text = format!("{err:#}");
-    assert!(text.contains(&format!("could not connect to http://{closed}/")), "{text}");
+    assert!(text.contains(&format!("could not connect to http://redacted-by-darkmux@{closed}/")), "{text}");
     assert!(text.contains("`http_proxy` is set") && text.contains("`https://`"), "{text}");
     for secret in [KEY, "userpass", "proxyuser", "proxypass"] {
         assert!(!text.contains(secret), "{secret}: {text}");

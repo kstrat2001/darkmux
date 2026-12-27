@@ -30,6 +30,8 @@ ts-export = ["dep:ts-rs"]
 [dependencies]
 # (#3200) The per-OS process start-time read (`residency_lease::process_start_stamp`).
 darkmux-platform = { path = "../darkmux-platform" }
+# The URL redactor the runtime shares, so one rule decides what a URL may print.
+darkmux-trajectory = { path = "../darkmux-trajectory" }
 ts-rs = { version = "10", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true

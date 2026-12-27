@@ -690,9 +690,9 @@ impl StallReason {
                  minute"
                     .to_string()
             }
-            // `security`'s own prompt can keep only 128 characters (getpass(3)), so the value is piped in.
+            // Why not its prompt (getpass(3) keeps 128 characters) or `security -i` (it rewrites a value): #3792.
             Self::HeaderInvalid => {
-                r#"a header's Keychain item holds a value no header can carry, and nothing is sent without it; copy the complete value, then store it again: `printf 'add-generic-password -U -a "%s" -s <item> -w "%s"\n' "$USER" "$(pbpaste)" | security -i`; it is read again about once a minute"#
+                r#"a header's Keychain item holds a value no header can carry, and nothing is sent without it; copy the complete value, then store it again: `security add-generic-password -U -a "$USER" -s <item> -w "$(pbpaste)"` (the value shows in this machine's list of running programs while the command runs); it is read again about once a minute"#
                     .to_string()
             }
             Self::Unknown => "for a reason this version of darkmux does not know; a newer one recorded it".to_string(),
@@ -1481,7 +1481,7 @@ struct DeliveryHeaders {
     signature_shown: Option<String>,
     attribution: bool,
     extra: Vec<(String, String)>,
-    /// What a dump prints: a Keychain value as `<redacted>`, an unreadable one as not sent: #2183, #3986.
+    /// What a dump prints: a Keychain value as `redacted-by-darkmux`, an unreadable one as not sent: #2183, #3986.
     extra_shown: Vec<(String, String)>,
 }
 
@@ -3531,19 +3531,52 @@ mod tests {
                 validate_hook_target_url(raw).unwrap_err(),
             ] {
                 let err = format!("{err:#}");
-                assert!(!err.contains("s3cret") && err.contains("<redacted>"), "{err}");
+                assert!(!err.contains("s3cret") && err.contains("redacted-by-darkmux"), "{err}");
             }
         }
         let lines = receiver_rejection_stderr_lines("http://127.0.0.1:1/x?token=s3cret", 1, 1, &[]).join("\n");
-        assert!(lines.contains("http://127.0.0.1:1/x?token=<redacted>") && !lines.contains("s3cret"), "{lines}");
+        assert!(lines.contains("http://127.0.0.1:1/x?token=redacted-by-darkmux") && !lines.contains("s3cret"), "{lines}");
     }
 
-    /// `security`'s own `-w` prompt can cut a long value, and `-w <value>` puts it in the shell's history.
+    /// An argument reaches `security` byte for byte at any length; its prompt cuts a long value, and `security -i`
+    /// drops a backslash, stops at a double quote and splits a long line.
     #[test]
-    fn a_header_no_request_can_carry_names_a_command_that_stores_a_long_one() {
+    fn a_header_no_request_can_carry_names_a_command_that_stores_any_value() {
         let says = StallReason::HeaderInvalid.describe(0, 0);
-        assert!(says.contains(r#""$(pbpaste)" | security -i`"#), "{says}");
-        assert!(!says.contains("-w`"), "{says}");
+        assert!(says.contains(r#"`security add-generic-password -U -a "$USER" -s <item> -w "$(pbpaste)"`"#), "{says}");
+        assert!(!says.contains("security -i") && !says.contains("-w`"), "{says}");
+        assert!(says.contains("list of running programs"), "its one cost is said: {says}");
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn a_dropped_write_and_a_transform_backlog_name_the_receivers_host_alone() {
+        #[derive(Default)]
+        struct CapturingSink(Mutex<Vec<FlowRecord>>);
+        impl FlowSink for CapturingSink {
+            fn persist(&self, record: crate::CheckedRecord<'_>) -> Result<()> {
+                self.0.lock().unwrap().push(record.get().clone());
+                Ok(())
+            }
+            fn info(&self) -> SinkInfo {
+                SinkInfo { kind: "Capturing".into(), config: Default::default(), children: vec![], raw_url: None }
+            }
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let rules = vec![HookRule {
+            r#match: Some(HookMatch { action: Some("mission.grow".to_string()), ..Default::default() }),
+            http: Some("http://127.0.0.1:1/e?token=s3cret".to_string()),
+            ..Default::default()
+        }];
+        let sink = HookSink::new(&rules, tmp.path().to_path_buf(), Arc::new(NullSink)).unwrap();
+        let said = CapturingSink::default();
+        maybe_warn_dropped(&sink.rules[0], &said, 1, 3);
+        maybe_warn_busy(&sink.rules[0], &said, 2);
+        let records = said.0.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        for r in records.iter() {
+            assert_eq!((r.handle.as_str(), r.payload_json()["target_host"].as_str()), ("127.0.0.1:1", Some("127.0.0.1:1")));
+        }
     }
 
     /// Why: #3726.
@@ -3564,7 +3597,7 @@ mod tests {
             ..Default::default()
         };
         let sink = HookSink::new(&[rule], tmp.path().to_path_buf(), Arc::new(NoopSink)).unwrap();
-        assert_eq!(sink.info().config["rule0_url"], "http://127.0.0.1:9/e?token=<redacted>");
+        assert_eq!(sink.info().config["rule0_url"], "http://127.0.0.1:9/e?token=redacted-by-darkmux");
     }
 
     #[test]
@@ -6940,7 +6973,7 @@ mod tests {
         assert_eq!(entries.len(), 1, "one dump file per delivery");
         let dump: serde_json::Value = serde_json::from_str(&fs::read_to_string(entries[0].path()).unwrap()).unwrap();
         assert_eq!(dump["body"], "{\"summary\":\"create_finding\"}");
-        assert_eq!(dump["headers"]["X-Literal"], "<redacted>", "a value typed into config.json can be a secret too");
+        assert_eq!(dump["headers"]["X-Literal"], "redacted-by-darkmux", "a value typed into config.json can be a secret too");
         assert_eq!(
             dump["headers"]["Authorization"], "<not sent: keychain item `darkmux-hook-test-nonexistent` is unreadable>",
             "the operator sees it before going live"
@@ -7421,7 +7454,7 @@ mod tests {
         };
         let h = build_delivery_headers("{}", None, "d", &secrets, true);
         assert_eq!(h.extra, [("Authorization".to_string(), "header-value".to_string()), ("X-Plain".into(), "plain".into())]);
-        assert_eq!(h.extra_shown, [("Authorization".to_string(), "<redacted>".to_string()), ("X-Plain".into(), "<redacted>".into())]);
+        assert_eq!(h.extra_shown, [("Authorization".to_string(), "redacted-by-darkmux".to_string()), ("X-Plain".into(), "redacted-by-darkmux".into())]);
         assert!(h.signature.as_deref().is_some_and(|s| s.starts_with("sha256=")));
         assert_eq!(h.signature_shown, h.signature);
     }

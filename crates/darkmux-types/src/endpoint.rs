@@ -546,11 +546,29 @@ impl ModelEndpoint {
         }
     }
 
+    /// This endpoint as a command prints it: no credential from its URL, nor the value of a key darkmux does
+    /// not know. Never written back. Why: #3726.
+    pub fn shown(&self) -> Self {
+        fn hidden(extras: &serde_json::Map<String, serde_json::Value>) -> serde_json::Map<String, serde_json::Value> {
+            extras.keys().map(|k| (k.clone(), crate::url_authority::REDACTED.into())).collect()
+        }
+        ModelEndpoint {
+            url: self.shown_url(),
+            auth: self.auth.as_ref().map(|a| EndpointAuth { extras: hidden(&a.extras), ..a.clone() }),
+            extras: hidden(&self.extras),
+            ..self.clone()
+        }
+    }
+
+    fn shown_url(&self) -> Option<String> {
+        self.url.as_deref().map(crate::url_authority::redact_url)
+    }
+
     /// The key this endpoint's calls claim a seat under: its id, else its URL. The one derivation. Why: #3035.
     pub fn seat_key(&self) -> String {
         self.named_id()
             .map(str::to_string)
-            .or_else(|| self.url.clone())
+            .or_else(|| self.shown_url())
             .unwrap_or_else(|| "(unnamed endpoint)".to_string())
     }
 
@@ -627,7 +645,7 @@ impl ModelEndpoint {
                 "darkmux: a managed endpoint has no `url` of its own; {}. Drop `url`{moved}, \
                  or drop `managed` if darkmux should only send requests to {}. (#2902)",
                 backend.address_rule(),
-                self.url.as_deref().unwrap_or_default()
+                self.shown_url().unwrap_or_default()
             )));
         }
         if explicit && self.api_version.is_some() {
@@ -862,7 +880,7 @@ impl ModelEndpoint {
         let dialect = self.resolved_dialect().map_err(|e| e.0)?;
         if let Some(u) = &self.url {
             if !(u.starts_with("http://") || u.starts_with("https://")) {
-                return Err(format!("endpoint.url must start with http:// or https:// (got {u:?})"));
+                return Err(format!("endpoint.url must start with http:// or https:// (got {:?})", crate::url_authority::redact_url(u)));
             }
         }
         if self.api_version.is_some() && kind.is_managed() {
@@ -1202,6 +1220,28 @@ pub(crate) mod endpoint_field {
 
 #[cfg(test)]
 mod tests {
+
+    /// Why: #3726.
+    #[test]
+    fn what_is_shown_of_an_endpoint_holds_no_credential() {
+        let ep: ModelEndpoint = serde_json::from_value(serde_json::json!({
+            "url": "https://kain:s3cret@h/v1?key=s3cret", "api_version": "2024-10-21", "api_key": "s3cret",
+            "auth": {"type": "bearer", "key_env": "MY_KEY", "value": "s3cret"}
+        }))
+        .unwrap();
+        let shown = serde_json::to_string(&ep.shown()).unwrap();
+        assert!(!shown.contains("s3cret"), "{shown}");
+        for kept in ["@h/v1?key=", "2024-10-21", "api_key", "MY_KEY", "bearer"] {
+            assert!(shown.contains(kept), "{kept}: {shown}");
+        }
+        assert!(!ep.seat_key().contains("s3cret"));
+
+        let bad = ModelEndpoint { url: Some("ftp://kain:s3cret@h/v1".into()), ..Default::default() };
+        assert!(!bad.validate().unwrap_err().contains("s3cret"));
+        let both = ModelEndpoint { url: Some("http://kain:s3cret@h/v1".into()), ..ModelEndpoint::managed_lmstudio() };
+        let err = both.validate().unwrap_err();
+        assert!(!err.contains("s3cret") && err.contains("@h/v1"), "{err}");
+    }
 
     /// Why: #2947.
     #[test]

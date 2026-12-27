@@ -577,7 +577,7 @@ mod tests {
             })
             .collect();
         let rows = format!("{:?}", build_hooks_check(true, "config.json", &rules, tmp.path(), std::path::Path::new(TEST_CONFIG_PATH)));
-        assert!(!rows.contains("s3cret") && rows.contains("<redacted>"), "{rows}");
+        assert!(!rows.contains("s3cret") && rows.contains("redacted-by-darkmux"), "{rows}");
     }
 
     /// Why: #2135.

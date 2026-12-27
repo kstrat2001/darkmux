@@ -1230,18 +1230,22 @@ fn a_live_channel_dispatch_says_so_on_its_terminal_record() {
 #[serial]
 fn a_failing_container_still_returns_its_result_closes_with_an_error_and_is_killed_by_name() {
     own_process!();
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env().set("DARKMUX_MACHINE_ID", "bench");
     rig.container(ONE_TURN, r#"{"result":"error","final_assistant":""}"#, "boom\n", 3);
     let (res, _) = run(&rig, rig.opts());
     let res = res.expect("a container that ran is a result, not an Err");
     assert_eq!(res.exit_code, 3);
-    assert_eq!(res.stderr, "boom\n");
+    let kept = auto_workspaces(&rig);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let named = format!("darkmux dispatch: its workspace is kept on bench at {}", kept[0].display());
+    assert_eq!(res.stderr, format!("boom\n{named}\n"));
     assert_eq!(bookends(&rig), vec!["dispatch.start", "dispatch.error"]);
     let term = rig.record("dispatch.error");
     assert_eq!(term["level"], "error");
     let p = payload(&term);
     assert_eq!((p["exit_code"].as_i64(), p["result_class"].as_str()), (Some(3), Some("error")));
-    assert_eq!(p["stderr_excerpt"], "boom");
+    assert_eq!(p["stderr_excerpt"], format!("boom\n{named}"), "the record names the folder too");
     assert_eq!(p["total_turns"], 2, "the turns it finished are reported");
     assert_eq!(payload(&rig.record("telemetry.runtime"))["turns"], 2);
     assert_eq!(rig.docker_verbs(), vec!["image inspect", "run --rm", "kill darkmux-dispatch-boundary.solo.adhoc.coder.pin"]);
@@ -1365,13 +1369,14 @@ fn auto_workspaces(rig: &Rig) -> Vec<PathBuf> {
 #[serial]
 fn a_stopped_run_keeps_what_it_wrote_and_its_error_names_the_folder() {
     own_process!();
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env().set("DARKMUX_MACHINE_ID", "bench");
     let (err, _) = stopped_run(&rig, rig.opts(), "echo partial > \"$ws/report.md\"");
     let kept = auto_workspaces(&rig);
     assert_eq!(kept.len(), 1, "the workspace the record describes is still there: {kept:?}");
     assert_eq!(fs::read_to_string(kept[0].join("report.md")).unwrap(), "partial\n");
     assert!(err.contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL), "{err}");
-    assert!(err.ends_with(&format!("; its workspace is kept at {}", kept[0].display())), "{err}");
+    assert!(err.ends_with(&format!("; its workspace is kept on bench at {}", kept[0].display())), "{err}");
     let p = payload(&rig.record("dispatch.error")).clone();
     assert_eq!(p["error"].as_str(), Some(err.as_str()), "the record names it too");
     assert_eq!(p["workspace_changes"]["files_changed"], 1);
@@ -1387,7 +1392,7 @@ fn a_stopped_run_that_wrote_only_what_the_measure_leaves_out_keeps_it() {
     assert_eq!(payload(&rig.record("dispatch.error"))["workspace_changes"]["files_changed"], 0);
     let kept = auto_workspaces(&rig);
     assert!(kept.len() == 1 && kept[0].join("node_modules/x/i.js").is_file(), "0 files counted is not nothing written: {kept:?}");
-    assert!(err.contains("its workspace is kept at"), "{err}");
+    assert!(err.contains("its workspace is kept "), "{err}");
 }
 
 #[test]
@@ -1406,6 +1411,17 @@ fn a_stopped_lab_run_leaves_no_workspace() {
 #[serial]
 fn stopping_a_run_held_for_heat_leaves_the_folder_its_resume_command_names() {
     own_process!();
+    stop_while_held_for_heat_then_resume(None);
+}
+
+#[test]
+#[serial]
+fn a_lab_run_stopped_while_held_for_heat_leaves_that_folder_too() {
+    own_process!();
+    stop_while_held_for_heat_then_resume(Some(darkmux_crew::dispatch::LabInputs::Builtin));
+}
+
+fn stop_while_held_for_heat_then_resume(lab_inputs: Option<darkmux_crew::dispatch::LabInputs>) {
     let mut rig = Rig::new();
     rig.env().set("DARKMUX_THERMAL_EPISODE_THRESHOLD", "1");
     scenario(&mut rig, r#"{"hold_ms": 600000, "thermal": {"state": "serious"}}"#);
@@ -1415,7 +1431,9 @@ fn stopping_a_run_held_for_heat_leaves_the_folder_its_resume_command_names() {
          i=0; while ! grep -rq thermal-episode-limit '{}' && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i+1)); done",
         rig.state.join("flows").display()
     );
-    let (err, _) = stopped_run(&rig, rig.opts(), &held);
+    let mut o = rig.opts();
+    o.lab_inputs = lab_inputs;
+    let (err, _) = stopped_run(&rig, o, &held);
     let hint = payload(&rests(&rig)[0])["resume_hint"].as_str().unwrap().to_string();
     let named = |flag: &str| {
         let words: Vec<&str> = hint.split(' ').collect();
@@ -1424,7 +1442,7 @@ fn stopping_a_run_held_for_heat_leaves_the_folder_its_resume_command_names() {
     };
     let workdir = named("--workdir");
     assert!(workdir.is_dir(), "the printed command names a folder that exists: {hint}");
-    assert!(err.contains("its workspace is kept at"), "{err}");
+    assert!(err.contains("its workspace is kept "), "{err}");
 
     darkmux_types::interrupt::reset_for_test();
     rig.reset_calls();
@@ -1440,7 +1458,8 @@ fn stopping_a_run_held_for_heat_leaves_the_folder_its_resume_command_names() {
 #[serial]
 fn an_inactivity_timeout_marks_stderr_and_kills_by_name() {
     own_process!();
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env().set("DARKMUX_MACHINE_ID", "bench");
     rig.container(ONE_TURN, ENVELOPE, "partial\n", 137);
     rig.fake("run-script", "sleep 6\n");
     let mut o = rig.opts();
@@ -1459,7 +1478,11 @@ fn an_inactivity_timeout_marks_stderr_and_kills_by_name() {
         res.stderr
     );
     assert!(res.stderr.contains("This dispatch's budget came from `--timeout`"), "{}", res.stderr);
-    assert!(res.stderr.ends_with("\npartial\n"), "the container's own stderr follows the marker: {}", res.stderr);
+    assert!(res.stderr.contains("\npartial\n"), "the container's own stderr follows the marker: {}", res.stderr);
+    let kept = auto_workspaces(&rig);
+    let named = format!("its workspace is kept on bench at {}", kept[0].display());
+    assert!(res.stderr.ends_with(&format!("{named}\n")), "{}", res.stderr);
+    assert!(payload(&rig.record("dispatch.error"))["stderr_excerpt"].as_str().unwrap().ends_with(&named));
     assert_eq!(bookends(&rig), vec!["dispatch.start", "dispatch.error"]);
     assert_eq!(payload(&rig.record("dispatch.error"))["exit_code"], 137);
     assert_eq!(
