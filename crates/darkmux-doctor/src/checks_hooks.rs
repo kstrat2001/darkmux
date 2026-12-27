@@ -562,6 +562,24 @@ mod tests {
         assert!(!refused.message.contains("EMPTY MATCH"), "rule 2's own flags only: {}", refused.message);
     }
 
+    /// Why: #3726.
+    #[test]
+    fn no_hook_row_prints_a_credential_from_a_rule() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let literal = darkmux_types::config::HeaderValue::Literal("Bearer s3cret".to_string());
+        let rules: Vec<HookRule> = ["http://127.0.0.1:8790/e?token=s3cret", "http://kain:s3cret@127.0.0.1:8790/e", "http://10.0.0.5/e?key=s3cret"]
+            .into_iter()
+            .map(|url| HookRule {
+                r#match: Some(HookMatch { action: Some(live_action()), ..Default::default() }),
+                http: Some(url.to_string()),
+                headers: Some([("Authorization".to_string(), literal.clone())].into()),
+                ..Default::default()
+            })
+            .collect();
+        let rows = format!("{:?}", build_hooks_check(true, "config.json", &rules, tmp.path(), std::path::Path::new(TEST_CONFIG_PATH)));
+        assert!(!rows.contains("s3cret") && rows.contains("redacted-by-darkmux"), "{rows}");
+    }
+
     /// Why: #2135.
     #[test]
     fn hooks_check_accepts_tailnet_target_and_warns_when_unsigned() {

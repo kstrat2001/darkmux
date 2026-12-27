@@ -1670,6 +1670,29 @@ fn the_skills_are_installed_before_the_question_is_asked() {
     assert!(seen, "a Ctrl-C at the question leaves the skills refreshed");
 }
 
+/// Why: #3726.
+#[test]
+fn the_engine_question_and_its_refusals_hold_no_credential_from_the_url() {
+    struct Says(Option<bool>, Vec<String>);
+    impl Confirm for Says {
+        fn confirm(&mut self, question: &str) -> Option<bool> {
+            self.1.push(question.to_string());
+            self.0
+        }
+    }
+    let gone = Path::new("/nowhere/f.json");
+    let files = EngineFiles { registry: gone, config: gone, registry_read: None, config_read: None, owned: false, named: false };
+    let found = init_engine::Found::Server { id: None, url: "http://kain:s3cret@127.0.0.1:8081/v1".into(), models: vec!["m".into()] };
+    let outcome = Outcome::Chosen { found, endpoint: Some("mine".into()), added: true, others: vec![], how: init_engine::How::Only };
+    for (answer, dry_run) in [(None, true), (Some(false), false), (None, false)] {
+        let mut says = Says(answer, Vec::new());
+        let Err(refused) = ask_to_record(&outcome, "{}", &files, "registry", dry_run, &mut says) else { panic!("not recorded") };
+        for text in says.1.iter().chain([&refused.why]) {
+            assert!(!text.contains("s3cret") && text.contains("@127.0.0.1:8081/v1"), "{text}");
+        }
+    }
+}
+
 /// Why: #3287.
 #[test]
 #[serial_test::serial]
@@ -1688,14 +1711,14 @@ fn the_configured_server_is_the_one_models_are_planned_from() {
     assert!(why.contains("the default engine `mlx` is not an endpoint in"), "{why}");
 
     let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead_url = format!("http://{}/v1", dead.local_addr().unwrap());
+    let dead_url = format!("http://kain:s3cret@{}/v1", dead.local_addr().unwrap());
     drop(dead);
     env.write_registry(&crate::init_engine::add_endpoint(EXAMPLE_PROFILES_JSON, "mlx", &dead_url).unwrap());
     let ModelsEngine::Server { models, .. } = models_engine(&report, &env.registry(), &env.config()) else {
         panic!("a server is configured")
     };
     let why = models.unwrap_err();
-    assert!(why.contains(&format!("did not answer `GET /models` at {dead_url}")), "{why}");
+    assert!(why.contains(&format!("did not answer `GET /models` at {}", redact_url(&dead_url))) && !why.contains("s3cret"), "{why}");
 
     let (base, server) = serve_models(&["m/one"], 1);
     env.write_registry(&crate::init_engine::add_endpoint(EXAMPLE_PROFILES_JSON, "mlx", &base).unwrap());

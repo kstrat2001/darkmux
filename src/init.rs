@@ -10,6 +10,7 @@ use crate::init_registry_text::{
 use crate::skills;
 use anyhow::{Context, Result, anyhow};
 use darkmux_profiles::engine;
+use darkmux_types::url_authority::redact_url;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -422,10 +423,10 @@ fn ask_to_record(
     dry_run: bool,
     confirm: &mut dyn Confirm,
 ) -> std::result::Result<(), NotRecorded> {
-    let (Some(url), Some(writes)) = (outcome.url(), engine_writes(outcome, planned, files)) else {
+    let (Some(url), Some(writes)) = (outcome.shown_url(), engine_writes(outcome, planned, files)) else {
         return Ok(());
     };
-    let question = engine_question(url, &writes);
+    let question = engine_question(&url, &writes);
     let refused = |why| Err(NotRecorded { why, url_records_it: true });
     if dry_run {
         return refused(format!("a run on a terminal would ask first: {question}"));
@@ -813,7 +814,7 @@ fn models_engine(report: &InitReport, registry_path: &Path, config_path: &Path) 
     let text = fs::read_to_string(registry_path).unwrap_or_default();
     let models = match init_engine::endpoint_url(&text, &name) {
         Some(url) => init_engine::Probe::served(&init_engine::LiveProbe, &url).map_err(|e| {
-            format!("the default engine `{name}` did not answer `GET /models` at {url} ({e:#}). Start it, then re-run `darkmux init`.")
+            format!("the default engine `{name}` did not answer `GET /models` at {} ({e:#}). Start it, then re-run `darkmux init`.", redact_url(&url))
         }),
         None => Err(format!("the default engine `{name}` is not an endpoint in {}.", registry_path.display())),
     };
@@ -1490,11 +1491,14 @@ fn claude_settings_error(path: &Path, e: darkmux_profiles::registry_write::Write
     use darkmux_profiles::registry_write::WriteError;
     match e {
         WriteError::Changed => {
-            anyhow!("{} changed while darkmux was editing it, so nothing was written; run `darkmux init` again", path.display())
+            anyhow!("{} changed while darkmux was editing it, so nothing was written; run {HOOK_COMMAND} again", path.display())
         }
         WriteError::Failed(why) => anyhow!(why),
     }
 }
+
+/// Bare `darkmux init` writes no hook.
+const HOOK_COMMAND: &str = "`darkmux init --with-hook`";
 
 /// The file's text and what it says; a missing or blank file holds no settings to lose. Why: #3982.
 fn read_claude_settings(path: &Path) -> Result<(Option<String>, Value)> {
@@ -1502,7 +1506,7 @@ fn read_claude_settings(path: &Path) -> Result<(Option<String>, Value)> {
     let value = match raw.as_deref().filter(|t| !t.trim().is_empty()) {
         None => Value::Object(Default::default()),
         Some(text) => serde_json::from_str(text).with_context(|| {
-            format!("{} is not valid JSON, so darkmux left it as it is; fix it, then run `darkmux init` again", path.display())
+            format!("{} is not valid JSON, so darkmux left it as it is; fix it, then run {HOOK_COMMAND} again", path.display())
         })?,
     };
     Ok((raw, value))
@@ -1571,20 +1575,23 @@ fn place_darkmux_hook(groups: &mut Vec<Value>, force: bool) -> HookOutcome {
 
 fn ensure_session_start_hook(settings_path: &Path, dry_run: bool, force: bool) -> Result<HookOutcome> {
     let (raw, mut value) = read_claude_settings(settings_path)?;
+    let refused = |why: &str| {
+        anyhow!("{}: {why}, so darkmux left it as it is; fix it, then run {HOOK_COMMAND} again", settings_path.display())
+    };
 
     let hooks = value
         .as_object_mut()
-        .ok_or_else(|| anyhow!("{} is not a JSON object", settings_path.display()))?
+        .ok_or_else(|| refused("the file is not a JSON object"))?
         .entry("hooks".to_string())
         .or_insert(Value::Object(Default::default()));
     let hooks_obj = hooks
         .as_object_mut()
-        .ok_or_else(|| anyhow!("{}: `hooks` is not an object", settings_path.display()))?;
+        .ok_or_else(|| refused("`hooks` is not an object"))?;
     let groups = hooks_obj
         .entry("SessionStart".to_string())
         .or_insert(Value::Array(Vec::new()))
         .as_array_mut()
-        .ok_or_else(|| anyhow!("{}: `hooks.SessionStart` is not an array", settings_path.display()))?;
+        .ok_or_else(|| refused("`hooks.SessionStart` is not an array"))?;
 
     let outcome = place_darkmux_hook(groups, force);
     if outcome != HookOutcome::AlreadyPresent && !dry_run {
@@ -2322,6 +2329,7 @@ mod tests {
                 msg.contains(&p.display().to_string()),
                 "error should name the file path: {msg}"
             );
+            assert!(msg.contains("`darkmux init --with-hook`"), "the command that was refused: {msg}");
             assert_eq!(
                 fs::read_to_string(&p).unwrap(),
                 invalid,
@@ -2347,6 +2355,21 @@ mod tests {
         assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
         let v: Value = serde_json::from_str(&fs::read_to_string(&real).unwrap()).unwrap();
         assert!(v["hooks"]["SessionStart"].is_array(), "{v}");
+    }
+
+    /// Bare `darkmux init` writes no hook, so every refusal names the flag.
+    #[test]
+    fn ensure_session_start_hook_refusals_name_the_command_to_run_again() {
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path().join("settings.json");
+        for (text, what) in [("[]", "not a JSON object"), (r#"{"hooks": []}"#, "`hooks` is not"), (r#"{"hooks": {"SessionStart": {}}}"#, "`hooks.SessionStart` is not")] {
+            fs::write(&p, text).unwrap();
+            let err = ensure_session_start_hook(&p, false, false).unwrap_err().to_string();
+            assert!(err.contains(what) && err.contains("`darkmux init --with-hook`"), "{err}");
+            assert_eq!(fs::read_to_string(&p).unwrap(), text);
+        }
+        let changed = claude_settings_error(&p, darkmux_profiles::registry_write::WriteError::Changed).to_string();
+        assert!(changed.contains("`darkmux init --with-hook`"), "{changed}");
     }
 
     /// The preflight refuses what the write would. Why: #3982.

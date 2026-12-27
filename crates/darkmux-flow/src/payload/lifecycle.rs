@@ -77,19 +77,10 @@ pub struct StepErrorPayload {
     pub stop_reason: Option<String>,
 }
 
-/// Query keys whose values are credentials, compared case-insensitively after
-/// [`normalize_query_key`] (so `api-key` and `x-api-key` are the entries below).
-const SECRET_QUERY_KEYS: [&str; 10] = [
+/// The keys hidden outside a URL, whole and exact: `session=abc` or `signal=9` in an error is to be read.
+const SECRET_KEYS: [&str; 10] = [
     "token", "access_token", "api_key", "x_api_key", "apikey", "key", "sig", "signature", "secret", "password",
 ];
-
-fn normalize_query_key(key: &str) -> String {
-    key.trim_start_matches('?')
-        .to_ascii_lowercase()
-        .replace("%5f", "_")
-        .replace("%2d", "_")
-        .replace('-', "_")
-}
 
 /// The one place a step error's cause is cleaned; `redact_url_creds` keeps the username, which
 /// for `https://token@host` is the secret: #3038 (finding F9).
@@ -104,7 +95,7 @@ fn redact_credentials(text: &str) -> String {
             out.push(word.to_string());
         } else if redact_next && !word.is_empty() {
             redact_next = false;
-            out.push("<redacted>".to_string());
+            out.push(darkmux_types::url_authority::REDACTED.to_string());
         } else {
             redact_next = redact_next || lower == "bearer" || lower == "authorization:";
             out.push(redact_word(word));
@@ -114,30 +105,25 @@ fn redact_credentials(text: &str) -> String {
 }
 
 fn redact_word(word: &str) -> String {
-    let word = match darkmux_types::url_authority::UrlAuthority::parse(word) {
-        Some(url) => format!("{}://{}", url.scheme, url.host_and_tail),
-        None => word.to_string(),
-    };
-    let mut out = String::with_capacity(word.len());
-    let mut at_key = true;
-    let mut rest = word.as_str();
-    while !rest.is_empty() {
-        let end = rest.find(['?', '&', '#']).map_or(rest.len(), |i| i + 1);
-        let (piece, next) = rest.split_at(end);
-        let body = piece.trim_end_matches(['?', '&', '#']);
-        let delimiter = &piece[body.len()..];
-        match body.split_once('=') {
-            Some((key, _)) if at_key && SECRET_QUERY_KEYS.contains(&normalize_query_key(key).as_str()) => {
-                out.push_str(key);
-                out.push_str("=<redacted>");
-            }
-            _ => out.push_str(body),
-        }
-        out.push_str(delimiter);
-        at_key = !delimiter.is_empty();
-        rest = next;
+    use darkmux_types::url_authority::{redact_query, UrlAuthority};
+    match UrlAuthority::parse(word) {
+        Some(url) => redact_query(&format!("{}://{}", url.scheme, url.host_and_tail)),
+        None => word.split_inclusive(['?', '&', '#']).map(redact_pair).collect(),
     }
-    out
+}
+
+fn redact_pair(piece: &str) -> String {
+    let pair = piece.trim_end_matches(['?', '&', '#']);
+    match pair.split_once('=') {
+        Some((key, _)) if SECRET_KEYS.contains(&normalized_key(key).as_str()) => {
+            format!("{key}={}{}", darkmux_types::url_authority::REDACTED, &piece[pair.len()..])
+        }
+        _ => piece.to_string(),
+    }
+}
+
+fn normalized_key(key: &str) -> String {
+    key.to_ascii_lowercase().replace("%5f", "_").replace("%2d", "_").replace('-', "_")
 }
 
 impl StepErrorPayload {
@@ -833,8 +819,19 @@ mod step_error_tests {
             assert!(!p.cause.contains(secret), "{secret} leaked: {}", p.cause);
         }
         assert!(p.cause.contains("https://github.com/x.git"), "{}", p.cause);
-        assert!(p.cause.contains("api_key=<redacted>&x=1"), "{}", p.cause);
+        assert!(p.cause.contains("api_key=redacted-by-darkmux&x=1"), "{}", p.cause);
         assert!(p.cause.contains("git@github.com:o/r.git"), "ssh form untouched: {}", p.cause);
+    }
+
+    #[test]
+    fn step_error_cause_hides_the_names_it_always_did_in_free_text_and_no_other() {
+        let kept = "refused (max_tokens=4096, tokens=abc) session=abc signal=9 author=k design=x my-key=1 code=5 a#session=b";
+        assert_eq!(StepErrorPayload::from_message(kept).cause, kept);
+        let p = StepErrorPayload::from_message("token=77, PassWord=a X-Api-Key=b&n=1 ?a=1&api%5Fkey=c#sig=d");
+        const R: &str = "redacted-by-darkmux";
+        assert_eq!(p.cause, format!("token={R} PassWord={R} X-Api-Key={R}&n=1 ?a=1&api%5Fkey={R}#sig={R}"));
+        let p = StepErrorPayload::from_message("GET http://h/e?session=abc&signal=9");
+        assert_eq!(p.cause, format!("GET http://h/e?session={R}&signal=9"));
     }
 
     /// Why: #3074.
@@ -862,7 +859,7 @@ mod step_error_tests {
     fn step_error_cause_redacts_a_key_split_by_a_zero_width_char() {
         let p = StepErrorPayload::from_message("GET https://h/v1?to\u{200b}ken=SECRET&x=1");
         assert!(!p.cause.contains("SECRET"), "{}", p.cause);
-        assert!(p.cause.contains("token=<redacted>&x=1"), "{}", p.cause);
+        assert!(p.cause.contains("token=redacted-by-darkmux&x=1"), "{}", p.cause);
     }
 
     /// Why: #3038 (finding F9).

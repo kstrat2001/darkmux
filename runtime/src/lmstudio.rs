@@ -1,6 +1,6 @@
 
 use anyhow::{anyhow, Context, Result};
-use darkmux_trajectory::{AuthKey, UsageCounts};
+use darkmux_trajectory::{url_authority::redact_urls_in, AuthKey, UsageCounts};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::time::Duration;
@@ -362,7 +362,7 @@ impl LmStudioClient {
     }
 
     fn auth_key(&self) -> AuthKey {
-        AuthKey::of_header(self.auth_header.as_ref().map(|(_, value)| value.as_str()))
+        AuthKey::of_header(self.auth_header.as_ref().map(|(_, value)| value.as_str())).and_url(&self.effective_chat_url())
     }
 
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
@@ -455,12 +455,16 @@ fn send_capturing_error(
         }
         Ok(resp) => Ok(resp),
         Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
+            let body = redact_urls_in(&resp.into_string().unwrap_or_default());
             Err(anyhow!(
                 "endpoint returned HTTP {code} on {phase} request: {body}"
             ))
         }
-        Err(e) => Err(anyhow!("{phase} request transport failure: {e}")),
+        // ureq names the whole URL, credentials included: #3726.
+        Err(e) => {
+            let error = redact_urls_in(&e.to_string());
+            Err(anyhow!("{phase} request transport failure: {error}"))
+        }
     }
 }
 
@@ -1206,6 +1210,23 @@ mod tests {
 
 
     /// Why: #1444.
+    /// The dispatch.error record quotes this text. Why: #3726.
+    #[test]
+    fn a_transport_error_names_the_address_and_none_of_the_urls_credentials() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let local = LmStudioClient::with_base_url(format!("http://kain:s3cret@127.0.0.1:{port}/v1"));
+        let hosted = LmStudioClient::with_base_url("http://unused/v1")
+            .with_chat_url(format!("http://127.0.0.1:{port}/v1/chat/completions?access_token=s3cret"));
+        for client in [local, hosted] {
+            let req = one_line_req();
+            let errors = [client.chat(&req).unwrap_err(), client.chat_streaming(&req).err().unwrap()];
+            for err in errors.map(|e| format!("{e:#}")) {
+                assert!(err.contains("request transport failure") && err.contains(&format!("127.0.0.1:{port}")), "{err}");
+                assert!(!err.contains("s3cret"), "{err}");
+            }
+        }
+    }
+
     #[test]
     fn a_reply_whose_usage_omits_a_count_still_parses() {
         let resp: ChatResponse = serde_json::from_str(
@@ -2740,6 +2761,26 @@ mod tests {
             let text = format!("{err:#}");
             assert!(!text.contains(ECHOED_KEY), "{text}");
             assert!(text.contains("HTTP 401") && text.contains("[redacted key]"), "{text}");
+        }
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn an_endpoint_that_echoes_the_request_never_puts_the_urls_credentials_in_an_error() {
+        let refuse = |r: &str| {
+            let r = format!("{r}\nsee http://kain:other@docs/x?room=5");
+            format!("HTTP/1.1 404 No\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r}", r.len())
+        };
+        for password in ["s3cret-123", "s3cret-1234", "s3cret-12345"] {
+            let at = echo_server(refuse).replace("http://", &format!("http://kain:{password}@"));
+            let client = LmStudioClient::with_base_url(&at)
+                .with_chat_url(format!("{at}/chat?room=5&access_token={ECHOED_KEY}"));
+            let text = format!("{:#}", client.chat(&one_line_req()).unwrap_err());
+            assert!(text.contains("HTTP 404") && text.contains("/v1/chat?room=5&") && text.contains("docs/x?room=5"), "{text}");
+            assert!(text.to_lowercase().contains("authorization: basic [redacted key]"), "{text}");
+            for secret in [ECHOED_KEY, password, "other"] {
+                assert!(!text.contains(secret), "{secret}: {text}");
+            }
         }
     }
 

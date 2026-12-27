@@ -166,6 +166,42 @@ fn engine_url_adds_v1_only_to_a_bare_host() {
     assert!(engine_url("http://").is_err());
 }
 
+/// Why: #3726.
+#[test]
+fn no_line_init_prints_holds_a_credential_from_a_url() {
+    const URL: &str = "http://kain:s3cret@127.0.0.1:8081/v1";
+    let found = || server(URL, &["m"]);
+    let chosen = |endpoint: Option<&str>, others| Outcome::Chosen {
+        found: found(), endpoint: endpoint.map(str::to_string), added: true, others, how: How::Asked,
+    };
+    let undecided = Outcome::Undecided { answering: vec![found(), found()] };
+    let mut texts: Vec<String> = [
+        chosen(Some("mine"), vec![found()]),
+        Outcome::NoneAnswering { probed: vec![URL.to_string()] },
+        Outcome::NotAnswering { url: URL.to_string(), error: format!("GET {URL}/models: refused") },
+        undecided.clone(),
+    ]
+    .iter()
+    .map(|o| o.lines(false).join("\n"))
+    .collect();
+    texts.push(undecided.unrecorded_urls(false).join(" "));
+    texts.push(chosen(None, vec![]).unrecorded_urls(true).join(" "));
+    texts.push(chosen(None, vec![]).server().unwrap().0);
+    texts.push(chosen(None, vec![]).shown_url().unwrap());
+    let mut out = Vec::new();
+    prompt_choice(true, &[found(), found()], &|_| None, &mut "\n".as_bytes(), &mut out);
+    texts.push(String::from_utf8(out).unwrap());
+    for text in texts {
+        assert!(!text.contains("s3cret") && text.contains("@127.0.0.1:8081/v1"), "{text}");
+    }
+    let err = engine_url("kain:s3cret@127.0.0.1:8081").unwrap_err();
+    assert!(!err.contains("s3cret"), "{err}");
+    assert!(!engine_url("ftp://kain:s3cret@h/v1").unwrap_err().contains("s3cret"));
+    // What a line above printed, pasted back.
+    let pasted = engine_url(&chosen(None, vec![]).shown_url().unwrap()).unwrap_err();
+    assert!(pasted.contains("printed as redacted"), "{pasted}");
+}
+
 #[test]
 fn parse_choice_reads_a_number_in_range_and_nothing_else() {
     assert_eq!(parse_choice("\n", 2), None);

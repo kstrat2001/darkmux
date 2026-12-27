@@ -128,10 +128,13 @@ pub enum ClientCode {
     /// it ends. Not `busy`, which is a dispatch's memory being held.
     WorkCopyBusy,
     /// (#3681) The push was refused because the branch on the remote has
-    /// commits this work copy lacks (409): fetch, bring them in, push again.
-    /// darkmux never forces a push.
+    /// commits this work copy lacks (409). Once its review is merged, `fetch`
+    /// and `new_task` carry this copy's own changes on; before that, they are
+    /// joined by hand with git. darkmux never forces a push.
     RemoteMoved,
-    /// (#3681) The push failed for another reason (502); `error` says git's.
+    /// (#3681) The push failed for another reason (502): `error` says git's,
+    /// or the remote's own when it declined the push (a ruleset, a hook, a
+    /// secret scan), which fetching cannot help.
     PushFailed,
     /// (#3681) The remote refused the credential for a `push` or `fetch`
     /// (502): an expired or revoked token, or none for a private
@@ -148,7 +151,9 @@ pub enum ClientCode {
     /// aborted the merge, so nothing changed; `paths` names the files.
     MergeConflict,
     /// (#3681) The work copy has uncommitted changes to tracked files (409),
-    /// so darkmux changed nothing.
+    /// so darkmux changed nothing. (#3721) Removing a workspace is refused
+    /// for untracked files too, unless an ignore rule matches them: `error`
+    /// names a few; save them, then remove it with `force`.
     Dirty,
     /// (#3681) The work copy has no remote yet (a project made from a
     /// template that was never pushed; 409).

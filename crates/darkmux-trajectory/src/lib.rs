@@ -6,6 +6,7 @@ pub mod envelope;
 pub mod event;
 pub mod fold;
 pub mod prompt_progress;
+pub mod url_authority;
 pub mod usage;
 
 pub use auth_key::AuthKey;

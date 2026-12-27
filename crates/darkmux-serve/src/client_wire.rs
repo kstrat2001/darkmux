@@ -556,6 +556,8 @@ pub struct GitMerged {
 
 /// (#3684) `new_task`: whether the work copy moved, the branch it is on
 /// now, its head, and how many commits made after the merge came along.
+/// `moved` is `false` only when there is nothing to do: the branch starts
+/// from the merge already, or was never pushed.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct GitNewTask {
     pub moved: bool,
