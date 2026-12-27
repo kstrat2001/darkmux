@@ -53,6 +53,7 @@ darkmux release.
 - **`new_task` no longer answers `moved: false` when it could not start the next task (#3720).** This happened when the review's branch changed on GitHub before the merge and was then deleted: the workspace stayed on the dead branch, and the next push brought it back. darkmux now notes at each fetch when the remote no longer has the branch, and `new_task` moves on. A branch it cannot tell to be the merged one is refused `conflict`, with what to do. A merged branch that was pushed again since now moves too. `moved: false` means only that the branch starts from that merge already, or was never pushed.
 - **A paired app's `new_task` and `merge_main` stop when git cannot say whether the workspace has uncommitted changes.** Both took that for "none", and a `new_task` that then ran into a conflict discarded the changes. `status` now reports such a workspace as `dirty`.
 - **A new workspace never deletes the history of one whose folder you moved away.** A cloned or template project keeps its repository beside its folder in `~/.darkmux/worktrees`, and a project of the same name then replaced it. A name now stays taken while its repository is there.
+- **Removing a workspace checks every branch and the stash for commits kept nowhere else, and refuses when it cannot read them.** Only the current branch was looked at, and one damaged by a crash counted as nothing to lose. A worktree with commits on no branch is refused too. A branch `new_task` left behind does not count when its changes are all in the current one.
 
 ## [5.15.1] - 2026-12-26
 

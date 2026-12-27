@@ -435,6 +435,14 @@ async fn an_unreadable_status_moves_and_discards_nothing() {
 
 // ─── #3721: what removing a workspace would lose ─────────────────────────
 
+async fn a_clone(h: &Harness, token: &str) -> (String, PathBuf) {
+    let (code, v) = call(h, post("/client/workspaces", Some(token), serde_json::json!({"repo_url": "https://github.com/o/shop"}))).await;
+    assert_eq!(code, 201, "{v}");
+    let name = v["workspace"].as_str().unwrap().to_string();
+    let ws = h.base.join(&name);
+    (name, ws)
+}
+
 /// The owner keeps using the repository of a folder they moved away.
 #[tokio::test]
 async fn a_moved_workspaces_repository_is_never_replaced() {
@@ -465,4 +473,98 @@ async fn a_failed_clone_leaves_no_repository_holding_its_name() {
     assert_eq!(code, 502, "{v}");
     assert_eq!(kept_for(&h, "fail"), Vec::<String>::new());
     assert!(!name_taken(&h.base, "fail"));
+}
+
+#[tokio::test]
+async fn a_workspace_whose_head_cannot_be_read_is_not_removable() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = a_clone(&h, &token).await;
+    let _ = run_in(&h, &token, &name, "edit").await;
+    let git_dir = crate::client_git::clone_git_dir(&h.base, &name);
+    let branch = run_git(Some(&ws), &["symbolic-ref", "HEAD"]);
+    std::fs::write(git_dir.join(&branch), "").unwrap();
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    let said = refused(code, &v, "conflict");
+    assert!(said.contains("could not read") && said.contains("force"), "{said}");
+    assert!(ws.join("made-by-run.txt").exists());
+    let (code, v) = remove_ws(&h, &token, &name, Some(serde_json::json!({"force": true}))).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+#[tokio::test]
+async fn commits_on_another_branch_or_in_the_stash_are_unsaved_too() {
+    let h = harness();
+    let token = paired(&h).await;
+    for stash in [false, true] {
+        let (name, ws) = a_clone(&h, &token).await;
+        let on = run_git(Some(&ws), &["branch", "--show-current"]);
+        std::fs::write(ws.join("README.md"), "an idea\n").unwrap();
+        if stash {
+            run_git(Some(&ws), &["stash", "push", "--quiet"]);
+        } else {
+            run_git(Some(&ws), &["switch", "--quiet", "-c", "idea"]);
+            run_git(Some(&ws), &["commit", "--quiet", "-am", "an idea"]);
+            run_git(Some(&ws), &["switch", "--quiet", &on]);
+        }
+        let (code, v) = remove_ws(&h, &token, &name, None).await;
+        let said = refused(code, &v, "unsaved_commits");
+        assert!(said.contains(if stash { "stash" } else { "idea" }), "names where: {said}");
+        let (code, v) = remove_ws(&h, &token, &name, Some(serde_json::json!({"force": true}))).await;
+        assert_eq!(code, 200, "{v}");
+    }
+}
+
+/// A tag off every branch is usually the remote's own (an old release): it refuses nothing.
+#[tokio::test]
+async fn a_tag_of_the_remotes_does_not_hold_a_workspace() {
+    let h = harness();
+    let token = paired(&h).await;
+    run_git(Some(&h.dir.path().join("fixture")), &["checkout", "--quiet", "--detach"]);
+    run_git(Some(&h.dir.path().join("fixture")), &["commit", "--quiet", "--allow-empty", "-m", "an old release"]);
+    run_git(Some(&h.dir.path().join("fixture")), &["tag", "v0"]);
+    run_git(Some(&h.dir.path().join("fixture")), &["checkout", "--quiet", "main"]);
+    let (name, ws) = a_clone(&h, &token).await;
+    assert_eq!(run_git(Some(&ws), &["tag"]), "v0");
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// `new_task` leaves the old branch behind: what it carried or GitHub merged is not lost with it.
+#[tokio::test]
+async fn a_branch_new_task_left_behind_does_not_hold_the_workspace() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    run_in(&h, &token, "site", "edit-other").await;
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    // As after a prune: only the merged main still holds the first task.
+    run_git(Some(&r.wt), &["update-ref", "-d", &format!("refs/remotes/origin/{TASK}")]);
+    let (code, v) = remove_ws(&h, &token, "site", None).await;
+    let said = refused(code, &v, "unsaved_commits");
+    assert!(!said.contains(TASK), "only the new branch holds anything: {said}");
+    r.sent();
+    let (code, v) = remove_ws(&h, &token, "site", None).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// The commits of a worktree on no branch would go with it: nothing else in the owner's checkout names them.
+#[tokio::test]
+async fn a_worktrees_commits_on_no_branch_are_unsaved() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (_mine, name, ws) = checkout_workspace(&h, &token).await;
+    run_git(Some(&ws), &["checkout", "--quiet", "--detach"]);
+    run_git(Some(&ws), &["commit", "--quiet", "--allow-empty", "-m", "on no branch"]);
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    refused(code, &v, "unsaved_commits");
+    run_git(Some(&ws), &["branch", "kept"]);
+    let (code, v) = remove_ws(&h, &token, &name, None).await;
+    assert_eq!(code, 200, "a branch holds them: {v}");
 }

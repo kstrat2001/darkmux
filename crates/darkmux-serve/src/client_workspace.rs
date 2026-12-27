@@ -1257,8 +1257,8 @@ pub fn check_removable(base: &Path, name: &str, force: bool) -> Result<(), Coded
 fn checked_removable(base: &Path, name: &str, force: bool) -> Result<(crate::client_git::WorkCopy, WorkspaceKind), Coded> {
     let wc = removable(base, name, &base.join(name))?;
     let kind = kind_of(base, name, &wc)?;
-    if kind != WorkspaceKind::Worktree {
-        refuse_unsaved(base, name, kind, &wc, force)?;
+    if !force {
+        crate::client_unsaved::refuse_unsaved(base, name, kind, &wc)?;
     }
     Ok((wc, kind))
 }
@@ -1317,39 +1317,6 @@ fn kind_of(base: &Path, name: &str, wc: &crate::client_git::WorkCopy) -> Result<
     Err(Coded::new(
         ClientCode::Forbidden,
         format!("darkmux does not recognize where workspace {name}'s repository is; refusing to remove it"),
-    ))
-}
-
-/// Why: #3536.
-fn refuse_unsaved(
-    base: &Path,
-    name: &str,
-    kind: WorkspaceKind,
-    wc: &crate::client_git::WorkCopy,
-    force: bool,
-) -> Result<(), Coded> {
-    use crate::client_git::line;
-    if force {
-        return Ok(());
-    }
-    let Some(head) = line(wc, &["rev-parse", "--verify", "--quiet", "HEAD"]) else {
-        return Ok(());
-    };
-    let saved = match kind {
-        WorkspaceKind::Template => template_commit_of(base, name).is_some_and(|first| first == head),
-        _ => line(wc, &["for-each-ref", "--count=1", "--contains", &head, "--format=%(refname)", "refs/remotes/"])
-            .is_some_and(|r| !r.is_empty()),
-    };
-    if saved {
-        return Ok(());
-    }
-    Err(Coded::new(
-        ClientCode::UnsavedCommits,
-        format!(
-            "workspace {name} holds commits that are nowhere else (its {} would go with it); save them \
-             (a PR, a backup), then remove it with force",
-            if kind == WorkspaceKind::Template { "project's history" } else { "branch" }
-        ),
     ))
 }
 
