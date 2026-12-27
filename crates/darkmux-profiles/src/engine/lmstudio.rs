@@ -44,20 +44,25 @@ impl Engine for LmStudio {
     }
 
     fn resident_ids(&self) -> Result<Vec<String>> {
-        // Bypasses `run_bounded`, so it pins its own cwd (#1863, #2534) and resolves `lms_bin()`: #1939.
+        use crate::gestalt_host::lms_host::{run_bounded, StdoutMode};
+        use darkmux_gestalt::Deadline;
+        // Bounded via `run_bounded` (pins cwd and honors caller deadline cap): #1863, #1939, #3730.
         let mut cmd = Command::new(darkmux_types::config_access::lms_bin());
-        crate::process::pin_cwd(&mut cmd);
-        let output = cmd
-            .args(["ps", "--json"])
-            .output()
-            .context("running `lms ps --json` to enumerate loaded models")?;
-        if !output.status.success() {
+        cmd.args(["ps", "--json"]);
+        let ran = run_bounded(
+            cmd,
+            "ps",
+            Deadline::from_secs(10),
+            StdoutMode::Capture,
+        )
+        .context("running `lms ps --json` to enumerate loaded models")?;
+        if !ran.status.success() {
             bail!(
                 "`lms ps --json` failed (exit {})",
-                output.status.code().unwrap_or(-1)
+                ran.status.code().unwrap_or(-1)
             );
         }
-        let body: serde_json::Value = serde_json::from_slice(&output.stdout)
+        let body: serde_json::Value = serde_json::from_str(&ran.stdout)
             .context("parsing `lms ps --json` output")?;
         let mut ids = Vec::new();
         if let Some(arr) = body.as_array() {
@@ -79,14 +84,20 @@ impl Engine for LmStudio {
     }
 
     fn version(&self) -> Option<String> {
-        // Through `lms_bin()`, so the version describes the binary that ran: #1939. `--version` is one line.
+        use crate::gestalt_host::lms_host::{run_bounded, StdoutMode};
+        use darkmux_gestalt::Deadline;
+        // Bounded via `run_bounded` so a wedged `lms --version` never leaks a child or hangs detection: #1939, #3730.
         let mut cmd = Command::new(darkmux_types::config_access::lms_bin());
-        crate::process::pin_cwd(&mut cmd);
-        cmd.arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        cmd.arg("--version");
+        run_bounded(
+            cmd,
+            "--version",
+            Deadline::from_secs(5),
+            StdoutMode::Capture,
+        )
+        .ok()
+        .filter(|r| r.status.success())
+        .map(|r| r.stdout)
     }
 
     fn ledger(&self) -> ModelLedger {
@@ -183,5 +194,38 @@ esac
             }
         }
         assert_eq!(binary, Some(("lms".to_string(), darkmux_types::config_access::Source::BuiltIn)));
+    }
+
+    /// Why: #3730.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn resident_ids_and_version_respect_caller_deadline_cap() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("lms");
+        std::fs::write(&bin, "#!/bin/sh\nsleep 6\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let prev = std::env::var_os("DARKMUX_LMS_BIN");
+        unsafe { std::env::set_var("DARKMUX_LMS_BIN", &bin) };
+        let start = std::time::Instant::now();
+        let (res_ps, res_ver) = crate::gestalt_host::lms_host::with_deadline_cap(
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(200)),
+            || {
+                let engine = crate::engine::lmstudio();
+                (engine.resident_ids(), engine.version())
+            },
+        );
+        let elapsed = start.elapsed();
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_LMS_BIN", v),
+                None => std::env::remove_var("DARKMUX_LMS_BIN"),
+            }
+        }
+        assert!(res_ps.is_err(), "wedged lms ps must time out");
+        assert!(res_ver.is_none(), "wedged lms --version must time out");
+        assert!(elapsed < std::time::Duration::from_secs(2), "must honor 200ms deadline cap, took {elapsed:?}");
     }
 }

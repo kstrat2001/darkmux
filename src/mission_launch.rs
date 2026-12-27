@@ -1889,7 +1889,8 @@ fn delivery_failed(
     let Ok(Some(task)) = outcome_task(config, real_phase_ids, tasks) else { return false };
     let statuses: Vec<NodeStatus> =
         task.step_ids.iter().filter_map(|id| steps.get(id)).map(|s| s.status).collect();
-    statuses.iter().any(|s| matches!(s, NodeStatus::Error | NodeStatus::Abandoned))
+    // Any delivering step that did not complete at finalize (Error, Abandoned, or stranded Planned) is a failure (#3742).
+    statuses.iter().any(|s| *s != NodeStatus::Complete)
 }
 
 pub(crate) fn promoted_step_body(value: serde_json::Value) -> Option<serde_json::Value> {

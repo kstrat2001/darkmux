@@ -899,8 +899,8 @@ fn stranded_reason(
     }))
 }
 
-/// (#2310) Roll every unreachable `Planned` step of the named tasks to `Abandoned` (see
-/// [`stranded_reason`]); returns the ids it abandoned.
+/// (#2310, #3742) Roll every unreachable `Planned` step of the named tasks to `Abandoned` (see
+/// [`stranded_reason`]), iterating to a fixed point so task id sort order never leaves a downstream task `Planned`.
 pub fn abandon_stranded_steps(
     task_ids: impl IntoIterator<Item = String>,
     tasks: &BTreeMap<String, Task>,
@@ -908,20 +908,28 @@ pub fn abandon_stranded_steps(
     persist: &mut dyn FnMut(&Step),
 ) -> Vec<String> {
     let at = now_unix();
+    let task_ids: Vec<String> = task_ids.into_iter().collect();
     let mut abandoned = Vec::new();
-    for task_id in task_ids {
-        let Some(task) = tasks.get(&task_id) else { continue };
-        let Some(reason) = stranded_reason(task, tasks, steps) else { continue };
-        for step_id in task.step_ids.clone() {
-            if let Some(s) = steps.get_mut(&step_id) {
-                if s.status == NodeStatus::Planned {
-                    s.status = NodeStatus::Abandoned;
-                    s.completed_ts = Some(at);
-                    s.output.get_or_insert_with(|| reason.clone());
-                    persist(s);
-                    abandoned.push(step_id);
+    loop {
+        let mut progress = false;
+        for task_id in &task_ids {
+            let Some(task) = tasks.get(task_id) else { continue };
+            let Some(reason) = stranded_reason(task, tasks, steps) else { continue };
+            for step_id in task.step_ids.clone() {
+                if let Some(s) = steps.get_mut(&step_id) {
+                    if s.status == NodeStatus::Planned {
+                        s.status = NodeStatus::Abandoned;
+                        s.completed_ts = Some(at);
+                        s.output.get_or_insert_with(|| reason.clone());
+                        persist(s);
+                        abandoned.push(step_id);
+                        progress = true;
+                    }
                 }
             }
+        }
+        if !progress {
+            break;
         }
     }
     abandoned
