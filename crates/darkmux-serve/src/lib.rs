@@ -38,6 +38,7 @@ pub mod client_remote;
 pub mod client_tailnet;
 pub mod client_trust;
 pub mod client_wire;
+pub mod client_unsaved;
 pub mod client_workspace;
 mod fleet_listener;
 /// Bounded serving every listener shares (connection caps, header deadline).

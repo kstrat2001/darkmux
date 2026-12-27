@@ -1179,7 +1179,7 @@ pub(crate) fn swept_partials(state: &ClientServerState) -> Vec<String> {
     };
     crate::client_workspace::sweep_partials(&base)
         .into_iter()
-        .map(|name| format!("darkmux client serve: removed workspace {name}'s unfinished clone (a stop interrupted it)"))
+        .map(|name| format!("darkmux client serve: removed workspace {name}'s unfinished clone or removal (a stop interrupted it)"))
         .collect()
 }
 
@@ -3296,6 +3296,8 @@ fn project_names(bot: &str) -> Vec<String> {
 fn name_taken(base: &Path, n: &str) -> bool {
     std::fs::symlink_metadata(base.join(n)).is_ok()
         || std::fs::symlink_metadata(base.join(format!(".{n}.partial"))).is_ok()
+        // Someone who moved the folder away still uses its repository. Why: #3721.
+        || std::fs::symlink_metadata(crate::client_git::clone_git_dir(base, n)).is_ok()
 }
 
 pub(crate) const TEMPLATE_BRANCH: &str = "main";
@@ -3372,8 +3374,6 @@ fn place_clone(
     let git_ref = made.git_ref;
     let partial = base.join(format!(".{name}.partial"));
     let git_dir = cg::clone_git_dir(base, name);
-    // A repository left by an earlier workspace of this name is not this one's. Why: #3916.
-    let _ = std::fs::remove_dir_all(&git_dir);
     if let Err(e) = (state.clone_repo)(url, git_ref, &partial, &git_dir) {
         let _ = std::fs::remove_dir_all(&partial);
         let _ = std::fs::remove_dir_all(&git_dir);
@@ -4129,43 +4129,47 @@ pub(crate) async fn workspace_remove_handler(
 #[derive(Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemoveBody {
-    /// Also remove what holds commits nothing else does.
+    /// Also remove what holds commits nothing else does, or uncommitted work.
     #[serde(default)]
     force: bool,
 }
 
 const PREVIEW_LETGO_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Its folder may be gone while its repository still holds the name. Why: #3721.
+fn owned_or_leftover(state: &ClientServerState, client: &ApprovedClient, name: &str) -> Result<PathBuf, Refused> {
+    let base = (state.worktrees_base)().map_err(|e| internal(anyhow!(e)))?;
+    let left = crate::client_workspace::leftover(&base, name).and_then(|_| crate::client_workspace::owner_of(&base, name));
+    match left {
+        Some(_) => Ok(base.join(name)),
+        None => owned_workspace(state, client, name),
+    }
+}
+
 fn remove_owned(state: &ClientServerState, client: &ApprovedClient, name: &str, force: bool) -> Response {
+    try_remove(state, client, name, force).map_or_else(|refused| *refused, |removed| Json(removed).into_response())
+}
+
+fn try_remove(state: &ClientServerState, client: &ApprovedClient, name: &str, force: bool) -> Result<WorkspaceRemoved, Refused> {
     use crate::client_workspace as ws;
-    let dir = match owned_workspace(state, client, name) {
-        Ok(dir) => dir,
-        Err(r) => return *r,
-    };
-    if let Some(r) = busy_copy(&state.works.lock().unwrap(), &state.holds, &dir) {
-        return *r;
+    let refused = |e: ws::Coded| refuse(status_of_code(e.code()), e.code(), e.message);
+    let dir = owned_or_leftover(state, client, name)?;
+    if let Some(busy) = busy_copy(&state.works.lock().unwrap(), &state.holds, &dir) {
+        return Err(busy);
     }
-    let base = match (state.worktrees_base)() {
-        Ok(b) => b,
-        Err(e) => return internal(anyhow!(e)),
-    };
+    let base = (state.worktrees_base)().map_err(|e| internal(anyhow!(e)))?;
     // Refused before anything is stopped: a refused removal leaves its preview running. Why: #3536.
-    if let Err(e) = ws::check_removable(&base, name, force) {
-        return err(status_of_code(e.code()), e.code(), e.message);
-    }
+    let checked = ws::check_removable(&base, name, force).map_err(refused)?;
     let preview_stopped = state.previews.stop(name);
     let wait = if preview_stopped { PREVIEW_LETGO_WAIT } else { std::time::Duration::ZERO };
-    match ws::remove_workspace_within(&base, name, force, wait) {
-        Ok(r) => Json(WorkspaceRemoved {
-            workspace: name.to_string(),
-            kind: r.kind.word().to_string(),
-            branch: r.branch,
-            branch_removed: r.branch_removed,
-            preview_stopped,
-        })
-        .into_response(),
-        Err(e) => err(status_of_code(e.code()), e.code(), e.message),
-    }
+    let r = ws::remove_checked(&base, name, force, wait, &checked).map_err(refused)?;
+    Ok(WorkspaceRemoved {
+        workspace: name.to_string(),
+        kind: r.kind.word().to_string(),
+        branch: r.branch,
+        branch_removed: r.branch_removed,
+        preview_stopped,
+    })
 }
 
 pub(crate) fn status_of_code(code: ClientCode) -> StatusCode {
@@ -4173,7 +4177,7 @@ pub(crate) fn status_of_code(code: ClientCode) -> StatusCode {
         ClientCode::BadRequest => StatusCode::BAD_REQUEST,
         ClientCode::NotFound => StatusCode::NOT_FOUND,
         ClientCode::Forbidden => StatusCode::FORBIDDEN,
-        ClientCode::Conflict | ClientCode::UnsavedCommits => StatusCode::CONFLICT,
+        ClientCode::Conflict | ClientCode::UnsavedCommits | ClientCode::Dirty => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

@@ -1804,7 +1804,8 @@ fn copy_env_from_source(recipe: &Recipe, workdir: &Path, checkout: &Path) -> Res
         }
         if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
             check_unlinked_inside(workdir, f, "env_from_source", "copy")?;
-            copy_unlinked(checkout, workdir, f).map_err(|e| format!("copying {f} from {}: {e}", checkout.display()))?;
+            let copied = copy_unlinked(checkout, workdir, f).map_err(|e| format!("copying {f} from {}: {e}", checkout.display()))?;
+            crate::client_unsaved::record_copied(workdir, f, &copied);
         }
     }
     Ok(())
@@ -1813,17 +1814,32 @@ fn copy_env_from_source(recipe: &Recipe, workdir: &Path, checkout: &Path) -> Res
 /// Each end reached from its folder's descriptor, crossing no symlink; the new file is created exclusively.
 /// Why: #3496.
 #[cfg(unix)]
-fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<()> {
+fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<String> {
     let (mut from, mode) = at::open_regular(checkout, rel)?;
     let mut to = at::create_new(workdir, rel, mode)?;
-    std::io::copy(&mut from, &mut to).map(|_| ())
+    copy_hashed(&mut from, &mut to)
+}
+
+/// The hash of exactly what was written.
+fn copy_hashed(from: &mut impl std::io::Read, to: &mut impl std::io::Write) -> std::io::Result<String> {
+    let (mut hash, mut buf) = (blake3::Hasher::new(), [0u8; 16 * 1024]);
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => return Ok(hash.finalize().to_hex().to_string()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        to.write_all(&buf[..n])?;
+        hash.update(&buf[..n]);
+    }
 }
 
 #[cfg(not(unix))]
-fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<()> {
+fn copy_unlinked(checkout: &Path, workdir: &Path, rel: &str) -> std::io::Result<String> {
     let mut write = std::fs::OpenOptions::new();
     write.write(true).create_new(true);
-    std::io::copy(&mut std::fs::File::open(checkout.join(rel))?, &mut write.open(workdir.join(rel))?).map(|_| ())
+    copy_hashed(&mut std::fs::File::open(checkout.join(rel))?, &mut write.open(workdir.join(rel))?)
 }
 
 fn first_link(root: &Path, rel: &str, with_last: bool) -> Option<PathBuf> {
