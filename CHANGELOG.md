@@ -16,12 +16,12 @@ darkmux release.
 
 ### Added
 
-- **`coder-phase` takes the coder's task at launch (#4007).** `darkmux mission launch coder-phase --param task="Fix the failing test in test/a.test.js" ...` works without a copy of the config. A copy's own `source_input` still reaches the coder, ahead of the task, and `--dry-run` shows the two together. Free text from radio and the editor panel becomes the `task`, word for word: spacing and line breaks are kept.
+- **`coder-phase` takes the coder's task at launch (#4007).** `darkmux mission launch coder-phase --param task="Fix the failing test in test/a.test.js" ...` works without a copy of the config. A copy's own `source_input` still reaches the coder, ahead of the task, and `--dry-run` shows the two together. Free text from radio and the editor panel becomes the `task`, word for word: spacing and line breaks are kept. There, inputs go before the task: `/mission launch coder-phase workdir=<new-path> branch=<name> base=main Make sure role=admin users can log in` leaves `role=admin` in the task, and darkmux says so. An option such as `dry_run=true` or `--dry-run` before the task is refused with the terminal command to use, so it never starts a real launch.
 
 ### Changed
 
 - **A `coder-phase` launch that gives the coder no task is refused (#4007).** Before, it ran with only the built-in's generic description. This also refuses a copy that has no phase `description`, or still has the built-in's, even when its work was described in a custom role. To launch one, pass `--param task="..."` or set `source_input` in the copy. A copy saved before this release must add `task` to its `inputs` before it accepts the parameter.
-- **In `/mission launch <config> [name=value ...] [text]` and radio, inputs go before the text (#4007).** From the first word that is not a declared `name=value`, everything is text, kept as typed. Before, a declared `name=value` anywhere in the text was taken out of it and set the input. This applies to every config that takes text, so an input written after the text no longer sets anything; darkmux says so when it happens. The text may now span lines, and the command you confirm shows each line break as `\n`. Text next to a declared `args=` input is refused instead of replacing it.
+- **Text next to a declared `args=` input is refused in the editor panel and radio (#4007).** Before, `/mission launch <config> args=fix the bug` passed on only "the bug". Put the whole value in quotes: `args="fix the bug"`.
 
 ### Fixed
 

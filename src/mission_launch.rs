@@ -1543,7 +1543,7 @@ fn declared_inert_input_warning(config_id: &str, name: &str, has_default: bool) 
     }
 }
 
-const LAUNCHER_FLAGS: &[&str] = &["dry_run", "force"];
+pub(crate) const LAUNCHER_FLAGS: &[&str] = &["dry_run", "force"];
 
 fn is_consumable_input(config: &MissionConfig, key: &str) -> bool {
     config.inputs.iter().any(|i| i.name == key)

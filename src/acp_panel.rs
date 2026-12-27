@@ -192,6 +192,11 @@ fn free_text_input_key(config: &MissionConfig) -> Option<&'static str> {
     }
 }
 
+/// `Some` when the text is the coder's `task`: only that is kept as typed, and only it may span lines. Why: #4007.
+fn verbatim_text_key(config: &MissionConfig) -> Option<&'static str> {
+    free_text_input_key(config).filter(|key| *key == "task")
+}
+
 fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     let declared: Vec<&str> =
         config.inputs.iter().filter(|i| !i.is_launcher_supplied()).map(|i| i.name.as_str()).collect();
@@ -205,8 +210,42 @@ fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     )
 }
 
-/// Inputs come first; from the first word that is not a declared `name=value`, everything is text, as typed. Why: #4007.
-fn split_inputs<'a>(config: &MissionConfig, rest: &'a str) -> Result<(Vec<String>, &'a str)> {
+fn split_inputs(config: &MissionConfig, rest: &str) -> Result<(Vec<String>, String)> {
+    if verbatim_text_key(config).is_none() {
+        return inputs_among_words(config, rest);
+    }
+    let (params, text) = inputs_then_text(config, rest)?;
+    refuse_launcher_option(config, first_word(text))?;
+    Ok((params, text.to_string()))
+}
+
+fn first_word(text: &str) -> &str {
+    text.split(char::is_whitespace).next().unwrap_or_default()
+}
+
+/// The rule for `args` configs: an input anywhere is an input, and the other words are joined with a space.
+fn inputs_among_words(config: &MissionConfig, rest: &str) -> Result<(Vec<String>, String)> {
+    let (mut params, mut words) = (Vec::new(), Vec::new());
+    let mut tail = rest.trim();
+    while !tail.is_empty() {
+        let after = match leading_input(config, tail)? {
+            Some((param, after)) => {
+                params.push(param);
+                after
+            }
+            None => {
+                let word = first_word(tail);
+                words.push(word);
+                &tail[word.len()..]
+            }
+        };
+        tail = after.trim_start();
+    }
+    Ok((params, words.join(" ")))
+}
+
+/// From the first word that is not a declared `name=value`, everything is text, as typed. Why: #4007.
+fn inputs_then_text<'a>(config: &MissionConfig, rest: &'a str) -> Result<(Vec<String>, &'a str)> {
     let mut params = Vec::new();
     let mut tail = rest.trim();
     while let Some((param, after)) = leading_input(config, tail)? {
@@ -216,12 +255,38 @@ fn split_inputs<'a>(config: &MissionConfig, rest: &'a str) -> Result<(Vec<String
     Ok((params, tail))
 }
 
+/// As task text, `dry_run=true` would start a real launch. Why: #4007.
+fn refuse_launcher_option(config: &MissionConfig, word: &str) -> Result<()> {
+    let Some(flag) = launcher_option(word) else { return Ok(()) };
+    bail!(
+        "`{}` is a terminal option: the panel and radio do not take it, so `{id}` was not launched. In a terminal, run \
+         `darkmux mission launch {id} ... {flag}`. If it is part of the task, put the task in quotes: `task=\"...\"`.",
+        darkmux_types::user_files::escape_text_strict(word),
+        id = config.id
+    )
+}
+
+/// The `mission launch` flag a word stands for, as the CLI defines it: `--dry-run`, or `dry_run=true`.
+fn launcher_option(word: &str) -> Option<String> {
+    let name = word.split('=').next().unwrap_or_default();
+    let long = match name.strip_prefix("--") {
+        Some(long) => long.to_string(),
+        None if word.contains('=') && crate::mission_launch::LAUNCHER_FLAGS.contains(&name) => name.replace('_', "-"),
+        None => return None,
+    };
+    let cli = <crate::cli::Cli as clap::CommandFactory>::command();
+    let launch = cli.find_subcommand("mission")?.find_subcommand("launch")?;
+    let arg = launch.get_arguments().find(|arg| arg.get_long() == Some(long.as_str()))?;
+    let value = arg.get_value_names().and_then(|names| names.first()).filter(|_| arg.get_action().takes_values());
+    Some(value.map_or_else(|| format!("--{long}"), |value| format!("--{long} <{value}>")))
+}
+
 fn declared_name<'a>(config: &MissionConfig, word: &'a str) -> Option<&'a str> {
     word.split_once('=').map(|(name, _)| name).filter(|name| is_declared_input(config, name))
 }
 
 fn leading_input<'a>(config: &MissionConfig, tail: &'a str) -> Result<Option<(String, &'a str)>> {
-    let word = tail.split(char::is_whitespace).next().unwrap_or_default();
+    let word = first_word(tail);
     let Some(name) = declared_name(config, word) else { return Ok(None) };
     let value = &tail[name.len() + 1..];
     let (value, after) = match value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
@@ -240,7 +305,7 @@ fn quoted_value<'a>(config: &MissionConfig, name: &str, quote: char, opened: &'a
     if inside.ends_with('\\') {
         bail!("`{name}=` has a backslash before a {quote} quote, but there are no escapes: the quote closes the value there, so `{}` was not launched. Use the other kind of quote around a value that holds this one.", config.id);
     }
-    let suffix = after.split(char::is_whitespace).next().unwrap_or_default();
+    let suffix = first_word(after);
     Ok((format!("{inside}{suffix}"), &after[suffix.len()..]))
 }
 
@@ -266,7 +331,7 @@ fn add_free_text(config: &MissionConfig, mut params: Vec<String>, text: &str) ->
 /// Says which words of the text look like inputs and set none. Why: #4007.
 fn kept_as_text_note(config: &MissionConfig, text: &str) -> Option<String> {
     let names: BTreeSet<&str> = text.split_whitespace().filter_map(|word| declared_name(config, word)).collect();
-    let key = free_text_input_key(config).filter(|_| !names.is_empty())?;
+    let key = verbatim_text_key(config).filter(|_| !names.is_empty())?;
     let listed = names.iter().map(|name| format!("`{name}=`")).collect::<Vec<_>>().join(", ");
     Some(format!(
         "`{key}` keeps these as part of your text, so they set no input: {listed}. To set an input, put it before the text."
@@ -277,9 +342,9 @@ fn kept_as_text_note(config: &MissionConfig, text: &str) -> Option<String> {
 pub fn plan_launch(config_id: &str, rest: &str) -> Result<LaunchPlan> {
     let loaded = crate::mission_launch::resolve_config(config_id)?;
     let (inputs, text) = split_inputs(&loaded.config, rest)?;
-    let params = add_free_text(&loaded.config, inputs, text)?;
-    refuse_control_chars(config_id, free_text_input_key(&loaded.config), &params)?;
-    let note = kept_as_text_note(&loaded.config, text);
+    let params = add_free_text(&loaded.config, inputs, &text)?;
+    refuse_control_chars(config_id, verbatim_text_key(&loaded.config), &params)?;
+    let note = kept_as_text_note(&loaded.config, &text);
     let route = if is_procedural_only(&loaded.config) { LaunchRoute::Ephemeral } else { LaunchRoute::Launch };
     Ok(LaunchPlan { config_id: config_id.to_string(), config: loaded.config, route, params, note, raw_args: rest.to_string() })
 }
@@ -308,7 +373,7 @@ fn is_refused_char(c: char, breaks_allowed: bool) -> bool {
 }
 
 /// A router's escape sequence would reach the terminal, and a bidi override would reorder the command to confirm. Why: #3923.
-/// Text may span lines: every place that shows it for a decision escapes the line breaks. Why: #4007.
+/// A task may span lines: every place that shows it for a decision escapes the line breaks. Why: #4007.
 fn refuse_control_chars(config_id: &str, text_key: Option<&str>, params: &[String]) -> Result<()> {
     for param in params {
         let (name, value) = param.split_once('=').unwrap_or((param.as_str(), ""));
@@ -1032,7 +1097,7 @@ pub(crate) mod tests {
 
     fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>> {
         let (inputs, text) = split_inputs(config, rest)?;
-        add_free_text(config, inputs, text)
+        add_free_text(config, inputs, &text)
     }
 
     fn input(name: &str) -> MissionInput {
@@ -1192,7 +1257,6 @@ pub(crate) mod tests {
             &["role=coder", "task=make sure role=admin users can log in"],
         );
         assert_mapped(&cfg, "fix the parser task=x", &["task=fix the parser task=x"]);
-        assert_mapped(&config_with(&["rules"], true), "42 rules=a", &["args=42 rules=a"]);
     }
 
     #[test]
@@ -1211,7 +1275,7 @@ pub(crate) mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn only_the_free_text_value_may_hold_newlines_and_tabs() {
+    fn only_the_task_may_hold_newlines_and_tabs() {
         for typed in ["fix a\n\tand b", "task=\"fix a\n\tand b\""] {
             assert_eq!(plan_launch("coder-phase", typed).expect(typed).params, ["task=fix a\n\tand b"]);
         }
@@ -1250,9 +1314,71 @@ pub(crate) mod tests {
     #[test]
     fn a_refusal_quotes_the_text_on_one_line() {
         let refused = map_launch_args(&config_with(&["rules"], false), "look\n\u{1b}[2Jdone").unwrap_err().to_string();
-        assert!(refused.contains("`look\\n\\u{1b}[2Jdone` was not passed on"), "{refused:?}");
+        assert!(refused.contains("`look \\u{1b}[2Jdone` was not passed on"), "{refused:?}");
         let outside = map_launch_args(&coder_phase_config(), "task=fix a\nand b").unwrap_err().to_string();
         assert!(outside.contains("`a\\nand b` is outside `task=`"), "{outside:?}");
+    }
+
+    /// The rule released before `task` existed: inputs anywhere, the other words joined. Why: #4007.
+    #[test]
+    fn a_config_that_reads_args_takes_inputs_anywhere_in_its_text() {
+        let cfg = config_with(&["rules", "cmd"], true);
+        assert_mapped(&cfg, "rules=a merge 42", &["rules=a", "args=merge 42"]);
+        assert_mapped(&cfg, "merge rules=a 42", &["rules=a", "args=merge 42"]);
+        assert_mapped(&cfg, "merge 42 rules=a", &["rules=a", "args=merge 42"]);
+        assert_mapped(&cfg, "merge cmd=\"cargo test\" 42 rules='a b'", &["cmd=cargo test", "rules=a b", "args=merge 42"]);
+        assert_mapped(&cfg, " merge\n\tx=1  42 \n", &["args=merge x=1 42"]);
+        assert_mapped(&cfg, "dry_run=true --force 42", &["args=dry_run=true --force 42"]);
+        for (typed, why) in [("42 cmd=\"cargo", "never closes"), ("42 cmd=\"a\\\" b", "no escapes")] {
+            assert!(map_launch_args(&cfg, typed).unwrap_err().to_string().contains(why), "{typed:?}");
+        }
+        let none = config_with(&["rules"], false);
+        let err = map_launch_args(&none, "look rules=a here").unwrap_err().to_string();
+        assert!(err.contains("`look here` was not passed on"), "{err}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_plan_for_a_config_that_reads_args_has_no_note_and_refuses_a_newline_in_a_value() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = HomeGuard::set(home.path());
+        let mut cfg = config_with(&["rules", "args"], true);
+        cfg.id = "reads-args".to_string();
+        write_config(home.path(), "reads-args", serde_json::to_value(&cfg).unwrap());
+        let plan = plan_launch("reads-args", "merge\nrules=a 42").expect("planned");
+        assert_eq!((plan.params, plan.note), (vec!["rules=a".to_string(), "args=merge 42".to_string()], None));
+        for (typed, input) in [("42 rules=\"a\nb\"", "`rules`"), ("args=\"a\nb\"", "`args`")] {
+            let err = plan_launch("reads-args", typed).err().expect(typed).to_string();
+            assert!(err.contains(input) && err.contains("control character"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_launcher_option_where_inputs_are_read_is_refused_naming_the_terminal_command() {
+        for (typed, word, flag) in [
+            ("branch=b dry_run=true", "dry_run=true", "--dry-run"),
+            ("dry_run=true fix it", "dry_run=true", "--dry-run"),
+            ("force=true fix it", "force=true", "--force"),
+            ("branch=b --dry-run fix it", "--dry-run", "--dry-run"),
+            ("--force=yes fix it", "--force=yes", "--force"),
+            ("--param role=coder fix it", "--param", "--param <KEY=VALUE>"),
+            ("task=\"fix it\" --dry-run", "--dry-run", "--dry-run"),
+        ] {
+            let err = map_launch_args(&coder_phase_config(), typed).unwrap_err().to_string();
+            assert!(err.starts_with(&format!("`{word}` is a terminal option")), "{typed:?}: {err}");
+            assert!(err.contains("panel and radio do not take it") && err.contains("was not launched"), "{err}");
+            assert!(err.contains(&format!("`darkmux mission launch coder-phase ... {flag}`")), "{typed:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_launcher_option_later_in_the_text_or_quoted_is_text() {
+        let cfg = coder_phase_config();
+        assert_mapped(&cfg, "make --dry-run and dry_run=true agree", &["task=make --dry-run and dry_run=true agree"]);
+        assert_mapped(&cfg, "task=\"--dry-run is broken\"", &["task=--dry-run is broken"]);
+        for typed in ["force the check", "--no-such-flag is ignored", "-- a dash", "param=x is lost"] {
+            assert_mapped(&cfg, typed, &[&format!("task={typed}")]);
+        }
     }
 
     #[test]

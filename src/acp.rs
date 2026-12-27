@@ -2163,21 +2163,19 @@ mod tests {
         assert_end_turn(&final_response);
     }
 
+    const CODER_INPUTS: &str = "workdir=/tmp/darkmux-never-made branch=b base=main";
+
     /// The router answers with two lines of text, a right-to-left letter in the first.
     #[tokio::test]
     #[serial_test::serial]
-    async fn a_routed_multi_line_text_is_noted_and_shown_on_one_line_when_asked_and_when_refused() {
+    async fn a_routed_multi_line_task_is_noted_and_shown_on_one_line_when_asked_and_when_refused() {
         let crew_tmp = tempfile::TempDir::new().unwrap();
         let _crew = EnvGuard::set("DARKMUX_HOME", crew_tmp.path());
         let flows_tmp = tempfile::TempDir::new().unwrap();
         let _flows = EnvGuard::set("DARKMUX_FLOWS_DIR", flows_tmp.path());
-        write_args_echo_fixture(crew_tmp.path(), "args-fixture", "fixture output");
-        let path = crew_tmp.path().join("mission-configs/args-fixture.json");
-        let mut config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        config["inputs"] = serde_json::json!([{"name": "rules", "required": false, "ignored": true, "ignored_reason": "test"}]);
-        std::fs::write(&path, config.to_string()).unwrap();
         let router = |_msg: &str| -> Result<String> {
-            Ok("```json\n{\"command\": \"args-fixture\", \"args\": \"look at \u{5d0}\\n--param rules=a\"}\n```".to_string())
+            let args = format!("{CODER_INPUTS} look at \u{5d0}\n--param role=a");
+            Ok(serde_json::json!({"command": "coder-phase", "args": args}).to_string())
         };
         let (mut writer, mut reader) = spawn_test_agent(router, never_answer);
         let session_id = handshake(&mut writer, &mut reader, &std::env::temp_dir()).await;
@@ -2185,12 +2183,25 @@ mod tests {
 
         let _provenance = recv_json(&mut reader).await;
         let note = recv_json(&mut reader).await;
-        assert!(chunk_text(&note).contains("`args` keeps these as part of your text, so they set no input: `rules=`."), "{note}");
-        let shown = r"darkmux mission launch args-fixture --param $'args=look at \u{5d0}\n--param rules=a'";
+        assert!(chunk_text(&note).contains("`task` keeps these as part of your text, so they set no input: `role=`."), "{note}");
+        let shown = r"darkmux mission launch coder-phase --param workdir=/tmp/darkmux-never-made --param branch=b --param base=main --param $'task=look at \u{5d0}\n--param role=a'";
         let body = answer_permission(&mut writer, &mut reader, selected("reject")).await;
         assert_eq!(body, format!("```\n{shown}\n```"));
         let refusal = recv_json(&mut reader).await;
         assert!(chunk_text(&refusal).ends_with(&format!("The command was:\n\n```\n{shown}\n```")), "{refusal}");
+        assert_end_turn(&recv_json(&mut reader).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_typed_dry_run_of_the_coder_is_refused_and_launches_nothing() {
+        let crew_tmp = tempfile::TempDir::new().unwrap();
+        let _crew = EnvGuard::set("DARKMUX_HOME", crew_tmp.path());
+        let (mut writer, mut reader) = spawn_test_agent(|_: &str| panic!("a slash command is never routed"), never_answer);
+        let session_id = handshake(&mut writer, &mut reader, &std::env::temp_dir()).await;
+        send_prompt(&mut writer, &session_id, &format!("/mission launch coder-phase {CODER_INPUTS} dry_run=true")).await;
+        let refusal = recv_json(&mut reader).await;
+        assert!(chunk_text(&refusal).starts_with("darkmux: `dry_run=true` is a terminal option"), "{refusal}");
         assert_end_turn(&recv_json(&mut reader).await);
     }
 
