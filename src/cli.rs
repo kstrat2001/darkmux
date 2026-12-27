@@ -1764,8 +1764,9 @@ pub enum ClientWorkspaceCmd {
     /// `mux/` branch once another branch holds its commits. Refused while
     /// a run, an Undo or a live preview is in it, and while it holds
     /// uncommitted work, or commits nothing else does. A clone whose
-    /// folder you deleted is removed the same way, by its name. Your own
-    /// branches are never touched.
+    /// folder is not there (deleted, moved, or on a disk that is not
+    /// mounted) is removed only with `--force`. Your own branches are
+    /// never touched.
     Rm {
         /// The workspace's name (a folder under the worktrees base).
         name: String,

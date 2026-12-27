@@ -457,9 +457,7 @@ fn fetch(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Path, args: Fe
     // Read before the fetch, which prunes when the owner's git config says so.
     let sent = sent_now(wc);
     net_ok(st, wc, ("fetched", ClientCode::FetchFailed), args.token.as_ref(), (&origin, false), &args_list)?;
-    if let Some((branch, head)) = sent {
-        note_if_gone(&(st.worktrees_base)().map_err(internal)?, name, wc, (&branch, &head));
-    }
+    note_remote(&(st.worktrees_base)().map_err(internal)?, name, wc, sent);
     Ok(status(st, name, wc, dir))
 }
 
@@ -473,22 +471,33 @@ fn sent_now(wc: &WorkCopy) -> Option<(String, String)> {
     Some((branch, head))
 }
 
+/// Pushed again, a branch the remote had dropped is there once more.
+pub(crate) fn note_push(base: &Path, name: &str, branch: &str, head: &str) {
+    use crate::client_workspace as ws;
+    ws::record_sent(base, name, branch, head);
+    let (at, gone) = (format!("{head} {branch}"), ws::gone_of(base, name));
+    ws::record_gone(base, name, &gone.into_iter().filter(|g| *g != at).collect::<Vec<_>>());
+}
+
 /// The tracking ref of a branch the remote no longer has stays, looking current, so it is noted beside the workspace.
 /// Why: #3720.
-fn note_if_gone(base: &Path, name: &str, wc: &WorkCopy, (branch, head): (&str, &str)) {
+pub(crate) fn note_remote(base: &Path, name: &str, wc: &WorkCopy, sent: Option<(String, String)>) {
     use crate::client_workspace as ws;
+    if let Some((branch, head)) = sent {
+        ws::record_sent(base, name, &branch, &sent_head(wc, &branch).unwrap_or(head));
+    }
     let fetched = std::fs::read_to_string(wc.git_dir.join("FETCH_HEAD")).unwrap_or_default();
-    let now = sent_head(wc, branch);
-    match lists_other_branches_only(&fetched, branch) {
-        true => ws::record_sent(base, name, branch, head, ws::OnRemote::Gone),
-        false => ws::record_sent(base, name, branch, now.as_deref().unwrap_or(head), ws::OnRemote::There),
+    let there = branches_in(&fetched);
+    let is_gone = |at: &String| at.split_once(' ').is_some_and(|(_, branch)| !there.contains(branch));
+    // Nothing listed says nothing.
+    if !there.is_empty() {
+        ws::record_gone(base, name, &ws::tracked_refs(wc).into_iter().filter(is_gone).collect::<Vec<_>>());
     }
 }
 
-/// git's `FETCH_HEAD`, one `<id>\t[not-for-merge]\tbranch '<name>' of <url>` for every branch the remote has.
-fn lists_other_branches_only(fetched: &str, branch: &str) -> bool {
-    let this = format!("\tbranch '{branch}' of ");
-    fetched.contains("\tbranch '") && !fetched.contains(&this)
+/// From git's `FETCH_HEAD`, one `<id>\t[not-for-merge]\tbranch '<name>' of <url>` for every branch the remote has.
+fn branches_in(fetched: &str) -> std::collections::HashSet<&str> {
+    fetched.lines().filter_map(|l| Some(l.split_once("\tbranch '")?.1.split_once("' of ")?.0)).collect()
 }
 
 fn repo_named(repo: &str) -> Option<String> {
@@ -639,7 +648,7 @@ fn push(st: &ClientServerState, name: &str, wc: &WorkCopy, args: PushArgs) -> Re
     }
     record_push(wc, &branch, &head, &remote, first)?;
     let base = (st.worktrees_base)().map_err(internal)?;
-    crate::client_workspace::record_sent(&base, name, &branch, &head, crate::client_workspace::OnRemote::There);
+    note_push(&base, name, &branch, &head);
     Ok(GitPushed { branch, head, remote, added_origin: first })
 }
 
@@ -795,6 +804,10 @@ fn is_ancestor(wc: &WorkCopy, commit: &str, of: &str) -> bool {
     client_git::run(wc, None, &["merge-base", "--is-ancestor", commit, of]).is_some()
 }
 
+fn is_here(wc: &WorkCopy, commit: &str) -> bool {
+    line(wc, &["rev-parse", "--verify", "--quiet", &format!("{commit}^{{commit}}")]).is_some()
+}
+
 /// The branch the work copy is on, as the remote last had it.
 struct Task {
     branch: String,
@@ -807,21 +820,12 @@ struct Task {
 fn task_of(st: &ClientServerState, name: &str, wc: &WorkCopy) -> Result<Option<Task>, Refused> {
     let Some(branch) = line(wc, &["branch", "--show-current"]) else { return Ok(None) };
     let base = (st.worktrees_base)().map_err(internal)?;
-    let (sent, gone) = sent_and_gone(sent_head(wc, &branch), crate::client_workspace::sent_of(&base, name, &branch));
-    Ok(Some(Task { branch, sent, gone }))
-}
-
-/// The tracking ref wins; a record of an earlier head says nothing about a later one.
-fn sent_and_gone(tracked: Option<String>, recorded: Option<(String, crate::client_workspace::OnRemote)>) -> (Option<String>, bool) {
-    match (tracked, recorded) {
-        (Some(at), Some((head, crate::client_workspace::OnRemote::Gone))) => {
-            let gone = at == head;
-            (Some(at), gone)
-        }
-        (Some(at), _) => (Some(at), false),
-        (None, Some((head, _))) => (Some(head), true),
-        (None, None) => (None, false),
-    }
+    let (tracked, recorded) = (sent_head(wc, &branch), crate::client_workspace::sent_of(&base, name, &branch));
+    let gone = match &tracked {
+        Some(at) => crate::client_workspace::gone_of(&base, name).contains(&format!("{at} {branch}")),
+        None => recorded.is_some(),
+    };
+    Ok(Some(Task { branch, sent: tracked.or(recorded), gone }))
 }
 
 /// Which task the branch holds, for the review `new_task` names. Why: #3720.
@@ -897,8 +901,8 @@ fn not_moved(wc: &WorkCopy) -> GitNewTask {
 
 fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (task, main): (&Task, &str)) -> Result<GitNewTask, Refused> {
     check_clean(wc, "it wasn't moved")?;
-    let later = to_carry(wc, merged_here(wc, &a.merged_head, task), main)?;
-    let left = line(wc, &["rev-parse", "HEAD"]).filter(|_| task.sent.as_deref().is_some_and(|s| is_ancestor(wc, &a.merged_head, s)));
+    let (later, all) = to_carry(wc, &a.merged_head, main)?;
+    let left = line(wc, &["rev-parse", "HEAD"]).filter(|_| all && was_reviewed(wc, task, &a.merged_head));
     cp::ensure_identity(wc).map_err(internal)?;
     let new = next_branch(st, name)?;
     client_git::quiet(wc, &["switch", "--quiet", "--no-track", "-c", &new, main]).map_err(|e| conflict(format!("couldn't start the next task: {e}")))?;
@@ -909,12 +913,9 @@ fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (
     Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
 }
 
-/// What the review is known here to have held: the head it merged, or what was sent when that head never came here.
-fn merged_here<'a>(wc: &WorkCopy, merged_head: &'a str, task: &'a Task) -> &'a str {
-    match line(wc, &["rev-parse", "--verify", "--quiet", &format!("{merged_head}^{{commit}}")]) {
-        Some(_) => merged_head,
-        None => task.sent.as_deref().unwrap_or(merged_head),
-    }
+/// Whether every commit [`to_carry`] left out for being in the review was on the remote.
+fn was_reviewed(wc: &WorkCopy, task: &Task, merged_head: &str) -> bool {
+    !is_here(wc, merged_head) || task.sent.as_deref().is_some_and(|sent| is_ancestor(wc, merged_head, sent))
 }
 
 fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
@@ -924,40 +925,26 @@ fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
     Ok(())
 }
 
-/// The branch's own commits, oldest first: neither what the review held nor what main holds. Why: #3718.
-fn to_carry(wc: &WorkCopy, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
-    let merges = own_commits(wc, "--merges", merged, main)?;
-    if crate::client_unsaved::adds_nothing(wc, main, "HEAD") || (merges.is_empty() && same_files(wc, merged)) {
-        return Ok(Vec::new());
+/// The branch's own commits, oldest first, neither in the review nor in main; and whether those are all of them. Only
+/// equal files prove there is nothing to carry: a merge that would change nothing also hides an undo. Why: #3718.
+fn to_carry(wc: &WorkCopy, merged: &str, main: &str) -> Result<(Vec<String>, bool), Refused> {
+    let (merges, own) = (own_commits(wc, "--merges", merged, main)?, own_commits(wc, "--no-merges", merged, main)?);
+    if same_files(wc, main) || (merges.is_empty() && same_files(wc, merged)) {
+        return Ok((Vec::new(), own.is_empty()));
     }
     merges.iter().try_for_each(|m| check_only_joins(wc, m))?;
-    after_the_rebased(wc, merged, main)
+    Ok((own, true))
 }
 
-/// GitHub's "Update branch" by rebase gives the commits the review held new ids: the first ones here with the same
-/// changes, and only as many as it holds, are those. Why: #3718.
-fn after_the_rebased(wc: &WorkCopy, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
-    let marked = |side: &str| {
-        let both = format!("{merged}...HEAD");
-        rev_list(wc, &["--topo-order", "--reverse", "--no-merges", "--cherry-mark", side, &both, &format!("^{main}")])
-    };
-    let (here, theirs) = (marked("--right-only")?, marked("--left-only")?);
-    let same = |commit: &&String| commit.starts_with('=');
-    let rebased = here.iter().take_while(same).count().min(theirs.iter().filter(same).count());
-    Ok(here.iter().skip(rebased).map(|commit| commit.trim_start_matches(['=', '+']).to_string()).collect())
-}
-
-/// What came after was undone: carrying it could only conflict. Why: #3718.
 fn same_files(wc: &WorkCopy, there: &str) -> bool {
     client_git::run(wc, None, &["diff", "--quiet", there, "HEAD"]).is_some()
 }
 
+/// A review's head that never came here leaves main alone to say what is merged.
 fn own_commits(wc: &WorkCopy, which: &str, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
-    rev_list(wc, &[which, "HEAD", &format!("^{merged}"), &format!("^{main}")])
-}
-
-fn rev_list(wc: &WorkCopy, args: &[&str]) -> Result<Vec<String>, Refused> {
-    let args: Vec<&str> = std::iter::once("rev-list").chain(args.iter().copied()).collect();
+    let (not_main, not_merged) = (format!("^{main}"), format!("^{merged}"));
+    let mut args = vec!["rev-list", "--topo-order", "--reverse", which, "HEAD", &not_main];
+    args.extend(is_here(wc, merged).then_some(not_merged.as_str()));
     let out = client_git::run_or_why(wc, None, &args).map_err(|e| conflict(format!("couldn't read the changes made after the merge: {e}")))?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
 }
@@ -1035,7 +1022,11 @@ fn carry_refusal(e: String, paths: Vec<String>) -> Refused {
     Box::new(cp::err_with(
         StatusCode::CONFLICT,
         ClientError {
-            error: format!("changes made after the merge conflict with the merged project in {} file(s), so nothing moved", paths.len()),
+            error: format!(
+                "commits on this branch that the merged project does not have conflict with it in {} file(s), so nothing \
+                 moved. If GitHub rebased the branch and nothing was changed here since, merge_main and then new_task work",
+                paths.len()
+            ),
             code: ClientCode::MergeConflict,
             holder: None,
             work_id: None,

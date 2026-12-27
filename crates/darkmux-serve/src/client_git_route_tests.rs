@@ -80,25 +80,7 @@ fn askpass_writes_the_answer_or_fails() {
 fn a_fetch_names_the_branches_the_remote_still_has() {
     let (id, url) = ("a".repeat(40), "https://github.com/o/r");
     let fetched = format!("{id}\t\tbranch 'main' of {url}\n{id}\tnot-for-merge\tbranch 'mux/a' of {url}\n{id}\tnot-for-merge\ttag 'mux/t' of {url}\n");
-    assert!(!lists_other_branches_only(&fetched, "mux/a"));
-    assert!(!lists_other_branches_only(&fetched, "main"));
-    for gone in ["mux/ab", "mux", "a", "mux/t"] {
-        assert!(lists_other_branches_only(&fetched, gone), "{gone}");
-    }
-    assert!(!lists_other_branches_only("", "mux/a"), "nothing listed says nothing");
-}
-
-#[test]
-fn a_branch_is_gone_only_as_it_was_last_sent() {
-    use crate::client_workspace::OnRemote::{Gone, There};
-    let id = |c: &str| Some(c.repeat(40));
-    let at = |c: &str, on| id(c).map(|i| (i, on));
-    assert_eq!(sent_and_gone(None, None), (None, false), "never sent");
-    assert_eq!(sent_and_gone(id("a"), None), (id("a"), false));
-    assert_eq!(sent_and_gone(id("a"), at("a", There)), (id("a"), false));
-    assert_eq!(sent_and_gone(id("a"), at("a", Gone)), (id("a"), true));
-    assert_eq!(sent_and_gone(id("b"), at("a", Gone)), (id("b"), false), "sent again since");
-    assert_eq!(sent_and_gone(None, at("a", There)), (id("a"), true), "pruned");
+    assert_eq!(branches_in(&fetched), ["main", "mux/a"].into(), "and no tag");
 }
 
 // ─── A push that failed (#3719) ──────────────────────────────────────────

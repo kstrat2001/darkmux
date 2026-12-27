@@ -776,7 +776,10 @@ mod tests {
         assert!(!here.base.join("hcr").exists() && !here.base.join(".hcr.git").exists());
         real_clone(&here, "deleted");
         std::fs::remove_dir_all(here.base.join("deleted")).unwrap();
-        let (code, out, err) = verb(&here, rm("deleted"), "");
+        let (code, _, err) = verb(&here, rm("deleted"), "");
+        assert!(code == 1 && err.contains("moved") && err.contains("force"), "{err}");
+        let force = ClientCmd::Workspace { sub: crate::cli::ClientWorkspaceCmd::Rm { name: "deleted".into(), force: true } };
+        let (code, out, err) = verb(&here, force, "");
         assert_eq!((code, out.as_str()), (0, "removed clone workspace deleted; branch mux/app-abc123 removed\n"), "{err}");
         assert!(!here.base.join(".deleted.git").exists(), "its name is free");
         let (code, _, err) = verb(&here, rm("handmade"), "");

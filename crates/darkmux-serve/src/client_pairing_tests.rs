@@ -11077,7 +11077,7 @@ async fn git_push_sends_the_branch_and_status_then_shows_nothing_ahead() {
     assert_eq!((s["result"]["ahead"].clone(), s["result"]["behind"].clone()), (serde_json::json!(0), serde_json::json!(0)), "{s}");
     assert_eq!(s["result"]["upstream"]["ref"], "origin/mux/test-abc123");
     let sent = crate::client_workspace::sent_of(&h.base, "site", "mux/test-abc123");
-    assert_eq!(sent, Some((head, crate::client_workspace::OnRemote::There)), "(#3720) kept beside the workspace too");
+    assert_eq!(sent, Some(head), "(#3720) kept beside the workspace too");
 }
 
 #[tokio::test]

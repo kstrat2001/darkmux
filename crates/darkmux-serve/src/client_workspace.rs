@@ -940,23 +940,9 @@ fn sent_record(base: &Path, name: &str) -> PathBuf {
     base.join(format!(".{name}.sent"))
 }
 
-/// Whether the remote still had a sent branch when darkmux last looked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OnRemote {
-    There,
-    Gone,
-}
-
-/// The branch last sent, at which commit: git's tracking ref alone is lost to a prune, and outlives the branch without
-/// one. A record that cannot be written is only logged: `new_task` then refuses rather than guesses. Why: #3720.
-pub fn record_sent(base: &Path, name: &str, branch: &str, head: &str, on: OnRemote) {
-    use std::io::Write;
-    forget_sent(base, name);
-    let word = if on == OnRemote::Gone { "gone" } else { "there" };
-    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(sent_record(base, name));
-    if let Err(e) = made.and_then(|mut f| writeln!(f, "{head} {word} {branch}")) {
-        eprintln!("darkmux client serve: workspace {name}: recording what {branch} was last sent at: {e}");
-    }
+/// The branch last sent, at which commit: git's tracking ref alone is lost to a prune. Why: #3720.
+pub fn record_sent(base: &Path, name: &str, branch: &str, head: &str) {
+    record_lines(&sent_record(base, name), &[format!("{head} {branch}")]);
 }
 
 pub fn forget_sent(base: &Path, name: &str) {
@@ -964,51 +950,61 @@ pub fn forget_sent(base: &Path, name: &str) {
 }
 
 /// One of another branch is no record of this one.
-pub fn sent_of(base: &Path, name: &str, branch: &str) -> Option<(String, OnRemote)> {
-    let (of, head, on) = last_sent(base, name)?;
-    (of == branch).then_some((head, on))
+pub fn sent_of(base: &Path, name: &str, branch: &str) -> Option<String> {
+    let lines = recorded_lines(&sent_record(base, name));
+    let (head, of) = lines.first()?.split_once(' ')?;
+    (of == branch && is_commit_sha(head)).then(|| head.to_string())
 }
 
-/// The branch, the commit and whether the remote still had it.
-pub(crate) fn last_sent(base: &Path, name: &str) -> Option<(String, String, OnRemote)> {
-    parse_sent(&plain_text(&sent_record(base, name))?)
+fn gone_record(base: &Path, name: &str) -> PathBuf {
+    base.join(format!(".{name}.gone"))
 }
 
-fn parse_sent(text: &str) -> Option<(String, String, OnRemote)> {
-    let (head, rest) = text.trim_end_matches('\n').split_once(' ')?;
-    let (word, branch) = rest.split_once(' ')?;
-    let on = [("gone", OnRemote::Gone), ("there", OnRemote::There)].into_iter().find(|(w, _)| *w == word)?.1;
-    is_commit_sha(head).then(|| (branch.to_string(), head.to_string(), on))
+/// The tracking refs of branches the remote had dropped when darkmux last fetched, as [`tracked_refs`] lists them: git
+/// keeps such a ref, but there is no copy behind it. Why: #3720, #3721.
+pub(crate) fn record_gone(base: &Path, name: &str, gone: &[String]) {
+    record_lines(&gone_record(base, name), gone);
 }
 
-/// A link is no record.
-fn plain_text(path: &Path) -> Option<String> {
-    let plain = std::fs::symlink_metadata(path).ok()?.is_file();
-    plain.then(|| std::fs::read_to_string(path).ok()).flatten()
+pub(crate) fn gone_of(base: &Path, name: &str) -> Vec<String> {
+    recorded_lines(&gone_record(base, name))
+}
+
+/// `<commit> <branch>` of each branch of the remote's, as last seen here.
+pub(crate) fn tracked_refs(wc: &crate::client_git::WorkCopy) -> Vec<String> {
+    let args = ["for-each-ref", "--format=%(objectname) %(refname:lstrip=3)", "refs/remotes/origin/"];
+    let refs = crate::client_git::line(wc, &args).unwrap_or_default();
+    refs.lines().map(str::to_string).collect()
 }
 
 fn left_record(base: &Path, name: &str) -> PathBuf {
     base.join(format!(".{name}.left"))
 }
 
-/// `new_task` left a branch at `tip`: the review held its commits, or they were carried on. One it cannot record is
-/// taken for unsaved work, so a removal asks. Why: #3721.
+/// `new_task` left a branch at `tip`, and every commit of it was in the review, in main, or carried on. Why: #3721.
 pub(crate) fn record_left(base: &Path, name: &str, tip: &str) {
-    use std::io::Write;
-    let tips: String = left_tips(base, name).into_iter().chain([tip.to_string()]).map(|t| t + "\n").collect();
-    forget_left(base, name);
-    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(left_record(base, name));
-    if let Err(e) = made.and_then(|mut f| f.write_all(tips.as_bytes())) {
-        eprintln!("darkmux client serve: workspace {name}: recording that {tip} was carried on: {e}");
-    }
+    let tips: Vec<String> = left_tips(base, name).into_iter().chain([tip.to_string()]).collect();
+    record_lines(&left_record(base, name), &tips);
 }
 
 pub(crate) fn left_tips(base: &Path, name: &str) -> Vec<String> {
-    plain_text(&left_record(base, name)).unwrap_or_default().lines().map(str::to_string).collect()
+    recorded_lines(&left_record(base, name))
 }
 
-fn forget_left(base: &Path, name: &str) {
-    let _ = std::fs::remove_file(left_record(base, name));
+/// Never through a link. One that cannot be written is only logged: what it would have shown is then not known.
+fn record_lines(path: &Path, lines: &[String]) {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(path);
+    if let Err(e) = made.and_then(|mut f| lines.iter().try_for_each(|l| writeln!(f, "{l}"))) {
+        eprintln!("darkmux client serve: writing {}: {e}", path.display());
+    }
+}
+
+fn recorded_lines(path: &Path) -> Vec<String> {
+    let plain = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
+    let text = plain.then(|| std::fs::read_to_string(path).ok()).flatten();
+    text.unwrap_or_default().lines().map(str::to_string).collect()
 }
 
 fn recorded_source(base: &Path, name: &str) -> Option<PathBuf> {
@@ -1275,7 +1271,7 @@ pub fn remove_workspace_within(base: &Path, name: &str, force: bool, wait: Durat
 pub fn remove_checked(base: &Path, name: &str, force: bool, wait: Duration, checked: &Checked) -> Result<Removal, Coded> {
     let dir = base.join(name);
     let held = hold_alone_within(base, name, wait)?;
-    let (wc, kind) = found(base, name)?;
+    let (wc, kind) = found(base, name, force)?;
     if !force && !checked.0.as_ref().is_some_and(|seen| seen.still_so(base, name, &wc)) {
         crate::client_unsaved::refuse_loss(base, name, kind, &wc)?;
     }
@@ -1285,8 +1281,8 @@ pub fn remove_checked(base: &Path, name: &str, force: bool, wait: Duration, chec
             remove_cloned(base, name, &dir).map(|()| branch.is_some())
         }
         WorkspaceKind::Worktree => {
-            let lost = crate::client_unsaved::lost_copy(base, name, &wc);
-            remove_worktree_of(&wc, &dir, branch.as_deref(), (force, lost.as_deref()))
+            let lost = crate::client_unsaved::lost_copies(base, name, &wc);
+            remove_worktree_of(&wc, &dir, branch.as_deref(), (force, &lost))
         }
     }
     .map_err(|e| Coded::new(ClientCode::Internal, format!("removing workspace {name}: {e}")))?;
@@ -1297,7 +1293,7 @@ pub fn remove_checked(base: &Path, name: &str, force: bool, wait: Duration, chec
 
 /// Never refuses for what is using it, so a caller decides before stopping anything. Why: #3536.
 pub fn check_removable(base: &Path, name: &str, force: bool) -> Result<Checked, Coded> {
-    let (wc, kind) = found(base, name)?;
+    let (wc, kind) = found(base, name, force)?;
     if force {
         return Ok(Checked(None));
     }
@@ -1307,17 +1303,27 @@ pub fn check_removable(base: &Path, name: &str, force: bool) -> Result<Checked, 
 /// What [`check_removable`] let through, as it was then.
 pub struct Checked(Option<crate::client_unsaved::Seen>);
 
-fn found(base: &Path, name: &str) -> Result<(crate::client_git::WorkCopy, WorkspaceKind), Coded> {
+fn found(base: &Path, name: &str, force: bool) -> Result<(crate::client_git::WorkCopy, WorkspaceKind), Coded> {
     let wc = match leftover(base, name) {
-        Some(wc) => wc,
+        Some(wc) if force => wc,
+        Some(_) => {
+            return Err(Coded::new(
+                ClientCode::Conflict,
+                format!(
+                    "workspace {name}'s folder is not there, but its repository is, with any commits not pushed. If the \
+                     folder was moved, or is on a disk that is not mounted, removing this ends that copy's git history; \
+                     to remove it, use force"
+                ),
+            ))
+        }
         None => removable(base, name, &base.join(name))?,
     };
     let kind = kind_of(base, name, &wc)?;
     Ok((wc, kind))
 }
 
-/// A clone's repository whose folder is gone: moved away, deleted by hand, or half removed. It is its own work tree
-/// here, since git runs in one. Why: #3721.
+/// A clone's repository whose folder is not there: moved, deleted by hand, on a disk that is not mounted, or half
+/// removed. It is its own work tree here, since git runs in one. Why: #3721.
 pub(crate) fn leftover(base: &Path, name: &str) -> Option<crate::client_git::WorkCopy> {
     let folder = std::fs::symlink_metadata(base.join(name));
     if !valid_name(name) || !folder.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
@@ -1402,7 +1408,7 @@ fn remove_worktree_of(
     wc: &crate::client_git::WorkCopy,
     dir: &Path,
     branch: Option<&str>,
-    (force, lost): (bool, Option<&str>),
+    (force, lost): (bool, &[String]),
 ) -> std::io::Result<bool> {
     let Some(common) = wc.git_dir.parent().and_then(Path::parent).map(Path::to_path_buf) else {
         return Ok(false);
@@ -1427,12 +1433,12 @@ fn remove_worktree_of(
     Ok(deleted.is_ok_and(|o| o.status.success()))
 }
 
-/// `lost` is a tracking ref with no copy behind it.
-fn held_elsewhere(git: &darkmux_types::host_git::HostGit, branch: &str, lost: Option<&str>) -> bool {
-    let lost = lost.map(|l| format!("refs/remotes/{l}"));
+/// `lost` are tracking refs with no copy behind them.
+fn held_elsewhere(git: &darkmux_types::host_git::HostGit, branch: &str, lost: &[String]) -> bool {
+    let kept = |r: &str| !r.starts_with("refs/heads/mux/") && !r.strip_prefix("refs/remotes/").is_some_and(|r| lost.iter().any(|l| l == r));
     let tip = format!("refs/heads/{branch}");
     git.stdout(&["for-each-ref", "--contains", &tip, "--format=%(refname)", "refs/heads/", "refs/remotes/"])
-        .is_some_and(|refs| refs.lines().any(|r| !r.starts_with("refs/heads/mux/") && Some(r) != lost.as_deref()))
+        .is_some_and(|refs| refs.lines().any(kept))
 }
 
 fn forget_records(base: &Path, name: &str) {
@@ -1440,7 +1446,8 @@ fn forget_records(base: &Path, name: &str) {
     forget_bot(base, name);
     forget_owner(base, name);
     forget_sent(base, name);
-    forget_left(base, name);
+    let _ = std::fs::remove_file(left_record(base, name));
+    let _ = std::fs::remove_file(gone_record(base, name));
     crate::client_git::forget_git_dir(base, name);
     let _ = remove_entry(&base.join(format!(".{name}.partial")));
 }
