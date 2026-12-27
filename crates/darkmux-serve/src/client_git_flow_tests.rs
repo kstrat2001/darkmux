@@ -432,3 +432,37 @@ async fn an_unreadable_status_moves_and_discards_nothing() {
     assert_eq!((r.branch().as_str(), r.head()), (TASK, before));
     assert_eq!(std::fs::read_to_string(r.wt.join("other.txt")).unwrap(), "by hand\n", "the hand edit is kept");
 }
+
+// ─── #3721: what removing a workspace would lose ─────────────────────────
+
+/// The owner keeps using the repository of a folder they moved away.
+#[tokio::test]
+async fn a_moved_workspaces_repository_is_never_replaced() {
+    let h = harness();
+    let token = paired(&h).await;
+    for template in [false, true] {
+        let ask = || post("/client/workspaces", Some(&token), serde_json::json!({"repo_url": HCR, "template": template, "bot": "Bakery"}));
+        let (code, v) = call(&h, ask()).await;
+        assert_eq!(code, 201, "{v}");
+        let name = v["workspace"].as_str().unwrap().to_string();
+        let _ = run_in(&h, &token, &name, "edit").await;
+        let kept = h.dir.path().join(format!("moved-{name}"));
+        std::fs::rename(h.base.join(&name), &kept).unwrap();
+        let head = run_git(Some(&kept), &["rev-parse", "HEAD"]);
+        let (code, v) = call(&h, ask()).await;
+        assert_eq!(code, 201, "{v}");
+        assert_ne!(v["workspace"], name.as_str(), "its name is still taken");
+        assert_eq!(run_git(Some(&kept), &["rev-parse", "HEAD"]), head, "its history is all there");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_clone_leaves_no_repository_holding_its_name() {
+    let h = harness();
+    let token = paired(&h).await;
+    let ask = |url: &str| post("/client/workspaces", Some(&token), serde_json::json!({"repo_url": url}));
+    let (code, v) = call(&h, ask("https://github.com/o/fail")).await;
+    assert_eq!(code, 502, "{v}");
+    assert_eq!(kept_for(&h, "fail"), Vec::<String>::new());
+    assert!(!name_taken(&h.base, "fail"));
+}

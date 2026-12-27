@@ -3296,6 +3296,8 @@ fn project_names(bot: &str) -> Vec<String> {
 fn name_taken(base: &Path, n: &str) -> bool {
     std::fs::symlink_metadata(base.join(n)).is_ok()
         || std::fs::symlink_metadata(base.join(format!(".{n}.partial"))).is_ok()
+        // Someone who moved the folder away still uses its repository. Why: #3721.
+        || std::fs::symlink_metadata(crate::client_git::clone_git_dir(base, n)).is_ok()
 }
 
 pub(crate) const TEMPLATE_BRANCH: &str = "main";
@@ -3372,8 +3374,6 @@ fn place_clone(
     let git_ref = made.git_ref;
     let partial = base.join(format!(".{name}.partial"));
     let git_dir = cg::clone_git_dir(base, name);
-    // A repository left by an earlier workspace of this name is not this one's. Why: #3916.
-    let _ = std::fs::remove_dir_all(&git_dir);
     if let Err(e) = (state.clone_repo)(url, git_ref, &partial, &git_dir) {
         let _ = std::fs::remove_dir_all(&partial);
         let _ = std::fs::remove_dir_all(&git_dir);
