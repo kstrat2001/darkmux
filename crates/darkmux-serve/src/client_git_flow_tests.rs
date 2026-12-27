@@ -790,3 +790,326 @@ async fn a_populated_submodule_is_not_called_clean() {
     let (code, v) = remove_ws(&h, &token, &name, None).await;
     assert_eq!(code, 200, "one never checked out holds nothing: {v}");
 }
+
+// ─── What a review of these found ────────────────────────────────────────
+
+/// Main as the review left it, brought in, then partly undone by hand: the undo is a change like any other.
+#[tokio::test]
+async fn new_task_carries_an_undo_of_what_main_brought() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    r.merges(TASK, "--squash");
+    let merge_sha = r.commits("main", "extra.txt", "main's\n");
+    done(&h, &token, "fetch").await;
+    done(&h, &token, "merge_main").await;
+    run_git(Some(&r.wt), &["rm", "--quiet", "extra.txt"]);
+    run_git(Some(&r.wt), &["commit", "--quiet", "-m", "without the extra"]);
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert!(!r.wt.join("extra.txt").exists());
+}
+
+/// A commit on GitHub, the merge, then one more push there: a fetch brings the merged head, but only in the remote's.
+#[tokio::test]
+async fn new_task_moves_when_the_remote_branch_went_on_after_the_merge() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    r.sent();
+    let merged_head = r.commits(TASK, "suggested.txt", "a reviewer's\n");
+    let merge_sha = r.merges(TASK, "--squash");
+    r.commits(TASK, "late.txt", "too late\n");
+    run_in(&h, &token, "site", "edit-other").await;
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha);
+}
+
+/// GitHub's "Update branch" by rebase gives the sent commits new ids.
+#[tokio::test]
+async fn new_task_does_not_carry_what_the_review_held_rebased() {
+    for later in [0, 1] {
+        let h = harness();
+        let token = paired(&h).await;
+        let r = remote_of(&h, "site");
+        run_in(&h, &token, "site", "edit-readme").await;
+        run_in(&h, &token, "site", "edit-readme-again").await;
+        r.sent();
+        r.commits("main", "extra.txt", "main's\n");
+        let merged_head = r.on_remote(TASK, |at| {
+            run_git(Some(at), &["rebase", "--quiet", "origin/main"]);
+        });
+        let merge_sha = r.merges(TASK, "--squash");
+        if later == 1 {
+            run_in(&h, &token, "site", "edit-other").await;
+        }
+        done(&h, &token, "fetch").await;
+        let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+        moved(code, &v, later);
+        assert_eq!(run_git(Some(&r.wt), &["rev-list", "--count", &format!("{merge_sha}..HEAD")]), later.to_string());
+    }
+}
+
+/// Undone and made again after the merge: the same change as one the review held, but not that one.
+#[tokio::test]
+async fn new_task_carries_a_change_made_again_after_a_rebased_review_undid_it() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-other").await;
+    run_git(Some(&r.wt), &["revert", "--no-edit", "HEAD"]);
+    run_in(&h, &token, "site", "edit-readme").await;
+    r.sent();
+    r.commits("main", "extra.txt", "main's\n");
+    let merged_head = r.on_remote(TASK, |at| {
+        run_git(Some(at), &["rebase", "--quiet", "origin/main"]);
+    });
+    let merge_sha = r.merges(TASK, "--squash");
+    run_in(&h, &token, "site", "edit-other").await;
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_eq!(std::fs::read_to_string(r.wt.join("other.txt")).unwrap(), "tweak\n");
+}
+
+/// git found the conflict, a person settled it: that is a change of the merge's own, whatever git is installed.
+#[tokio::test]
+async fn new_task_says_that_a_conflict_was_settled_in_a_merge() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    r.merges(TASK, "--squash");
+    let merge_sha = r.commits("main", "README.md", "main's own\n");
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    done(&h, &token, "fetch").await;
+    let out = std::process::Command::new("git").current_dir(&r.wt).args(["merge", "origin/main"]).output().unwrap();
+    assert!(!out.status.success(), "it conflicts");
+    std::fs::write(r.wt.join("README.md"), "settled by hand\n").unwrap();
+    run_git(Some(&r.wt), &["commit", "--quiet", "-am", "Merge by hand"]);
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    let said = refused(code, &v, "conflict");
+    assert!(said.contains("holds changes of its own") && !said.contains("git 2.38"), "{said}");
+}
+
+/// Deleted by hand, or by a removal that stopped halfway: the repository beside it is left, and holds the name.
+#[tokio::test]
+async fn a_workspace_whose_folder_is_gone_can_still_be_removed() {
+    let h = harness();
+    let token = paired(&h).await;
+    for template in [false, true] {
+        let ask = || post("/client/workspaces", Some(&token), serde_json::json!({"repo_url": "https://github.com/o/shop", "template": template, "bot": "Bakery"}));
+        for committed in [false, true] {
+            let (code, v) = call(&h, ask()).await;
+            assert_eq!(code, 201, "{v}");
+            let name = v["workspace"].as_str().unwrap().to_string();
+            if committed {
+                let _ = run_in(&h, &token, &name, "edit").await;
+            }
+            std::fs::remove_dir_all(h.base.join(&name)).unwrap();
+            assert!(name_taken(&h.base, &name), "someone may have moved it");
+            if committed {
+                let (code, v) = remove_ws(&h, &token, &name, None).await;
+                refused(code, &v, "unsaved_commits");
+            }
+            let (code, v) = remove_ws(&h, &token, &name, committed.then(|| serde_json::json!({"force": true}))).await;
+            assert_eq!((code, v["kind"].as_str()), (200, Some(if template { "template" } else { "clone" })), "{v}");
+            assert_eq!(kept_for(&h, &name), Vec::<String>::new());
+            assert!(!name_taken(&h.base, &name));
+            let (code, v) = remove_ws(&h, &token, &name, None).await;
+            assert_eq!(code, 404, "{v}");
+        }
+    }
+}
+
+/// Nothing is removed through a link, nor for a name no app's workspace had.
+#[tokio::test]
+async fn a_leftover_that_is_a_link_or_nobodys_is_not_removed() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = a_clone(&h, &token).await;
+    std::fs::remove_dir_all(ws).unwrap();
+    let git_dir = crate::client_git::clone_git_dir(&h.base, &name);
+    let elsewhere = h.dir.path().join("elsewhere.git");
+    std::fs::rename(&git_dir, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &git_dir).unwrap();
+    let force = || Some(serde_json::json!({"force": true}));
+    let (code, v) = remove_ws(&h, &token, &name, force()).await;
+    assert_eq!(code, 404, "{v}");
+    std::fs::create_dir(crate::client_git::clone_git_dir(&h.base, "nobodys")).unwrap();
+    let (code, v) = remove_ws(&h, &token, "nobodys", force()).await;
+    assert_eq!(code, 404, "{v}");
+    assert!(elsewhere.join("HEAD").exists() && h.base.join(".nobodys.git").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_removal_that_stopped_halfway_is_finished_by_the_next_start_or_the_next_try() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let token = paired(&h).await;
+    let force = || Some(serde_json::json!({"force": true}));
+    for by_sweep in [true, false] {
+        let (name, ws) = a_clone(&h, &token).await;
+        std::fs::create_dir(ws.join("closed")).unwrap();
+        std::fs::write(ws.join("closed/file"), "x").unwrap();
+        std::fs::set_permissions(ws.join("closed"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (code, v) = remove_ws(&h, &token, &name, force()).await;
+        assert_eq!(code, 500, "{v}");
+        assert!(!ws.exists(), "never half a workspace");
+        let left = h.base.join(format!(".{name}.partial/closed"));
+        std::fs::set_permissions(left, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if by_sweep {
+            assert_eq!(crate::client_workspace::sweep_partials(&h.base), [name.as_str()]);
+        } else {
+            let (code, v) = remove_ws(&h, &token, &name, force()).await;
+            assert_eq!(code, 200, "{v}");
+        }
+        assert_eq!(kept_for(&h, &name), Vec::<String>::new());
+    }
+}
+
+/// The first task's later commit was carried and merged with the second; a third edits the same line. `together`: the
+/// second task edits it again itself, so no state of main ever held the carried one.
+#[tokio::test]
+async fn a_carried_commit_that_was_merged_does_not_hold_the_workspace() {
+    for together in [false, true] {
+        let h = harness();
+        let token = paired(&h).await;
+        let r = remote_of(&h, "site");
+        std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+        run_in(&h, &token, "site", "edit-other").await;
+        let merged_head = r.sent();
+        let merge_sha = r.merges(TASK, "--squash");
+        run_in(&h, &token, "site", "edit-readme").await;
+        done(&h, &token, "fetch").await;
+        let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+        moved(code, &v, 1);
+        if !together {
+            let (merged_head, merge_sha) = (r.sent(), r.merges(&r.branch(), "--squash"));
+            done(&h, &token, "fetch").await;
+            let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+            moved(code, &v, 0);
+        }
+        run_in(&h, &token, "site", "edit-readme-again").await;
+        r.sent();
+        r.merges(&r.branch(), "--squash");
+        done(&h, &token, "fetch").await;
+        let (code, v) = remove_ws(&h, &token, "site", None).await;
+        assert_eq!(code, 200, "everything was merged (together: {together}): {v}");
+        assert_eq!(kept_for(&h, "site"), Vec::<String>::new());
+    }
+}
+
+/// The remote dropped the branch without merging it: git's tracking ref is all that still names the commits.
+#[tokio::test]
+async fn a_branch_the_remote_dropped_unmerged_holds_the_workspace() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-readme").await;
+    r.sent();
+    r.commits("main", "README.md", "main's own\n");
+    r.deletes(TASK);
+    done(&h, &token, "fetch").await;
+    let (code, v) = remove_ws(&h, &token, "site", None).await;
+    assert!(refused(code, &v, "unsaved_commits").contains(TASK), "{v}");
+}
+
+/// Its files match main's, since it undid its own change, but main never took it.
+#[tokio::test]
+async fn a_dropped_branch_that_changes_nothing_is_not_called_merged() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-readme").await;
+    run_git(Some(&r.wt), &["revert", "--no-edit", "HEAD"]);
+    r.sent();
+    r.commits("main", "README.md", "main's own\n");
+    r.deletes(TASK);
+    done(&h, &token, "fetch").await;
+    let (code, v) = remove_ws(&h, &token, "site", None).await;
+    refused(code, &v, "unsaved_commits");
+}
+
+/// Squash-merged and deleted, as GitHub does by itself, and main has since changed the same line.
+#[tokio::test]
+async fn a_branch_the_remote_dropped_once_merged_does_not_hold_the_workspace() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-readme").await;
+    r.sent();
+    r.commits("main", "extra.txt", "main's\n");
+    r.merges(TASK, "--squash");
+    r.commits("main", "README.md", "main's own\n");
+    r.deletes(TASK);
+    done(&h, &token, "fetch").await;
+    let (code, v) = remove_ws(&h, &token, "site", None).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+#[tokio::test]
+async fn a_worktrees_branch_the_remote_dropped_stays_in_the_owners_checkout() {
+    use crate::client_workspace::{record_sent, OnRemote};
+    let h = harness();
+    let token = paired(&h).await;
+    for (on, gone_too) in [(OnRemote::There, true), (OnRemote::Gone, false)] {
+        let (mine, name, ws) = checkout_workspace(&h, &token).await;
+        run_git(Some(&ws), &["commit", "--quiet", "--allow-empty", "-m", "sent once"]);
+        let (branch, head) = (run_git(Some(&ws), &["branch", "--show-current"]), run_git(Some(&ws), &["rev-parse", "HEAD"]));
+        run_git(Some(&mine), &["update-ref", &format!("refs/remotes/origin/{branch}"), &head]);
+        record_sent(&h.base, &name, &branch, &head, on);
+        let (code, v) = remove_ws(&h, &token, &name, None).await;
+        assert_eq!((code, v["branch_removed"].as_bool()), (200, Some(gone_too)), "{on:?}: {v}");
+        std::fs::remove_dir_all(&mine).unwrap();
+    }
+}
+
+/// Every way the work can change between the check and the hold; nothing else makes it look again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_look_taken_again_sees_every_change() {
+    use crate::client_unsaved::{record_copied, Seen};
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = a_clone(&h, &token).await;
+    std::fs::create_dir_all(ws.join("deep/er")).unwrap();
+    std::fs::write(ws.join("deep/er/tracked.txt"), "one\n").unwrap();
+    run_git(Some(&ws), &["add", "."]);
+    let _ = run_in(&h, &token, &name, "edit").await;
+    std::fs::write(ws.join(".env"), "A=1\n").unwrap();
+    record_copied(&ws, ".env", "not its hash");
+    let wc = crate::client_git::work_copy_of(&h.base, &name, &ws).unwrap();
+    let head = run_git(Some(&ws), &["rev-parse", "HEAD"]);
+    type Change<'a> = Box<dyn Fn() + 'a>;
+    let changes: [(&str, Change); 8] = [
+        ("a tracked file", Box::new(|| std::fs::write(ws.join("deep/er/tracked.txt"), "two!\n").unwrap())),
+        ("a new file", Box::new(|| std::fs::write(ws.join("deep/er/new.txt"), "x").unwrap())),
+        ("a new folder", Box::new(|| std::fs::create_dir(ws.join("deep/more")).unwrap())),
+        ("a file in it", Box::new(|| std::fs::write(ws.join("deep/more/new.txt"), "x").unwrap())),
+        ("the copied file", Box::new(|| std::fs::write(ws.join(".env"), "A=2\n").unwrap())),
+        ("another branch", Box::new(|| drop(run_git(Some(&ws), &["branch", "idea", &format!("{head}^")])))),
+        ("the branch it is on", Box::new(|| drop(run_git(Some(&ws), &["symbolic-ref", "HEAD", "refs/heads/idea"])))),
+        ("the remote's branch", Box::new(|| crate::client_workspace::record_sent(&h.base, &name, "x", &head, crate::client_workspace::OnRemote::Gone))),
+    ];
+    for (what, change) in changes {
+        // Longer than the step of any file system clock these run on.
+        let step = || std::thread::sleep(std::time::Duration::from_millis(30));
+        step();
+        let seen = Seen::now(&h.base, &name, &wc);
+        assert!(seen.still_so(&h.base, &name, &wc), "before {what}");
+        step();
+        change();
+        assert!(!seen.still_so(&h.base, &name, &wc), "{what}");
+    }
+}

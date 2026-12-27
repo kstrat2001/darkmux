@@ -128,8 +128,9 @@ pub enum ClientCode {
     /// it ends. Not `busy`, which is a dispatch's memory being held.
     WorkCopyBusy,
     /// (#3681) The push was refused because the branch on the remote has
-    /// commits this work copy lacks (409): fetch, bring them in, push again.
-    /// darkmux never forces a push.
+    /// commits this work copy lacks (409). Once its review is merged, `fetch`
+    /// and `new_task` carry this copy's own changes on; before that, they are
+    /// joined by hand with git. darkmux never forces a push.
     RemoteMoved,
     /// (#3681) The push failed for another reason (502): `error` says git's,
     /// or the remote's own when it declined the push (a ruleset, a hook, a

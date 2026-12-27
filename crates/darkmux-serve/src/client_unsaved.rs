@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::client_git::{self, WorkCopy};
-use crate::client_workspace::{template_commit_of, Coded, WorkspaceKind};
+use crate::client_workspace::{left_tips, template_commit_of, Coded, OnRemote, WorkspaceKind};
 use darkmux_types::client_code::ClientCode;
 
 /// Refused while a commit, or work in no commit yet, would go with the workspace. Why: #3536, #3721.
@@ -34,6 +35,76 @@ pub(crate) fn refuse_loss(base: &Path, name: &str, kind: WorkspaceKind, wc: &Wor
     }
 }
 
+/// What a check looked at, cheap to compare again once the workspace's name is held. Why: #3721.
+pub(crate) struct Seen {
+    state: String,
+    /// Every folder of the work tree, and when the look began: a file made, removed or renamed since changes its folder.
+    folders: Vec<PathBuf>,
+    since: SystemTime,
+}
+
+/// [`refuse_loss`], and what it saw: `None` when that cannot be compared later. The folders are listed beside git's own
+/// look at them, which takes as long.
+pub(crate) fn refuse_loss_seeing(base: &Path, name: &str, kind: WorkspaceKind, wc: &WorkCopy) -> Result<Option<Seen>, Coded> {
+    // Early enough for a file system or a kernel that rounds a time down.
+    let since = SystemTime::now() - Duration::from_secs(1);
+    let state = state_of(base, name, wc);
+    let (refused, folders) = std::thread::scope(|s| {
+        let folders = s.spawn(|| folders_in(wc));
+        (refuse_loss(base, name, kind, wc), folders.join())
+    });
+    refused?;
+    let folders = folders.ok().and_then(Result::ok);
+    Ok(state.zip(folders).map(|(state, folders)| Seen { state, folders, since }))
+}
+
+impl Seen {
+    pub(crate) fn still_so(&self, base: &Path, name: &str, wc: &WorkCopy) -> bool {
+        self.folders.iter().all(|dir| changed_at(dir).is_ok_and(|at| at < self.since))
+            && state_of(base, name, wc).as_ref() == Some(&self.state)
+    }
+}
+
+/// The commit, the branch and the tracked changes; every ref; darkmux's own records and the files it copied in.
+fn state_of(base: &Path, name: &str, wc: &WorkCopy) -> Option<String> {
+    let tracked = match has_no_folder(wc) {
+        true => client_git::line(wc, &["rev-parse", "HEAD"]).unwrap_or_default(),
+        false => read(wc, &["status", "--porcelain=v2", "--branch", "--untracked-files=no"]).ok()?,
+    };
+    let refs = read(wc, &["for-each-ref", "--format=%(objectname) %(refname)"]).ok()?;
+    let copied: Vec<_> = copied_in(base, name).into_keys().map(|path| hash_at(&wc.work_tree, &path)).collect();
+    let records = (crate::client_workspace::last_sent(base, name), left_tips(base, name), copied);
+    Some(format!("{tracked}\n{refs}\n{records:?}"))
+}
+
+/// Links are not followed: git lists one as a file.
+fn folders_in(wc: &WorkCopy) -> std::io::Result<Vec<PathBuf>> {
+    let mut next = if has_no_folder(wc) { Vec::new() } else { vec![wc.work_tree.clone()] };
+    let mut found = Vec::new();
+    while let Some(dir) = next.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                next.push(entry.path());
+            }
+        }
+        found.push(dir);
+    }
+    Ok(found)
+}
+
+/// Not the time of its last write, which a program can set back.
+fn changed_at(dir: &Path) -> std::io::Result<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(dir)?;
+    Ok(SystemTime::UNIX_EPOCH + Duration::new(m.ctime().max(0) as u64, m.ctime_nsec().max(0) as u32))
+}
+
+/// See [`crate::client_workspace::leftover`]: there are no files to look at.
+fn has_no_folder(wc: &WorkCopy) -> bool {
+    wc.work_tree == wc.git_dir
+}
+
 /// How many, and the first few names, which a run or a remote may have chosen.
 fn counted(files: &[String]) -> String {
     const NAMED: usize = 3;
@@ -48,6 +119,9 @@ fn counted(files: &[String]) -> String {
 
 /// Changed and untracked files, but for ignored ones and an env file a preview copied in that is as it was written.
 fn uncommitted(base: &Path, name: &str, wc: &WorkCopy) -> Result<Vec<String>, String> {
+    if has_no_folder(wc) {
+        return Ok(Vec::new());
+    }
     check_submodules(wc)?;
     let listed = read_exactly(wc, &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])?;
     let copied = copied_in(base, name);
@@ -150,13 +224,41 @@ fn unsaved_at(base: &Path, name: &str, kind: WorkspaceKind, wc: &WorkCopy) -> Re
     if holds_no_commit(wc)? {
         return Ok(None);
     }
-    let first = template_commit_of(base, name);
-    match kind {
-        WorkspaceKind::Clone => head_or_ref_not_in(wc, &["--remotes"]),
-        WorkspaceKind::Template => head_or_ref_not_in(wc, &first.as_deref().into_iter().collect::<Vec<_>>()),
+    if kind == WorkspaceKind::Worktree {
         // Its branches and stash are the owner's checkout's, and stay there.
-        WorkspaceKind::Worktree => head_not_in(wc, &["--branches", "--tags", "--remotes"]),
+        return head_not_in(wc, &["--branches", "--tags", "--remotes"]);
     }
+    let left = left_tips(base, name);
+    match template_commit_of(base, name).filter(|_| kind == WorkspaceKind::Template) {
+        Some(first) => head_or_ref_not_in(wc, &[&first], &left),
+        None => {
+            let but = lost_copy(base, name, wc).map(|branch| format!("--exclude={branch}"));
+            head_or_ref_not_in(wc, &but.as_deref().into_iter().chain(["--remotes"]).collect::<Vec<_>>(), &left)
+        }
+    }
+}
+
+/// `origin/<branch>` once the remote has dropped that branch and main does not hold its changes: git keeps the
+/// tracking ref, but there is no copy behind it. Why: #3721.
+pub(crate) fn lost_copy(base: &Path, name: &str, wc: &WorkCopy) -> Option<String> {
+    let (branch, head, on) = crate::client_workspace::last_sent(base, name)?;
+    let tracked = client_git::line(wc, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{branch}")]);
+    (on == OnRemote::Gone && tracked.as_ref() == Some(&head) && !main_holds(wc, &head)).then(|| format!("origin/{branch}"))
+}
+
+/// Whether some state of main took in all `at` changes, as a squash merge leaves it: main may have changed the same
+/// lines since. Only main's commits that touch the first of its files are tried, oldest first.
+fn main_holds(wc: &WorkCopy, at: &str) -> bool {
+    const TRIED: usize = 50;
+    let lines = |args: &[&str]| client_git::line(wc, args).unwrap_or_default().lines().map(str::to_string).collect::<Vec<_>>();
+    let Some(main) = crate::client_workspace::remote_default_of(wc) else { return false };
+    let Some(from) = client_git::line(wc, &["merge-base", &main, at]) else { return false };
+    let Some(file) = lines(&["-c", "core.quotePath=false", "diff", "--name-only", "--no-renames", &from, at]).into_iter().next() else {
+        return false;
+    };
+    let since = format!("{from}..{main}");
+    let tried = lines(&["--literal-pathspecs", "rev-list", "--first-parent", "--reverse", &since, "--", &file]);
+    tried.iter().take(TRIED).any(|commit| adds_nothing(wc, commit, at))
 }
 
 fn head_not_in(wc: &WorkCopy, elsewhere: &[&str]) -> Result<Option<String>, String> {
@@ -167,12 +269,13 @@ fn head_not_in(wc: &WorkCopy, elsewhere: &[&str]) -> Result<Option<String>, Stri
     Ok(Some(on.unwrap_or_else(|| "no branch".to_string())))
 }
 
-fn head_or_ref_not_in(wc: &WorkCopy, elsewhere: &[&str]) -> Result<Option<String>, String> {
+fn head_or_ref_not_in(wc: &WorkCopy, elsewhere: &[&str], left: &[String]) -> Result<Option<String>, String> {
     if let Some(on) = head_not_in(wc, elsewhere)? {
         return Ok(Some(on));
     }
-    for at in read(wc, &["for-each-ref", "--format=%(refname)", "refs/heads/", "refs/stash"])?.lines() {
-        if !is_held(wc, at, elsewhere)? && !adds_nothing(wc, at) {
+    for line in read(wc, &["for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/", "refs/stash"])?.lines() {
+        let (tip, at) = line.split_once(' ').unwrap_or((line, line));
+        if !is_held(wc, tip, elsewhere)? && !was_taken_on(wc, (tip, at), left) {
             return Ok(Some(at.trim_start_matches("refs/heads/").trim_start_matches("refs/").to_string()));
         }
     }
@@ -185,10 +288,16 @@ fn is_held(wc: &WorkCopy, at: &str, elsewhere: &[&str]) -> Result<bool, String> 
     read(wc, &args).map(|loose| loose.is_empty())
 }
 
-/// Joining it into `HEAD` changes no file: what `new_task` leaves behind, carried or squash-merged. Why: #3718.
-fn adds_nothing(wc: &WorkCopy, at: &str) -> bool {
-    let joined = client_git::line(wc, &["merge-tree", "--write-tree", "HEAD", at]);
-    at != "refs/stash" && joined.is_some() && joined == client_git::line(wc, &["rev-parse", "HEAD^{tree}"])
+/// A branch `new_task` left behind. An older darkmux kept no record of one, so its changes are looked for: in `HEAD`,
+/// which is held, and in main. Why: #3718, #3721.
+fn was_taken_on(wc: &WorkCopy, (tip, at): (&str, &str), left: &[String]) -> bool {
+    at != "refs/stash" && (left.iter().any(|l| l == tip) || adds_nothing(wc, "HEAD", tip) || main_holds(wc, tip))
+}
+
+/// Joining `at` into `to` changes no file: `to` holds its changes already.
+pub(crate) fn adds_nothing(wc: &WorkCopy, to: &str, at: &str) -> bool {
+    let joined = client_git::line(wc, &["merge-tree", "--write-tree", to, at]);
+    joined.is_some() && joined == client_git::line(wc, &["rev-parse", &format!("{to}^{{tree}}")])
 }
 
 /// A clone of an empty repository. A `HEAD` that cannot be read beside commits is damage, not that.
@@ -200,5 +309,13 @@ fn holds_no_commit(wc: &WorkCopy) -> Result<bool, String> {
     match kinds.lines().any(|k| k == "commit") {
         true => Err("its HEAD names no commit git can read".to_string()),
         false => Ok(true),
+    }
+}
+
+#[cfg(test)]
+impl Seen {
+    /// Taken now, without the second it allows for.
+    pub(crate) fn now(base: &Path, name: &str, wc: &WorkCopy) -> Self {
+        Self { state: state_of(base, name, wc).unwrap(), folders: folders_in(wc).unwrap(), since: SystemTime::now() }
     }
 }

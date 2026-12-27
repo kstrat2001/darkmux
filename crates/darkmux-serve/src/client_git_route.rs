@@ -557,6 +557,18 @@ fn pushed_ref(stdout: &str) -> PushedRef<'_> {
     }
 }
 
+/// Another push landed first: the remote found the branch elsewhere than this push did. GitHub says so as the reason;
+/// git's own server says `failed to update ref`, and why beside it. Why: #3719.
+fn lost_a_race(reason: &str, stderr: &str) -> bool {
+    let moved = |said: &str| {
+        said.strip_prefix("cannot lock ref '").and_then(|rest| rest.split_once("': ")).is_some_and(|(_, how)| {
+            how.trim_end() == "reference already exists" || (how.starts_with("is at ") && how.contains(" but expected "))
+        })
+    };
+    let beside = || stderr.split(['\n', '\r']).filter_map(|l| l.strip_prefix("remote: error: ")).any(moved);
+    moved(reason) || (reason == "failed to update ref" && beside())
+}
+
 /// The remote's reason, then the lines it sent with it (`remote: ...`), where GitHub names the rule.
 fn declined_words(reason: &str, stderr: &str) -> String {
     let lines = stderr.split(['\n', '\r']).filter_map(|l| l.strip_prefix("remote:")).map(str::trim);
@@ -565,11 +577,18 @@ fn declined_words(reason: &str, stderr: &str) -> String {
 }
 
 fn push_refusal(out: &crate::client_workspace::NetOutput, token: Option<&GitToken>, branch: &str, remote: &str) -> Refused {
-    match pushed_ref(&out.stdout) {
-        PushedRef::Moved => coded(
+    let moved = || {
+        coded(
             ClientCode::RemoteMoved,
-            format!("not pushed: {branch} on {remote} has commits this work copy doesn't; fetch and bring them in first"),
-        ),
+            format!(
+                "not pushed: {branch} on {remote} has commits this work copy doesn't. Once its review is merged, fetch \
+                 and new_task carry this copy's own changes on; before that, they are joined by hand with git"
+            ),
+        )
+    };
+    match pushed_ref(&out.stdout) {
+        PushedRef::Moved => moved(),
+        PushedRef::Declined(reason) if lost_a_race(reason, &out.stderr) => moved(),
         PushedRef::Declined(reason) => {
             coded(ClientCode::PushFailed, format!("not pushed: {remote} declined it: {}", told(&declined_words(reason, &out.stderr), token)))
         }
@@ -815,8 +834,9 @@ enum Standing {
 }
 
 fn standing(wc: &WorkCopy, task: &Task, a: &NewTaskArgs, main: &str) -> Standing {
-    let holds_it = is_ancestor(wc, &a.merged_head, "HEAD");
     let sent = task.sent.as_deref();
+    // In the remote's branch alone when it went on there, after the merge too. Why: #3720.
+    let holds_it = is_ancestor(wc, &a.merged_head, "HEAD") || sent.is_some_and(|s| is_ancestor(wc, &a.merged_head, s));
     if sent == Some(a.merged_head.as_str()) || (holds_it && !is_ancestor(wc, &a.merged_head, main)) {
         return Standing::Merged;
     }
@@ -878,10 +898,14 @@ fn not_moved(wc: &WorkCopy) -> GitNewTask {
 fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (task, main): (&Task, &str)) -> Result<GitNewTask, Refused> {
     check_clean(wc, "it wasn't moved")?;
     let later = to_carry(wc, merged_here(wc, &a.merged_head, task), main)?;
+    let left = line(wc, &["rev-parse", "HEAD"]).filter(|_| task.sent.as_deref().is_some_and(|s| is_ancestor(wc, &a.merged_head, s)));
     cp::ensure_identity(wc).map_err(internal)?;
     let new = next_branch(st, name)?;
     client_git::quiet(wc, &["switch", "--quiet", "--no-track", "-c", &new, main]).map_err(|e| conflict(format!("couldn't start the next task: {e}")))?;
     let carried = carry(wc, &later, &task.branch, &new)?;
+    if let Some(tip) = left {
+        crate::client_workspace::record_left(&(st.worktrees_base)().map_err(internal)?, name, &tip);
+    }
     Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
 }
 
@@ -903,20 +927,37 @@ fn check_new_task_args(a: &NewTaskArgs) -> Result<(), Refused> {
 /// The branch's own commits, oldest first: neither what the review held nor what main holds. Why: #3718.
 fn to_carry(wc: &WorkCopy, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
     let merges = own_commits(wc, "--merges", merged, main)?;
-    if same_files(wc, main) || (merges.is_empty() && same_files(wc, merged)) {
+    if crate::client_unsaved::adds_nothing(wc, main, "HEAD") || (merges.is_empty() && same_files(wc, merged)) {
         return Ok(Vec::new());
     }
     merges.iter().try_for_each(|m| check_only_joins(wc, m))?;
-    own_commits(wc, "--no-merges", merged, main)
+    after_the_rebased(wc, merged, main)
 }
 
-/// What came after was undone, or is in already: carrying it could only conflict. Why: #3718.
+/// GitHub's "Update branch" by rebase gives the commits the review held new ids: the first ones here with the same
+/// changes, and only as many as it holds, are those. Why: #3718.
+fn after_the_rebased(wc: &WorkCopy, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
+    let marked = |side: &str| {
+        let both = format!("{merged}...HEAD");
+        rev_list(wc, &["--topo-order", "--reverse", "--no-merges", "--cherry-mark", side, &both, &format!("^{main}")])
+    };
+    let (here, theirs) = (marked("--right-only")?, marked("--left-only")?);
+    let same = |commit: &&String| commit.starts_with('=');
+    let rebased = here.iter().take_while(same).count().min(theirs.iter().filter(same).count());
+    Ok(here.iter().skip(rebased).map(|commit| commit.trim_start_matches(['=', '+']).to_string()).collect())
+}
+
+/// What came after was undone: carrying it could only conflict. Why: #3718.
 fn same_files(wc: &WorkCopy, there: &str) -> bool {
     client_git::run(wc, None, &["diff", "--quiet", there, "HEAD"]).is_some()
 }
 
 fn own_commits(wc: &WorkCopy, which: &str, merged: &str, main: &str) -> Result<Vec<String>, Refused> {
-    let args = ["rev-list", "--topo-order", "--reverse", which, "HEAD", &format!("^{merged}"), &format!("^{main}")];
+    rev_list(wc, &[which, "HEAD", &format!("^{merged}"), &format!("^{main}")])
+}
+
+fn rev_list(wc: &WorkCopy, args: &[&str]) -> Result<Vec<String>, Refused> {
+    let args: Vec<&str> = std::iter::once("rev-list").chain(args.iter().copied()).collect();
     let out = client_git::run_or_why(wc, None, &args).map_err(|e| conflict(format!("couldn't read the changes made after the merge: {e}")))?;
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
 }
@@ -924,21 +965,29 @@ fn own_commits(wc: &WorkCopy, which: &str, merged: &str, main: &str) -> Result<V
 /// A merge is not carried, so one that is more than git's own join of its two sides would be lost. Why: #3718.
 fn check_only_joins(wc: &WorkCopy, merge: &str) -> Result<(), Refused> {
     let short = &merge[..merge.len().min(7)];
-    let sides = line(wc, &["rev-list", "--parents", "-n", "1", merge]).unwrap_or_default();
-    let joined = match sides.split_whitespace().collect::<Vec<_>>()[..] {
-        [_, ours, theirs] => client_git::run_or_why(wc, None, &["merge-tree", "--write-tree", ours, theirs]),
-        _ => Err("it has more than two sides".to_string()),
-    };
-    let joined = joined.map_err(|e| {
-        conflict(format!(
-            "not moved: couldn't check that merge {short} holds no changes of its own, which would be lost (git 2.38 or newer checks it): {e}"
-        ))
-    })?;
-    match line(wc, &["rev-parse", &format!("{merge}^{{tree}}")]) {
-        Some(tree) if String::from_utf8_lossy(&joined.stdout).trim() == tree => Ok(()),
-        _ => Err(conflict(format!(
+    match only_joins(wc, merge) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(conflict(format!(
             "not moved: merge {short} holds changes of its own, which would be lost; push this branch and merge it first"
         ))),
+        Err(e) => Err(conflict(format!(
+            "not moved: couldn't check that merge {short} holds no changes of its own, which would be lost: {e}"
+        ))),
+    }
+}
+
+/// A join git cannot make alone (it exits 1) was settled by hand.
+fn only_joins(wc: &WorkCopy, merge: &str) -> Result<bool, String> {
+    let sides = line(wc, &["rev-list", "--parents", "-n", "1", merge]).unwrap_or_default();
+    let [_, ours, theirs] = sides.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Err("it joins more than two branches".to_string());
+    };
+    let joined = client_git::command(wc, None, &["merge-tree", "--write-tree", ours, theirs]).output();
+    let joined = joined.map_err(|e| format!("running git: {e}"))?;
+    match joined.status.code() {
+        Some(0) => Ok(line(wc, &["rev-parse", &format!("{merge}^{{tree}}")]).as_deref() == Some(String::from_utf8_lossy(&joined.stdout).trim())),
+        Some(1) => Ok(false),
+        _ => Err(format!("{} (it needs git 2.38 or newer)", String::from_utf8_lossy(&joined.stderr).lines().next().unwrap_or("git failed"))),
     }
 }
 

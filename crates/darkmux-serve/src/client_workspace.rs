@@ -963,20 +963,52 @@ pub fn forget_sent(base: &Path, name: &str) {
     let _ = std::fs::remove_file(sent_record(base, name));
 }
 
-/// A link is no record, nor is one of another branch.
+/// One of another branch is no record of this one.
 pub fn sent_of(base: &Path, name: &str, branch: &str) -> Option<(String, OnRemote)> {
-    let path = sent_record(base, name);
-    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
-        return None;
-    }
-    parse_sent(&std::fs::read_to_string(&path).ok()?, branch)
+    let (of, head, on) = last_sent(base, name)?;
+    (of == branch).then_some((head, on))
 }
 
-fn parse_sent(text: &str, branch: &str) -> Option<(String, OnRemote)> {
+/// The branch, the commit and whether the remote still had it.
+pub(crate) fn last_sent(base: &Path, name: &str) -> Option<(String, String, OnRemote)> {
+    parse_sent(&plain_text(&sent_record(base, name))?)
+}
+
+fn parse_sent(text: &str) -> Option<(String, String, OnRemote)> {
     let (head, rest) = text.trim_end_matches('\n').split_once(' ')?;
-    let (word, of) = rest.split_once(' ')?;
+    let (word, branch) = rest.split_once(' ')?;
     let on = [("gone", OnRemote::Gone), ("there", OnRemote::There)].into_iter().find(|(w, _)| *w == word)?.1;
-    (of == branch && is_commit_sha(head)).then(|| (head.to_string(), on))
+    is_commit_sha(head).then(|| (branch.to_string(), head.to_string(), on))
+}
+
+/// A link is no record.
+fn plain_text(path: &Path) -> Option<String> {
+    let plain = std::fs::symlink_metadata(path).ok()?.is_file();
+    plain.then(|| std::fs::read_to_string(path).ok()).flatten()
+}
+
+fn left_record(base: &Path, name: &str) -> PathBuf {
+    base.join(format!(".{name}.left"))
+}
+
+/// `new_task` left a branch at `tip`: the review held its commits, or they were carried on. One it cannot record is
+/// taken for unsaved work, so a removal asks. Why: #3721.
+pub(crate) fn record_left(base: &Path, name: &str, tip: &str) {
+    use std::io::Write;
+    let tips: String = left_tips(base, name).into_iter().chain([tip.to_string()]).map(|t| t + "\n").collect();
+    forget_left(base, name);
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(left_record(base, name));
+    if let Err(e) = made.and_then(|mut f| f.write_all(tips.as_bytes())) {
+        eprintln!("darkmux client serve: workspace {name}: recording that {tip} was carried on: {e}");
+    }
+}
+
+pub(crate) fn left_tips(base: &Path, name: &str) -> Vec<String> {
+    plain_text(&left_record(base, name)).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+fn forget_left(base: &Path, name: &str) {
+    let _ = std::fs::remove_file(left_record(base, name));
 }
 
 fn recorded_source(base: &Path, name: &str) -> Option<PathBuf> {
@@ -1185,6 +1217,7 @@ fn sweep_partial(base: &Path, name: &str) -> bool {
     }
     if std::fs::symlink_metadata(base.join(name)).is_err() {
         let _ = remove_entry(&crate::client_git::clone_git_dir(base, name));
+        forget_records(base, name);
         held.forget();
     }
     true
@@ -1233,17 +1266,28 @@ pub struct Removal {
 /// Refused (`conflict`) while anything holds the name; nothing is followed through a link.
 /// The caller checks who may remove it. Why: #3536.
 pub fn remove_workspace_within(base: &Path, name: &str, force: bool, wait: Duration) -> Result<Removal, Coded> {
+    let checked = check_removable(base, name, force)?;
+    remove_checked(base, name, force, wait, &checked)
+}
+
+/// [`remove_workspace_within`] for a caller that has checked already: the slow look is not taken again, least of all
+/// while the name is held, unless something changed since. Why: #3721.
+pub fn remove_checked(base: &Path, name: &str, force: bool, wait: Duration, checked: &Checked) -> Result<Removal, Coded> {
     let dir = base.join(name);
-    check_removable(base, name, force)?;
     let held = hold_alone_within(base, name, wait)?;
-    // Held now: look again, in case it changed meanwhile.
-    let (wc, kind) = checked_removable(base, name, force)?;
+    let (wc, kind) = found(base, name)?;
+    if !force && !checked.0.as_ref().is_some_and(|seen| seen.still_so(base, name, &wc)) {
+        crate::client_unsaved::refuse_loss(base, name, kind, &wc)?;
+    }
     let branch = status_of(&wc).map(|(b, _)| b).filter(|b| !b.is_empty());
     let branch_removed = match kind {
         WorkspaceKind::Clone | WorkspaceKind::Template => {
             remove_cloned(base, name, &dir).map(|()| branch.is_some())
         }
-        WorkspaceKind::Worktree => remove_worktree_of(&wc, &dir, branch.as_deref(), force),
+        WorkspaceKind::Worktree => {
+            let lost = crate::client_unsaved::lost_copy(base, name, &wc);
+            remove_worktree_of(&wc, &dir, branch.as_deref(), (force, lost.as_deref()))
+        }
     }
     .map_err(|e| Coded::new(ClientCode::Internal, format!("removing workspace {name}: {e}")))?;
     forget_records(base, name);
@@ -1252,17 +1296,37 @@ pub fn remove_workspace_within(base: &Path, name: &str, force: bool, wait: Durat
 }
 
 /// Never refuses for what is using it, so a caller decides before stopping anything. Why: #3536.
-pub fn check_removable(base: &Path, name: &str, force: bool) -> Result<(), Coded> {
-    checked_removable(base, name, force).map(|_| ())
+pub fn check_removable(base: &Path, name: &str, force: bool) -> Result<Checked, Coded> {
+    let (wc, kind) = found(base, name)?;
+    if force {
+        return Ok(Checked(None));
+    }
+    crate::client_unsaved::refuse_loss_seeing(base, name, kind, &wc).map(Checked)
 }
 
-fn checked_removable(base: &Path, name: &str, force: bool) -> Result<(crate::client_git::WorkCopy, WorkspaceKind), Coded> {
-    let wc = removable(base, name, &base.join(name))?;
+/// What [`check_removable`] let through, as it was then.
+pub struct Checked(Option<crate::client_unsaved::Seen>);
+
+fn found(base: &Path, name: &str) -> Result<(crate::client_git::WorkCopy, WorkspaceKind), Coded> {
+    let wc = match leftover(base, name) {
+        Some(wc) => wc,
+        None => removable(base, name, &base.join(name))?,
+    };
     let kind = kind_of(base, name, &wc)?;
-    if !force {
-        crate::client_unsaved::refuse_loss(base, name, kind, &wc)?;
-    }
     Ok((wc, kind))
+}
+
+/// A clone's repository whose folder is gone: moved away, deleted by hand, or half removed. It is its own work tree
+/// here, since git runs in one. Why: #3721.
+pub(crate) fn leftover(base: &Path, name: &str) -> Option<crate::client_git::WorkCopy> {
+    let folder = std::fs::symlink_metadata(base.join(name));
+    if !valid_name(name) || !folder.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    let git_dir = crate::client_git::clone_git_dir(base, name);
+    let real = std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_dir());
+    let git_dir = real.then(|| git_dir.canonicalize().ok()).flatten()?;
+    Some(crate::client_git::WorkCopy { work_tree: git_dir.clone(), git_dir })
 }
 
 fn hold_alone_within(base: &Path, name: &str, wait: Duration) -> Result<NameHold, Coded> {
@@ -1322,8 +1386,14 @@ fn kind_of(base: &Path, name: &str, wc: &crate::client_git::WorkCopy) -> Result<
     ))
 }
 
+/// Renamed first, so what a stop leaves is never half a workspace: the next start sweeps it. Why: #3721.
 fn remove_cloned(base: &Path, name: &str, dir: &Path) -> std::io::Result<()> {
-    remove_entry(dir)?;
+    let partial = base.join(format!(".{name}.partial"));
+    remove_entry(&partial)?;
+    match std::fs::rename(dir, &partial) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => remove_entry(&partial)?,
+    }
     remove_entry(&crate::client_git::clone_git_dir(base, name))
 }
 
@@ -1332,7 +1402,7 @@ fn remove_worktree_of(
     wc: &crate::client_git::WorkCopy,
     dir: &Path,
     branch: Option<&str>,
-    force: bool,
+    (force, lost): (bool, Option<&str>),
 ) -> std::io::Result<bool> {
     let Some(common) = wc.git_dir.parent().and_then(Path::parent).map(Path::to_path_buf) else {
         return Ok(false);
@@ -1350,17 +1420,19 @@ fn remove_worktree_of(
     let Some(branch) = branch.filter(|b| b.starts_with("mux/")) else {
         return Ok(false);
     };
-    if !force && !held_elsewhere(&git, branch) {
+    if !force && !held_elsewhere(&git, branch, lost) {
         return Ok(false);
     }
     let deleted = git.command(&["branch", "-D", "--", branch]).stdin(std::process::Stdio::null()).output();
     Ok(deleted.is_ok_and(|o| o.status.success()))
 }
 
-fn held_elsewhere(git: &darkmux_types::host_git::HostGit, branch: &str) -> bool {
+/// `lost` is a tracking ref with no copy behind it.
+fn held_elsewhere(git: &darkmux_types::host_git::HostGit, branch: &str, lost: Option<&str>) -> bool {
+    let lost = lost.map(|l| format!("refs/remotes/{l}"));
     let tip = format!("refs/heads/{branch}");
     git.stdout(&["for-each-ref", "--contains", &tip, "--format=%(refname)", "refs/heads/", "refs/remotes/"])
-        .is_some_and(|refs| refs.lines().any(|r| !r.starts_with("refs/heads/mux/")))
+        .is_some_and(|refs| refs.lines().any(|r| !r.starts_with("refs/heads/mux/") && Some(r) != lost.as_deref()))
 }
 
 fn forget_records(base: &Path, name: &str) {
@@ -1368,6 +1440,7 @@ fn forget_records(base: &Path, name: &str) {
     forget_bot(base, name);
     forget_owner(base, name);
     forget_sent(base, name);
+    forget_left(base, name);
     crate::client_git::forget_git_dir(base, name);
     let _ = remove_entry(&base.join(format!(".{name}.partial")));
 }

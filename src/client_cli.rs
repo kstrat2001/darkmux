@@ -774,6 +774,11 @@ mod tests {
         let (code, out, err) = verb(&here, rm("hcr"), "");
         assert_eq!((code, out.as_str()), (0, "removed clone workspace hcr; branch mux/app-abc123 removed\n"), "{err}");
         assert!(!here.base.join("hcr").exists() && !here.base.join(".hcr.git").exists());
+        real_clone(&here, "deleted");
+        std::fs::remove_dir_all(here.base.join("deleted")).unwrap();
+        let (code, out, err) = verb(&here, rm("deleted"), "");
+        assert_eq!((code, out.as_str()), (0, "removed clone workspace deleted; branch mux/app-abc123 removed\n"), "{err}");
+        assert!(!here.base.join(".deleted.git").exists(), "its name is free");
         let (code, _, err) = verb(&here, rm("handmade"), "");
         assert_eq!(code, 1);
         assert!(err.contains("refusing to remove it"), "a recorded repository that is no git repository: {err}");

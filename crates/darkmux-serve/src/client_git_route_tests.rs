@@ -123,7 +123,22 @@ fn only_a_branch_that_moved_is_remote_moved() {
     for moved in ["[rejected] (fetch first)", "[rejected] (non-fast-forward)"] {
         let (code, said) = refusal(&pushed(moved, "error: failed to push some refs to 'https://github.com/o/r.git'"));
         assert_eq!(code, "remote_moved", "{moved}");
-        assert!(said.contains("fetch and bring them in first"), "{said}");
+        assert!(said.contains("new_task") && said.contains("by hand"), "what really helps: {said}");
+    }
+    // Another push landed between this one's look and its write; the remote names both ids, or a branch made meanwhile.
+    let (old, new) = ("a".repeat(40), "b".repeat(40));
+    for raced in [
+        format!("cannot lock ref 'refs/heads/mux/fetch-first': is at {new} but expected {old}"),
+        "cannot lock ref 'refs/heads/mux/fetch-first': reference already exists".to_string(),
+    ] {
+        assert_eq!(refusal(&pushed(&format!("[remote rejected] ({raced})"), "")).0, "remote_moved", "{raced}");
+        // git's own server says it only beside the ref's line.
+        let beside = format!("remote: error: {raced}        \n");
+        assert_eq!(refusal(&pushed("[remote rejected] (failed to update ref)", &beside)).0, "remote_moved", "{raced}");
+        assert_eq!(refusal(&pushed("[remote rejected] (pre-receive hook declined)", &beside)).0, "push_failed", "a hook's words");
+    }
+    for other in ["failed to update ref", "cannot lock ref 'refs/heads/mux/fetch-first': reference is missing but expected aaaa"] {
+        assert_eq!(refusal(&pushed(&format!("[remote rejected] ({other})"), "")).0, "push_failed", "{other}");
     }
     // Untrusted: the remote's own words, whatever they are, never make it a branch that moved.
     for declined in [
@@ -152,7 +167,7 @@ fn a_declined_push_says_why_in_the_remotes_words() {
     for part in ["github.com/o/r declined it", "push declined due to repository rule violations", "GH013", "Push cannot contain secrets"] {
         assert!(said.contains(part), "{part}: {said}");
     }
-    assert!(!said.contains("fetch and bring") && !said.contains("Resolving deltas"), "{said}");
+    assert!(!said.contains("by hand") && !said.contains("Resolving deltas"), "{said}");
 }
 
 /// A hook that mentions a sign-in is no failed sign-in: the push reached the remote.
