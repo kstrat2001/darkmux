@@ -699,12 +699,15 @@ pub(crate) enum MissionCmd {
         json: bool,
     },
     /// Finalize a mission: the SUCCESS terminal. Drives every
-    /// non-terminal phase to `Complete`, tears down each phase's worktree +
-    /// branch (keeping unsaved or unpushed work, with a warning), and
-    /// transitions the mission to `Finalized` (stamps
-    /// `finalized_ts=now()`). The frontier orchestrator does the git/gh work by
-    /// hand (commit/push/PR/merge: its native job), then calls this to close
-    /// out the darkmux-side state. The clear opposite of `abort` (which records
+    /// non-terminal phase to `Complete`, transitions the mission to
+    /// `Finalized` (stamps `finalized_ts=now()`), and deletes the worktrees
+    /// and branches the mission made. It keeps, and names with the command
+    /// that deletes them, a worktree with uncommitted files and any commits on
+    /// no remote and no other local branch, and it deletes nothing while the
+    /// mission's launch still runs. Ignored files are deleted and named. The
+    /// frontier orchestrator does the git/gh work by hand
+    /// (commit/push/PR/merge: its native job), then calls this to close out
+    /// the darkmux-side state. The clear opposite of `abort` (which records
     /// `Abandoned` instead of `Complete`); both clean up whatever exists. Named
     /// to match the internal `finalize_mission` fn that graph/review runs call
     /// to auto-close. (Renamed from `close`; the `ship` verb it
@@ -833,9 +836,15 @@ pub(crate) enum MissionCmd {
         force: bool,
     },
     /// Abort a mission: the KILL terminal. By default the WHOLE
-    /// mission: removes every phase's worktree + branch, flips all non-terminal
-    /// phases to `Abandoned`, and closes the mission. The clear opposite of
-    /// `finalize` (which records `Complete`); both clean up whatever exists.
+    /// mission: flips all non-terminal phases to `Abandoned`, closes the
+    /// mission, waits up to 30 seconds for its running launch to stop, then
+    /// deletes the worktrees and branches the mission made. For a phase that
+    /// was still open that includes uncommitted files and commits found nowhere
+    /// else, and the output gives their count and the branch's last commit. For
+    /// a phase that had already ended, work found nowhere else is kept, as
+    /// `finalize` keeps it, with the command that deletes it. A folder or
+    /// branch darkmux cannot tell is the mission's is always left alone. The
+    /// clear opposite of `finalize` (which records `Complete`).
     /// Ends a stuck mission in one command (the `doom-loop-m4` case that used to
     /// need `phase abandon`×N + `close`). Pass `--phase <id>` to scope the
     /// teardown to a SINGLE gate-held coder-phase run instead of the whole
@@ -845,9 +854,8 @@ pub(crate) enum MissionCmd {
         mission_id: String,
         /// Scope the teardown to one phase (the narrow single-run abort).
         /// When omitted, the WHOLE mission is aborted: every non-terminal
-        /// phase torn down + Abandoned, the mission closed. On a phase that
-        /// already ended, it removes only what a run whose coder did not
-        /// finish left behind, and changes no recorded outcome.
+        /// phase Abandoned, the mission closed, and every phase torn down. On
+        /// a phase that already ended, it changes no recorded outcome.
         #[arg(long, value_name = "ID")]
         phase: Option<String>,
     },

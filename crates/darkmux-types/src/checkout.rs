@@ -7,19 +7,30 @@ use std::path::{Path, PathBuf};
 /// The main worktree; for a submodule its own checkout; for a bare repository or a separate git dir the
 /// current worktree. Never a git directory; `None` outside every checkout. Why: #3800.
 pub fn repo_checkout(here: &Path) -> Option<PathBuf> {
-    let main = parse_worktrees(&worktree_list(here)?).into_iter().next()?;
+    checkout_of(main_worktree(here)?, here)
+}
+
+/// The repository a mission adds worktrees to: the bare repository when there is one, wherever in it `here` is, so
+/// that it outlives every checkout; else [`repo_checkout`]. Why: #3800, #3743.
+pub fn main_repository(here: &Path) -> Option<PathBuf> {
+    let main = main_worktree(here)?;
+    if main.bare {
+        return Some(main.path);
+    }
+    checkout_of(main, here)
+}
+
+fn main_worktree(here: &Path) -> Option<Worktree> {
+    parse_worktrees(&worktree_list(here)?).into_iter().next()
+}
+
+fn checkout_of(main: Worktree, here: &Path) -> Option<PathBuf> {
     match main.bare {
         true => current_checkout(here),
         false if is_checkout(&main.path) => Some(main.path),
         // git lists the git dir itself for a submodule, which knows its checkout, and for a separate git dir.
         false => top_level(&HostGit::held_git_dir(main.path)).or_else(|| current_checkout(here)),
     }
-}
-
-/// The bare repository around `here`, which may be the folder whose `.git` file points at it; `None` for any other.
-/// Why: #3800.
-pub fn bare_repository(here: &Path) -> Option<PathBuf> {
-    parse_worktrees(&worktree_list(here)?).into_iter().next().filter(|w| w.bare).map(|w| w.path)
 }
 
 /// Every checkout of the repository around `here` that is still on disk.

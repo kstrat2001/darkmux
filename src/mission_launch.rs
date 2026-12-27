@@ -333,6 +333,13 @@ pub fn launch(
             }
         };
 
+    // How a teardown knows this launch may still be writing in its worktree. Why: #3743.
+    let _launch_lock = crew::lifecycle::hold_launch_lock(&mission_id)
+        .unwrap_or_else(|e| {
+            eprintln!("{}", style::warn(&format!("mission launch: could not take the launch lock: {e:#}")));
+            None
+        });
+
     // Dropped before every `reap_and_exit_on_signal`: `process::exit` runs no destructors. Why: #2877.
     let mission_presence = flow::session_presence::spawn_session_emitter(&SessionId::run(run.clone()), None, None);
     // Before the bookend guard, so an early return writes `run.error` first. Why: #3125.

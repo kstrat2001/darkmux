@@ -41,6 +41,7 @@ mod run_list;
 mod run_records;
 mod mission_config_cli;
 mod coder_phase;
+mod phase_teardown;
 mod preflight;
 mod mission_launch;
 mod launch_guard;

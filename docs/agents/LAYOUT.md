@@ -30,7 +30,8 @@ src/                          CLI command layer (clap)
   mission_config_cli.rs       `mission config list|show`: the launchable configs and their declared inputs
   radio.rs / radio_cli.rs / radio_busy.rs  `darkmux radio`: free text routed onto one launchable config on the utility model, confirmed before it runs; the busy check answers from facts
   cli_json.rs                 `--json` output contract: one named type per verb (`cli_outputs!`), pinned by `tests/cli-json.golden`
-  coder_phase.rs              coder-phase pipeline StepKinds (worktree/coder/verify): Tier-3 bespoke, launch-owned (`mission run` retired #1426 ship-4)
+  coder_phase.rs              coder-phase pipeline StepKinds (worktree/coder/verify): Tier-3 bespoke, launch-owned (`mission run` retired #1426 ship-4); the `mission finalize`/`abort` verbs
+  phase_teardown.rs           what those verbs may delete: proof that a worktree and branch are the mission's, and what in them is found nowhere else
   mission_status.rs           `mission status`: the read-only mission board
   run_list.rs                 `run list`: the cross-kind union (mission, dispatch, lab), the CLI twin of `GET /runs`
   run_records.rs              `run inspect|stats|compare`: read a lab run's recorded artifacts; refuses mission and dispatch runs, naming where to look
