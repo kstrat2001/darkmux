@@ -3,16 +3,11 @@
 /// A proxy reads a plain-http request whole; over https it sees only `CONNECT`.
 pub(crate) fn sends_key_in_clear(url: &str, has_auth_header: bool) -> bool {
     let https = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
-    !https && (has_auth_header || split_userinfo(url).is_some())
+    !https && (has_auth_header || has_userinfo(url))
 }
 
 pub(crate) fn noproxy_line(key_in_clear: bool) -> &'static str {
     if key_in_clear { "noproxy = \"*\"\n" } else { "" }
-}
-
-/// `url` without its userinfo, which curl sends as a credential.
-pub(crate) fn shown_url(url: &str) -> String {
-    split_userinfo(url).map_or_else(|| url.to_string(), |(scheme, rest)| format!("{scheme}://{rest}"))
 }
 
 /// Empty unless the call never connected and a proxy variable is set. Names the variable, never its value.
@@ -28,12 +23,9 @@ pub(crate) fn skipped_note(key_in_clear: bool, exit: i32, stderr: &str, env: &dy
     })
 }
 
-/// The scheme and what follows the userinfo, or `None` with no userinfo.
-fn split_userinfo(url: &str) -> Option<(&str, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    let at = authority.rfind('@')?;
-    Some((scheme, &rest[at + 1..]))
+fn has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else { return false };
+    rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())].contains('@')
 }
 
 /// curl exits 28 for a timeout at any stage; only its message says which.
@@ -76,12 +68,6 @@ mod tests {
         ] {
             assert_eq!(sends_key_in_clear(url, header), clear, "{url} header={header}");
         }
-    }
-
-    #[test]
-    fn a_shown_url_loses_only_its_userinfo() {
-        assert_eq!(shown_url("http://user:pass@h:1/v1?a=b"), "http://h:1/v1?a=b");
-        assert_eq!(shown_url("http://h/models@latest/v1"), "http://h/models@latest/v1");
     }
 
     #[test]

@@ -309,6 +309,64 @@ pub fn shape_config_json(root: &mut Value) -> bool {
     walk(root, &At::root(), &wrong)
 }
 
+/// Hides what is or may be a credential from every viewer: a typed header, a URL's credentials, and a value
+/// under an unknown key (`Headers`, `redis.password`) or of the wrong type. Why: #1845, #3726.
+pub fn withhold_credentials(root: &mut Value) {
+    let unsure = unsure_values(root);
+    withhold_at(root, &At::root(), &unsure);
+}
+
+/// The paths whose value cannot be judged, each with whether darkmux knows the key (its value is then of the
+/// wrong type).
+type UnsurePaths = std::collections::HashMap<String, bool>;
+
+fn unsure_values(root: &Value) -> UnsurePaths {
+    use crate::user_files::{config_retired, key_issues, Issue};
+    key_issues::<crate::config::DarkmuxConfig>(root, &config_retired)
+        .into_iter()
+        .filter_map(|k| match k.issue {
+            Issue::Unknown { .. } => Some((k.path, false)),
+            Issue::WrongType { .. } => Some((k.path, true)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A number or a true/false of the wrong type is shown, since it says what to fix.
+fn hides(unsure: Option<&bool>, v: &Value) -> bool {
+    unsure.is_some_and(|known| !known || !(v.is_number() || v.is_boolean()))
+}
+
+fn withhold_at(v: &mut Value, at: &At, unsure: &UnsurePaths) {
+    if hides(unsure.get(&at.display), v) || is_typed_header(&at.pattern, v) {
+        *v = Value::String(crate::url_authority::REDACTED.to_string());
+        return;
+    }
+    match v {
+        Value::Object(map) => map.iter_mut().for_each(|(k, child)| withhold_at(child, &at.key(k), unsure)),
+        Value::Array(items) => items.iter_mut().enumerate().for_each(|(i, item)| withhold_at(item, &at.item(i), unsure)),
+        Value::String(s) => *s = without_url_credentials(s, at.verdict()),
+        _ => {}
+    }
+}
+
+/// A header value other than a Keychain reference.
+fn is_typed_header(pattern: &[String], v: &Value) -> bool {
+    let is_header = matches!(pattern, [hooks, rules, headers, _] if hooks == "hooks" && rules == "rules[]" && headers == "headers");
+    let names_an_item = v.get("keychain_item").is_some_and(Value::is_string);
+    is_header && !names_an_item
+}
+
+/// A key that takes a URL or an address holds one with no scheme too (`user:password@host:1234`); anywhere else
+/// an `@` is ordinary (`profile@machine`), so only a whole URL is judged.
+fn without_url_credentials(s: &str, verdict: Verdict) -> String {
+    match verdict {
+        Verdict::Withheld(Some(Kind::Url | Kind::Address)) => crate::url_authority::redact_url(s),
+        _ if s.contains("://") => crate::url_authority::redact_urls_in(s),
+        _ => s.to_string(),
+    }
+}
+
 /// Every string a remote viewer must not read anywhere a panel prints it: scrubbed kinds, unnamed keys,
 /// wrong-typed values, location-like keys, and unregistered enum strings.
 pub fn config_scrub_values(root: &Value) -> Vec<String> {
@@ -387,6 +445,8 @@ impl Withheld {
                 }
                 needles.push(part.to_string());
                 if part.contains("://") {
+                    // A verb prints the redacted form, which the value itself does not match. Why: #3726.
+                    needles.push(crate::url_authority::redact_url(part));
                     if let Some(hostport) = crate::url_authority::UrlAuthority::parse(part).map(|a| a.hostport()) {
                         let host = host_of(hostport);
                         needles.extend(
@@ -787,6 +847,12 @@ mod tests {
         let url = Withheld::from_values(["https://myres.example.com:8443/v1".to_string()]);
         assert_eq!(url.scrub("azure @ myres.example.com"), format!("azure @ {WITHHELD}"), "a URL's host goes too");
         assert_eq!(url.scrub("at myres.example.com:8443"), format!("at {WITHHELD}"));
+        let receiver = Withheld::from_values(["http://100.64.77.9:8790/inbox?token=s3cret".to_string()]);
+        assert_eq!(
+            receiver.scrub("-> http://100.64.77.9:8790/inbox?token=redacted-by-darkmux"),
+            format!("-> {WITHHELD}"),
+            "the redacted form a verb prints goes whole too, path included (#3726)"
+        );
         let only_locations = Withheld::from_locations(["lms".to_string(), "/opt/lms".into(), "item-name".into()]);
         assert_eq!(only_locations.values(), ["/opt/lms"]);
     }

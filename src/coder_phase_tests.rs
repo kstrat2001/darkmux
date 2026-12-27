@@ -1697,13 +1697,13 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let root = std::path::Path::new("/repo");
         assert_eq!(
-            resolve_run_workdir(mid, "p1", root),
+            resolve_run_workdir(mid, "p1", root).unwrap(),
             std::path::PathBuf::from("/custom/launch/wt"),
             "reads the persisted launch workdir"
         );
         assert_eq!(
-            resolve_run_workdir(mid, "p2", root),
-            worktree_path(root, "p2"),
+            resolve_run_workdir(mid, "p2", root).unwrap(),
+            darkmux_types::workdir::absolute_in(root, &worktree_path(root, "p2")),
             "falls back to the derived worktree path"
         );
     }
@@ -1924,50 +1924,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
     }
 
 
-    #[test]
-    fn should_force_delete_branch_only_for_a_confirmed_branch() {
-        assert!(should_force_delete_branch(true), "a recorded or checked-out branch");
-        assert!(!should_force_delete_branch(false), "a derived name is never force-deleted");
-    }
-
-
-    #[test]
-    fn worktree_has_unsaved_work_detects_dirty_and_unpushed() {
-        fn git(dir: &std::path::Path, args: &[&str]) {
-            let out = std::process::Command::new("git")
-                .current_dir(dir)
-                .args(args)
-                .output()
-                .expect("git runs");
-            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-        }
-
-        let repo = tempfile::TempDir::new().unwrap();
-        let rp = repo.path();
-        git(rp, &["init", "-q"]);
-        git(rp, &["config", "user.email", "t@t.t"]);
-        git(rp, &["config", "user.name", "t"]);
-        git(rp, &["commit", "--allow-empty", "-q", "-m", "root"]);
-
-        // 1. A committed-but-never-pushed HEAD = unsaved (unpushed).
-        std::fs::write(rp.join("f.txt"), "one").unwrap();
-        git(rp, &["add", "."]);
-        git(rp, &["commit", "-q", "-m", "work"]);
-        assert!(worktree_has_unsaved_work(&darkmux_types::host_git::HostGit::run_written(rp.join(".git"), rp)), "committed but unpushed → unsaved");
-
-        // 2. Push to a bare remote → nothing unpushed, clean tree → saved.
-        let remote = tempfile::TempDir::new().unwrap();
-        git(remote.path(), &["init", "-q", "--bare"]);
-        git(rp, &["remote", "add", "origin", &remote.path().to_string_lossy()]);
-        git(rp, &["push", "-q", "origin", "HEAD"]);
-        assert!(!worktree_has_unsaved_work(&darkmux_types::host_git::HostGit::run_written(rp.join(".git"), rp)), "clean tree, everything pushed → saved");
-
-        // 3. Uncommitted change → unsaved (dirty tree), even when pushed.
-        std::fs::write(rp.join("f.txt"), "two").unwrap();
-        assert!(worktree_has_unsaved_work(&darkmux_types::host_git::HostGit::run_written(rp.join(".git"), rp)), "uncommitted changes → unsaved");
-    }
-
-
     use darkmux_types::host_git::fixture::{PlantedWorktree, TreeChange};
 
     /// Why: #3457.
@@ -1977,7 +1933,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         f.plant(TreeChange::Content);
         let git = worktree_host_git(&f.repo, &f.wt).expect("the main repo holds the worktree's git dir");
         assert_eq!(git, darkmux_types::host_git::HostGit::run_written(&f.admin, &f.wt));
-        assert!(worktree_has_unsaved_work(&git), "a.txt changed: unsaved");
+        assert_eq!(what_it_holds(&git, Some("phase"), false), ["2 uncommitted files"], "a.txt changed, .gitattributes is new");
         assert!(!f.fsmonitor_ran(), "the planted fsmonitor ran on the host");
         assert!(!f.clean_ran(), "the planted clean filter ran on the host");
     }
@@ -2040,11 +1996,22 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == mid).unwrap();
         let p = phase("p1", mid, PhaseStatus::Running);
-        teardown_and_terminate_phase(Some(&f.repo), &m, &p, None, MissionTerminal::Finalize);
+        tear_down_now(&f.repo, &m, &p, None, MissionTerminal::Finalize);
 
         assert!(f.wt.join("a.txt").exists(), "unsaved work must be spared");
         assert!(f.branch_exists("phase") && f.branch_exists("keep-me"));
         assert!(!f.anything_ran(), "a planted command ran on the host");
+    }
+
+    fn tear_down_now(
+        repo: &Path,
+        mission: &crew::types::Mission,
+        phase: &crew::types::Phase,
+        conv: Option<&crate::conventions::Conventions>,
+        kind: MissionTerminal,
+    ) {
+        let stop_wait = std::time::Duration::ZERO;
+        Teardown { root: Some(repo), mission, conv, kind, stop_wait }.run(std::slice::from_ref(phase), || {});
     }
 
     /// `#[serial]` only: the cwd is process-wide.
@@ -2164,7 +2131,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == mid).unwrap();
         let p = phase("p1", mid, PhaseStatus::Running);
-        teardown_and_terminate_phase(Some(&f.repo), &m, &p, None, MissionTerminal::Abort);
+        tear_down_now(&f.repo, &m, &p, None, MissionTerminal::Abort);
 
         assert!(f.branch_exists("keep-me"), "the planted HEAD chose the branch abort deleted");
         assert!(!f.branch_exists("phase"), "the recorded branch is the one to delete");
@@ -2191,7 +2158,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         m.ticket = Some("ABC-1".to_string());
         let conv: crate::conventions::Conventions = serde_json::from_str(r#"{"branch_template":"feat/{ticket}"}"#).unwrap();
         let p = phase("p1", mid, PhaseStatus::Running);
-        teardown_and_terminate_phase(Some(&f.repo), &m, &p, Some(&conv), MissionTerminal::Abort);
+        tear_down_now(&f.repo, &m, &p, Some(&conv), MissionTerminal::Abort);
 
         assert!(f.branch_exists("feat/ABC-1"), "an unrelated branch matching the template was deleted");
         assert!(!f.branch_exists("phase"), "the worktree's own branch is left behind");
@@ -2215,7 +2182,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == mid).unwrap();
         let p = phase("p1", mid, PhaseStatus::Running);
-        teardown_and_terminate_phase(Some(&f.repo), &m, &p, None, MissionTerminal::Abort);
+        tear_down_now(&f.repo, &m, &p, None, MissionTerminal::Abort);
 
         assert!(!f.branch_exists("phase"), "the worktree's own branch is left behind");
         assert!(f.branch_exists("keep-me"), "the planted HEAD chose the branch abort deleted");
@@ -2242,7 +2209,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
 
         let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == mid).unwrap();
         let p = phase("p1", mid, PhaseStatus::Running);
-        teardown_and_terminate_phase(Some(&f.repo), &m, &p, None, MissionTerminal::Abort);
+        tear_down_now(&f.repo, &m, &p, None, MissionTerminal::Abort);
 
         assert!(f.branch_exists(&derived), "a derived name was force-deleted");
         assert!(f.branch_exists("phase") && f.branch_exists("keep-me"));
@@ -2267,7 +2234,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
                 gate: None,
                 status,
                 config: serde_json::Value::Null,
-                started_ts: None,
+                started_ts: Some(LONG_AGO),
                 completed_ts: Some(completed),
                 output: None,
                 stop_reason: None,
@@ -2302,7 +2269,6 @@ edit loop detected on src/widget.rs in an earlier dispatch
         for phase in [PhaseStatus::Abandoned, PhaseStatus::Running] {
             assert!(abort_leaves(phase, Some((Complete, LONG_AGO))), "{phase:?}: a later run made the one there now");
         }
-        assert!(abort_leaves(PhaseStatus::Complete, Some((Complete, FAR_FUTURE))), "a completed phase keeps its worktree");
     }
 
     /// The error of a failed coder run tells the operator to clean up with this command. Why: #3743.
@@ -2310,10 +2276,473 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[serial_test::serial]
     fn abort_phase_still_cleans_up_what_a_failed_run_made() {
         use crew::types::NodeStatus::Complete;
-        for phase in [PhaseStatus::Abandoned, PhaseStatus::Running] {
+        for phase in [PhaseStatus::Complete, PhaseStatus::Abandoned, PhaseStatus::Running] {
             assert!(!abort_leaves(phase, Some((Complete, FAR_FUTURE))), "{phase:?}");
         }
         assert!(!abort_leaves(PhaseStatus::Running, None), "a phase from before steps were recorded");
+    }
+
+    /// A launch killed with -9 in `git worktree add` leaves its step running, which the abort then ends. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn a_worktree_whose_launch_was_killed_is_left_with_the_command_that_deletes_it() {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let why = |started: u64, status| {
+            seed_worktree_phase(&f, PhaseStatus::Running, Some((status, FAR_FUTURE)));
+            let mut step = crew::lifecycle::load_step("m", "p1", "p1-worktree-step").unwrap();
+            step.started_ts = Some(started);
+            crew::lifecycle::save_step("m", "p1", &step).unwrap();
+            let git = PhaseGit {
+                root: f.repo.clone(),
+                wt: f.wt.clone(),
+                record: worktree_record("m", "p1"),
+                branch: Some("phase".to_string()),
+                was_open: true,
+                by_request: true,
+            };
+            git.not_proven(&f.admin, false).unwrap()
+        };
+        let command = delete_command(&f.repo, &f.wt, Some("phase"), false);
+        assert!(why(LONG_AGO, crew::types::NodeStatus::Abandoned).contains(&command));
+        assert!(!why(FAR_FUTURE, crew::types::NodeStatus::Abandoned).contains("git"), "made before the step: another's");
+        assert_eq!(why(LONG_AGO, crew::types::NodeStatus::Error), "this phase has no record of making it");
+        assert!(abort_leaves(PhaseStatus::Running, Some((crew::types::NodeStatus::Running, FAR_FUTURE))));
+    }
+
+    fn seed_coder_step(status: crew::types::NodeStatus) {
+        let mut step = crew::lifecycle::load_step("m", "p1", "p1-worktree-step").unwrap();
+        step.id = "p1-any-id".to_string();
+        step.kind = "mission.coder".to_string();
+        step.status = status;
+        crew::lifecycle::save_step("m", "p1", &step).unwrap();
+    }
+
+    fn seed_launch_envelope(outcome: crew::envelope::PhaseOutcomeKind) {
+        use crew::envelope::{MissionEnvelope, MissionOutcomeStatus, PhaseOutcome};
+        let mut envelope = MissionEnvelope::new("m", MissionOutcomeStatus::Error, &[]);
+        envelope.phases = vec![PhaseOutcome { phase_id: "p1".to_string(), outcome, reason: None }];
+        crew::lifecycle::save_envelope("m", &envelope).unwrap();
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn abort_phase_leaves_the_record_of_a_finished_mission_alone() {
+        use crew::types::MissionStatus::{Aborted, Finalized};
+        for (status, phase) in [(Finalized, PhaseStatus::Complete), (Aborted, PhaseStatus::Abandoned), (Finalized, PhaseStatus::Running)] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            let _cwd = CwdGuard::enter(&f.repo);
+            seed_worktree_phase(&f, phase, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+            seed_launch_envelope(crew::envelope::PhaseOutcomeKind::Degraded);
+            let mut m = mission("m", "finished");
+            m.phase_ids = vec!["p1".to_string()];
+            m.status = status;
+            crew::lifecycle::save_mission(&m).unwrap();
+            assert_eq!(abort("m", Some("p1")).unwrap(), 0);
+            let envelope = crew::lifecycle::load_envelope("m").unwrap().unwrap();
+            assert_eq!(envelope.status, crew::envelope::MissionOutcomeStatus::Error, "{status:?} {phase:?}");
+            assert_eq!(mission_status_now("m"), status);
+        }
+    }
+
+    /// `finalize` or `abort` of a running phase whose worktree is already gone and whose branch holds one new
+    /// commit, after `prepare`: whether the branch is still there.
+    fn branch_survives(kind: MissionTerminal, prepare: fn(&PlantedWorktree)) -> bool {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        prepare(&f);
+        if f.wt.exists() {
+            git(&f.repo, &["worktree", "remove", "--force", f.wt.to_str().unwrap()]);
+        }
+        let _cwd = CwdGuard::enter(&f.repo);
+        assert_eq!(terminate_mission("m", kind, None).unwrap(), 0);
+        f.branch_exists("phase")
+    }
+
+    fn track_phase_branch(f: &PlantedWorktree) {
+        darkmux_types::host_git::fixture::git(&f.repo, &["update-ref", "refs/remotes/origin/phase", "phase"]);
+    }
+
+    /// Why: #1463.
+    #[test]
+    #[serial_test::serial]
+    fn finalize_keeps_a_branch_with_the_only_copy_of_its_commits() {
+        use darkmux_types::host_git::fixture::git;
+        use MissionTerminal::{Abort, Finalize};
+        assert!(branch_survives(Finalize, |_| {}), "no remote and no other branch has the commit");
+        assert!(!branch_survives(Finalize, track_phase_branch), "it was pushed");
+        assert!(!branch_survives(Finalize, |f| { git(&f.repo, &["merge", "-q", "phase"]); }), "it was merged locally, no remote");
+        assert!(
+            branch_survives(Finalize, |f| {
+                track_phase_branch(f);
+                git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "after the push"]);
+            }),
+            "one commit is past what was pushed"
+        );
+        assert!(!branch_survives(Abort, |_| {}), "abort destroys by intent");
+    }
+
+    /// The worktree is clean and pushed, but its recorded branch is not what it has checked out. Why: #1463.
+    #[test]
+    #[serial_test::serial]
+    fn finalize_keeps_an_unpushed_branch_the_worktree_switched_away_from() {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        git(&f.repo, &["update-ref", "refs/remotes/origin/main", "main"]);
+        git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        git(&f.wt, &["checkout", "-q", "--detach", "main"]);
+        let _cwd = CwdGuard::enter(&f.repo);
+        assert_eq!(finalize("m", None).unwrap(), 0);
+        assert!(!f.wt.exists(), "a clean, pushed worktree is removed");
+        assert!(f.branch_exists("phase"));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Verb {
+        AbortEnded,
+        AbortEndedMission,
+        AbortOpen,
+        FinalizeOpen,
+        FinalizeEnded,
+    }
+    use Verb::{AbortEnded, AbortEndedMission, AbortOpen, FinalizeEnded, FinalizeOpen};
+
+    struct Recorded {
+        task: crew::types::Task,
+        step: crew::types::Step,
+    }
+
+    /// Runs `verb` from the main repository on the phase of a launch whose coder failed, or on one still open.
+    fn end_after(f: &PlantedWorktree, verb: Verb) {
+        end_after_step(f, verb, FAR_FUTURE);
+    }
+
+    /// [`end_after`], for a worktree step that ended at `made`.
+    fn end_after_step(f: &PlantedWorktree, verb: Verb, made: u64) {
+        end_with(f, verb, &f.repo, made, |_| {});
+    }
+
+    /// Runs `verb` from `cwd`, after `change` to the worktree task and then the step.
+    fn end_with(f: &PlantedWorktree, verb: Verb, cwd: &Path, made: u64, change: impl FnOnce(&mut Recorded)) {
+        let ended = !matches!(verb, AbortOpen | FinalizeOpen);
+        seed_worktree_phase(
+            f,
+            if ended { PhaseStatus::Complete } else { PhaseStatus::Running },
+            Some((crew::types::NodeStatus::Complete, made)),
+        );
+        if ended {
+            seed_coder_step(crew::types::NodeStatus::Error);
+            seed_launch_envelope(crew::envelope::PhaseOutcomeKind::Degraded);
+        }
+        let mut recorded = Recorded {
+            task: crew::lifecycle::load_tasks_for_phase("m", "p1").unwrap().remove(0),
+            step: crew::lifecycle::load_step("m", "p1", "p1-worktree-step").unwrap(),
+        };
+        change(&mut recorded);
+        crew::lifecycle::save_task("m", &recorded.task).unwrap();
+        crew::lifecycle::save_step("m", "p1", &recorded.step).unwrap();
+        let _cwd = CwdGuard::enter(cwd);
+        let code = match verb {
+            AbortEnded | AbortOpen => abort("m", Some("p1")),
+            AbortEndedMission => abort("m", None),
+            FinalizeOpen | FinalizeEnded => finalize("m", None),
+        };
+        assert_eq!(code.unwrap(), 0, "{verb:?}");
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn no_teardown_deletes_what_now_stands_at_the_path_of_its_worktree() {
+        use darkmux_types::host_git::fixture::git;
+        type Replace = fn(&PlantedWorktree);
+        let cases: [(&str, Replace); 4] = [
+            ("a folder", |f| std::fs::create_dir(&f.wt).unwrap()),
+            ("another repository", |f| { git(&f.root, &["clone", "-q", "repo", "wt"]); }),
+            ("an older folder", |f| std::fs::rename(f.root.join("older"), &f.wt).unwrap()),
+            ("a link to where it was moved", |f| std::os::unix::fs::symlink(f.root.join("moved"), &f.wt).unwrap()),
+        ];
+        for (what, replace) in cases {
+            for verb in [AbortEnded, AbortOpen, FinalizeOpen] {
+                let _g = CrewEnvGuard::new();
+                let before = tempfile::TempDir::new().unwrap();
+                std::fs::create_dir(before.path().join("older")).unwrap();
+                let f = PlantedWorktree::new();
+                std::fs::rename(before.path().join("older"), f.root.join("older")).unwrap();
+                std::fs::rename(&f.wt, f.root.join("moved")).unwrap();
+                replace(&f);
+                std::fs::write(f.wt.join("mine"), "x").unwrap();
+                let had_git = f.wt.join(".git").exists();
+                end_after(&f, verb);
+                assert!(f.wt.join("mine").exists(), "{verb:?}: {what} was deleted");
+                assert_eq!(f.wt.join(".git").exists(), had_git, "{verb:?}: {what}");
+                assert!(f.branch_exists("phase"), "{verb:?}: {what}");
+            }
+        }
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn only_an_abort_of_an_open_phase_deletes_the_only_copy_of_something() {
+        use darkmux_types::host_git::fixture::git;
+        type Work = fn(&PlantedWorktree);
+        let cases: [(&str, bool, Work); 10] = [
+            ("nothing", false, |_| {}),
+            ("only an ignored file", false, |f| {
+                std::fs::create_dir_all(f.repo.join(".git/info")).unwrap();
+                std::fs::write(f.repo.join(".git/info/exclude"), ".env\n").unwrap();
+                std::fs::write(f.wt.join(".env"), "x").unwrap();
+            }),
+            ("a changed file", true, |f| std::fs::write(f.wt.join("a.txt"), "changed").unwrap()),
+            ("a commit", true, |f| { git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "by hand"]); }),
+            ("an untracked file the config does not show", true, |f| {
+                git(&f.repo, &["config", "status.showUntrackedFiles", "no"]);
+                std::fs::write(f.wt.join("new"), "x").unwrap();
+            }),
+            ("an untracked file the user's own ignore file hides", true, |f| {
+                std::fs::write(f.root.join("ignore"), "new\n").unwrap();
+                git(&f.repo, &["config", "core.excludesFile", f.root.join("ignore").to_str().unwrap()]);
+                std::fs::write(f.wt.join("new"), "x").unwrap();
+            }),
+            ("an index git cannot read", true, |f| std::fs::write(f.admin.join("index"), "junk").unwrap()),
+            ("a repository of its own", true, |f| {
+                std::fs::remove_file(f.wt.join(".git")).unwrap();
+                git(&f.wt, &["init", "-q"]);
+            }),
+            ("a submodule", true, |f| std::fs::create_dir(f.admin.join("modules")).unwrap()),
+            ("a repository added to it, with a file of its own", true, |f| {
+                let inner = f.wt.join("inner");
+                std::fs::create_dir(&inner).unwrap();
+                git(&inner, &["init", "-q"]);
+                git(&inner, &["commit", "-q", "--allow-empty", "-m", "one"]);
+                git(&f.wt, &["add", "inner"]);
+                git(&f.wt, &["commit", "-q", "-m", "inner"]);
+                git(&f.repo, &["update-ref", "refs/remotes/origin/phase", "phase"]);
+                std::fs::write(inner.join("unsaved"), "x").unwrap();
+            }),
+        ];
+        for (what, work_there, make) in cases {
+            let mut verbs = vec![AbortEnded, AbortOpen, FinalizeOpen];
+            if ["nothing", "a commit"].contains(&what) {
+                verbs.extend([AbortEndedMission, FinalizeEnded]);
+            }
+            for verb in verbs {
+                let _g = CrewEnvGuard::new();
+                let f = PlantedWorktree::new();
+                make(&f);
+                end_after(&f, verb);
+                let kept = work_there && !matches!(verb, AbortOpen);
+                assert_eq!(f.wt.exists(), kept, "{verb:?} with {what}");
+                assert_eq!(f.branch_exists("phase"), kept, "{verb:?} with {what}");
+            }
+        }
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn no_teardown_deletes_a_branch_made_again_under_the_same_name() {
+        use darkmux_types::host_git::fixture::git;
+        for verb in [AbortEnded, AbortOpen, FinalizeOpen] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            let made = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            git(&f.wt, &["checkout", "-q", "--detach"]);
+            git(&f.repo, &["branch", "-q", "-D", "phase"]);
+            git(&f.repo, &["branch", "-q", "phase"]);
+            end_after_step(&f, verb, made);
+            assert!(!f.wt.exists(), "{verb:?}: the worktree is the mission's");
+            assert!(f.branch_exists("phase"), "{verb:?}: the branch is not");
+        }
+    }
+
+    /// `git worktree move` put it there, so git knows it at that path. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn no_teardown_deletes_a_worktree_older_than_the_missions() {
+        for verb in [AbortEnded, AbortOpen, FinalizeOpen] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            end_with(&f, verb, &f.repo, FAR_FUTURE, |r| r.step.started_ts = Some(FAR_FUTURE - 5));
+            assert!(f.wt.exists() && f.branch_exists("phase"), "{verb:?}");
+        }
+    }
+
+    /// git made it from the repository; the command runs where the same words name another worktree. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn a_relative_path_in_an_old_record_never_names_another_worktree() {
+        use darkmux_types::host_git::fixture::git;
+        for verb in [AbortEnded, AbortOpen, FinalizeOpen] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            for other in ["wt", "here"] {
+                git(&f.repo, &["worktree", "add", "-q", "--detach", &format!("../other/{other}")]);
+            }
+            std::fs::write(f.wt.join("work"), "x").unwrap();
+            let relative = |r: &mut Recorded| r.task.workdir = Some("../wt".into());
+            end_with(&f, verb, &f.root.join("other/here"), FAR_FUTURE, relative);
+            assert!(f.wt.join("work").exists() && f.root.join("other/wt").exists(), "{verb:?}");
+            assert!(f.branch_exists("phase"), "{verb:?}");
+        }
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        end_with(&f, AbortOpen, &f.repo, FAR_FUTURE, |r| r.task.workdir = Some("../wt".into()));
+        assert!(!f.wt.exists() && !f.branch_exists("phase"), "both readings agree there");
+    }
+
+    /// On a Mac the old name still finds the branch. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn finalize_keeps_the_commits_of_a_branch_renamed_only_in_case() {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let tip = git(&f.wt, &["rev-parse", "HEAD"]);
+        git(&f.wt, &["branch", "-M", "phase", "Phase"]);
+        end_after(&f, FinalizeOpen);
+        let refs = git(&f.repo, &["for-each-ref", "--contains", tip.trim(), "refs/heads"]);
+        assert!(!refs.is_empty(), "the only copy of a commit was deleted");
+    }
+
+    /// Neither stops the launch, so there is nothing to wait for. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn only_an_abort_that_ends_a_phase_waits_for_the_launch() {
+        use MissionTerminal::{Abort, Finalize};
+        for (kind, status) in [(Abort, PhaseStatus::Complete), (Finalize, PhaseStatus::Running)] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            seed_worktree_phase(&f, status, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+            let _launch = crew::lifecycle::hold_launch_lock("m").unwrap().unwrap();
+            let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
+            let stop_wait = std::time::Duration::from_secs(60);
+            let began = std::time::Instant::now();
+            Teardown { root: Some(&f.repo), mission: &m, conv: None, kind, stop_wait }.run(&[phase("p1", "m", status)], || {});
+            assert!(began.elapsed() < stop_wait / 2, "{status:?}: it waited");
+            assert!(f.wt.exists() && f.branch_exists("phase"), "{status:?}: the launch still runs");
+        }
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn a_worktree_git_will_not_remove_keeps_its_branch() {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        git(&f.wt, &["checkout", "-q", "--detach"]);
+        git(&f.repo, &["worktree", "lock", f.wt.to_str().unwrap()]);
+        end_after(&f, AbortOpen);
+        assert!(f.wt.join("a.txt").exists() && f.branch_exists("phase"));
+    }
+
+    /// Its recorded branch is another mission's. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn a_phase_whose_worktree_step_failed_has_nothing_to_tear_down() {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Abandoned, Some((crew::types::NodeStatus::Error, FAR_FUTURE)));
+        std::fs::rename(&f.wt, f.root.join("elsewhere")).unwrap();
+        let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
+        let p = phase("p1", "m", PhaseStatus::Abandoned);
+        let stop_wait = std::time::Duration::ZERO;
+        let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, stop_wait };
+        assert!(matches!(teardown.tear_down(&p, false, None), Found::Nothing));
+    }
+
+    /// A launch holds its lock until it exits. Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_waits_for_the_launch_it_stops_and_keeps_its_worktree_when_it_does_not() {
+        use std::time::Duration;
+        for (holds_for, waits, removed) in [(Duration::from_millis(400), Duration::from_secs(60), true), (Duration::from_secs(60), Duration::from_millis(300), false)] {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+            let lock = crew::lifecycle::hold_launch_lock("m").unwrap().unwrap();
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let wt = f.wt.clone();
+            let launch = std::thread::spawn(move || {
+                let _ = stopped.recv_timeout(holds_for);
+                let there = wt.exists();
+                drop(lock);
+                there
+            });
+            let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
+            let p = phase("p1", "m", PhaseStatus::Running);
+            let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, stop_wait: waits };
+            teardown.run(&[p], || assert_eq!(phase_status_now("p1"), PhaseStatus::Abandoned, "ended before the wait: that stops the launch"));
+            assert_eq!(!f.wt.exists(), removed, "waited {waits:?} for a launch that holds {holds_for:?}");
+            assert_eq!(!f.branch_exists("phase"), removed);
+            let _ = stop.send(());
+            assert!(launch.join().unwrap(), "the worktree was deleted under a running launch");
+        }
+    }
+
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn nothing_is_deleted_under_a_launch_that_may_still_run() {
+        use crew::types::NodeStatus::{Abandoned, Complete, Running};
+        let leaves = |coder, lock: bool, kind| {
+            let _g = CrewEnvGuard::new();
+            let f = PlantedWorktree::new();
+            seed_worktree_phase(&f, PhaseStatus::Running, Some((Complete, FAR_FUTURE)));
+            seed_coder_step(coder);
+            let held = lock.then(|| crew::lifecycle::hold_launch_lock("m").unwrap());
+            let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
+            tear_down_now(&f.repo, &m, &phase("p1", "m", PhaseStatus::Running), None, kind);
+            drop(held);
+            assert_eq!(f.wt.exists(), f.branch_exists("phase"));
+            f.wt.exists()
+        };
+        assert!(leaves(Running, true, MissionTerminal::Finalize), "a finalize never stops a launch, so it deletes nothing under one");
+        assert!(leaves(Running, false, MissionTerminal::Abort), "a launch by a darkmux that took no lock");
+        assert!(!leaves(Abandoned, false, MissionTerminal::Abort), "an old launch whose steps all ended");
+    }
+
+    /// `proj/.bare` with `proj/.git` pointing at it: no main checkout, and `proj` is where the operator works. Why: #3800.
+    #[test]
+    #[serial_test::serial]
+    fn a_bare_layout_launches_from_the_folder_that_holds_it() {
+        use darkmux_types::host_git::fixture::git;
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        let proj = f.root.join("proj");
+        std::fs::create_dir_all(proj.join("notes")).unwrap();
+        git(&f.root, &["clone", "-q", "--bare", "repo", "proj/.bare"]);
+        std::fs::write(proj.join(".git"), "gitdir: ./.bare\n").unwrap();
+        let wt = f.root.join("bare-wt");
+        git(&proj.join(".bare"), &["worktree", "add", "-q", "../a", "-b", "a", "main"]);
+        std::fs::create_dir(proj.join("a/.darkmux")).unwrap();
+        std::fs::write(proj.join("a/.darkmux/conventions.json"), r#"{"branch_template":"feat/{ticket}"}"#).unwrap();
+        {
+            let _cwd = CwdGuard::enter(&proj.join("a"));
+            assert!(repo_conventions().is_some(), "the checkout's file, which the bare repository does not hold");
+        }
+        for here in [proj.clone(), proj.join("notes"), proj.join(".bare"), proj.join("a")] {
+            let _cwd = CwdGuard::enter(&here);
+            let root = launch_repo_root(&wt).unwrap();
+            assert_eq!(root, proj.join(".bare"), "a checkout the operator may remove, from {}", here.display());
+            add_worktree(&root, &wt, "feat/bare", "main").unwrap();
+            assert!(worktree_admin_dir(&root, &wt).is_ok());
+            assert_eq!(remove_worktree(&root, &wt, false), Ok(()));
+            settle_branch(&root, "feat/bare", true, false);
+            assert!(!wt.exists(), "from {}", here.display());
+            assert!(git(&proj, &["branch", "--list", "feat/bare"]).trim().is_empty());
+        }
     }
 
     /// Why: #3743.
@@ -2323,7 +2752,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let _g = CrewEnvGuard::new();
         let f = PlantedWorktree::new();
         seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
-        assert_eq!(worktree_record("m", "p1"), WorktreeRecord::MadeAt(Some(FAR_FUTURE)));
+        assert_eq!(worktree_record("m", "p1"), WorktreeRecord::Made(Some((LONG_AGO, FAR_FUTURE))));
         let file = crew::lifecycle::step_path("m", "p1", "p1-worktree-step");
         std::fs::write(&file, "{ not json").unwrap();
         assert_eq!(worktree_record("m", "p1"), WorktreeRecord::NotMade);

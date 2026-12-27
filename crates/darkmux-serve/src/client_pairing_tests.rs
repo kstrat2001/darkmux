@@ -4765,7 +4765,9 @@ async fn removing_a_workspace_stops_its_preview_first() {
     use crate::client_workspace::{try_hold, Hold};
     let h = harness();
     let token = paired(&h).await;
-    let (mine, name, _ws) = served_workspace(&h, &token).await;
+    let (mine, name, ws) = served_workspace(&h, &token).await;
+    run_git(Some(&ws), &["add", "index.html"]);
+    run_git(Some(&ws), &["commit", "--quiet", "-m", "a page"]);
     recipe(&mine, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}, "ready": {"http": "/"}}));
     let removing = try_hold(&h.base, &name, Hold::Sole).unwrap().unwrap();
     let (code, refused) = start_preview(&h, &token, &name).await;
@@ -4813,7 +4815,7 @@ fn a_half_done_clone_is_swept_and_its_name_freed() {
     let busy = try_hold(base, "busy", Hold::Sole).unwrap().unwrap();
     assert_eq!(sweep_partials(base), ["gone", "kept"]);
     std::fs::create_dir_all(base.join(".again.partial")).unwrap();
-    assert_eq!(swept_partials(&h.state), ["darkmux client serve: removed workspace again's unfinished clone (a stop interrupted it)"]);
+    assert_eq!(swept_partials(&h.state), ["darkmux client serve: removed workspace again's unfinished clone or removal (a stop interrupted it)"]);
     assert!(!name_taken(base, "gone"), "its name is free again");
     assert_eq!(kept_for(&h, "gone"), Vec::<String>::new());
     let kept = kept_for(&h, "kept");
@@ -11004,6 +11006,9 @@ fn futures_body(resp: axum::response::Response) -> Value {
 #[path = "client_preview_proxy_tests.rs"]
 mod preview_proxy;
 
+#[path = "client_git_flow_tests.rs"]
+mod git_flow;
+
 // ─── The git route (#3681) ───────────────────────────────────────────────
 
 fn git_call(name: &str, token: &str, verb: &str, args: Value) -> Request<Body> {
@@ -11071,6 +11076,8 @@ async fn git_push_sends_the_branch_and_status_then_shows_nothing_ahead() {
     let (_, s) = call(&h, git_call("site", &token, "status", serde_json::json!({}))).await;
     assert_eq!((s["result"]["ahead"].clone(), s["result"]["behind"].clone()), (serde_json::json!(0), serde_json::json!(0)), "{s}");
     assert_eq!(s["result"]["upstream"]["ref"], "origin/mux/test-abc123");
+    let sent = crate::client_workspace::sent_of(&h.base, "site", "mux/test-abc123");
+    assert_eq!(sent, Some(head), "(#3720) kept beside the workspace too");
 }
 
 #[tokio::test]
@@ -11088,6 +11095,19 @@ async fn git_push_never_forces_over_the_remotes_newer_commits() {
     assert_eq!((code, v["code"].as_str()), (409, Some("remote_moved")), "{v}");
     assert_eq!(run_git(Some(&bare), &["rev-parse", "refs/heads/mux/test-abc123"]), theirs, "their commit stands");
     assert_ne!(run_git(Some(&wt), &["rev-parse", "HEAD"]), theirs);
+}
+
+/// Why: #3719. The remote hides the branch's name from pushes, so it declines the update itself, as a ruleset does.
+#[tokio::test]
+async fn git_push_the_remote_declines_is_not_a_branch_that_moved() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (_, bare) = git_remote_workspace(&h, "site");
+    run_git(Some(&bare), &["config", "receive.hideRefs", "refs/heads/mux"]);
+    run_in(&h, &token, "site", "edit-readme").await;
+    let (code, v) = call(&h, git_call("site", &token, "push", serde_json::json!({}))).await;
+    assert_eq!((code, v["code"].as_str()), (502, Some("push_failed")), "{v}");
+    assert!(v["error"].as_str().unwrap().contains("github.com/o/site declined it: "), "{v}");
 }
 
 #[tokio::test]

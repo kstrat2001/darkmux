@@ -1056,7 +1056,7 @@
         {
             let _guard = AutoWorkspaceCleanup {
                 workspace: Some(workspace.clone()),
-                armed: true,
+                reclaim: Reclaim::Always,
             };
         } // drop here
         assert!(!workspace.exists(), "armed guard must reclaim the workspace on drop");
@@ -1070,7 +1070,7 @@
         {
             let mut guard = AutoWorkspaceCleanup {
                 workspace: Some(workspace.clone()),
-                armed: true,
+                reclaim: Reclaim::Always,
             };
             guard.disarm();
         } // drop here
@@ -1085,10 +1085,71 @@
         {
             let _guard = AutoWorkspaceCleanup {
                 workspace: None,
-                armed: true,
+                reclaim: Reclaim::Always,
             };
         } // drop here — must NOT touch anything
         assert!(operator_workdir.exists(), "operator --workdir must never be cleaned");
+    }
+
+    /// A panic or an early `?` in a started run drops the guard with nobody to decide for it.
+    #[test]
+    fn a_started_runs_workspace_goes_only_when_it_is_empty() {
+        let tmp = TempDir::new().unwrap();
+        for (is_lab, wrote, stays) in [(false, true, true), (false, false, false), (true, true, false)] {
+            let workspace = tmp.path().join(format!("darkmux-dispatch-coder-{is_lab}-{wrote}"));
+            std::fs::create_dir(&workspace).unwrap();
+            let mut guard = AutoWorkspaceCleanup { workspace: Some(workspace.clone()), reclaim: Reclaim::Always };
+            guard.run_started(is_lab);
+            if wrote {
+                std::fs::write(workspace.join("report.md"), "partial").unwrap();
+            }
+            assert_eq!(guard.kept().is_some(), stays, "lab {is_lab}, wrote {wrote}");
+            drop(guard);
+            assert_eq!(workspace.exists(), stays, "lab {is_lab}, wrote {wrote}");
+        }
+    }
+
+    #[test]
+    fn a_resume_command_keeps_the_workspace_it_names() {
+        let tmp = TempDir::new().unwrap();
+        for is_lab in [false, true] {
+            let workspace = tmp.path().join(format!("darkmux-dispatch-coder-{is_lab}"));
+            std::fs::create_dir(&workspace).unwrap();
+            let mut guard = AutoWorkspaceCleanup { workspace: Some(workspace.clone()), reclaim: Reclaim::Always };
+            guard.run_started(is_lab);
+            guard.keep_for_resume();
+            assert_eq!(guard.kept(), Some(workspace.as_path()));
+            drop(guard);
+            assert!(workspace.exists(), "lab {is_lab}");
+        }
+    }
+
+    #[test]
+    fn only_a_failed_run_in_an_auto_workspace_names_the_folder_it_keeps() {
+        let auto = AutoWorkspaceCleanup { workspace: Some("/w/auto".into()), reclaim: Reclaim::Never };
+        let given = AutoWorkspaceCleanup { workspace: None, reclaim: Reclaim::Never };
+        for (cleanup, exit_code, stderr, named) in [(&auto, 1, "boom", true), (&auto, 137, "", true), (&auto, 0, "note\n", false), (&given, 1, "boom", false)] {
+            let said = cleanup.named_after_exit(exit_code, stderr.to_string());
+            assert!(said.starts_with(stderr), "{said}");
+            let own_lines = said.lines().filter(|l| l.starts_with("darkmux dispatch: its workspace is kept") && l.ends_with(" at /w/auto"));
+            assert_eq!(own_lines.count(), usize::from(named), "{said}");
+            assert!(named || said == stderr, "{said}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_that_cannot_be_listed_is_not_called_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = std::fs::read_dir(&locked).is_ok();
+        let empty = is_empty_or_gone(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(empty, listed, "only a reader no permission stops sees it empty");
+        assert!(is_empty_or_gone(&tmp.path().join("gone")));
     }
 
 
@@ -18089,17 +18150,18 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
     fn both_mid_run_exits_close_their_bookend_with_the_ended_terminal() {
         let full = include_str!("dispatch_internal.rs");
         let src = &full[..full.rfind("mod tests;").unwrap()];
-        let closure = &src[src.find("let close_ended_mid_run =").unwrap()..];
-        let closure = &closure[..closure.find("};").unwrap()];
-        assert!(closure.contains("ended_mid_run_terminal("), "{closure}");
-        assert!(closure.contains("bookend.close(crate::dispatch::build_dispatch_record(\n                level,"), "{closure}");
+        let ended = &src[src.find("\nfn close_with_error(").unwrap()..];
+        let ended = &ended[..ended.find("\n}\n").unwrap()];
+        assert!(ended.contains("let err = run.workspace_cleanup.named_in(err);"), "{ended}");
+        assert!(ended.contains("ended_mid_run_terminal("), "{ended}");
+        assert!(ended.contains("bookend.close(crate::dispatch::build_dispatch_record(\n        level,"), "{ended}");
         for start in [
             "if run_was_killed(&local_stop, output.status.success()) {",
             "let err = anyhow::Error::from(e).context(\"waiting for darkmux-runtime container\");",
         ] {
             let branch = &src[src.find(start).unwrap_or_else(|| panic!("{start}"))..];
-            let branch = &branch[..branch.find("return Err(").unwrap()];
-            assert!(branch.contains("close_ended_mid_run(bookend, &err, &trajectory_summary);"), "{branch}");
+            let exit = branch[branch.find("return Err(").unwrap()..].lines().next().unwrap();
+            assert!(exit.starts_with("return Err(close_with_error(") && exit.ends_with("err, Some(&trajectory_summary)));"), "{exit}");
         }
     }
 
@@ -21455,17 +21517,17 @@ mod workspace_changes_wiring {
         let resident = run_container.find("container_model_resident(").unwrap();
         let launch = run_container.find("launch_container(opts, execution, &run, remote_auth)").unwrap();
         assert!(resident < take && take < launch, "read after the model load and before the launch");
-        let closure = &src[src.find("let close_ended_mid_run =").unwrap()..];
-        let closure = &closure[..closure.find("};").unwrap()];
-        assert!(closure.contains("let workspace = run.workspace_baseline.as_ref().map(|b| b.measure().summary);"), "{closure}");
-        assert!(closure.contains("                workspace,\n            );"), "the killed branch passes it: {closure}");
+        let ended = &src[src.find("\nfn close_with_error(").unwrap()..];
+        let ended = &ended[..ended.find("\n}\n").unwrap()];
+        assert!(ended.contains("Some(_) => b.measure().summary,"), "{ended}");
+        assert!(ended.contains("None => b.not_read(\"the dispatch ended before its workspace was read\"),"), "{ended}");
+        assert!(ended.contains("        workspace,\n    );"), "the record carries it: {ended}");
+        let supervise = &src[src.find("\nfn supervise_container(").unwrap()..];
+        let supervise = &supervise[..supervise.find("\n}\n").unwrap()];
+        assert_eq!(supervise.matches("return Err(close_with_error(").count(), 3);
+        assert_eq!(supervise.matches("return Err(").count(), 3, "every exit without a result goes through it");
+        assert_eq!(supervise.matches("dispatch_start_instant, err, None)").count(), 1, "only a run never watched is not read");
         assert!(src.contains("let workspace = run.workspace_baseline.as_ref().map(crate::workspace_changes::WorkspaceBaseline::measure);\n    close_container_run(opts, execution, run, bookend, outcome, workspace)"));
-        let unread = &src[src.find("let close_unread =").unwrap()..];
-        let unread = &unread[..unread.find("};").unwrap()];
-        assert!(unread.contains(".map(|b| b.not_read(\"the dispatch ended before its workspace was read\"))"), "{unread}");
-        let observers = &src[src.find("match spawn_observers(opts, execution, run, &launched, &local_stop) {").unwrap()..];
-        let observers = &observers[..observers.find("return Err(err);").unwrap()];
-        assert!(observers.contains("close_unread(bookend, &err);"), "{observers}");
     }
 
     #[test]

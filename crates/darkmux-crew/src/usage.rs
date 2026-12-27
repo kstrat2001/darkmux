@@ -186,12 +186,12 @@ fn utility_record(job_role_id: &str, model: &str, payload: darkmux_flow::Payload
 }
 
 /// The host-side address, so every path to the same LM Studio records the same string (the container's
-/// `host.docker.internal` rewrite is transport).
+/// `host.docker.internal` rewrite is transport), without its credentials.
 pub fn lmstudio_endpoint(base_override: Option<&str>) -> String {
     let base = base_override
         .map(str::to_string)
         .unwrap_or_else(darkmux_types::config_access::lmstudio_url);
-    darkmux_types::endpoint::lmstudio_v1_base(&base)
+    darkmux_types::url_authority::redact_url(&darkmux_types::endpoint::lmstudio_v1_base(&base))
 }
 
 #[cfg(test)]
@@ -589,5 +589,7 @@ mod tests {
             lmstudio_endpoint(Some("http://h:1234/v1")),
             "http://h:1234/v1"
         );
+        // Why: #3726.
+        assert_eq!(lmstudio_endpoint(Some("http://kain:s3cret@h:1234")), "http://redacted-by-darkmux@h:1234/v1");
     }
 }

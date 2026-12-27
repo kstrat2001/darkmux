@@ -980,6 +980,7 @@ version = "5.15.1"
 dependencies = [
  "anyhow",
  "darkmux-platform",
+ "darkmux-trajectory",
  "darkmux-types",
  "dirs",
  "libc",

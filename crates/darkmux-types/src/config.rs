@@ -140,7 +140,7 @@ pub const RETIRED_SETTINGS: &[RetiredSetting] = &[
         leftover: LeftoverValue::Any,
         line: "it never moved the audit files; `audit.dir` is the setting that does (#3724). To send new audit \
                records to that folder: `darkmux config set audit.dir <value>`. Audit files already written stay \
-               where they are",
+               where they are. If config.json still holds the old key, delete `audit` from its `dirs` block by hand",
     },
     RetiredSetting {
         key: "runtime.log_level",

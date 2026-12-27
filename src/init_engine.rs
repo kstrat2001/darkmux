@@ -4,6 +4,7 @@
 use anyhow::Result;
 use darkmux_profiles::engine::{self, Engine};
 use darkmux_types::default_engine::{self as default_engine_setting, LMSTUDIO};
+use darkmux_types::url_authority::{holds_redacted, redact_url, redact_urls_in};
 use darkmux_types::endpoint::{Dialect, EndpointKind, url_names_this_machine};
 use std::path::Path;
 
@@ -32,12 +33,17 @@ impl Found {
         }
     }
 
+    /// Its URL as init prints it.
+    fn shown_url(&self) -> Option<String> {
+        self.url().map(redact_url)
+    }
+
     fn describe(&self) -> String {
         match self {
             Found::Lmstudio => "LM Studio (`lms ps` answers)".to_string(),
             Found::Server { id, url, models } => {
                 let named = id.as_deref().map(|i| format!("endpoint `{i}`, ")).unwrap_or_default();
-                format!("{named}{url} (lists {})", count_models(models.len()))
+                format!("{named}{} (lists {})", redact_url(url), count_models(models.len()))
             }
         }
     }
@@ -95,8 +101,10 @@ impl Outcome {
             }
             Outcome::NoneAnswering { probed } => none_answering_lines(probed),
             Outcome::NotAnswering { url, error } => vec![format!(
-                "default engine: not changed. Nothing answered `GET /models` at {url} ({error}). Start the server, \
-                 then re-run `darkmux init --engine-url {url}`."
+                "default engine: not changed. Nothing answered `GET /models` at {shown} ({}). Start the server, \
+                 then re-run `darkmux init --engine-url {shown}`.",
+                redact_urls_in(error),
+                shown = redact_url(url)
             )],
             Outcome::Undecided { answering } => vec![format!(
                 "default engine: not set. More than one engine answers and there was no choice to record: {}. \
@@ -122,10 +130,15 @@ impl Outcome {
         }
     }
 
+    pub fn shown_url(&self) -> Option<String> {
+        self.url().map(redact_url)
+    }
+
+    /// As init prints them.
     pub fn unrecorded_urls(&self, refused: bool) -> Vec<String> {
         match self {
-            Outcome::Undecided { answering } => answering.iter().filter_map(Found::url).map(str::to_string).collect(),
-            _ if refused => self.url().map(str::to_string).into_iter().collect(),
+            Outcome::Undecided { answering } => answering.iter().filter_map(Found::shown_url).collect(),
+            _ if refused => self.shown_url().into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -135,7 +148,7 @@ impl Outcome {
     pub fn server(&self) -> Option<(String, &[String])> {
         match self {
             Outcome::Chosen { found: Found::Server { id, url, models }, endpoint, .. } => {
-                Some((endpoint.clone().or_else(|| id.clone()).unwrap_or_else(|| url.clone()), models))
+                Some((endpoint.clone().or_else(|| id.clone()).unwrap_or_else(|| redact_url(url)), models))
             }
             _ => None,
         }
@@ -153,8 +166,9 @@ fn chosen_line(found: &Found, endpoint: Option<&str>, added: bool, how: How, wri
         (Found::Server { url, .. }, Some(id)) => {
             let added = if added { format!(", endpoint `{id}` {add} to profiles.json") } else { String::new() };
             format!(
-                "default engine: `{id}` at {url} ({how}; {set} `default_engine` in config.json{added}). It loads \
-                 whichever model a request names and does not report what it holds."
+                "default engine: `{id}` at {} ({how}; {set} `default_engine` in config.json{added}). It loads \
+                 whichever model a request names and does not report what it holds.",
+                redact_url(url)
             )
         }
         _ => format!("default engine: LM Studio ({how})."),
@@ -172,7 +186,7 @@ fn kept_line(engine: &str, from: &str) -> String {
 
 fn none_answering_lines(probed: &[String]) -> Vec<String> {
     vec![
-        format!("default engine: none answering, nothing recorded. Probed: {}.", probed.join(", ")),
+        format!("default engine: none answering, nothing recorded. Probed: {}.", redact_urls_in(&probed.join(", "))),
         "  the config keeps `lmstudio`: start LM Studio (open the app, or `lms server start`) and it is used. \
          For another engine, start it and record it with `darkmux init --engine-url <url>` (`mlx_lm.server \
          --model <model>` serves on http://127.0.0.1:8080)."
@@ -198,7 +212,7 @@ impl Probe for LiveProbe {
 
     fn served(&self, url: &str) -> Result<Vec<String>> {
         if let Some(servers) = test_servers() {
-            anyhow::ensure!(servers.iter().any(|s| same_url(s, url)), "not a test server: {url}");
+            anyhow::ensure!(servers.iter().any(|s| same_url(s, url)), "not a test server: {}", redact_url(url));
         }
         let catalog = engine::OpenAiCompatible::new(url, url).catalog()?;
         Ok(catalog.into_iter().map(|m| m.model_key).collect())
@@ -272,11 +286,15 @@ pub fn parse_choice(line: &str, n: usize) -> Option<usize> {
 /// it names only a host.
 pub fn engine_url(given: &str) -> std::result::Result<String, String> {
     let given = given.trim().trim_end_matches('/');
+    let shown = redact_url(given);
+    if holds_redacted(given) {
+        return Err(format!("`{shown}` holds a credential darkmux printed as redacted; give the whole URL again"));
+    }
     let Some((scheme, rest)) = given.split_once("://") else {
-        return Err(format!("`{given}` is not a URL; give one like {MLX_DEFAULT_URL}"));
+        return Err(format!("`{shown}` is not a URL; give one like {MLX_DEFAULT_URL}"));
     };
     if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") || rest.is_empty() {
-        return Err(format!("`{given}` is not an http(s) URL; give one like {MLX_DEFAULT_URL}"));
+        return Err(format!("`{shown}` is not an http(s) URL; give one like {MLX_DEFAULT_URL}"));
     }
     Ok(if rest.contains('/') { given.to_string() } else { format!("{given}/v1") })
 }

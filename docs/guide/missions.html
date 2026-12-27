@@ -177,7 +177,7 @@ darkmux mission launch review --param diff_file=&lt;diff&gt; --param workspace=&
 <section>
   <div class="wrap">
     <h2 id="coder-phase">Make a code change: <code>coder-phase</code></h2>
-    <p>Run this inside your repo. <code>task</code> is what the coder should do, and <code>workdir</code> is where the new worktree goes: a path that does not exist yet.</p>
+    <p>Run this inside your repo. <code>task</code> is what the coder should do, and <code>workdir</code> is where the new worktree goes: a path that does not exist yet, read from the folder you launch in.</p>
     <pre><code>darkmux mission launch coder-phase \
   --param task="Fix the failing test in test/a.test.js" \
   --param workdir=&lt;new-path&gt; --param branch=&lt;name&gt; --param base=main</code></pre>
@@ -190,7 +190,7 @@ darkmux mission launch review --param diff_file=&lt;diff&gt; --param workspace=&
       <li>prints the coder's result, its token count, and the findings, then <strong>stops</strong>.</li>
     </ol>
     <p>Nothing is committed, pushed, or opened as a PR. The phase stays <code>Running</code> until you decide.</p>
-    <p>If something already exists at <code>workdir</code>, such as the worktree of a run you never closed, the launch refuses. Finalize or abort that run (or remove its worktree with <code>git worktree remove</code>), then launch again.</p>
+    <p>If something already exists at <code>workdir</code>, such as the worktree of a run you never closed, the launch refuses. Finalize or abort that run, delete anything it says it kept, then launch again.</p>
 
     <h3>Sign off</h3>
     <p>Read the diff and the findings, ship the change from its worktree yourself (or have your agent do it), then finalize:</p>
@@ -199,7 +199,7 @@ git push ...
 gh pr create ...
 gh pr merge ...                            <span class="comment"># merge when CI is green</span>
 darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close the mission and remove its worktree</span></code></pre>
-    <p>Not shipping it? <code>darkmux mission abort &lt;mission-id&gt;</code> removes the worktree and branch instead.</p>
+    <p>Not shipping it? <code>darkmux mission abort &lt;mission-id&gt;</code> deletes the worktree and branch instead, with any work in them.</p>
     <p class="muted">Missions run on this machine. To send one role to another machine, use <code>darkmux dispatch &lt;role&gt; "&lt;message&gt;" --profile &lt;profile&gt;@&lt;machine&gt;</code>: see <a href="fleet.html#part-2">the fleet guide</a>.</p>
   </div>
 </section>
@@ -208,10 +208,17 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close t
   <div class="wrap">
     <h2>Finish or abort</h2>
     <ul>
-      <li><code>darkmux mission finalize &lt;mission-id&gt;</code> means success: open phases become <code>Complete</code> and the worktrees and branches the mission created are removed. A worktree with uncommitted or unpushed work is kept, with a warning.</li>
-      <li><code>darkmux mission abort &lt;mission-id&gt;</code> means it was dropped: open phases become <code>Abandoned</code> and every worktree and branch the mission created is removed, unsaved work included.</li>
+      <li><code>darkmux mission finalize &lt;mission-id&gt;</code> means success: open phases become <code>Complete</code>, and the worktrees and branches the mission made are deleted, except work found nowhere else.</li>
+      <li><code>darkmux mission abort &lt;mission-id&gt;</code> means it was dropped: open phases become <code>Abandoned</code>, a coder still running is stopped, and the worktrees and branches the mission made are deleted. For a phase that was still open, that includes unsaved work; the output says how many uncommitted files were lost and which commit the branch was at. A worktree you locked is kept.</li>
       <li><code>darkmux mission abort &lt;mission-id&gt; --phase &lt;id&gt;</code> does that for one phase and leaves the rest of the mission alone.</li>
     </ul>
+    <p>Either command also cleans up after a launch that already failed, and changes no recorded outcome. For a phase that has already ended, <code>abort</code> keeps what <code>finalize</code> keeps:</p>
+    <ul>
+      <li>a worktree git itself refuses to remove: one with uncommitted or untracked files, a lock, or a submodule or another repository inside;</li>
+      <li>commits that are on no remote and no other local branch;</li>
+      <li>everything, while the mission's launch is still running.</li>
+    </ul>
+    <p>What is kept is named, with a command that deletes it unless the launch still runs. Files the repository ignores, such as <code>.env</code>, and files marked assume-unchanged or skip-worktree do not keep a worktree: they are deleted with it, and named. A folder that darkmux cannot tell is the mission's, such as a clone you put where the worktree was, is always left alone. So is a worktree whose launch was killed while git was still making it; the output gives the command that deletes it.</p>
     <p>A mission whose graph runs to its end, like <code>review</code>, closes itself. One that is waiting for your sign-off, or that you work by hand, stays open and listed in <code>darkmux mission status</code> until you run one of these.</p>
     <figure class="diagram">
       <svg viewBox="0 0 360 412" role="img" aria-labelledby="dg-life-t dg-life-d">
