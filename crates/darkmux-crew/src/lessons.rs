@@ -428,23 +428,37 @@ pub struct AddedAsNew {
 /// Another store's ids are ignored, so nothing here is overwritten and a second import adds nothing. What it adds or
 /// leaves out is settled: a later edit by an older darkmux, which records none, raises no question. Why: #3800, #3801.
 pub fn import_as_new(conn: &mut Connection, data: &str) -> Result<AddedAsNew> {
-    let mut known = KnownLessons::of(conn)?;
+    let theirs = parse_export(data)?.lessons;
+    let known = KnownLessons::of(conn)?;
+    add_all_or_none(conn, known, theirs)
+}
+
+fn add_all_or_none(conn: &mut Connection, known: KnownLessons, theirs: Vec<Lesson>) -> Result<AddedAsNew> {
+    let tx = conn.transaction().context("opening import transaction")?;
+    let stats = add_unknown(&tx, known, theirs)?;
+    tx.commit().context("committing import").map(|()| stats)
+}
+
+fn add_unknown(tx: &Connection, mut known: KnownLessons, theirs: Vec<Lesson>) -> Result<AddedAsNew> {
     let mut stats = AddedAsNew::default();
     let now = now_unix();
-    let tx = conn.transaction().context("opening import transaction")?;
     // An export is newest first; the oldest goes in first so ids keep that order.
-    for lesson in parse_export(data)?.lessons.into_iter().rev() {
+    for lesson in theirs.into_iter().rev() {
         let standing = known.standing(&lesson);
         stats.count(standing, &lesson);
-        settle(&tx, &lesson.digest())?;
+        settle(tx, &lesson.digest())?;
         if standing == Standing::Absent {
             known.held.insert(lesson.digest());
-            lesson.origin().map_or(Ok(()), |origin| settle(&tx, &origin))?;
-            import_one(&tx, Lesson { id: None, ..lesson }, now)?;
+            copy_in(tx, lesson, now)?;
         }
     }
-    tx.commit().context("committing import")?;
     Ok(stats)
+}
+
+/// Under a new id, so what it was in its first store is kept too.
+fn copy_in(tx: &Connection, lesson: Lesson, now: i64) -> Result<()> {
+    lesson.origin().map_or(Ok(()), |origin| settle(tx, &origin))?;
+    import_one(tx, Lesson { id: None, ..lesson }, now).map(|_| ())
 }
 
 impl AddedAsNew {
@@ -916,6 +930,29 @@ mod tests {
         assert_eq!(known.standing(&lesson(1, 10, "old")), Standing::Differs);
         assert_eq!(known.standing(&lesson(1, 11, "another store's first")), Standing::Absent);
         assert_eq!(known.standing(&lesson(2, 10, "same second")), Standing::Absent);
+    }
+
+    #[test]
+    fn importing_as_new_takes_a_repeated_lesson_once_and_the_oldest_first() {
+        let tmp = TempDir::new().unwrap();
+        let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
+        let data = r#"{"schema_version":1,"lessons":[{"title":"new","body":"b"},{"title":"old","body":"b"},{"title":"old","body":"b"}]}"#;
+        assert_eq!(import_as_new(&mut conn, data).unwrap().inserted, 2);
+        let id_of = |title: &str| list(&conn).unwrap().into_iter().find(|l| l.title == title).unwrap().id;
+        assert!(id_of("old") < id_of("new"));
+    }
+
+    /// Else the lessons it did not add would count as settled, and never be offered again. Why: #3801.
+    #[test]
+    fn an_import_that_fails_part_way_changes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
+        conn.execute_batch("CREATE TRIGGER full BEFORE INSERT ON lessons WHEN NEW.title = 'two' BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        let data = r#"{"schema_version":1,"lessons":[{"title":"two","body":"b"},{"title":"one","body":"b"}]}"#;
+        assert!(import_as_new(&mut conn, data).is_err());
+        assert!(list(&conn).unwrap().is_empty());
+        conn.execute_batch("DROP TRIGGER full;").unwrap();
+        assert_eq!(import_as_new(&mut conn, data).unwrap(), AddedAsNew { inserted: 2, ..Default::default() });
     }
 
     /// They have no id and no time to share. Why: #3801.

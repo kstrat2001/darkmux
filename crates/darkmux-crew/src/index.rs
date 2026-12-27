@@ -293,15 +293,19 @@ fn phase_status_str(s: PhaseStatus) -> &'static str {
 /// A full rebuild reads every flow file under the lock, and what waits for it must outlast that. Why: #3801.
 const REBUILD_WAIT: Duration = Duration::from_secs(120);
 
-pub fn open_index(path: &Path) -> Result<Connection> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating index parent {}", parent.display()))?;
-        }
+fn create_parent(path: &Path) -> Result<()> {
+    match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => fs::create_dir_all(parent).with_context(|| format!("creating index parent {}", parent.display())),
+        None => Ok(()),
     }
-    let conn = Connection::open(path)
-        .with_context(|| format!("opening index db at {}", path.display()))?;
+}
+
+pub fn open_index(path: &Path) -> Result<Connection> {
+    create_parent(path)?;
+    set_up(Connection::open(path).with_context(|| format!("opening index db at {}", path.display()))?)
+}
+
+fn set_up(conn: Connection) -> Result<Connection> {
     conn.busy_timeout(REBUILD_WAIT)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(conn)
@@ -406,18 +410,24 @@ fn load_manifests() -> Result<Manifests> {
 fn populate_from(tx: &Connection, load: impl FnOnce() -> Result<Manifests>) -> Result<Vec<String>> {
     // Hashed before they are loaded: an edit in between then reads as drift, not as already indexed.
     insert_source_files(tx)?;
-    let (roles, skills, crews, missions, phases) = load()?;
-    let mut warnings = Vec::new();
+    let manifests = load()?;
+    insert_manifests(tx, &manifests)
+}
 
+fn insert_manifests(tx: &Connection, (roles, skills, crews, missions, phases): &Manifests) -> Result<Vec<String>> {
+    let warnings = insert_team(tx, skills, roles, crews)?;
+    insert_missions(tx, missions, phases)?;
+    check_links(tx).and_then(|()| record_rebuild(tx)).map(|()| warnings)
+}
+
+/// Each in the order that what it names is there. Returns the warnings about what was left out.
+fn insert_team(tx: &Connection, skills: &[Skill], roles: &[Role], crews: &[(PathBuf, Crew)]) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
     // A dropped table fires no delete trigger, so the FTS mirror still holds the old rows.
     tx.execute_batch("DELETE FROM skill_keywords_fts;")?;
-    insert_skills(tx, &skills, &mut warnings)?;
-    insert_roles(tx, &roles, &skills, &mut warnings)?;
-    insert_crews(tx, &crews, &roles, &mut warnings)?;
-    insert_missions(tx, &missions, &phases)?;
-    check_links(tx)?;
-    record_rebuild(tx)?;
-    Ok(warnings)
+    insert_skills(tx, skills, &mut warnings)?;
+    insert_roles(tx, roles, skills, &mut warnings)?;
+    insert_crews(tx, crews, roles, &mut warnings).map(|()| warnings)
 }
 
 /// `PRAGMA foreign_keys` cannot be turned back on inside the rebuild's transaction. Why: #3801.
@@ -880,14 +890,18 @@ fn tables_to_refill(rebuild: Rebuild, conn: &Connection) -> Vec<&'static str> {
 
 /// One transaction, so another process reads the old index until the new one is whole. Why: #3801.
 fn rebuild_in_place(path: &Path, rebuild: Rebuild) -> Result<Vec<String>> {
-    let mut conn = open_index(path)?;
+    let mut conn = open_to_rebuild(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let warnings = refill(&tx, &tables_to_refill(rebuild, &tx))?;
+    Ok(tx.commit().map(|()| warnings)?)
+}
+
+fn open_to_rebuild(path: &Path) -> Result<Connection> {
+    let conn = open_index(path)?;
     check_index_healthy(&conn)?;
     // Without `cache_spill = OFF` a large rebuild shuts readers out before its commit.
     conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA cache_spill = OFF;")?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let warnings = refill(&tx, &tables_to_refill(rebuild, &tx))?;
-    tx.commit()?;
-    Ok(warnings)
+    Ok(conn)
 }
 
 fn refill(tx: &Connection, tables: &[&str]) -> Result<Vec<String>> {
@@ -1017,18 +1031,27 @@ fn status_at(path: &Path) -> Result<StatusReport> {
 
 fn status_of(conn: &Connection) -> Result<StatusReport> {
     let mut report = StatusReport {
+        per_kind_counts: rows_of(conn, "SELECT kind, COUNT(*) FROM source_files GROUP BY kind ORDER BY kind", |r| r.try_into())?,
+        caution_count: conn.query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0)).unwrap_or(0),
+        ..recorded_rebuild(conn)?
+    };
+    record_drift(&mut report, recorded_sources(conn)?).map(|()| report)
+}
+
+/// What [`record_rebuild`] wrote.
+fn recorded_rebuild(conn: &Connection) -> Result<StatusReport> {
+    Ok(StatusReport {
         last_rebuild_ts: read_meta(conn, "last_rebuild_ts")?.and_then(|s| s.parse().ok()),
         stored_darkmux_version: read_meta(conn, "darkmux_version")?,
         stored_schema_version: read_meta(conn, "schema_version")?.and_then(|s| s.parse().ok()),
-        per_kind_counts: conn
-            .prepare("SELECT kind, COUNT(*) FROM source_files GROUP BY kind ORDER BY kind")?
-            .query_map([], |r| r.try_into())?
-            .collect::<rusqlite::Result<_>>()?,
-        caution_count: conn.query_row("SELECT COUNT(*) FROM cautions", [], |r| r.get(0)).unwrap_or(0),
         ..Default::default()
-    };
-    record_drift(&mut report, recorded_sources(conn)?)?;
-    Ok(report)
+    })
+}
+
+fn rows_of<T, C: FromIterator<T>>(conn: &Connection, sql: &str, read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>) -> Result<C> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], read)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The kind and hash of each file the index was built from, by path.
@@ -1055,9 +1078,7 @@ fn record_drift(report: &mut StatusReport, mut recorded: RecordedSources) -> Res
 }
 
 fn recorded_sources(conn: &Connection) -> Result<RecordedSources> {
-    let mut stmt = conn.prepare("SELECT path, kind, content_hash FROM source_files")?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    rows_of(conn, "SELECT path, kind, content_hash FROM source_files", |r| r.try_into().map(|(path, kind, hash)| (path, (kind, hash))))
 }
 
 pub fn status() -> Result<()> {
@@ -2519,6 +2540,21 @@ mod tests {
         let before = rows(&idx, "SELECT id FROM roles ORDER BY id");
         write_role(guard.path(), "bad", "d", &[], "hand-off-to", Some("no-such-role"));
         assert!(rebuild_at(&idx).is_err(), "the fixture stops the refill");
+        assert_eq!(rows(&idx, "SELECT id FROM roles ORDER BY id"), before);
+    }
+
+    /// This one stops before the first role goes in, with the tables already dropped. Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_manifest_that_does_not_load_leaves_the_old_index_whole() {
+        let guard = CrewDirGuard::new();
+        let idx = index_path(guard.path());
+        ensure_fresh_index(&idx).unwrap();
+        let before = rows(&idx, "SELECT id FROM roles ORDER BY id");
+        let role = r#"{"id":"bad","description":"d","skills":[],"tool_palette":{},"escalation_contract":"bail-with-explanation","role_family":"no-such-family"}"#;
+        write_manifest(guard.path(), "roles", "bad", role);
+        let said = format!("{:#}", ensure_fresh_index(&idx).unwrap_err());
+        assert!(said.contains("no-such-family"), "{said}");
         assert_eq!(rows(&idx, "SELECT id FROM roles ORDER BY id"), before);
     }
 
