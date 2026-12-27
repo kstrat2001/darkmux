@@ -934,6 +934,49 @@ pub fn held_owners(base: &Path) -> Vec<(String, Option<String>)> {
     }).collect()
 }
 
+fn sent_record(base: &Path, name: &str) -> PathBuf {
+    base.join(format!(".{name}.sent"))
+}
+
+/// Whether the remote still had a sent branch when darkmux last looked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnRemote {
+    There,
+    Gone,
+}
+
+/// The branch last sent, at which commit: git's tracking ref alone is lost to a prune, and outlives the branch without
+/// one. A record that cannot be written is only logged: `new_task` then refuses rather than guesses. Why: #3720.
+pub fn record_sent(base: &Path, name: &str, branch: &str, head: &str, on: OnRemote) {
+    use std::io::Write;
+    forget_sent(base, name);
+    let word = if on == OnRemote::Gone { "gone" } else { "there" };
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(sent_record(base, name));
+    if let Err(e) = made.and_then(|mut f| writeln!(f, "{head} {word} {branch}")) {
+        eprintln!("darkmux client serve: workspace {name}: recording what {branch} was last sent at: {e}");
+    }
+}
+
+pub fn forget_sent(base: &Path, name: &str) {
+    let _ = std::fs::remove_file(sent_record(base, name));
+}
+
+/// A link is no record, nor is one of another branch.
+pub fn sent_of(base: &Path, name: &str, branch: &str) -> Option<(String, OnRemote)> {
+    let path = sent_record(base, name);
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    parse_sent(&std::fs::read_to_string(&path).ok()?, branch)
+}
+
+fn parse_sent(text: &str, branch: &str) -> Option<(String, OnRemote)> {
+    let (head, rest) = text.trim_end_matches('\n').split_once(' ')?;
+    let (word, of) = rest.split_once(' ')?;
+    let on = [("gone", OnRemote::Gone), ("there", OnRemote::There)].into_iter().find(|(w, _)| *w == word)?.1;
+    (of == branch && is_commit_sha(head)).then(|| (head.to_string(), on))
+}
+
 fn recorded_source(base: &Path, name: &str) -> Option<PathBuf> {
     let path = source_record(base, name);
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -1355,6 +1398,7 @@ fn forget_records(base: &Path, name: &str) {
     forget_source(base, name);
     forget_bot(base, name);
     forget_owner(base, name);
+    forget_sent(base, name);
     crate::client_git::forget_git_dir(base, name);
     let _ = remove_entry(&base.join(format!(".{name}.partial")));
 }

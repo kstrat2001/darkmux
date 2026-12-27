@@ -63,6 +63,10 @@ impl Remote {
         })
     }
 
+    fn deletes(&self, branch: &str) {
+        run_git(Some(&self.bare), &["branch", "-D", branch]);
+    }
+
     fn on_remote(&self, branch: &str, change: impl FnOnce(&Path)) -> String {
         let at = self.dir.join(format!("other-{}", random_hex(4).unwrap()));
         run_git(None, &["clone", "--quiet", self.bare.to_str().unwrap(), at.to_str().unwrap()]);
@@ -215,5 +219,188 @@ async fn new_task_refuses_to_drop_changes_made_inside_a_merge() {
     let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
     let said = refused(code, &v, "conflict");
     assert!(said.contains(&before[..7]) && said.contains("merge"), "names it: {said}");
+    nothing_moved(&r, &before);
+}
+
+// ─── #3720: the branch moved on GitHub, then went ────────────────────────
+
+/// Sent, then changed, squash-merged and deleted on the remote; the work copy never saw the change.
+async fn merged_past_us(h: &Harness, token: &str, r: &Remote) -> (String, String) {
+    run_in(h, token, "site", "edit-readme").await;
+    r.sent();
+    let merged_head = r.commits(TASK, "suggested.txt", "a reviewer's\n");
+    let merge_sha = r.merges(TASK, "--squash");
+    r.deletes(TASK);
+    (merged_head, merge_sha)
+}
+
+#[tokio::test]
+async fn new_task_moves_when_the_branch_moved_on_the_remote_and_was_deleted() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let (merged_head, merge_sha) = merged_past_us(&h, &token, &r).await;
+    run_in(&h, &token, "site", "edit-other").await;
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_ne!(r.branch(), TASK);
+    assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha, "the unsent run, on top of the merge");
+    assert_eq!(std::fs::read_to_string(r.wt.join("suggested.txt")).unwrap(), "a reviewer's\n");
+}
+
+#[tokio::test]
+async fn new_task_moves_off_a_deleted_branch_after_merge_main_too() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let (merged_head, merge_sha) = merged_past_us(&h, &token, &r).await;
+    done(&h, &token, "fetch").await;
+    done(&h, &token, "merge_main").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 0);
+    assert_eq!(r.head(), merge_sha);
+}
+
+/// Without a fetch since, darkmux cannot know the branch is gone; the remedy it names works.
+#[tokio::test]
+async fn new_task_that_cannot_tell_refuses_and_a_fetch_settles_it() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let (merged_head, merge_sha) = merged_past_us(&h, &token, &r).await;
+    run_git(Some(&r.wt), &["fetch", "--quiet", r.bare.to_str().unwrap(), "main:refs/remotes/origin/main"]);
+    let before = r.head();
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    let said = refused(code, &v, "conflict");
+    assert!(said.contains(TASK) && said.contains(&merged_head[..7]) && said.contains("fetch"), "{said}");
+    nothing_moved(&r, &before);
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 0);
+}
+
+/// Another task's branch, still on the remote: naming some other merge never moves it.
+#[tokio::test]
+async fn new_task_never_moves_a_branch_that_is_not_the_merged_one() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    r.sent();
+    run_git(Some(&r.bare), &["branch", "mux/elsewhere-111111", "main"]);
+    let merged_head = r.commits("mux/elsewhere-111111", "theirs.txt", "x\n");
+    let merge_sha = r.merges("mux/elsewhere-111111", "--squash");
+    done(&h, &token, "fetch").await;
+    let before = r.head();
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    refused(code, &v, "conflict");
+    nothing_moved(&r, &before);
+}
+
+#[tokio::test]
+async fn new_task_leaves_a_branch_that_was_never_sent() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let before = r.head();
+    let (code, v) = next_task(&h, &token, &"a".repeat(40), &"b".repeat(40)).await;
+    assert_eq!((code, &v["result"]["moved"]), (200, &false.into()), "{v}");
+    nothing_moved(&r, &before);
+}
+
+/// Another device asks late about a merge this copy already moved on from, whose next branch has gone too.
+#[tokio::test]
+async fn a_late_new_task_changes_nothing_even_when_the_next_branch_is_gone() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 0);
+    run_in(&h, &token, "site", "edit-other").await;
+    r.sent();
+    let next = r.branch();
+    r.deletes(&next);
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    assert_eq!((code, &v["result"]["moved"], r.branch()), (200, &false.into(), next), "{v}");
+}
+
+/// A `git fetch --prune` of the owner's takes the tracking ref away; the branch is still the merged one.
+#[tokio::test]
+async fn new_task_moves_when_the_owner_pruned_the_merged_branch() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    r.deletes(TASK);
+    done(&h, &token, "fetch").await;
+    run_git(Some(&r.wt), &["update-ref", "-d", &format!("refs/remotes/origin/{TASK}")]);
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 0);
+}
+
+/// The merged branch was pushed again before anyone asked for the next task.
+#[tokio::test]
+async fn new_task_moves_off_a_merged_branch_that_was_sent_again() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    run_in(&h, &token, "site", "edit-other").await;
+    r.sent();
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_eq!(run_git(Some(&r.wt), &["rev-parse", "HEAD^"]), merge_sha);
+}
+
+/// The owner's git config prunes on every fetch, or they pruned by hand: the tracking ref is lost, the record is not.
+#[tokio::test]
+async fn new_task_moves_off_a_deleted_branch_whose_tracking_ref_was_pruned() {
+    use crate::client_workspace::{record_sent, sent_of, OnRemote};
+    for prunes_itself in [true, false] {
+        let h = harness();
+        let token = paired(&h).await;
+        let r = remote_of(&h, "site");
+        if prunes_itself {
+            h.state.git_net.add_setting("fetch.prune=true");
+        }
+        let (merged_head, merge_sha) = merged_past_us(&h, &token, &r).await;
+        let tracking = format!("refs/remotes/origin/{TASK}");
+        if !prunes_itself {
+            record_sent(&h.base, "site", TASK, &r.head(), OnRemote::There);
+            run_git(Some(&r.wt), &["update-ref", "-d", &tracking]);
+        }
+        done(&h, &token, "fetch").await;
+        assert_eq!(run_git(Some(&r.wt), &["for-each-ref", &tracking]), "", "pruned");
+        assert!(sent_of(&h.base, "site", TASK).is_some());
+        let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+        moved(code, &v, 0);
+    }
+}
+
+/// A branch the remote has again is no longer gone, whatever an earlier fetch saw.
+#[tokio::test]
+async fn a_branch_back_on_the_remote_is_not_taken_for_a_deleted_one() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let (merged_head, merge_sha) = merged_past_us(&h, &token, &r).await;
+    done(&h, &token, "fetch").await;
+    r.sent();
+    done(&h, &token, "fetch").await;
+    let before = r.head();
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    refused(code, &v, "conflict");
     nothing_moved(&r, &before);
 }
