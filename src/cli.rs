@@ -1397,10 +1397,10 @@ pub(crate) enum LessonCmd {
         /// Path to the JSON envelope (omit to read stdin).
         #[arg(long)]
         file: Option<std::path::PathBuf>,
-        /// Ignore the ids and add every lesson as a new one, skipping any this
-        /// store holds word for word, or held until it was edited or removed
-        /// here: for lessons from another store, whose ids would overwrite
-        /// lessons here.
+        /// Add lessons from another store, whose ids would overwrite lessons
+        /// here: each gets a new id. Skips any this store holds word for word,
+        /// was already given, or held until it was edited or removed here, and
+        /// names any that is an older or newer wording of one here.
         #[arg(long)]
         as_new: bool,
         /// Import into the user-global store instead of this repo's.

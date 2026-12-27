@@ -394,13 +394,19 @@ pub fn dangling_skill_refs() -> Result<Vec<DanglingSkillRef>> {
 
 /// Refills every table derived from the manifests, and returns the warnings about what it left out.
 fn populate(tx: &Connection) -> Result<Vec<String>> {
+    populate_from(tx, load_manifests)
+}
+
+type Manifests = (Vec<Role>, Vec<Skill>, Vec<(PathBuf, Crew)>, Vec<Mission>, Vec<Phase>);
+
+fn load_manifests() -> Result<Manifests> {
+    Ok((loader::load_roles()?, loader::load_skills()?, loader::load_crews()?, loader::load_missions()?, loader::load_phases()?))
+}
+
+fn populate_from(tx: &Connection, load: impl FnOnce() -> Result<Manifests>) -> Result<Vec<String>> {
     // Hashed before they are loaded: an edit in between then reads as drift, not as already indexed.
     insert_source_files(tx)?;
-    let roles = loader::load_roles()?;
-    let skills = loader::load_skills()?;
-    let crews = loader::load_crews()?;
-    let missions = loader::load_missions()?;
-    let phases = loader::load_phases()?;
+    let (roles, skills, crews, missions, phases) = load()?;
     let mut warnings = Vec::new();
 
     // A dropped table fires no delete trigger, so the FTS mirror still holds the old rows.
@@ -2497,6 +2503,23 @@ mod tests {
         write_manifest(guard.path(), "crews", "team", r#"{"id":"team","description":"d","members":[]}"#);
         let said = populate(&conn).unwrap_err().to_string();
         assert!(said.contains("role_skills"), "{said}");
+    }
+
+    /// Why: #3801.
+    #[serial_test::serial]
+    #[test]
+    fn a_file_edited_while_the_index_is_filled_reads_as_changed_after() {
+        let guard = CrewDirGuard::new();
+        write_role(guard.path(), "mine", "before", &[], "bail-with-explanation", None);
+        let conn = open_index(&index_path(guard.path())).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        init_schema(&conn, REBUILD_TABLES).unwrap();
+        populate_from(&conn, || {
+            write_role(guard.path(), "mine", "after", &[], "bail-with-explanation", None);
+            load_manifests()
+        })
+        .unwrap();
+        assert!(user_manifests_drifted(&conn));
     }
 
     /// Another process may have rebuilt it while this one waited for the lock. Why: #3801.

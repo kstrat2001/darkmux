@@ -6,8 +6,9 @@ use rusqlite::{params, Connection, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use darkmux_types::checkout::Checkouts;
 use darkmux_types::paths::{resolve, ResolveScope, Scope};
 
 /// Independent of darkmux's version: bump it and add a migration when the table shape changes. Why: #3035.
@@ -24,7 +25,7 @@ CREATE TABLE IF NOT EXISTS lessons (
     updated_ts  INTEGER NOT NULL
 );
 
--- What an edit or a removal took out, as digests of its words, so a copy from an older store cannot bring it back (#3801).
+-- Lessons settled here, as digests of their words: edited, removed or copied, so an older store has nothing to add (#3801).
 CREATE TABLE IF NOT EXISTS replaced_lessons (digest TEXT PRIMARY KEY);
 "#;
 
@@ -58,6 +59,11 @@ impl Lesson {
         let words = serde_json::json!([self.title, self.body, self.file]);
         blake3::hash(words.to_string().as_bytes()).to_hex().to_string()
     }
+
+    /// What copies of one lesson share after an edit. Not the id alone: every store numbers from 1. Why: #3801.
+    fn origin(&self) -> (Option<i64>, i64) {
+        (self.id, self.created_ts)
+    }
 }
 
 /// The [`export_json`]/[`import_json`] envelope: the schema version rides with the rows.
@@ -73,45 +79,68 @@ pub struct ImportStats {
     pub updated: usize,
 }
 
-/// In the repository's one checkout, so every folder and worktree of it shares a store; the working directory
-/// outside a repository. `$DARKMUX_HOME` wins. Why: #994, #3800.
+/// The store of the work in one folder. Why: #994, #3800.
+#[derive(Debug)]
+pub struct RepoStore {
+    pub path: PathBuf,
+    pub(crate) folder: PathBuf,
+    /// `None` outside a repository, and with `$DARKMUX_HOME` naming one store for everything.
+    pub(crate) checkouts: Option<Checkouts>,
+    is_global: bool,
+}
+
+impl RepoStore {
+    /// For the working directory; `$DARKMUX_HOME` wins.
+    pub fn here() -> Result<Self> {
+        let folder = std::env::current_dir().context("reading the current directory")?;
+        let root = resolve(ResolveScope::ForceProject);
+        if root.scope == Scope::User {
+            return Ok(Self { path: root.root.join("lessons.db"), folder, checkouts: None, is_global: false });
+        }
+        Self::of(folder)
+    }
+
+    /// In the repository's one checkout, so every folder and worktree of it shares a store; `folder` outside a
+    /// repository.
+    fn of(folder: PathBuf) -> Result<Self> {
+        let checkouts = Checkouts::around(&folder);
+        let checkout = checkouts.as_ref().and_then(|c| c.of(&folder));
+        if checkout.is_none() && darkmux_types::checkout::inside_git_dir(&folder) {
+            anyhow::bail!(
+                "{} is inside a git directory, which holds no lessons: run this from a checkout of the repository",
+                folder.display()
+            );
+        }
+        let path = store_for(&folder, checkout.as_deref());
+        Ok(Self { is_global: path == global_db_path(), path, folder, checkouts })
+    }
+
+    /// Whether it is the store that every repository reads: so at `$HOME`, whose `.darkmux` holds it.
+    pub fn is_global(&self) -> bool {
+        self.is_global
+    }
+
+    /// For a new lesson: refused in a repository at `$HOME`, where it could be meant for that one. Why: #3800.
+    pub fn refuse_if_shared(&self) -> Result<()> {
+        if self.is_global && self.checkouts.is_some() {
+            anyhow::bail!(
+                "{} is the store that every repository reads: pass --global to add to it, or run this from a project's folder",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
 pub fn repo_db_path() -> Result<PathBuf> {
-    match one_store_for_both_tiers() {
-        Some(store) => Ok(store),
-        None => repo_db_path_from(&std::env::current_dir().context("reading the current directory")?),
-    }
+    Ok(RepoStore::here()?.path)
 }
 
-/// [`repo_db_path`], refused in the one folder whose own store is the global one. Why: #3800.
-pub fn repo_db_path_to_change() -> Result<PathBuf> {
-    let path = repo_db_path()?;
-    if path == global_db_path() && one_store_for_both_tiers().is_none() {
-        anyhow::bail!(
-            "{} is the store that every repository reads: pass --global to use it, or run this from a project's folder",
-            path.display()
-        );
-    }
-    Ok(path)
-}
-
-fn one_store_for_both_tiers() -> Option<PathBuf> {
-    let root = resolve(ResolveScope::ForceProject);
-    (root.scope == Scope::User).then(|| root.root.join("lessons.db"))
-}
-
-/// The store that lessons for work in `here` go to, with no `$DARKMUX_HOME`. A repository at `$HOME` has its
-/// `.darkmux` where the global store is, so there each folder keeps its own. Why: #3800.
-pub(crate) fn repo_db_path_from(here: &Path) -> Result<PathBuf> {
-    let checkout = darkmux_types::checkout::repo_checkout(here);
-    if checkout.is_none() && darkmux_types::checkout::inside_git_dir(here) {
-        anyhow::bail!(
-            "{} is inside a git directory, which holds no lessons: run this from a checkout of the repository",
-            here.display()
-        );
-    }
+/// A repository at `$HOME` has its `.darkmux` where the global store is, so there each folder keeps its own. Why: #3800.
+pub(crate) fn store_for(folder: &Path, checkout: Option<&Path>) -> PathBuf {
     let global = global_db_path();
-    let mut stores = checkout.as_deref().into_iter().chain([here]).map(store_in);
-    Ok(stores.find(|store| real_path(store) != real_path(&global)).unwrap_or(global))
+    let mut stores = checkout.into_iter().chain([folder]).map(store_in);
+    stores.find(|store| real_path(store) != real_path(&global)).unwrap_or(global)
 }
 
 pub(crate) fn store_in(folder: &Path) -> PathBuf {
@@ -136,7 +165,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-const WRITER_WAIT: std::time::Duration = std::time::Duration::from_millis(2000);
+pub(crate) const WRITER_WAIT: Duration = Duration::from_millis(2000);
 
 pub fn open_at(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
@@ -165,14 +194,28 @@ fn init_schema(conn: &Connection) -> Result<()> {
     init_schema_with(conn, LESSONS_SCHEMA_VERSION, LESSONS_MIGRATIONS)
 }
 
+/// A type of its own, so that what to do about it can be told apart.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NewerStore {
+    current: i32,
+    target: i32,
+}
+
+impl std::fmt::Display for NewerStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { current, target } = self;
+        write!(f, "lessons.db was written by a newer darkmux (v{current}; this binary reads v{target}). Upgrade darkmux.")
+    }
+}
+
+impl std::error::Error for NewerStore {}
+
 /// (#3035) A db stamped newer than `target` is refused, never re-stamped down over a shape this binary
 /// does not know.
 fn readable_version(conn: &Connection, target: i32) -> Result<i32> {
     let current: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).context("reading the lessons db")?;
     if current > target {
-        anyhow::bail!(
-            "lessons.db was written by a newer darkmux (v{current}; this binary reads v{target}). Upgrade darkmux."
-        );
+        return Err(NewerStore { current, target }.into());
     }
     Ok(current)
 }
@@ -274,10 +317,11 @@ pub fn edit(
 
 /// Called before the lesson changes. A digest, so that a removed lesson's words are not kept here. Why: #3801.
 fn remember_replaced(conn: &Connection, id: i64) -> Result<()> {
-    if let Some(lesson) = get(conn, id)? {
-        conn.execute("INSERT OR IGNORE INTO replaced_lessons (digest) VALUES (?1)", params![lesson.digest()])
-            .context("recording the replaced lesson")?;
-    }
+    get(conn, id)?.map_or(Ok(()), |lesson| settle(conn, &lesson.digest()))
+}
+
+fn settle(conn: &Connection, digest: &str) -> Result<()> {
+    conn.execute("INSERT OR IGNORE INTO replaced_lessons (digest) VALUES (?1)", params![digest]).context("recording a settled lesson")?;
     Ok(())
 }
 
@@ -324,56 +368,89 @@ fn parse_export(data: &str) -> Result<LessonsExport> {
     Ok(env)
 }
 
-/// The lessons a store holds, and those it held until they were edited or removed there.
+/// The lessons a store holds, and those settled there.
 #[derive(Debug, Default)]
 pub(crate) struct KnownLessons {
     held: HashSet<String>,
-    replaced: HashSet<String>,
+    settled: HashSet<String>,
+    origins: HashSet<(Option<i64>, i64)>,
+}
+
+/// What a store knows of another store's lesson.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Held,
+    /// Edited or removed here, or copied here before.
+    Settled,
+    /// Held here with other words, by an edit that no digest records: an older darkmux made it. Why: #3801.
+    Differs,
+    Absent,
 }
 
 impl KnownLessons {
     pub(crate) fn of(conn: &Connection) -> Result<Self> {
-        let held = list(conn)?.iter().map(Lesson::digest).collect();
-        let replaced = match has_table(conn, "replaced_lessons")? {
+        let here = list(conn)?;
+        let settled = match has_table(conn, "replaced_lessons")? {
             true => conn.prepare("SELECT digest FROM replaced_lessons")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?,
             false => HashSet::new(),
         };
-        Ok(Self { held, replaced })
+        Ok(Self { held: here.iter().map(Lesson::digest).collect(), settled, origins: here.iter().map(Lesson::origin).collect() })
     }
 
-    pub(crate) fn contains(&self, lesson: &Lesson) -> bool {
+    pub(crate) fn standing(&self, lesson: &Lesson) -> Standing {
         let digest = lesson.digest();
-        self.held.contains(&digest) || self.replaced.contains(&digest)
+        if self.held.contains(&digest) {
+            Standing::Held
+        } else if self.settled.contains(&digest) {
+            Standing::Settled
+        } else if self.origins.contains(&lesson.origin()) {
+            Standing::Differs
+        } else {
+            Standing::Absent
+        }
     }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AddedAsNew {
     pub inserted: usize,
     pub already_here: usize,
     /// Edited or removed here since, so left out. Why: #3801.
-    pub replaced_here: usize,
+    pub settled_here: usize,
+    /// The titles left out because the lesson here says something else.
+    pub differs: Vec<String>,
 }
 
-/// Another store's ids are ignored, so nothing here is overwritten and a second import adds nothing. Why: #3800.
+/// Another store's ids are ignored, so nothing here is overwritten and a second import adds nothing. What it adds or
+/// leaves out is settled: a later edit by an older darkmux, which records none, raises no question. Why: #3800, #3801.
 pub fn import_as_new(conn: &mut Connection, data: &str) -> Result<AddedAsNew> {
     let mut known = KnownLessons::of(conn)?;
-    let mut fresh = Vec::new();
     let mut stats = AddedAsNew::default();
+    let now = now_unix();
+    let tx = conn.transaction().context("opening import transaction")?;
     // An export is newest first; the oldest goes in first so ids keep that order.
     for lesson in parse_export(data)?.lessons.into_iter().rev() {
-        let digest = lesson.digest();
-        if known.held.contains(&digest) {
-            stats.already_here += 1;
-        } else if known.replaced.contains(&digest) {
-            stats.replaced_here += 1;
-        } else {
-            known.held.insert(digest);
-            fresh.push(Lesson { id: None, ..lesson });
+        let standing = known.standing(&lesson);
+        stats.count(standing, &lesson);
+        settle(&tx, &lesson.digest())?;
+        if standing == Standing::Absent {
+            known.held.insert(lesson.digest());
+            import_one(&tx, Lesson { id: None, ..lesson }, now)?;
         }
     }
-    stats.inserted = insert_all(conn, fresh)?.inserted;
+    tx.commit().context("committing import")?;
     Ok(stats)
+}
+
+impl AddedAsNew {
+    fn count(&mut self, standing: Standing, lesson: &Lesson) {
+        match standing {
+            Standing::Held => self.already_here += 1,
+            Standing::Settled => self.settled_here += 1,
+            Standing::Differs => self.differs.push(lesson.title.clone()),
+            Standing::Absent => self.inserted += 1,
+        }
+    }
 }
 
 pub fn import_json(conn: &mut Connection, data: &str) -> Result<ImportStats> {
@@ -434,17 +511,24 @@ pub fn load_entries(path: &Path) -> Result<Vec<Lesson>> {
 /// Runs `read` on a store and changes nothing on disk, not even a file beside it: the store may be kept in git, in a
 /// checkout the user is not in. Empty for a missing store or one with no lessons table. Why: #3801.
 pub fn read_store<T: Default>(path: &Path, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+    read_store_within(path, WRITER_WAIT, read)
+}
+
+/// `wait` is how long another process may hold the store.
+pub(crate) fn read_store_within<T: Default>(path: &Path, wait: Duration, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
     if !path.exists() {
         return Ok(T::default());
     }
+    // SQLite keeps a store's other files beside the file itself, not beside a link to it. Why: #3801.
+    let path = &path.canonicalize().with_context(|| format!("finding lessons db {}", path.display()))?;
     let before = at_rest(path);
     if before.is_some() {
-        let found = read_opened(path, "&immutable=1", &read);
+        let found = read_opened(path, "&immutable=1", wait, &read);
         if at_rest(path) == before {
             return found;
         }
     }
-    read_opened(path, "", &read)
+    read_opened(path, "", wait, &read)
 }
 
 /// The size and time of a store no process has open for writing, which can be read without SQLite's locks; reading a
@@ -462,12 +546,12 @@ fn at_rest(path: &Path) -> Option<(u64, SystemTime)> {
     Some((meta.len(), meta.modified().ok()?))
 }
 
-fn read_opened<T: Default>(path: &Path, mode: &str, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+fn read_opened<T: Default>(path: &Path, mode: &str, wait: Duration, read: impl Fn(&Connection) -> Result<T>) -> Result<T> {
     use rusqlite::OpenFlags;
     let uri = format!("file:{}?mode=ro{mode}", uri_escaped(path));
     let conn = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
         .with_context(|| format!("opening lessons db {}", path.display()))?;
-    conn.busy_timeout(WRITER_WAIT).context("setting lessons db busy_timeout")?;
+    conn.busy_timeout(wait).context("setting lessons db busy_timeout")?;
     readable_version(&conn, LESSONS_SCHEMA_VERSION)?;
     if has_table(&conn, "lessons")? { read(&conn) } else { Ok(T::default()) }
 }
@@ -747,13 +831,14 @@ mod tests {
         let other = open_at(&tmp.path().join("other.db")).unwrap();
         add(&other, "theirs", "first", None, Some("orchestrator")).unwrap();
         add(&other, "shared", "same words", Some("a.rs"), None).unwrap();
+        other.execute("UPDATE lessons SET created_ts = id", []).unwrap();
         let export = export_json(&other).unwrap();
 
         let mut conn = open_at(&tmp.path().join("lessons.db")).unwrap();
         add(&conn, "mine", "id 1 here too", None, None).unwrap();
         add(&conn, "shared", "same words", Some("a.rs"), None).unwrap();
-        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 1, already_here: 1, replaced_here: 0 });
-        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 0, already_here: 2, replaced_here: 0 });
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 1, already_here: 1, ..Default::default() });
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { already_here: 2, ..Default::default() });
 
         let all = list(&conn).unwrap();
         let titles: std::collections::BTreeSet<&str> = all.iter().map(|l| l.title.as_str()).collect();
@@ -778,7 +863,7 @@ mod tests {
         let over = format!(r#"{{"schema_version":1,"lessons":[{{"id":{},"title":"other","body":"b"}}]}}"#, id("restored over"));
         import_json(&mut conn, &over).unwrap();
 
-        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { inserted: 0, already_here: 1, replaced_here: 3 });
+        assert_eq!(import_as_new(&mut conn, &export).unwrap(), AddedAsNew { already_here: 1, settled_here: 3, ..Default::default() });
         let kept: Vec<String> = conn.prepare("SELECT digest FROM replaced_lessons").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert!(kept.iter().all(|d| !d.contains("secret")), "a removed lesson's words are not kept: {kept:?}");
     }
@@ -813,6 +898,68 @@ mod tests {
             Ok(found)
         });
         assert_eq!((found.unwrap(), reads.get()), (2, 2));
+    }
+
+    /// Only the id and the time together name a lesson in two stores. Why: #3801.
+    #[test]
+    fn a_lesson_differs_only_from_the_one_it_is_a_copy_of() {
+        let lesson = |id, created_ts, body: &str| Lesson {
+            id: Some(id), title: "t".into(), body: body.into(), file: None, source: None, created_ts, updated_ts: 0,
+        };
+        let here = [lesson(1, 10, "corrected")];
+        let known = KnownLessons { origins: here.iter().map(Lesson::origin).collect(), ..Default::default() };
+        assert_eq!(known.standing(&lesson(1, 10, "old")), Standing::Differs);
+        assert_eq!(known.standing(&lesson(1, 11, "another store's first")), Standing::Absent);
+        assert_eq!(known.standing(&lesson(2, 10, "same second")), Standing::Absent);
+    }
+
+    /// Its other files are beside the store itself. Why: #3801.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_behind_a_link_is_read_with_what_its_writer_has_not_moved_in() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("dot/real")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("repo")).unwrap();
+        let writer = open_at(&tmp.path().join("dot/real/lessons.db")).unwrap();
+        symlink("../dot/real/lessons.db", tmp.path().join("repo/lessons.db")).unwrap();
+        symlink("../dot/real", tmp.path().join("repo/folder")).unwrap();
+        symlink(tmp.path().join("repo/lessons.db"), tmp.path().join("twice.db")).unwrap();
+        add(&writer, "newest", "b", None, None).unwrap();
+        for link in ["repo/lessons.db", "repo/folder/lessons.db", "twice.db"] {
+            assert_eq!(load_entries(&tmp.path().join(link)).unwrap().len(), 1, "{link}");
+        }
+    }
+
+    /// A write that was cut short leaves half of itself in the store, and a `-journal` that undoes it. Why: #3801.
+    #[test]
+    fn a_store_with_half_a_write_in_it_is_refused_not_read() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("lessons.db");
+        add(&open_at(&path).unwrap(), "whole", "b", None, None).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA cache_size = 1; BEGIN;").unwrap();
+        for _ in 0..50 {
+            writer.execute("INSERT INTO lessons (title, body, created_ts, updated_ts) VALUES ('half', ?1, 1, 1)", ["b".repeat(4000)]).unwrap();
+        }
+        // A copy, as a crash leaves the two files.
+        let cut = tmp.path().join("cut.db");
+        std::fs::copy(&path, &cut).unwrap();
+        std::fs::copy(tmp.path().join("lessons.db-journal"), tmp.path().join("cut.db-journal")).unwrap();
+        assert!(load_entries(&cut).is_err());
+        drop(writer);
+        assert_eq!(load_entries(&path).unwrap().len(), 1, "rolled back by its own writer");
+    }
+
+    /// Why: #3801.
+    #[test]
+    fn a_reader_waits_for_a_writer_as_long_as_it_was_told_to() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("lessons.db");
+        add(&open_at(&path).unwrap(), "t", "b", None, None).unwrap();
+        let wait = |conn: &Connection| Ok(conn.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0))?);
+        assert_eq!(read_store(&path, wait).unwrap(), 2000);
+        assert_eq!(read_store_within(&path, Duration::ZERO, wait).unwrap(), 0);
     }
 
     #[test]

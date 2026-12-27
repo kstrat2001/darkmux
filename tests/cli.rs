@@ -12103,6 +12103,7 @@ fn a_lessons_store_from_a_newer_darkmux_is_refused_not_read_as_empty() {
 struct LessonHome {
     _tmp: TempDir,
     root: std::path::PathBuf,
+    recorded: std::cell::Cell<i64>,
 }
 
 #[cfg(unix)]
@@ -12110,7 +12111,7 @@ impl LessonHome {
     fn new() -> Self {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        Self { _tmp: tmp, root }
+        Self { _tmp: tmp, root, recorded: std::cell::Cell::new(0) }
     }
 
     fn repo(&self, rel: &str) -> std::path::PathBuf {
@@ -12138,16 +12139,35 @@ impl LessonHome {
         (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     }
 
-    /// As an older darkmux did, in the folder's own store.
+    /// As an older darkmux did, in the folder's own store, and each at a time of its own.
     fn record_in(&self, dir: &std::path::Path, title: &str) -> std::path::PathBuf {
         let store = dir.join(".darkmux");
         let mut cmd = darkmux_cmd();
         cmd.current_dir(dir).env("DARKMUX_HOME", &store).env("HOME", &self.root);
         cmd.args(["memory", "lesson", "add", "--title", title, "--body", "b"]).assert().success();
+        self.recorded.set(self.recorded.get() + 1);
+        let earlier = format!("UPDATE lessons SET created_ts = {} WHERE title = '{title}'", self.recorded.get());
+        self.sql(&store.join("lessons.db"), &earlier);
         store.join("lessons.db")
     }
 
-    fn sh(&self, dir: &std::path::Path, line: &str) {
+    /// A change that no digest records, as an older darkmux makes it.
+    fn sql(&self, store: &std::path::Path, sql: &str) {
+        rusqlite::Connection::open(store).unwrap().execute_batch(sql).unwrap();
+    }
+
+    fn launch(&self, dir: &std::path::Path) -> std::process::Command {
+        let mut cmd = darkmux_std_cmd();
+        cmd.current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).args(["lab", "loop", "quick-q", "--ab"]);
+        cmd
+    }
+
+    /// What work that loads lessons says as it starts.
+    fn said_at_launch(&self, dir: &std::path::Path) -> String {
+        String::from_utf8(self.launch(dir).output().unwrap().stderr).unwrap()
+    }
+
+    fn sh(&self, dir: &std::path::Path, line: &str) -> String {
         let bin = std::path::PathBuf::from(darkmux_cmd().get_program());
         let mut path = bin.parent().unwrap().as_os_str().to_owned();
         path.push(":");
@@ -12156,6 +12176,7 @@ impl LessonHome {
         sh.args(["-c", line]).current_dir(dir).env_remove("DARKMUX_HOME").env("HOME", &self.root).env("PATH", path);
         let out = sh.output().unwrap();
         assert!(out.status.success(), "{line}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
     }
 
     /// The titles in each tier, and the notice.
@@ -12191,8 +12212,10 @@ fn lessons_left_in_a_linked_worktree_are_named_and_the_printed_command_carries_t
 
     let (repo, _, note) = home.listed(&linked);
     assert_eq!(repo, ["main one"]);
-    assert!(note.contains(&format!("{} holds 2 lesson(s)", old.display())), "{note}");
-    assert!(note.contains(&format!("delete {}", old.display())), "how to end it without copying: {note}");
+    assert!(note.contains(&format!("{} holds lessons darkmux no longer reads: 2 are not in", old.display())), "{note}");
+    assert!(note.contains(&format!("rename or delete {}", old.display())), "how to end it without copying: {note}");
+    let (warning, command) = (note.find("you may have removed"), note.find("to copy them here"));
+    assert!(warning.is_some() && warning < command, "said before the command: {note}");
 
     let printed = note.lines().find_map(|l| l.trim().strip_prefix("to copy them here: ")).expect("a command to run");
     home.sh(&linked, printed);
@@ -12209,24 +12232,133 @@ fn lessons_left_in_a_linked_worktree_are_named_and_the_printed_command_carries_t
     assert_eq!((repo, note.as_str()), (vec!["corrected".to_string(), "main one".to_string()], ""));
 }
 
+/// The store is kept in git, so a worktree has it as it was before an older darkmux edited it. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn an_edit_an_older_darkmux_made_is_never_undone_and_a_removal_is_asked_about() {
+    let home = LessonHome::new();
+    let (main, linked) = (home.repo("main"), home.root.join("linked"));
+    home.git(&main, &["worktree", "add", "-q", "-b", "linked", linked.to_str().unwrap()]);
+    let store = home.record_in(&main, "edited");
+    home.record_in(&main, "removed");
+    home.sql(&store, "PRAGMA wal_checkpoint(TRUNCATE); DROP TABLE replaced_lessons;");
+    let old = linked.join(".darkmux/lessons.db");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::copy(&store, &old).unwrap();
+    home.sql(&store, "UPDATE lessons SET body = 'corrected' WHERE title = 'edited'; DELETE FROM lessons WHERE title = 'removed';");
+
+    let note = home.listed(&main).2;
+    assert!(note.contains("1 differs from yours: \"edited\""), "{note}");
+    assert!(note.contains("1 is not in this repository's store: \"removed\"") && note.contains("you may have removed"), "{note}");
+    let printed = note.lines().find_map(|l| l.trim().strip_prefix("to copy them here: ")).expect("a command to run");
+    home.sh(&main, printed);
+    let (repo, _, note) = home.listed(&main);
+    assert_eq!((repo, note.as_str()), (vec!["edited".to_string(), "removed".to_string()], ""), "asked for, and settled");
+    assert!(home.run(&main, &["export"]).0.contains("corrected"));
+
+    // Copied by this darkmux, then edited and removed by an older one: that is recorded, and needs no question.
+    home.sql(&store, "UPDATE lessons SET body = 'again' WHERE title = 'removed'; DELETE FROM lessons WHERE title = 'edited';");
+    assert_eq!(home.listed(&main).2, "");
+}
+
+/// With nothing to copy, the command only settles the difference. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn a_lesson_that_only_differs_is_kept_as_it_is_here() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    std::fs::create_dir_all(main.join("src")).unwrap();
+    let store = home.record_in(&main, "mine");
+    let old = home.record_in(&main.join("src"), "theirs");
+    home.sql(&old, "UPDATE lessons SET created_ts = 1");
+    let note = home.listed(&main.join("src")).2;
+    assert!(note.contains("1 differs from yours: \"theirs\"") && !note.contains("you may have removed"), "{note}");
+    let printed = note.lines().find_map(|l| l.trim().strip_prefix("to keep yours and end this notice: ")).expect("a command");
+    let out = home.sh(&main.join("src"), printed);
+    assert!(out.contains("1 left out that differs from yours: \"theirs\""), "{out}");
+    assert_eq!(home.listed(&main.join("src")), (vec!["mine".to_string()], vec![], String::new()));
+    assert!(store.is_file() && old.is_file());
+}
+
+/// Deleting a store nobody could read is never the advice. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn a_store_that_could_not_be_read_gets_the_remedy_for_its_own_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = LessonHome::new();
+    let (main, src) = (home.repo("main"), home.root.join("main/src"));
+    std::fs::create_dir_all(&src).unwrap();
+    let old = home.record_in(&src, "older");
+    let good = std::fs::read(&old).unwrap();
+    let remedy = |expected: &str| {
+        let note = home.listed(&src).2;
+        assert!(note.contains("could not be read") && note.contains(expected), "{expected}: {note}");
+        assert!(!note.contains("delete") && !note.contains("to copy them"), "{note}");
+    };
+    home.sql(&old, "PRAGMA user_version = 99;");
+    remedy("upgrade darkmux");
+    std::fs::write(&old, "not a database, and long enough to be read as a header").unwrap();
+    remedy("rename it");
+    std::fs::write(&old, &good).unwrap();
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&old).is_err() {
+        remedy("access");
+    }
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let writer = rusqlite::Connection::open(&old).unwrap();
+    writer.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; DELETE FROM lessons;").unwrap();
+    remedy("another process");
+    let said = home.said_at_launch(&src);
+    assert!(said.contains("nothing to inject") && !said.contains("no longer reads"), "a launch skips it: {said}");
+    drop(writer);
+    assert!(home.said_at_launch(&src).contains("no longer reads"));
+    assert!(main.is_dir());
+}
+
+/// Counted, not timed: an old store costs a launch no git process, whatever it holds. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn old_stores_start_no_git_at_launch() {
+    let home = LessonHome::new();
+    let main = home.repo("main");
+    let calls = home.root.join("calls");
+    let shim = home.root.join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
+    std::fs::write(shim.join("git"), format!("#!/bin/sh\necho x >> '{}'\nexec '{}' \"$@\"\n", calls.display(), real.display())).unwrap();
+    std::fs::set_permissions(shim.join("git"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let launch = || {
+        let _ = std::fs::remove_file(&calls);
+        let out = home.launch(&main).env("PATH", &path).output().unwrap();
+        (std::fs::read_to_string(&calls).unwrap().lines().count(), String::from_utf8(out.stderr).unwrap())
+    };
+    for n in 0..4 {
+        let linked = home.root.join(format!("linked{n}"));
+        home.git(&main, &["worktree", "add", "-q", "-b", &format!("b{n}"), linked.to_str().unwrap()]);
+    }
+    let (none, _) = launch();
+    for n in 0..4 {
+        home.record_in(&home.root.join(format!("linked{n}")), &format!("old {n}"));
+    }
+    let (unsettled, said) = launch();
+    assert!(said.contains("(and 3 more like it)"), "{said}");
+    assert_eq!(unsettled, none);
+}
+
 /// `lab loop --ab` composes the brief's lessons, then stops here with none. Why: #3800.
 #[cfg(unix)]
 #[test]
 fn work_that_loads_lessons_says_once_which_it_goes_without() {
     let home = LessonHome::new();
     let main = home.repo("main");
-    let compose = || {
-        let mut cmd = darkmux_cmd();
-        cmd.current_dir(main.join("src")).env_remove("DARKMUX_HOME").env("HOME", &home.root);
-        let out = cmd.args(["lab", "loop", "quick-q", "--ab"]).output().unwrap();
-        String::from_utf8(out.stderr).unwrap()
-    };
     std::fs::create_dir_all(main.join("src")).unwrap();
-    let said = compose();
+    let said = home.said_at_launch(&main.join("src"));
     assert!(said.contains("nothing to inject") && !said.contains("no longer reads"), "quiet when nothing is left out: {said}");
     let old = home.record_in(&main.join("src"), "older");
-    let said = compose();
-    assert_eq!(said.matches(&format!("{} holds 1 lesson(s)", old.display())).count(), 1, "{said}");
+    let said = home.said_at_launch(&main.join("src"));
+    assert_eq!(said.matches(&format!("{} is a lessons store darkmux no longer reads", old.display())).count(), 1, "{said}");
     assert!(said.contains("darkmux memory lesson list"), "{said}");
 }
 
@@ -12250,6 +12382,32 @@ fn a_lesson_for_a_repository_at_home_never_goes_to_the_global_store() {
     assert!(!home.root.join(".darkmux/lessons.db").exists());
     home.run(&home.root, &["add", "--global", "--title", "for all", "--body", "b"]);
     assert_eq!(home.listed(&other), (vec![], vec!["for all".to_string()], String::new()));
+
+    // Only what could put a repository's lesson there by mistake is refused.
+    let (export, _) = home.run(&home.root, &["export"]);
+    assert!(export.contains("for all"));
+    std::fs::write(home.root.join("export.json"), export).unwrap();
+    let refused = home.output(&home.root, &["import", "--file", "export.json"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("--global"));
+    assert!(home.run(&home.root, &["edit", "1", "--title", "for everyone"]).0.contains("(global)"));
+    assert_eq!(home.listed(&home.root), (vec![], vec!["for everyone".to_string()], String::new()));
+    home.run(&home.root, &["remove", "1"]);
+}
+
+/// With no repository at `$HOME`, all of it works there, on the global store. Why: #3801.
+#[cfg(unix)]
+#[test]
+fn a_home_that_is_no_repository_works_on_the_global_store_and_says_so() {
+    let home = LessonHome::new();
+    assert!(home.run(&home.root, &["add", "--title", "one", "--body", "b"]).0.contains("(global)"));
+    let (export, _) = home.run(&home.root, &["export"]);
+    std::fs::write(home.root.join("export.json"), export).unwrap();
+    assert!(home.run(&home.root, &["import", "--file", "export.json"]).0.contains("imported into global"));
+    assert_eq!(home.listed(&home.root), (vec![], vec!["one".to_string()], String::new()));
+    let (shown, _) = home.run(&home.root, &["list"]);
+    assert!(shown.contains("global (all engagements)") && !shown.contains("this engagement"), "{shown}");
+    assert!(home.run(&home.root, &["edit", "1", "--title", "uno"]).0.contains("(global)"));
+    assert!(home.run(&home.root, &["remove", "1"]).0.contains("(global)"));
 }
 
 /// With a bare repository there is no main checkout, so each worktree keeps its own store. Why: #3800.
@@ -12272,7 +12430,7 @@ fn a_store_another_worktree_of_a_bare_repository_reads_is_not_called_unread() {
     std::fs::create_dir_all(one.join("src")).unwrap();
     let old = home.record_in(&one.join("src"), "older");
     let note = home.listed(&one.join("src")).2;
-    assert!(note.contains(&format!("{} holds 1 lesson(s)", old.display())), "{note}");
+    assert!(note.contains(&format!("{} holds lessons darkmux no longer reads", old.display())), "{note}");
 }
 
 /// A store may be kept in git, in a checkout the user is not in. Why: #3801.
@@ -12303,7 +12461,7 @@ fn looking_at_lessons_changes_no_store_in_any_worktree() {
     for dir in [&main, &linked] {
         let (repo, _, note) = home.listed(dir);
         assert_eq!(repo, ["in use"]);
-        assert!(note.contains("holds 1 lesson(s)"), "{note}");
+        assert!(note.contains("holds lessons darkmux no longer reads: 1 is not in"), "{note}");
         home.run(dir, &["recall", "--term", "use"]);
         home.run(dir, &["export"]);
     }

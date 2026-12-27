@@ -31,7 +31,7 @@ fn every_worktree_and_folder_of_a_repository_names_the_main_one() {
     for here in ["main", "main/src/deep", "linked", "linked/src"] {
         assert_eq!(repo_checkout(&repos.at(here)), Some(repos.at("main")), "from {here}");
     }
-    assert_eq!(all_checkouts(&repos.at("linked")), [repos.at("main"), repos.at("linked")]);
+    assert_eq!(Checkouts::around(&repos.at("linked")).unwrap().all, [repos.at("main"), repos.at("linked")]);
     assert_eq!(current_checkout(&repos.at("linked/src")), Some(repos.at("linked")));
 }
 
@@ -62,7 +62,7 @@ fn a_bare_repository_and_a_separate_git_dir_name_the_current_worktree() {
     for here in ["of-bare", "of-dotgit", "sep"] {
         assert_eq!(repo_checkout(&repos.at(here)), Some(repos.at(here)), "from {here}");
     }
-    assert_eq!(all_checkouts(&repos.at("of-bare")), [repos.at("of-bare")], "the bare repository is no checkout");
+    assert_eq!(Checkouts::around(&repos.at("of-bare")).unwrap().all, [repos.at("of-bare")], "the bare repository is no checkout");
 }
 
 /// Why: #3800.
