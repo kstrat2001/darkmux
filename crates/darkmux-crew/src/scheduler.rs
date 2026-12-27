@@ -899,8 +899,8 @@ fn stranded_reason(
     }))
 }
 
-/// (#2310, #3742) Roll every unreachable `Planned` step of the named tasks to `Abandoned` (see
-/// [`stranded_reason`]), iterating to a fixed point so task id sort order never leaves a downstream task `Planned`.
+/// Roll every unreachable `Planned` step of the named tasks to `Abandoned` (see [`stranded_reason`]); returns the ids
+/// it abandoned. Repeats, since abandoning one task can strand another that was already visited. Why: #2310, #3742.
 pub fn abandon_stranded_steps(
     task_ids: impl IntoIterator<Item = String>,
     tasks: &BTreeMap<String, Task>,
@@ -1456,6 +1456,25 @@ mod tests {
             reason.contains("ok: wrote 12 rows"),
             "and the dependency's own text is still carried, as a quotation: {reason}"
         );
+    }
+
+    /// Why: #3742.
+    #[test]
+    fn abandon_stranded_steps_reaches_a_chain_whose_ids_sort_before_its_dependency() {
+        let done = step_with_status("t-done", &[], NodeStatus::Complete);
+        let (handler, handler_step) = task_and_step("z-on-error", &["t-done"]);
+        let chain = [task_and_step("a-last", &["b-middle"]), task_and_step("b-middle", &["z-on-error"])];
+        let (tasks, mut steps) =
+            graph([done, (run_on_error(handler), handler_step)].into_iter().chain(chain).collect());
+
+        let mut persisted: Vec<String> = Vec::new();
+        let abandoned =
+            abandon_stranded_steps(tasks.keys().cloned(), &tasks, &mut steps, &mut |s| persisted.push(s.id.clone()));
+
+        assert_eq!(abandoned, ["z-on-error-step", "b-middle-step", "a-last-step"]);
+        assert_eq!(persisted, abandoned, "each step is saved once");
+        let reason = steps["a-last-step"].output.as_deref().unwrap_or_default();
+        assert!(reason.starts_with("dependency `b-middle` ended Abandoned"), "{reason}");
     }
 
     #[test]

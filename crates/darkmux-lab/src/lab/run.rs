@@ -52,12 +52,7 @@ impl RunOutcome {
 
     /// Read this, not `ok`, to label a run: `ok` is false for an escalation and an error alike. Why: #3039.
     pub fn end(&self) -> crate::lab::dispatch_end::DispatchEnd {
-        use crate::lab::dispatch_end::DispatchEnd;
-        match (&self.escalation, self.ok) {
-            (Some(reason), _) => DispatchEnd::Escalated { reason: reason.clone() },
-            (None, true) => DispatchEnd::Completed,
-            (None, false) => DispatchEnd::Failed,
-        }
+        crate::lab::dispatch_end::DispatchEnd::recorded(self.escalation.as_deref(), self.ok)
     }
 
     pub fn verify_failed(&self) -> bool {

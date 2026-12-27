@@ -33,10 +33,15 @@ fn cmd_stats(runs: &[String], baseline: &[String], json: bool) -> Result<i32> {
 fn cmd_compare(run_a: &str, run_b: &str) -> Result<i32> {
     lab_records_only("compare", &[run_a, run_b])?;
     let result = lab::compare::lab_compare(run_a, run_b)?;
-    for n in &result.notes {
-        println!("{n}");
+    for line in compare_lines(&result.notes) {
+        println!("{line}");
     }
     Ok(0)
+}
+
+/// Escaped like [`inspection_lines`]: a run's recorded error can quote what the model's code printed. Why: #3641.
+fn compare_lines(notes: &[String]) -> Vec<String> {
+    notes.iter().map(|n| darkmux_types::user_files::escape_text(n)).collect()
 }
 
 fn lab_records_only(verb: &str, ids: &[&str]) -> Result<()> {
@@ -168,6 +173,13 @@ mod tests {
         let lines = inspection_lines(&report);
         assert!(lines.iter().all(|l| !l.chars().any(|c| c.is_control() || c == '\u{202e}')), "{lines:?}");
         assert_eq!(lines.last().unwrap(), "  - café 日本語");
+    }
+
+    /// Why: #3761.
+    #[test]
+    fn run_compare_prints_a_hostile_outcome_inert() {
+        let lines = compare_lines(&["outcome: error: \x1b]0;owned\x07\u{202e} → interrupted".into()]);
+        assert_eq!(lines, [r"outcome: error: \u{1b}]0;owned\u{7}\u{202e} → interrupted"]);
     }
 
     #[test]

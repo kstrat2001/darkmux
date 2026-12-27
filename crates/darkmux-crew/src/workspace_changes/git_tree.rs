@@ -1,6 +1,8 @@
 //! A work tree as one git tree id, and what changed between two. The caller builds every git command, so nothing
 //! here picks the repository. Why: #3236.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// `git <args>` for one work tree, with `index` as its index when given;
@@ -27,9 +29,7 @@ pub fn snapshot_tree(work_tree: &Path, git: GitRun<'_>) -> Result<TreeSnapshot, 
     let mut add = vec!["add", "-A", "--", "."];
     add.extend(excludes.iter().map(String::as_str));
     git(Some(&index), &add)?;
-    // Force-add tracked files that still exist on disk so `.gitignore` never hides edits to tracked files
-    // or makes newly-ignored tracked files look removed (#3727).
-    add_existing_tracked_files(work_tree, scratch.path(), &index, &skipped, git)?;
+    add_ignored_tracked(work_tree, scratch.path(), &index, git)?;
     let tree = git(Some(&index), &["write-tree"])?;
     Ok(TreeSnapshot {
         tree: String::from_utf8_lossy(&tree).trim().to_string(),
@@ -37,53 +37,53 @@ pub fn snapshot_tree(work_tree: &Path, git: GitRun<'_>) -> Result<TreeSnapshot, 
     })
 }
 
-fn add_existing_tracked_files(
+/// Git never ignores a tracked file, but an empty index tracks nothing, so `add -A` leaves these out. Only these are
+/// listed: a pathspec per tracked file takes git quadratic time and passes the output cap. Why: #3727.
+fn add_ignored_tracked(
     work_tree: &Path,
-    scratch_dir: &Path,
+    scratch: &Path,
     index: &Path,
-    skipped: &[String],
     git: GitRun<'_>,
 ) -> Result<(), String> {
-    // `--stage` exposes the mode so gitlinks (`160000`, submodules) are skipped and never entered (#3236, #3727).
-    let Ok(raw) = git(None, &["ls-files", "--stage", "-z"]) else {
-        return Ok(());
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut pathspecs = Vec::new();
-    for entry in raw.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-            continue;
-        };
-        let meta = &entry[..tab];
-        let path_bytes = &entry[tab + 1..];
-        if meta.starts_with(b"160000 ") || path_bytes.is_empty() || !seen.insert(path_bytes) {
-            continue;
-        }
-        let Ok(rel) = std::str::from_utf8(path_bytes) else {
-            continue;
-        };
-        if skipped.iter().any(|s| rel == s || rel.starts_with(&format!("{s}/"))) {
-            continue;
-        }
-        // Only regular files and symlinks: never directories (which could hold a nested `.git`).
-        if work_tree.join(rel).symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-            // `:(literal)` prevents glob/magic expansion on names like `pages/[id].tsx` or `:foo`.
-            pathspecs.extend_from_slice(b":(literal)");
-            pathspecs.extend_from_slice(path_bytes);
-            pathspecs.push(0);
-        }
-    }
-    if pathspecs.is_empty() {
+    let list = ["ls-files", "--stage", "-z", "--cached", "--ignored", "--exclude-standard"];
+    let listing = git(None, &list)?;
+    let mut paths = staged_files(&listing);
+    paths.retain(|p| is_in_its_own_folder(work_tree, p));
+    if paths.is_empty() {
         return Ok(());
     }
-    let list_file = scratch_dir.join("tracked-paths.nul");
-    std::fs::write(&list_file, &pathspecs).map_err(|e| format!("writing tracked path list: {e}"))?;
-    let flag = format!("--pathspec-from-file={}", list_file.display());
-    git(Some(index), &["add", "-f", "--pathspec-file-nul", &flag])?;
-    Ok(())
+    let file = scratch.join("ignored-tracked");
+    std::fs::write(&file, literal_pathspecs(&paths)).map_err(|e| format!("a scratch path list: {e}"))?;
+    let from = format!("--pathspec-from-file={}", file.display());
+    // A sparse checkout refuses paths outside it, and `add --sparse` is newer than some gits in use. Why: #3727.
+    git(Some(index), &["-c", "core.sparseCheckout=false", "add", "-f", "--pathspec-file-nul", &from]).map(drop)
+}
+
+/// The paths in `git ls-files --stage -z` output, once each, without submodules (mode 160000).
+fn staged_files(listing: &[u8]) -> Vec<&OsStr> {
+    let mut paths: Vec<&OsStr> = listing
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.starts_with(b"160000 "))
+        .filter_map(|entry| entry.iter().position(|b| *b == b'\t').map(|tab| &entry[tab + 1..]))
+        .map(OsStr::from_bytes)
+        .collect();
+    paths.dedup();
+    paths
+}
+
+fn literal_pathspecs(paths: &[&OsStr]) -> Vec<u8> {
+    paths.iter().flat_map(|p| [b":(literal)", p.as_bytes(), b"\0"].concat()).collect()
+}
+
+/// A file or link still there, with no symlink or nested repository above it: `git add` fails on a path past either.
+/// Why: #3727.
+fn is_in_its_own_folder(work_tree: &Path, rel: &OsStr) -> bool {
+    let is_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let file = work_tree.join(rel);
+    let folders = Path::new(rel).ancestors().skip(1).filter(|p| !p.as_os_str().is_empty());
+    file.symlink_metadata().is_ok()
+        && !is_dir(&file)
+        && folders.map(|p| work_tree.join(p)).all(|d| is_dir(&d) && d.join(".git").symlink_metadata().is_err())
 }
 
 /// Whether the tree lists a gitlink (mode 160000). Streamed and stopped early, never captured: a cap made large
@@ -296,6 +296,56 @@ pub fn name_status(
         entries.push((status.chars().next().unwrap_or('M'), path.to_string()));
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod ignored_tracked_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn a_listing_reads_as_its_files_once_each_without_submodules() {
+        let listing = b"100644 aa 1\ta b.log\x00100644 bb 2\ta b.log\x00160000 cc 0\tsub\x00120000 dd 0\tx/\xff\0";
+        assert_eq!(staged_files(listing), [OsStr::new("a b.log"), OsStr::from_bytes(b"x/\xff")]);
+        assert!(staged_files(b"").is_empty());
+        assert_eq!(literal_pathspecs(&staged_files(listing)), b":(literal)a b.log\0:(literal)x/\xff\0");
+    }
+
+    /// Git's cost grows with the square of the paths named, so a tracked file no rule matches is never one. Why: #3727.
+    #[test]
+    fn only_the_listed_ignored_files_are_named_to_git() {
+        let tree = tempfile::tempdir().unwrap();
+        for f in ["plain.txt", "vendor.log"] {
+            std::fs::write(tree.path().join(f), "x\n").unwrap();
+        }
+        let calls = RefCell::new(Vec::new());
+        let named = RefCell::new(Vec::new());
+        let git = |_: Option<&Path>, args: &[&str]| {
+            calls.borrow_mut().push(args.join(" "));
+            let from = args.iter().find_map(|a| a.strip_prefix("--pathspec-from-file="));
+            named.borrow_mut().extend(from.map(|f| std::fs::read(f).unwrap()));
+            let ignored = args.contains(&"--ignored") && args.contains(&"--exclude-standard");
+            Ok(if ignored { b"100644 aa 0\tvendor.log\x00100644 aa 0\tgone.log\0".to_vec() } else { Vec::new() })
+        };
+        snapshot_tree(tree.path(), &git).unwrap();
+        assert_eq!(*named.borrow(), [b":(literal)vendor.log\0".to_vec()], "{:?}", calls.borrow());
+
+        std::fs::remove_file(tree.path().join("vendor.log")).unwrap();
+        calls.borrow_mut().clear();
+        snapshot_tree(tree.path(), &git).unwrap();
+        assert!(!calls.borrow().iter().any(|c| c.contains("add -f")), "nothing to name, no call: {:?}", calls.borrow());
+    }
+
+    /// Why: #3727.
+    #[test]
+    fn a_listing_that_fails_fails_the_snapshot() {
+        let tree = tempfile::tempdir().unwrap();
+        let git = |_: Option<&Path>, args: &[&str]| match args.contains(&"--cached") {
+            true => Err("git ls-files wrote more output than darkmux keeps".to_string()),
+            false => Ok(Vec::new()),
+        };
+        assert_eq!(snapshot_tree(tree.path(), &git).unwrap_err(), "git ls-files wrote more output than darkmux keeps");
+    }
 }
 
 #[cfg(test)]

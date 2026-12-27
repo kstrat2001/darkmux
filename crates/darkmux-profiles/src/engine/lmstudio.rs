@@ -2,10 +2,10 @@
 
 use super::{Capabilities, CatalogFacts, Engine, Loading, ModelMeta, Residency};
 use crate::model_ledger::ModelLedger;
-use crate::gestalt_host::LmsHost;
+use crate::gestalt_host::lms_host::{run_bounded, LmsHost, StdoutMode, DEFAULT_LIST_BOUND};
 use crate::lms;
 use anyhow::{bail, Context, Result};
-use darkmux_gestalt::ModelHost;
+use darkmux_gestalt::{Deadline, ModelHost};
 use darkmux_types::LoadedModel;
 use std::process::Command;
 
@@ -44,18 +44,11 @@ impl Engine for LmStudio {
     }
 
     fn resident_ids(&self) -> Result<Vec<String>> {
-        use crate::gestalt_host::lms_host::{run_bounded, StdoutMode};
-        use darkmux_gestalt::Deadline;
-        // Bounded via `run_bounded` (pins cwd and honors caller deadline cap): #1863, #1939, #3730.
+        // `run_bounded` pins the cwd and honors the caller's deadline cap: #1863, #3730.
         let mut cmd = Command::new(darkmux_types::config_access::lms_bin());
         cmd.args(["ps", "--json"]);
-        let ran = run_bounded(
-            cmd,
-            "ps",
-            Deadline::from_secs(10),
-            StdoutMode::Capture,
-        )
-        .context("running `lms ps --json` to enumerate loaded models")?;
+        let ran = run_bounded(cmd, "ps", Deadline(DEFAULT_LIST_BOUND), StdoutMode::Capture)
+            .context("running `lms ps --json` to enumerate loaded models")?;
         if !ran.status.success() {
             bail!(
                 "`lms ps --json` failed (exit {})",
@@ -84,20 +77,13 @@ impl Engine for LmStudio {
     }
 
     fn version(&self) -> Option<String> {
-        use crate::gestalt_host::lms_host::{run_bounded, StdoutMode};
-        use darkmux_gestalt::Deadline;
-        // Bounded via `run_bounded` so a wedged `lms --version` never leaks a child or hangs detection: #1939, #3730.
+        // Through `lms_bin()`, so the version describes the binary that ran: #1939, #3730.
         let mut cmd = Command::new(darkmux_types::config_access::lms_bin());
         cmd.arg("--version");
-        run_bounded(
-            cmd,
-            "--version",
-            Deadline::from_secs(5),
-            StdoutMode::Capture,
-        )
-        .ok()
-        .filter(|r| r.status.success())
-        .map(|r| r.stdout)
+        run_bounded(cmd, "--version", Deadline(DEFAULT_LIST_BOUND), StdoutMode::Capture)
+            .ok()
+            .filter(|r| r.status.success())
+            .map(|r| r.stdout)
     }
 
     fn ledger(&self) -> ModelLedger {
