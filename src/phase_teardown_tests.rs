@@ -52,55 +52,69 @@ fn a_branch_is_the_missions_by_its_worktree_or_by_when_it_was_made() {
 
 /// Why: #1463, #3743.
 #[test]
-fn a_branch_git_cannot_read_counts_as_the_only_copy() {
+fn commits_are_only_here_when_no_other_ref_reaches_them() {
     let f = PlantedWorktree::new();
-    assert!(!branch_is_only_copy(&f.repo, "phase"), "main has its commit");
+    let git_there = HostGit::trusted(&f.repo);
+    let only = |except: &str| commits_only_here(&git_there, "refs/heads/phase", Some(except));
+    assert_eq!(only("phase"), None, "main has its commit");
     git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
-    assert!(branch_is_only_copy(&f.repo, "phase"));
+    let tip = branch_tip(&git_there, "phase").unwrap();
+    assert_eq!(only("phase").unwrap(), format!("commits up to {tip} that are on no remote and no other local branch"));
+    assert!(only("Phase").is_some(), "a Mac finds the branch by this name too");
+    assert_eq!(commits_only_here(&worktree_git(&f), "HEAD", None), None, "no branch goes with it, so `phase` keeps them");
     git(&f.repo, &["update-ref", "refs/remotes/origin/another-name", "phase"]);
-    assert!(!branch_is_only_copy(&f.repo, "phase"), "pushed under another name");
+    assert_eq!(only("phase"), None, "pushed under another name");
     git(&f.repo, &["update-ref", "-d", "refs/remotes/origin/another-name"]);
-    let tip = branch_tip(&f.repo, "phase").unwrap();
     std::fs::remove_file(f.repo.join(".git/objects").join(&tip[..2]).join(&tip[2..])).unwrap();
-    assert_eq!(branch_tip(&f.repo, "phase"), Some(tip), "the branch is there, its commit is not");
-    assert!(branch_is_only_copy(&f.repo, "phase"));
+    assert!(only("phase").unwrap().starts_with("commits git could not check"), "{:?}", only("phase"));
 }
 
 /// Why: #3743.
 #[test]
-fn the_reason_to_keep_a_worktree_says_what_is_in_it() {
+fn what_a_worktree_holds_names_files_and_commits_together() {
     let f = PlantedWorktree::new();
-    let why = || work_found_nowhere_else(&worktree_git(&f), &f.admin, Some("phase"));
-    assert_eq!(why(), None);
-    git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "by hand"]);
-    assert_eq!(why().unwrap(), "it has commits that are on no remote and no other local branch");
-    assert_eq!(work_found_nowhere_else(&worktree_git(&f), &f.admin, None), None, "no branch goes with it, so `phase` keeps them");
-    std::fs::write(f.wt.join("a.txt"), "changed").unwrap();
-    assert_eq!(why().unwrap(), "it has 1 uncommitted file");
+    let holds = || what_it_holds(&worktree_git(&f), Some("phase"), false);
+    assert!(holds().is_empty());
     std::fs::create_dir(f.wt.join("new")).unwrap();
     std::fs::write(f.wt.join("new/one"), "").unwrap();
+    assert_eq!(holds(), ["1 uncommitted file"]);
+    let with_replaced_git = what_it_holds(&worktree_git(&f), Some("phase"), true);
+    assert_eq!(with_replaced_git, ["1 uncommitted file", "a .git that replaced its own, with any commits in it"]);
     std::fs::write(f.wt.join("new/two"), "").unwrap();
-    assert_eq!(why().unwrap(), "it has 3 uncommitted files", "each untracked file counts, not its folder");
-    std::fs::write(f.admin.join("index"), "junk").unwrap();
-    assert!(why().unwrap().starts_with("git could not say"), "{:?}", why());
-    std::fs::create_dir(f.admin.join("modules")).unwrap();
-    assert!(why().unwrap().contains("submodule"));
-}
-
-/// Why: #3743.
-#[test]
-fn a_requested_deletion_names_what_it_loses() {
-    let f = PlantedWorktree::new();
-    let lost = || what_is_lost(&worktree_git(&f), Some("phase"));
-    assert_eq!(lost(), "0 uncommitted files lost");
-    std::fs::write(f.wt.join("new"), "").unwrap();
-    assert_eq!(lost(), "1 uncommitted file lost");
+    git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "by hand"]);
+    let on_branch = git(&f.wt, &["rev-parse", "HEAD"]);
+    let commits = |sha: &str| format!("commits up to {} that are on no remote and no other local branch", sha.trim());
+    assert_eq!(holds(), ["2 uncommitted files".to_string(), commits(&on_branch)], "each once, and each untracked file");
     git(&f.wt, &["checkout", "-q", "--detach"]);
     git(&f.wt, &["commit", "-q", "--allow-empty", "-m", "on no branch"]);
     let head = git(&f.wt, &["rev-parse", "HEAD"]);
-    assert_eq!(lost(), format!("1 uncommitted file lost; it was at commit {}", head.trim()));
+    assert_eq!(holds()[1..], [commits(&head), commits(&on_branch)]);
     std::fs::write(f.admin.join("index"), "junk").unwrap();
-    assert!(lost().starts_with("its uncommitted files could not be counted"), "{}", lost());
+    assert!(holds()[0].starts_with("uncommitted files git could not count"), "{:?}", holds());
+}
+
+/// Why: #3743.
+#[test]
+fn the_command_that_deletes_a_kept_worktree_works_when_pasted() {
+    type Make = fn(&PlantedWorktree);
+    let cases: [(&str, bool, Make); 4] = [
+        ("a changed file", false, |f| std::fs::write(f.wt.join("a.txt"), "changed").unwrap()),
+        ("a lock", false, |f| { git(&f.repo, &["worktree", "lock", f.wt.to_str().unwrap()]); }),
+        ("a submodule", false, |f| std::fs::create_dir(f.admin.join("modules")).unwrap()),
+        ("a replaced .git", true, |f| {
+            std::fs::remove_file(f.wt.join(".git")).unwrap();
+            git(&f.wt, &["init", "-q"]);
+        }),
+    ];
+    for (what, git_replaced, make) in cases {
+        let f = PlantedWorktree::new();
+        make(&f);
+        assert!(remove_worktree(&f.repo, &f.wt, false).is_err(), "git keeps it by itself: {what}");
+        let paste = delete_command(&f.repo, &f.wt, Some("phase"), git_replaced);
+        let out = std::process::Command::new("sh").args(["-c", &paste]).output().unwrap();
+        assert!(out.status.success(), "{what}: `{paste}`: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!f.wt.exists() && !f.branch_exists("phase"), "{what}: `{paste}`");
+    }
 }
 
 /// Why: #3743.

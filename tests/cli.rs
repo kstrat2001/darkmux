@@ -14613,7 +14613,27 @@ impl FailingCoder {
     }
 
     fn launch(&self) -> std::process::Command {
-        let workdir = format!("workdir={}", self.at("wt").display());
+        self.launch_at(&self.at("wt").display().to_string())
+    }
+
+    /// `docker` first on `cmd`'s PATH.
+    fn under(&self, mut cmd: std::process::Command, docker: &str) -> std::process::Command {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(self.at("bin")).unwrap();
+        fs::write(self.at("bin/docker"), docker.replace("@root@", &self.root.display().to_string()).replace("@version@", env!("CARGO_PKG_VERSION"))).unwrap();
+        fs::set_permissions(self.at("bin/docker"), fs::Permissions::from_mode(0o755)).unwrap();
+        cmd.env("PATH", format!("{}:{}", self.at("bin").display(), std::env::var("PATH").unwrap()));
+        cmd
+    }
+
+    fn launch_under(&self, docker: &str) -> std::process::Command {
+        let mut launch = self.under(self.launch(), docker);
+        launch.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        launch
+    }
+
+    fn launch_at(&self, workdir: &str) -> std::process::Command {
+        let workdir = format!("workdir={workdir}");
         self.command(&["mission", "launch", "coder-phase", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"])
     }
 
@@ -14666,26 +14686,100 @@ fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
     }
 }
 
+/// Why: #3743.
+#[test]
+fn a_relative_workdir_is_recorded_as_the_one_path_the_worktree_is_at() {
+    let f = FailingCoder::new();
+    fs::create_dir(f.at("repo/src")).unwrap();
+    let mut launch = f.launch_at("../../wt");
+    launch.current_dir(f.at("repo/src"));
+    let (_, said) = ran(launch);
+    assert!(f.at("wt").exists(), "read from the folder the launch ran in: {said}");
+    let mission = f.mission();
+    let tasks = f.at("state/missions").join(&mission).join("tasks");
+    let recorded: Vec<String> = walk_json(&tasks).iter().filter_map(|t| t["workdir"].as_str().map(String::from)).collect();
+    assert!(!recorded.is_empty() && recorded.iter().all(|w| *w == f.at("wt").display().to_string()), "{recorded:?}");
+    let mut abort = f.command(&["mission", "abort", &mission]);
+    abort.current_dir(f.at("repo/src"));
+    let (ok, said) = ran(abort);
+    assert!(ok && !f.at("wt").exists(), "{said}");
+}
+
+fn walk_json(dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let paths = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
+    paths.flat_map(|p| if p.is_dir() { walk_json(&p) } else { vec![serde_json::from_slice(&fs::read(&p).unwrap()).unwrap()] }).collect()
+}
+
+/// `docker run` holds until `go`; `ps` lists what `run` started, with its labels, until `kill`. Why: #3743.
+const LASTING_DOCKER: &str = r##"#!/bin/sh
+cd '@root@' || exit 1
+case "$1" in
+  image) printf 'sha256:%064d|@version@\n' 1 ;;
+  run)
+    n= pid= start= machine= ns= last=
+    for a in "$@"; do
+      [ "$last" = --name ] && n=$a
+      case "$a" in
+        darkmux.dispatch.host-pid=*) pid=${a#*=} ;;
+        darkmux.dispatch.host-start=*) start=${a#*=} ;;
+        darkmux.dispatch.host-machine=*) machine=${a#*=} ;;
+        darkmux.dispatch.host-pid-ns=*) ns=${a#*=} ;;
+      esac
+      last=$a
+    done
+    printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$pid" "$start" "$machine" "$ns" > listed
+    i=0; while [ ! -e go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+    exit 97 ;;
+  ps) [ -e go ] || cat listed 2>/dev/null; exit 0 ;;
+  kill) [ -e stubborn ] && exit 1; [ -d wt ] && echo "$2" >> killed-first; touch go ;;
+esac
+"##;
+
+/// Its sandbox outlives a launch killed with -9, and would go on writing where the worktree was. Why: #3743.
+#[test]
+fn an_abort_after_a_killed_launch_stops_its_sandbox_before_it_deletes() {
+    let f = FailingCoder::new();
+    let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let mission = f.mission();
+    let ours = fs::read_to_string(f.at("listed")).unwrap();
+    fs::write(f.at("listed"), format!("{}{ours}", ours.replace(&mission, "another"))).unwrap();
+    let (ok, said) = ran(f.under(f.command(&["mission", "abort", &mission]), LASTING_DOCKER));
+    let killed = fs::read_to_string(f.at("killed-first")).expect("the sandbox was killed while the worktree was there");
+    assert_eq!(killed.trim(), ours.split('\t').next().unwrap(), "only its own");
+    assert!(ok && !f.at("wt").exists(), "{said}");
+}
+
+/// Why: #3743.
+#[test]
+fn an_abort_that_cannot_stop_the_sandbox_keeps_the_worktree() {
+    let f = FailingCoder::new();
+    let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::write(f.at("stubborn"), "").unwrap();
+    let (ok, said) = ran(f.under(f.command(&["mission", "abort", &f.mission()]), LASTING_DOCKER));
+    fs::write(f.at("go"), "").unwrap();
+    assert!(ok && f.at("wt").exists() && said.contains("could not be stopped"), "{said}");
+}
+
+fn wait_for(there: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !there() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(there(), "it never came");
+}
+
 /// The docker here waits for the test, so the launch is caught while its coder step runs. Why: #3743.
 #[test]
 fn a_launch_holds_its_lock_until_it_exits() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
     let f = FailingCoder::new();
-    fs::create_dir(f.at("bin")).unwrap();
-    let docker = format!(
-        "#!/bin/sh\ntouch '{0}/asked'\ni=0\nwhile [ ! -e '{0}/go' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\nexit 97\n",
-        f.root.display()
-    );
-    fs::write(f.at("bin/docker"), docker).unwrap();
-    fs::set_permissions(f.at("bin/docker"), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut launch = f.launch();
-    launch.env("PATH", format!("{}:{}", f.at("bin").display(), std::env::var("PATH").unwrap()));
-    let mut child = launch.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
-    let until = Instant::now() + Duration::from_secs(60);
-    while !(f.at("asked").exists() && f.at("wt").exists()) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
     let lock = f.at("state/missions").join(f.mission()).join("launch.lock");
     let while_running = darkmux_types::flock::try_lock_exclusive(&lock).unwrap().is_some();
     fs::write(f.at("go"), "").unwrap();

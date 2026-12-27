@@ -224,7 +224,7 @@ pub fn launch(
         ))
     );
 
-    let ResolvedInputs { collected, operator_supplied } = resolve_inputs(config, input_file, params)?;
+    let ResolvedInputs { mut collected, operator_supplied } = resolve_inputs(config, input_file, params)?;
 
     // Before `--dry-run` and before any mint, so a dry run refuses the same. Why: #3656.
     refuse_bad_launch_overrides(config, &collected)?;
@@ -243,6 +243,7 @@ pub fn launch(
     // Checked before minting, so a bad config leaves no half-launched instance. Why: #1284.
     if config_uses_coder_phase_kinds(config) {
         precheck_coder_phase_inputs(config, &collected)?;
+        fix_workdir(&mut collected)?;
     }
 
     // Structural, any config on any input, never keyed on a config id. Why: #2310.
@@ -266,7 +267,6 @@ pub fn launch(
     // Minted before the placeholder checks, because the launcher supplies `{{mission_id}}`.
     let mission_id = mint_run_id(config_id)?;
     let inputs_fingerprint = spec_fingerprint(&collected)?;
-    let mut collected = collected;
     if config.inputs.iter().any(mission_config::MissionInput::is_launcher_supplied) {
         collected.insert("mission_id".to_string(), serde_json::Value::String(mission_id.clone()));
     }
@@ -2061,6 +2061,14 @@ fn precheck_coder_phase_inputs(
             missing.join(", ")
         );
     }
+    Ok(())
+}
+
+/// Every later reader, and the records a teardown goes by, get the one path the operator meant. Why: #3743.
+fn fix_workdir(collected: &mut BTreeMap<String, serde_json::Value>) -> Result<()> {
+    let Some(typed) = collected.get("workdir").and_then(|v| v.as_str()) else { return Ok(()) };
+    let workdir = darkmux_types::workdir::new_workdir(std::path::Path::new(typed))?;
+    collected.insert("workdir".to_string(), serde_json::json!(workdir.to_string_lossy()));
     Ok(())
 }
 

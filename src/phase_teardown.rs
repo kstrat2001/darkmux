@@ -1,5 +1,5 @@
-//! What a mission's teardown may delete: only what is provably the mission's own, and never the only copy of
-//! something. What cannot be told is kept, and named. Why: #3743.
+//! What a mission's teardown may delete: only what is provably the mission's own. git decides whether a worktree is
+//! clean enough to go; darkmux adds the commits git does not look for. Why: #3743.
 
 use crate::coder_phase::{checked_out_branch, worktree_admin_dir};
 use darkmux_types::host_git::HostGit;
@@ -60,8 +60,8 @@ fn git_made_folder(wt: &Path, admin: &Path) -> bool {
 }
 
 /// The full sha a local branch points at.
-pub(crate) fn branch_tip(root: &Path, branch: &str) -> Option<String> {
-    HostGit::trusted(root).stdout(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+fn branch_tip(git: &HostGit, branch: &str) -> Option<String> {
+    git.stdout(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")])
 }
 
 /// Whether the mission made this branch: its worktree has it checked out, or its first reflog entry falls in `made`,
@@ -89,57 +89,45 @@ fn ask(git: &HostGit, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// Whether `tip` has a commit that no remote-tracking branch and no local branch but `except` reaches.
-fn only_here(git: &HostGit, tip: &str, except: Option<&str>) -> Result<bool, String> {
-    let except = except.map(|b| format!("--exclude={b}"));
-    let mut args = vec!["rev-list", "--max-count=1", tip, "--not", "--remotes"];
-    args.extend(except.as_deref());
-    args.push("--branches");
-    ask(git, &args).map(|found| !found.is_empty())
-}
-
-/// A git error counts as holding the only copy.
-pub(crate) fn branch_is_only_copy(root: &Path, branch: &str) -> bool {
-    only_here(&HostGit::trusted(root), &format!("refs/heads/{branch}"), Some(branch)).unwrap_or(true)
+/// Names the commits only `tip` and `except`, the branch that would go with it, reach; a check git fails counts.
+/// Refs compare without case, since a Mac finds a renamed branch under its old name.
+pub(crate) fn commits_only_here(git: &HostGit, tip: &str, except: Option<&str>) -> Option<String> {
+    let except = except.map(|b| format!("refs/heads/{b}").to_lowercase());
+    let commit = format!("{tip}^{{commit}}");
+    let found = ask(git, &["rev-parse", "--verify", &commit]).and_then(|sha| {
+        let holders = ask(git, &["for-each-ref", "--contains", &sha, "--format=%(refname)", "refs/heads", "refs/remotes"])?;
+        Ok((!holders.lines().any(|r| Some(r.to_lowercase()) != except)).then_some(sha))
+    });
+    match found {
+        Ok(sha) => sha.map(|sha| format!("commits up to {sha} that are on no remote and no other local branch")),
+        Err(e) => Some(format!("commits git could not check ({e})")),
+    }
 }
 
 /// Changed and untracked files, whatever the user's git config hides. A dirty submodule is not looked into, since
 /// git would run in a folder the run wrote. Why: #3457.
-fn uncommitted_files(worktree: &HostGit) -> Result<usize, String> {
-    let git = shows_every_file(worktree);
-    ask(&git, &["status", "--porcelain", "--untracked-files=all"]).map(|out| out.lines().count())
-}
-
-fn shows_every_file(worktree: &HostGit) -> HostGit {
-    worktree.clone().with_config(&["core.excludesFile=/dev/null"])
-}
-
-/// Why this worktree must be kept: what in it is nowhere else, or what could not be checked. `None` when nothing is.
-/// `branch` is the one that goes with it.
-pub(crate) fn work_found_nowhere_else(worktree: &HostGit, admin: &Path, branch: Option<&str>) -> Option<String> {
-    if admin.join("modules").exists() {
-        return Some("it has a submodule checked out, which darkmux does not look into".to_string());
-    }
-    match (uncommitted_files(worktree), only_here(worktree, "HEAD", branch)) {
-        (Err(e), _) | (_, Err(e)) => Some(format!("git could not say whether it holds unsaved work ({e})")),
-        (Ok(0), Ok(false)) => None,
-        (Ok(0), Ok(true)) => Some("it has commits that are on no remote and no other local branch".to_string()),
-        (Ok(n), _) => Some(format!("it has {n} uncommitted {}", if n == 1 { "file" } else { "files" })),
+fn uncommitted_files(worktree: &HostGit) -> Option<String> {
+    match ask(&shows_every_file(worktree), &["status", "--porcelain"]).map(|out| out.lines().count()) {
+        Ok(0) => None,
+        Ok(1) => Some("1 uncommitted file".to_string()),
+        Ok(n) => Some(format!("{n} uncommitted files")),
+        Err(e) => Some(format!("uncommitted files git could not count ({e})")),
     }
 }
 
-/// What deleting a worktree by request loses, for the line that says it was deleted.
-pub(crate) fn what_is_lost(worktree: &HostGit, branch: Option<&str>) -> String {
-    let files = match uncommitted_files(worktree) {
-        Ok(n) => format!("{n} uncommitted {} lost", if n == 1 { "file" } else { "files" }),
-        Err(e) => format!("its uncommitted files could not be counted: {e}"),
-    };
-    let head = ask(worktree, &["rev-parse", "HEAD"]).ok();
-    let on_branch = branch.and_then(|b| ask(worktree, &["rev-parse", &format!("refs/heads/{b}")]).ok());
-    match head.filter(|h| Some(h) != on_branch.as_ref()) {
-        Some(head) => format!("{files}; it was at commit {head}"),
-        None => files,
-    }
+fn shows_every_file(git: &HostGit) -> HostGit {
+    git.clone().with_config(&["core.excludesFile=/dev/null", "status.showUntrackedFiles=all"])
+}
+
+/// What deleting this worktree and `branch` would lose.
+pub(crate) fn what_it_holds(worktree: &HostGit, branch: Option<&str>, git_replaced: bool) -> Vec<String> {
+    let on_branch = branch.filter(|b| branch_tip(worktree, b).is_some()).map(|b| format!("refs/heads/{b}"));
+    let mut found = vec![uncommitted_files(worktree), commits_only_here(worktree, "HEAD", branch)];
+    found.extend(on_branch.map(|tip| commits_only_here(worktree, &tip, branch)));
+    found.push(git_replaced.then(|| "a .git that replaced its own, with any commits in it".to_string()));
+    let mut found: Vec<String> = found.into_iter().flatten().collect();
+    found.dedup();
+    found
 }
 
 /// Files git does not report: ignored ones, and ones marked assume-unchanged or skip-worktree. They never keep a
@@ -174,38 +162,39 @@ pub(crate) fn shell_word(path: &Path) -> String {
     darkmux_types::shell::quote(&path.to_string_lossy())
 }
 
-/// `git worktree remove` of a worktree proven ours; `what_is_lost` goes in the line that reports it.
-pub(crate) fn remove_worktree(root: &Path, wt: &Path, lost: Option<&str>, skipped: Option<&str>) -> bool {
-    match ask(&HostGit::trusted(root), &["worktree", "remove", "--force", &wt.to_string_lossy()]) {
-        Ok(_) => {
-            let lost = lost.map_or(String::new(), |l| format!(" ({l})"));
-            println!("{}", style::success(&format!("✓ removed worktree {}{lost}", wt.display())));
-            if let Some(skipped) = skipped {
-                println!("{}", style::dim(&format!("  it also held files git does not report: {skipped}")));
-            }
-            true
-        }
-        Err(e) => {
-            eprintln!("{}", style::warn(&format!("kept worktree {} and its branch: git says: {e}", wt.display())));
-            false
-        }
-    }
+/// The command that deletes a kept worktree and its branch whatever they hold, to paste. git refuses a worktree whose
+/// `.git` was replaced, but not one whose folder is gone; the second `--force` is for a locked one.
+pub(crate) fn delete_command(root: &Path, wt: &Path, branch: Option<&str>, git_replaced: bool) -> String {
+    let (root, wt) = (shell_word(root), shell_word(wt));
+    let folder = if git_replaced { format!("rm -rf {wt} && ") } else { String::new() };
+    let branch = branch.map_or(String::new(), |b| format!(" && git -C {root} branch -D {}", shell_word(Path::new(b))));
+    format!("{folder}git -C {root} worktree remove --force --force {wt}{branch}")
+}
+
+/// Without `force`, git refuses a worktree with changed or untracked files, or a submodule. `Err` is what git said.
+pub(crate) fn remove_worktree(root: &Path, wt: &Path, force: bool) -> Result<(), String> {
+    let mut args = vec!["worktree", "remove"];
+    args.extend(force.then_some("--force"));
+    let wt = wt.to_string_lossy();
+    args.push(&wt);
+    ask(&shows_every_file(&HostGit::trusted(root)), &args).map(|_| ())
 }
 
 /// Deletes the mission's branch, or says why it stays. `by_request`: the operator aborted a phase that was open.
 pub(crate) fn settle_branch(root: &Path, branch: &str, ours: bool, by_request: bool) {
     let delete = format!("git -C {} branch -D {}", shell_word(root), shell_word(Path::new(branch)));
-    let Some(tip) = branch_tip(root, branch) else {
+    let git = HostGit::trusted(root);
+    let Some(tip) = branch_tip(&git, branch) else {
         return println!("{}", style::dim(&format!("branch {branch} is already gone")));
     };
-    let only_copy = branch_is_only_copy(root, branch);
+    let only_copy = commits_only_here(&git, &format!("refs/heads/{branch}"), Some(branch)).is_some();
     if !ours {
         return kept_branch(branch, &tip, "darkmux cannot tell whether this mission made it", &delete);
     }
     if only_copy && !by_request {
         return kept_branch(branch, &tip, "it has commits that are on no remote and no other local branch", &delete);
     }
-    match ask(&HostGit::trusted(root), &["branch", "-D", branch]) {
+    match ask(&git, &["branch", "-D", branch]) {
         Ok(_) => {
             let lost = if only_copy { ", with commits that were nowhere else" } else { "" };
             println!("{}", style::success(&format!("✓ deleted branch {branch} (its tip was {tip}{lost})")));

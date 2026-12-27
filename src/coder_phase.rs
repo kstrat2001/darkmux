@@ -10,8 +10,8 @@ use crate::crew;
 use crate::fleet;
 use crate::flow;
 use crate::phase_teardown::{
-    files_git_skips, mission_made_branch, remove_worktree, settle_branch, shell_word, what_is_at, what_is_lost,
-    work_found_nowhere_else, AtPath,
+    commits_only_here, delete_command, files_git_skips, mission_made_branch, remove_worktree, settle_branch, what_is_at,
+    what_it_holds, AtPath,
 };
 use darkmux_types::session_id::{RunId, SessionId};
 use darkmux_flow::payload::{MissionRunTerminalPayload, StepResultPayload};
@@ -624,14 +624,21 @@ impl StepKind for MissionVerifyStepKind {
 
 }
 
-/// Reads back the worktree launch recorded on the phase's tasks; the derived path when none did. Why: #1463.
-fn resolve_run_workdir(mission_id: &str, phase_id: &str, root: &Path) -> PathBuf {
-    crew::lifecycle::load_tasks_for_phase(mission_id, phase_id)
+/// Reads back the worktree launch recorded on the phase's tasks; the derived path when none did. An older record may
+/// hold a relative path, which git read from the repository: refused where the cwd reads it as another. Why: #1463, #3743.
+fn resolve_run_workdir(mission_id: &str, phase_id: &str, root: &Path) -> Result<PathBuf> {
+    use darkmux_types::workdir::absolute_in;
+    let recorded = crew::lifecycle::load_tasks_for_phase(mission_id, phase_id)
         .ok()
         .into_iter()
         .flatten()
         .find_map(|t| t.workdir)
-        .unwrap_or_else(|| worktree_path(root, phase_id))
+        .unwrap_or_else(|| worktree_path(root, phase_id));
+    let wt = absolute_in(root, &recorded);
+    if std::env::current_dir().is_ok_and(|cwd| absolute_in(&cwd, &recorded) != wt) {
+        bail!("its worktree was recorded as {}: run this from {}", recorded.display(), root.display());
+    }
+    Ok(wt)
 }
 
 /// Refused inside the worktree or under the worktrees base: git would read the run's config and HEAD as the main repository's. Why: #3457.
@@ -673,9 +680,9 @@ fn teardown_target(mission_id: &str, phase_id: &str, ambient: Option<&Path>) -> 
         .flatten()
         .find_map(|t| t.repo_root);
     let root = recorded.or_else(|| ambient.map(Path::to_path_buf))?;
-    let wt_path = resolve_run_workdir(mission_id, phase_id, &root);
-    match refuse_as_main_repo(&root, &wt_path) {
-        Ok(()) => Some((root, wt_path)),
+    let resolved = resolve_run_workdir(mission_id, phase_id, &root).and_then(|wt| refuse_as_main_repo(&root, &wt).map(|()| wt));
+    match resolved {
+        Ok(wt_path) => Some((root, wt_path)),
         Err(e) => {
             eprintln!("{}", style::warn(&format!("skipping the git teardown of phase {phase_id}: {e:#}")));
             None
@@ -820,55 +827,37 @@ impl MissionTerminal {
 /// What the phase's step records say about its worktree. Why: #3743.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WorktreeRecord {
-    MadeAt { started: Option<u64>, completed: Option<u64> },
+    /// The seconds the step ran, when both ends are recorded.
+    Made(Option<(u64, u64)>),
+    /// The launch was killed in the step that began then.
+    StoppedMaking(u64),
     NotMade,
     /// A phase from before steps were recorded.
     NoStep,
 }
 
-impl WorktreeRecord {
-    /// The seconds the worktree step ran, when both ends are recorded.
-    fn span(self) -> Option<(u64, u64)> {
-        match self {
-            WorktreeRecord::MadeAt { started, completed } => started.zip(completed),
-            _ => None,
-        }
-    }
-}
-
 /// Step files that cannot be read count as not made.
 fn worktree_record(mission_id: &str, phase_id: &str) -> WorktreeRecord {
+    use crew::types::NodeStatus::{Complete, Error};
     let Ok(steps) = crew::lifecycle::load_steps_for_phase(mission_id, phase_id) else {
         return WorktreeRecord::NotMade;
     };
-    let mut made = steps.iter().filter(|s| s.kind == "mission.worktree").peekable();
-    if made.peek().is_none() {
-        return WorktreeRecord::NoStep;
+    let made: Vec<_> = steps.iter().filter(|s| s.kind == "mission.worktree").collect();
+    let complete = made.iter().find(|s| s.status == Complete);
+    let stopped = made.iter().filter(|s| s.status != Error).find_map(|s| s.started_ts);
+    match (complete, stopped) {
+        (Some(s), _) => WorktreeRecord::Made(s.started_ts.zip(s.completed_ts)),
+        (None, Some(started)) => WorktreeRecord::StoppedMaking(started),
+        (None, None) if made.is_empty() => WorktreeRecord::NoStep,
+        (None, None) => WorktreeRecord::NotMade,
     }
-    made.find(|s| s.status == crew::types::NodeStatus::Complete).map_or(WorktreeRecord::NotMade, |s| {
-        WorktreeRecord::MadeAt { started: s.started_ts, completed: s.completed_ts }
-    })
 }
 
-/// When git added the worktree `admin` records, in unix seconds: it writes `commondir` once, then. Why: #3743.
-fn worktree_added_at(admin: &Path) -> Option<u64> {
-    let added = std::fs::metadata(admin.join("commondir")).ok()?.modified().ok()?;
-    added.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
-}
-
-/// Why the records do not prove the worktree at `admin` is this phase's; `None` when they do. A phase still open with
-/// no step record is an older run's, taken at its task record's word. Why: #3743.
-fn not_proven_by_records(record: WorktreeRecord, was_open: bool, admin: &Path) -> Option<&'static str> {
-    match record {
-        WorktreeRecord::NotMade => Some("this phase has no record of making it"),
-        WorktreeRecord::MadeAt { completed: Some(at), .. } => match worktree_added_at(admin) {
-            Some(added) if added <= at => None,
-            Some(_) => Some("it was made after this phase's own"),
-            None => Some("git's record of when it was made cannot be read"),
-        },
-        WorktreeRecord::MadeAt { completed: None, .. } | WorktreeRecord::NoStep if was_open => None,
-        _ => Some("this phase has no record of making it"),
-    }
+/// Whether git added the worktree `admin` records in these unix seconds: it writes `commondir` once, then. Why: #3743.
+fn added_in(admin: &Path, (from, to): (u64, u64)) -> bool {
+    let written = std::fs::metadata(admin.join("commondir")).and_then(|m| m.modified()).ok();
+    let added = written.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    added.is_some_and(|at| from <= at && at <= to)
 }
 
 /// How long an abort waits for the launch it stopped to exit before it leaves the worktree. A running dispatch looks
@@ -890,12 +879,12 @@ impl Teardown<'_> {
     /// dispatch still writing in its worktree. Why: #3743.
     fn run(&self, phases: &[crew::types::Phase], close: impl FnOnce()) {
         let open = |p: &crew::types::Phase| !matches!(p.status, crew::types::PhaseStatus::Complete | crew::types::PhaseStatus::Abandoned);
-        let may_run_unseen = self.launch_may_run_unseen(phases);
+        let left = self.left_by_a_dead_launch(phases);
         for phase in phases.iter().filter(|p| open(p)) {
             self.end_phase(phase);
         }
         close();
-        let writing = self.still_writing(phases.iter().any(open), may_run_unseen);
+        let writing = left.or_else(|| self.still_writing(phases.iter().any(open)));
         let mut any = false;
         for phase in phases {
             let found = self.tear_down(phase, open(phase), writing);
@@ -909,21 +898,27 @@ impl Teardown<'_> {
         }
     }
 
-    /// A launch from before the lock whose steps read as running may have crashed or not. Read before the phases end.
-    fn launch_may_run_unseen(&self, phases: &[crew::types::Phase]) -> bool {
+    /// A step reads as running, so a launch that was killed may have left its sandbox running, and one from before the
+    /// lock may still run. Read before the phases end; answers why the worktrees must stay, if they must.
+    fn left_by_a_dead_launch(&self, phases: &[crew::types::Phase]) -> Option<&'static str> {
+        use crew::lifecycle::{launch_state, LaunchState};
         let running = |p: &crew::types::Phase| {
             let steps = crew::lifecycle::load_steps_for_phase(&self.mission.id, &p.id).unwrap_or_default();
             steps.iter().any(|s| s.status == crew::types::NodeStatus::Running)
         };
-        crew::lifecycle::launch_state(&self.mission.id) == crew::lifecycle::LaunchState::Unknown && phases.iter().any(running)
+        if !phases.iter().any(running) {
+            return None;
+        }
+        if !stop_orphaned_sandboxes(&self.mission.id) {
+            return Some("its coder is still running, and could not be stopped");
+        }
+        (launch_state(&self.mission.id) == LaunchState::Unknown)
+            .then_some("darkmux cannot tell whether its launch still runs. If it does not, run this again")
     }
 
     /// Why the launch may still be writing in the mission's worktrees. Only an abort stops one, so only it waits.
-    fn still_writing(&self, ended_a_phase: bool, may_run_unseen: bool) -> Option<&'static str> {
+    fn still_writing(&self, ended_a_phase: bool) -> Option<&'static str> {
         use crew::lifecycle::{launch_state, LaunchState::Running};
-        if may_run_unseen {
-            return Some("darkmux cannot tell whether its launch still runs. If it does not, run this again");
-        }
         let id = &self.mission.id;
         if ended_a_phase && self.kind == MissionTerminal::Abort && launch_state(id) == Running {
             println!("{}", style::dim(&format!("waiting up to {}s for the launch to stop", self.stop_wait.as_secs())));
@@ -991,10 +986,12 @@ impl Teardown<'_> {
             AtPath::Nothing if git.record == WorktreeRecord::NotMade || git.branch.is_none() => return Found::Nothing,
             AtPath::Nothing => git.tear_down_branch(writing),
             AtPath::NotOurs(why) => return git.leave_alone(&why),
-            AtPath::Ours { admin, git_replaced } => match git.why_leave(&admin, writing) {
-                Some(why) => return git.leave_alone(why),
-                None => git.tear_down_worktree(&admin, git_replaced),
-            },
+            AtPath::Ours { admin, git_replaced } => {
+                if let Some(why) = git.not_proven(&admin, git_replaced).or(writing.map(String::from)) {
+                    return git.leave_alone(&why);
+                }
+                git.tear_down_worktree(&admin, git_replaced)
+            }
         };
         let branch = branch.unwrap_or_else(|| conventions_branch(phase, self.mission, self.conv));
         Found::Ours { branch, worktree: git.wt.display().to_string() }
@@ -1020,8 +1017,22 @@ struct PhaseGit {
 }
 
 impl PhaseGit {
-    fn why_leave<'a>(&self, admin: &Path, writing: Option<&'a str>) -> Option<&'a str> {
-        not_proven_by_records(self.record, self.was_open, admin).or(writing)
+    /// Why the records do not prove the worktree at `admin` is this phase's; `None` when they do. A phase still open
+    /// with no step record is an older run's, taken at its task record's word. Why: #3743.
+    fn not_proven(&self, admin: &Path, git_replaced: bool) -> Option<String> {
+        let made_in = match self.record {
+            WorktreeRecord::Made(Some(ran)) => ran,
+            WorktreeRecord::StoppedMaking(started) => (started, u64::MAX),
+            WorktreeRecord::Made(None) | WorktreeRecord::NoStep if self.was_open => return None,
+            _ => return Some("this phase has no record of making it".to_string()),
+        };
+        if !added_in(admin, made_in) {
+            return Some("it was not made when this phase made its own".to_string());
+        }
+        matches!(self.record, WorktreeRecord::StoppedMaking(_)).then(|| {
+            let delete = delete_command(&self.root, &self.wt, self.branch.as_deref(), git_replaced);
+            format!("its launch was killed while git was making it. If nothing else uses it: `{delete}`")
+        })
     }
 
     fn leave_alone(&self, why: &str) -> Found {
@@ -1036,27 +1047,33 @@ impl PhaseGit {
         if let Some(why) = writing {
             self.leave_alone(why);
         } else if let Some(b) = &self.branch {
-            settle_branch(&self.root, b, mission_made_branch(&self.root, b, None, self.record.span()), self.by_request);
+            settle_branch(&self.root, b, mission_made_branch(&self.root, b, None, self.made()), self.by_request);
         }
         self.branch.clone()
+    }
+
+    fn made(&self) -> Option<(u64, u64)> {
+        match self.record {
+            WorktreeRecord::Made(ran) => ran,
+            _ => None,
+        }
     }
 
     /// The branch that goes with the worktree, when one is known.
     fn tear_down_worktree(&self, admin: &Path, git_replaced: bool) -> Option<String> {
         let branch = self.branch.clone().or_else(|| checked_out_branch(&self.root, admin));
         let worktree = HostGit::run_written(admin, &self.wt);
-        if let Some(why) = self.why_keep(&worktree, admin, git_replaced, branch.as_deref()) {
-            self.keep(&why, branch.as_deref());
-            return branch;
-        }
-        let ours = branch.as_deref().is_some_and(|b| mission_made_branch(&self.root, b, Some(admin), self.record.span()));
-        let lost = self.by_request.then(|| what_is_lost(&worktree, branch.as_deref()));
+        let ours = branch.as_deref().is_some_and(|b| mission_made_branch(&self.root, b, Some(admin), self.made()));
+        let holds = what_it_holds(&worktree, branch.as_deref(), git_replaced);
         let skipped = files_git_skips(&worktree);
-        if let Some(Err(e)) = git_replaced.then(|| restore_worktree_pointer(&self.wt, admin)) {
-            eprintln!("{}", style::warn(&format!("could not restore {}/.git: {e}", self.wt.display())));
-        }
-        if !remove_worktree(&self.root, &self.wt, lost.as_deref(), skipped.as_deref()) {
+        if let Err(why) = self.remove(&worktree, admin, git_replaced, branch.as_deref()) {
+            self.keep(&why, &holds, branch.as_deref(), git_replaced);
             return branch;
+        }
+        let lost = if self.by_request && !holds.is_empty() { format!(", and with it {}", holds.join(" and ")) } else { String::new() };
+        println!("{}", style::success(&format!("✓ removed worktree {}{lost}", self.wt.display())));
+        if let Some(skipped) = skipped {
+            println!("{}", style::dim(&format!("  it also held files git does not report: {skipped}")));
         }
         match &branch {
             Some(b) => settle_branch(&self.root, b, ours, self.by_request),
@@ -1071,26 +1088,35 @@ impl PhaseGit {
         branch
     }
 
-    fn why_keep(&self, worktree: &HostGit, admin: &Path, git_replaced: bool, branch: Option<&str>) -> Option<String> {
-        if self.by_request {
-            return None;
+    /// By request whatever it holds; else git decides, and commits only its HEAD reaches keep it. `Err` says why not.
+    fn remove(&self, worktree: &HostGit, admin: &Path, git_replaced: bool, branch: Option<&str>) -> Result<(), String> {
+        if self.by_request && git_replaced {
+            restore_worktree_pointer(&self.wt, admin).map_err(|e| format!("could not restore its .git: {e}"))?;
         }
-        if git_replaced {
-            return Some("its .git was replaced, so darkmux cannot tell what it holds".to_string());
+        if !self.by_request && commits_only_here(worktree, "HEAD", branch).is_some() {
+            return Err("deleting it could lose commits".to_string());
         }
-        work_found_nowhere_else(worktree, admin, branch)
+        remove_worktree(&self.root, &self.wt, self.by_request).map_err(|e| format!("git says: {e}"))
     }
 
-    fn keep(&self, why: &str, branch: Option<&str>) {
-        let root = shell_word(&self.root);
-        let remove = format!("git -C {root} worktree remove --force {}", shell_word(&self.wt));
-        let (named, delete) = branch.map_or((String::new(), String::new()), |b| {
-            (format!(", branch {b}"), format!(" && git -C {root} branch -D {}", shell_word(Path::new(b))))
-        });
+    fn keep(&self, why: &str, holds: &[String], branch: Option<&str>, git_replaced: bool) {
+        let delete = delete_command(&self.root, &self.wt, branch, git_replaced);
+        let named = branch.map_or(String::new(), |b| format!(", branch {b}"));
+        let holds = if holds.is_empty() { String::new() } else { format!(". It holds {}", holds.join(" and ")) };
         eprintln!(
             "{}",
-            style::warn(&format!("kept worktree {}{named}: {why}. To delete it all the same: `{remove}{delete}`", self.wt.display()))
+            style::warn(&format!("kept worktree {}{named}: {why}{holds}. To delete it all the same: `{delete}`", self.wt.display()))
         );
+    }
+}
+
+/// Stops this mission's sandboxes whose launch is gone, by the reaper's own proof. `false`: one could not be stopped.
+fn stop_orphaned_sandboxes(mission_id: &str) -> bool {
+    use crew::orphan_reaper::{host_liveness, reap_tick_named, LocalHost, ReapTick, DISPATCH_CONTAINER_PREFIX};
+    let own = format!("{DISPATCH_CONTAINER_PREFIX}{mission_id}.");
+    match reap_tick_named(&own, LocalHost::this_host().as_ref(), host_liveness) {
+        ReapTick::Listed { reaped } => reaped.iter().all(|(_, stopped)| *stopped),
+        ReapTick::ListingUnavailable => true,
     }
 }
 
