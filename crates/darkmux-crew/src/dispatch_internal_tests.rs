@@ -21491,6 +21491,96 @@ mod workspace_changes_wiring {
         std::fs::write(worktree.path().join(".git"), "gitdir: /elsewhere\n").unwrap();
         assert_eq!(held(worktree.path(), false, false), None, "a pointer file names whatever the run left");
     }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn sampler_check_run_stop_reaches_parked_dispatches_without_budget_pacer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prev = std::env::var_os("DARKMUX_HOME");
+        unsafe { std::env::set_var("DARKMUX_HOME", tmp.path()) };
+
+        let make_records = |mission_id: Option<&str>, phase_id: Option<&str>| {
+            let run = match mission_id {
+                Some(m) => darkmux_types::session_id::RunId::mission(m).unwrap(),
+                None => darkmux_types::session_id::RunId::standalone("s-3763").unwrap(),
+            };
+            let session = darkmux_types::session_id::SessionId::adhoc(run, "coder", "n");
+            super::super::SamplerRecords {
+                role_id: "coder".to_string(),
+                session,
+                execution: darkmux_types::execution_id::ExecutionId::mint(),
+                model: "test-model".to_string(),
+                phase_id: phase_id.map(str::to_string),
+                record_context: None,
+            }
+        };
+        let make_sampler = |out: &std::path::Path, records: &super::super::SamplerRecords| {
+            let sandbox = darkmux_sandbox::SandboxHandle {
+                id: "sb-3763".to_string(),
+                backend: darkmux_sandbox::BackendKind::Docker,
+            };
+            let stop = super::super::DispatchStop::new(sandbox);
+            let sampler = super::super::DispatchSampler::start(
+                records,
+                [None, None],
+                out.to_path_buf(),
+                crate::thermal_governor::ThermalGovernorConfig::from_env().unwrap(),
+                None,
+                stop.clone(),
+                false,
+            );
+            (sampler, stop)
+        };
+
+        let mid = "m-3763";
+        let pid = "p-3763";
+        let m_path = crate::lifecycle::mission_path(mid);
+        let p_path = crate::lifecycle::phase_path(mid, pid);
+        std::fs::create_dir_all(p_path.parent().unwrap()).unwrap();
+        std::fs::write(&m_path, r#"{"status":"active"}"#).unwrap();
+        std::fs::write(&p_path, r#"{"status":"active"}"#).unwrap();
+
+        // 1. Active mission + active phase: must not stop.
+        let rec_mission = make_records(Some(mid), Some(pid));
+        let (sampler, stop) = make_sampler(tmp.path(), &rec_mission);
+        sampler.check_run_stop(&rec_mission);
+        assert!(!stop.is_requested(), "active mission and phase must not stop");
+
+        // 2. Aborted mission without a budget pacer: must request local_stop.
+        std::fs::write(&m_path, r#"{"status":"aborted"}"#).unwrap();
+        sampler.check_run_stop(&rec_mission);
+        assert!(stop.is_requested(), "aborted mission must stop a parked dispatch");
+        assert!(stop.reason().unwrap().contains("aborted"));
+
+        // 3. Finalized mission: must request local_stop.
+        let (sampler_fin, stop_fin) = make_sampler(tmp.path(), &rec_mission);
+        std::fs::write(&m_path, r#"{"status":"finalized"}"#).unwrap();
+        sampler_fin.check_run_stop(&rec_mission);
+        assert!(stop_fin.is_requested(), "finalized mission must stop a parked dispatch");
+        assert!(stop_fin.reason().unwrap().contains("finalized"));
+
+        // 4. Active mission + abandoned phase: must request local_stop.
+        let (sampler_ph, stop_ph) = make_sampler(tmp.path(), &rec_mission);
+        std::fs::write(&m_path, r#"{"status":"active"}"#).unwrap();
+        std::fs::write(&p_path, r#"{"status":"abandoned"}"#).unwrap();
+        sampler_ph.check_run_stop(&rec_mission);
+        assert!(stop_ph.is_requested(), "abandoned phase must stop a parked dispatch");
+        assert!(stop_ph.reason().unwrap().contains("abandoned"));
+
+        // 5. Standalone (non-mission) dispatch: must never stop.
+        let rec_standalone = make_records(None, None);
+        let (sampler_sa, stop_sa) = make_sampler(tmp.path(), &rec_standalone);
+        sampler_sa.check_run_stop(&rec_standalone);
+        assert!(!stop_sa.is_requested(), "standalone dispatch has no mission to stop on");
+
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var("DARKMUX_HOME", v),
+                None => std::env::remove_var("DARKMUX_HOME"),
+            }
+        }
+    }
 }
 
 #[path = "hosted_key_tests.rs"]

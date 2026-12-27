@@ -1124,13 +1124,25 @@ impl FlowSink for RedisSink {
             return Ok(());
         };
         // Not due: skip silently and return Ok, never masking the local sink's result: #388.
+        // Still watermark skipped Work records so the daemon backfills them after recovery (#3736).
         if !self.should_attempt() {
+            if hub_stream == HubStream::Work {
+                if let Err(e) = self.watermark.record(&record.ts) {
+                    eprintln!("flow::RedisSink: could not persist the hub outage watermark: {e:#}");
+                }
+            }
             return Ok(());
         }
         match self.deliver(record, hub_stream) {
             Ok(Delivery::Sent) => self.note_success(),
-            // Not sent, not failed: the hub was not asked (#3075).
-            Ok(Delivery::Skipped) => {}
+            // Not sent, not failed: the hub was not asked (#3075); Work records are still owed to backfill (#3736).
+            Ok(Delivery::Skipped) => {
+                if hub_stream == HubStream::Work {
+                    if let Err(e) = self.watermark.record(&record.ts) {
+                        eprintln!("flow::RedisSink: could not persist the hub outage watermark: {e:#}");
+                    }
+                }
+            }
             // Swallowed: Redis is coordination, not the durable record: #388.
             Err(e) => {
                 self.note_failure(&e, &record.ts);

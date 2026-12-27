@@ -7855,8 +7855,21 @@ impl DispatchSampler {
             on_battery_event(records, event);
         }
         self.pace_budget(records, thermal_elapsed_ms);
+        self.check_run_stop(records);
         self.record_host_sample(at_ms, &sample);
         self.machine_telemetry_tick(at_ms, &sample);
+    }
+
+    /// Stop this dispatch when its mission or phase has ended, even without a budget pacer (#3763).
+    fn check_run_stop(&self, records: &SamplerRecords) {
+        if self.local_stop.is_requested() {
+            return;
+        }
+        if let Some(reason) =
+            crate::budget::run_stop_reason(records.session.mission_id(), records.phase_id.as_deref())
+        {
+            self.local_stop.request(reason);
+        }
     }
 
     fn on_thermal_event(&self, records: &SamplerRecords, event: crate::thermal_governor::ThermalEvent) {

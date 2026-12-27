@@ -9583,47 +9583,44 @@ mod tests {
             custom_instructions: None,
         };
 
-        let server = crate::test_support::GuardedMockServer::start();
-        let _primary_mock = server.mock(|when, then| {
-            when.method(POST)
-                .path("/v1/chat/completions")
-                .body_contains("\"model\":\"test-primary\"");
-            then.status(200).json_body(chat_response_json(
-                None,
-                Some(serde_json::json!([{
-                    "id": "call_1",
-                    "type": "function",
-                    // `echo`, not `read`: repeated re-reads end the run on their own: #3013.
-                    "function": {
-                        "name": "echo",
-                        "arguments": "{\"text\":\"still working\"}",
-                    },
-                }])),
-                "tool_calls",
-                5000,
-                50,
+        // Alternate high/low prompt_tokens so each compaction is genuinely productive (#3764).
+        let echo_call = serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            // `echo`, not `read`: repeated re-reads end the run on their own: #3013.
+            "function": {
+                "name": "echo",
+                "arguments": "{\"text\":\"still working\"}",
+            },
+        }]);
+        let summary_json = chat_response_json(
+            // Long enough to install: #1389.
+            Some(
+                "Summary: the assistant repeatedly issued a read tool call against the \
+                 workspace file and inspected the returned contents. No decisions were \
+                 finalized and no files were modified. The next concrete action is to \
+                 continue reading and then act on what the file contains.",
+            ),
+            None,
+            "stop",
+            500,
+            30,
+        )
+        .to_string();
+        let mut script = Vec::new();
+        for i in 0..BELOW_UNBROKEN_REPEAT {
+            let prompt_tokens = if i % 2 == 0 { 5000 } else { 400 };
+            script.push((
+                std::time::Duration::ZERO,
+                "application/json",
+                chat_response_json(None, Some(echo_call.clone()), "tool_calls", prompt_tokens, 50).to_string(),
             ));
-        });
-        let _compactor_mock = server.mock(|when, then| {
-            when.method(POST)
-                .path("/v1/chat/completions")
-                .body_contains("\"model\":\"test-compactor\"");
-            then.status(200).json_body(chat_response_json(
-                // Long enough to install: #1389.
-                Some(
-                    "Summary: the assistant repeatedly issued a read tool call against the \
-                     workspace file and inspected the returned contents. No decisions were \
-                     finalized and no files were modified. The next concrete action is to \
-                     continue reading and then act on what the file contains.",
-                ),
-                None,
-                "stop",
-                500,
-                30,
-            ));
-        });
-
-        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+            if i % 2 == 0 {
+                script.push((std::time::Duration::ZERO, "application/json", summary_json.clone()));
+            }
+        }
+        let (base_url, _requests) = crate::test_support::json_server_sequenced(script);
+        let client = LmStudioClient::with_base_url(base_url);
         let tmp = tempfile::Builder::new().prefix("compaction-no-bail").tempdir().unwrap();
         std::fs::create_dir_all(tmp.path()).unwrap();
         let mut traj = Trajectory::open(tmp.path());
@@ -9693,21 +9690,29 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_run_that_rereads_the_same_files_after_every_productive_compaction_escalates() {
-        let server = crate::test_support::GuardedMockServer::start();
         let four_reads = serde_json::json!(["a", "b", "c", "d"].map(|f| serde_json::json!({
             "id": format!("call_{f}"),
             "type": "function",
             "function": {"name": "read", "arguments": format!("{{\"path\":\"/workspace/{f}.txt\",\"offset\":1,\"limit\":0}}")},
         })));
-        let _primary = server.mock(move |when, then| {
-            when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-primary\"");
-            then.status(200).json_body(chat_response_json(None, Some(four_reads.clone()), "tool_calls", 9_000, 50));
-        });
-        let compactor = server.mock(|when, then| {
-            when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-compactor\"");
-            then.status(200).json_body(chat_response_json(Some(SHORT_SUMMARY), None, "stop", 500, 30));
-        });
-        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let summary = chat_response_json(Some(SHORT_SUMMARY), None, "stop", 500, 30).to_string();
+        // Each compaction genuinely drops prompt_tokens below the 5,000 trigger on the next turn (#3764).
+        let mut script = Vec::new();
+        for _ in 0..8 {
+            script.push((
+                std::time::Duration::ZERO,
+                "application/json",
+                chat_response_json(None, Some(four_reads.clone()), "tool_calls", 9_000, 50).to_string(),
+            ));
+            script.push((std::time::Duration::ZERO, "application/json", summary.clone()));
+            script.push((
+                std::time::Duration::ZERO,
+                "application/json",
+                chat_response_json(None, Some(four_reads.clone()), "tool_calls", 1_000, 50).to_string(),
+            ));
+        }
+        let (base_url, _requests) = crate::test_support::json_server_sequenced(script);
+        let client = LmStudioClient::with_base_url(base_url);
         let tmp = tempfile::Builder::new().prefix("reread-loop").tempdir().unwrap();
         let mut traj = Trajectory::open(tmp.path());
         let outcome = run(
@@ -9720,9 +9725,8 @@ mod tests {
             TerminalReason::EscalationTriggered(EscalationReason::CompactionRereadLoop),
         );
         let recorded = crate::trajectory::recorded(tmp.path());
-        assert!(recorded.turns() <= 8, "bounded near the threshold, not max_turns: turns={}", recorded.turns());
-        assert!(compactor.hits() >= 5, "every compaction ran: {}", compactor.hits());
-        assert!(recorded.compactions() >= 5, "and INSTALLED: {}", recorded.compactions());
+        assert!(recorded.turns() <= 14, "bounded near the threshold, not max_turns: turns={}", recorded.turns());
+        assert!(recorded.compactions() >= 5, "every compaction INSTALLED: {}", recorded.compactions());
         let raw = std::fs::read_to_string(tmp.path().join(".darkmux-runtime").join("trajectory.jsonl")).unwrap();
         assert!(raw.contains("escalation_compaction_reread_loop"), "the reason is on the record");
         assert!(!raw.contains("compaction.unproductive"), "each compaction was productive");
@@ -9731,34 +9735,30 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn a_run_that_reads_new_files_after_each_compaction_is_not_escalated() {
-        let server = crate::test_support::GuardedMockServer::start();
-        // Registered newest first: a body naming several files matches the newest.
-        const FILES: usize = 9;
-        let mut mocks = Vec::new();
-        for i in (0..FILES).rev() {
-            let (needle, reply) = if i == 0 {
-                (String::new(), read_call_json("/workspace/f0.txt"))
-            } else {
-                (format!("/workspace/f{}.txt", i - 1), read_call_json(&format!("/workspace/f{i}.txt")))
-            };
-            let last = i == FILES - 1;
-            mocks.push(server.mock(move |when, then| {
-                let w = when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-primary\"");
-                if !needle.is_empty() {
-                    w.body_contains(&needle);
-                }
-                if last {
-                    then.status(200).json_body(chat_response_json(Some("done"), None, "stop", 9_000, 5));
-                } else {
-                    then.status(200).json_body(chat_response_json(None, Some(reply.clone()), "tool_calls", 9_000, 50));
-                }
-            }));
+        let summary = chat_response_json(Some(SHORT_SUMMARY), None, "stop", 500, 30).to_string();
+        let mut script = Vec::new();
+        for i in 0..7 {
+            let high_read = read_call_json(&format!("/workspace/f{}_a.txt", i));
+            let low_read = read_call_json(&format!("/workspace/f{}_b.txt", i));
+            script.push((
+                std::time::Duration::ZERO,
+                "application/json",
+                chat_response_json(None, Some(high_read), "tool_calls", 9_000, 50).to_string(),
+            ));
+            script.push((std::time::Duration::ZERO, "application/json", summary.clone()));
+            script.push((
+                std::time::Duration::ZERO,
+                "application/json",
+                chat_response_json(None, Some(low_read), "tool_calls", 1_000, 50).to_string(),
+            ));
         }
-        let compactor = server.mock(|when, then| {
-            when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-compactor\"");
-            then.status(200).json_body(chat_response_json(Some(SHORT_SUMMARY), None, "stop", 500, 30));
-        });
-        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        script.push((
+            std::time::Duration::ZERO,
+            "application/json",
+            chat_response_json(Some("done"), None, "stop", 1_000, 5).to_string(),
+        ));
+        let (base_url, _requests) = crate::test_support::json_server_sequenced(script);
+        let client = LmStudioClient::with_base_url(base_url);
         let tmp = tempfile::Builder::new().prefix("reread-inverse").tempdir().unwrap();
         let mut traj = Trajectory::open(tmp.path());
         let outcome = run(
@@ -9767,11 +9767,44 @@ mod tests {
         )
         .expect("the run completes");
         let installed = crate::trajectory::recorded(tmp.path()).compactions();
-        assert!(installed >= 6, "the scenario must INSTALL compactions repeatedly: {installed} (compactor hits {})", compactor.hits());
+        assert!(installed >= 6, "the scenario must INSTALL compactions repeatedly: {installed}");
         assert_ne!(
             outcome.terminal_reason,
             TerminalReason::EscalationTriggered(EscalationReason::CompactionRereadLoop),
             "new files after each compaction are progress"
+        );
+    }
+
+    /// Why: #3764.
+    #[test]
+    #[serial_test::serial]
+    fn an_unproductive_compaction_hidden_from_local_estimate_still_escalates() {
+        let server = crate::test_support::GuardedMockServer::start();
+        let echo_call = serde_json::json!([{
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "echo", "arguments": "{\"text\":\"working\"}"},
+        }]);
+        let _primary = server.mock(move |when, then| {
+            when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-primary\"");
+            then.status(200).json_body(chat_response_json(None, Some(echo_call.clone()), "tool_calls", 9_000, 50));
+        });
+        let _compactor = server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-compactor\"");
+            then.status(200).json_body(chat_response_json(Some(SHORT_SUMMARY), None, "stop", 500, 30));
+        });
+        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let tmp = tempfile::Builder::new().prefix("hidden-unproductive").tempdir().unwrap();
+        let mut traj = Trajectory::open(tmp.path());
+        let outcome = run(
+            &client, &client, "test-primary", seeded_thread(), &[Tool::Echo], &mut traj, false,
+            &productive_compaction_cfg(), Some(20), None, None, None, std::collections::BTreeMap::new(), None,
+        )
+        .expect("escalation is a graceful terminal, not an error");
+        assert_eq!(
+            outcome.terminal_reason,
+            TerminalReason::EscalationTriggered(EscalationReason::CompactionUnproductive),
+            "real prompt_tokens >= trigger after every compaction must escalate even when local estimate is below trigger"
         );
     }
 
