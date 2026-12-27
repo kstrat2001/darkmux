@@ -13,12 +13,12 @@ use std::path::Path;
 
 pub const MISSION_COMMAND: &str = "mission";
 
-pub const MISSION_HINT: &str = "list | launch <config> [name=value ...] | show <id>";
+pub const MISSION_HINT: &str = "list | launch <config> [name=value ...] [text] | show <id>";
 
 pub const MISSION_DESCRIPTION: &str =
     "List the launchable mission configs, launch one, or show a mission's phases, runs and tokens";
 
-const MISSION_USAGE: &str = "Use `/mission list`, `/mission launch <config> [name=value ...]` or `/mission show <id>`.";
+const MISSION_USAGE: &str = "Use `/mission list`, `/mission launch <config> [name=value ...] [text]` or `/mission show <id>`.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchableConfig {
@@ -160,7 +160,21 @@ pub struct LaunchPlan {
     pub config: MissionConfig,
     pub route: LaunchRoute,
     pub params: Vec<String>,
+    pub note: Option<String>,
     pub raw_args: String,
+}
+
+impl LaunchPlan {
+    /// The only way to prepare a launch, so the plan's own note is never lost.
+    pub fn prepare(&self, cwd: &Path) -> Result<Prepared> {
+        Ok(match prepare_launch(&self.config, self.params.clone(), cwd)? {
+            Prepared::Ready(ready) => {
+                let notes: Vec<String> = self.note.iter().cloned().chain(ready.note).collect();
+                Prepared::Ready(PreparedLaunch { note: (!notes.is_empty()).then(|| notes.join(" ")), ..ready })
+            }
+            nothing => nothing,
+        })
+    }
 }
 
 fn is_declared_input(config: &MissionConfig, name: &str) -> bool {
@@ -191,68 +205,57 @@ fn no_free_text_refusal(config: &MissionConfig, text: &str) -> String {
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Word {
-    Param(String),
-    Free(String),
+/// Inputs come first; from the first word that is not a declared `name=value`, everything is text, as typed. Why: #4007.
+fn split_inputs<'a>(config: &MissionConfig, rest: &'a str) -> Result<(Vec<String>, &'a str)> {
+    let mut params = Vec::new();
+    let mut tail = rest.trim();
+    while let Some((param, after)) = leading_input(config, tail)? {
+        params.push(param);
+        tail = after.trim_start();
+    }
+    Ok((params, tail))
+}
+
+fn declared_name<'a>(config: &MissionConfig, word: &'a str) -> Option<&'a str> {
+    word.split_once('=').map(|(name, _)| name).filter(|name| is_declared_input(config, name))
+}
+
+fn leading_input<'a>(config: &MissionConfig, tail: &'a str) -> Result<Option<(String, &'a str)>> {
+    let word = tail.split(char::is_whitespace).next().unwrap_or_default();
+    let Some(name) = declared_name(config, word) else { return Ok(None) };
+    let value = &tail[name.len() + 1..];
+    let (value, after) = match value.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+        Some(quote) => quoted_value(config, name, quote, &value[1..])?,
+        None => (word[name.len() + 1..].to_string(), &tail[word.len()..]),
+    };
+    Ok(Some((format!("{name}={value}"), after)))
 }
 
 /// A declared input's value may be quoted to hold spaces; quotes elsewhere are ordinary characters.
 /// No escapes, so a backslash before the closing quote is refused rather than guessed at.
-fn split_words(config: &MissionConfig, rest: &str) -> Result<Vec<Word>> {
-    let mut words = Vec::new();
-    let mut tail = rest.trim_start();
-    while !tail.is_empty() {
-        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
-        let token = &tail[..end];
-        let quoted = token
-            .split_once('=')
-            .filter(|(name, value)| is_declared_input(config, name) && value.starts_with(['"', '\'']));
-        let Some((name, value)) = quoted else {
-            let word = match token.split_once('=') {
-                Some((name, _)) if is_declared_input(config, name) => Word::Param(token.to_string()),
-                _ => Word::Free(token.to_string()),
-            };
-            words.push(word);
-            tail = tail[end..].trim_start();
-            continue;
-        };
-        let quote = value.chars().next().unwrap_or('"');
-        let value_start = name.len() + 2;
-        let Some(close) = tail[value_start..].find(quote) else {
-            bail!("`{name}=` opens a {quote} quote that never closes, so `{}` was not launched. Close the quote after the value.", config.id);
-        };
-        let quoted_value = &tail[value_start..value_start + close];
-        if quoted_value.ends_with('\\') {
-            bail!("`{name}=` has a backslash before a {quote} quote, but there are no escapes: the quote closes the value there, so `{}` was not launched. Use the other kind of quote around a value that holds this one.", config.id);
-        }
-        let after = value_start + close + 1;
-        let suffix_end = tail[after..].find(char::is_whitespace).map_or(tail.len(), |i| after + i);
-        words.push(Word::Param(format!("{name}={quoted_value}{}", &tail[after..suffix_end])));
-        tail = tail[suffix_end..].trim_start();
+fn quoted_value<'a>(config: &MissionConfig, name: &str, quote: char, opened: &'a str) -> Result<(String, &'a str)> {
+    let Some((inside, after)) = opened.split_once(quote) else {
+        bail!("`{name}=` opens a {quote} quote that never closes, so `{}` was not launched. Close the quote after the value.", config.id);
+    };
+    if inside.ends_with('\\') {
+        bail!("`{name}=` has a backslash before a {quote} quote, but there are no escapes: the quote closes the value there, so `{}` was not launched. Use the other kind of quote around a value that holds this one.", config.id);
     }
-    Ok(words)
+    let suffix = after.split(char::is_whitespace).next().unwrap_or_default();
+    Ok((format!("{inside}{suffix}"), &after[suffix.len()..]))
 }
 
-pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>> {
-    let mut params = Vec::new();
-    let mut free = Vec::new();
-    for word in split_words(config, rest)? {
-        match word {
-            Word::Param(p) => params.push(p),
-            Word::Free(w) => free.push(w),
-        }
-    }
-    if free.is_empty() {
+/// The refusals quote the text on one line, so a newline in it cannot pass for darkmux's own words.
+fn add_free_text(config: &MissionConfig, mut params: Vec<String>, text: &str) -> Result<Vec<String>> {
+    if text.is_empty() {
         return Ok(params);
     }
-    let text = free.join(" ");
+    let shown = darkmux_types::user_files::escape_text_strict(text);
     let Some(key) = free_text_input_key(config) else {
-        bail!("{}", no_free_text_refusal(config, &text));
+        bail!("{}", no_free_text_refusal(config, &shown));
     };
-    if key != "args" && supplies(&params, key) {
+    if supplies(&params, key) {
         bail!(
-            "`{text}` is outside `{key}=`, so `{}` was not launched. Put the whole value in quotes: `{key}=\"...\"`.",
+            "`{shown}` is outside `{key}=`, so `{}` was not launched. Put the whole value in quotes: `{key}=\"...\"`.",
             config.id
         );
     }
@@ -260,13 +263,25 @@ pub fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>
     Ok(params)
 }
 
+/// Says which words of the text look like inputs and set none. Why: #4007.
+fn kept_as_text_note(config: &MissionConfig, text: &str) -> Option<String> {
+    let names: BTreeSet<&str> = text.split_whitespace().filter_map(|word| declared_name(config, word)).collect();
+    let key = free_text_input_key(config).filter(|_| !names.is_empty())?;
+    let listed = names.iter().map(|name| format!("`{name}=`")).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "`{key}` keeps these as part of your text, so they set no input: {listed}. To set an input, put it before the text."
+    ))
+}
+
 /// `Err` carries the refusal text: the CLI's own for an unknown config.
 pub fn plan_launch(config_id: &str, rest: &str) -> Result<LaunchPlan> {
     let loaded = crate::mission_launch::resolve_config(config_id)?;
-    let params = map_launch_args(&loaded.config, rest)?;
-    refuse_control_chars(config_id, &params)?;
+    let (inputs, text) = split_inputs(&loaded.config, rest)?;
+    let params = add_free_text(&loaded.config, inputs, text)?;
+    refuse_control_chars(config_id, free_text_input_key(&loaded.config), &params)?;
+    let note = kept_as_text_note(&loaded.config, text);
     let route = if is_procedural_only(&loaded.config) { LaunchRoute::Ephemeral } else { LaunchRoute::Launch };
-    Ok(LaunchPlan { config_id: config_id.to_string(), config: loaded.config, route, params, raw_args: rest.to_string() })
+    Ok(LaunchPlan { config_id: config_id.to_string(), config: loaded.config, route, params, note, raw_args: rest.to_string() })
 }
 
 /// Unicode category Cf, which `char::is_control` misses: bidi controls, zero-width characters, the BOM.
@@ -288,11 +303,17 @@ fn is_format_char(c: char) -> bool {
     )
 }
 
+fn is_refused_char(c: char, breaks_allowed: bool) -> bool {
+    (c.is_control() || is_format_char(c)) && !(breaks_allowed && matches!(c, '\n' | '\t'))
+}
+
 /// A router's escape sequence would reach the terminal, and a bidi override would reorder the command to confirm. Why: #3923.
-fn refuse_control_chars(config_id: &str, params: &[String]) -> Result<()> {
+/// Text may span lines: every place that shows it for a decision escapes the line breaks. Why: #4007.
+fn refuse_control_chars(config_id: &str, text_key: Option<&str>, params: &[String]) -> Result<()> {
     for param in params {
         let (name, value) = param.split_once('=').unwrap_or((param.as_str(), ""));
-        if value.chars().any(|c| c.is_control() || is_format_char(c)) {
+        let breaks_allowed = text_key == Some(name);
+        if value.chars().any(|c| is_refused_char(c, breaks_allowed)) {
             bail!("the value for `{name}` holds a control character or an invisible formatting character, so `{config_id}` was not launched. Retype the input without it.");
         }
     }
@@ -325,7 +346,7 @@ fn supplies(params: &[String], key: &str) -> bool {
     params.iter().any(|p| p.split_once('=').is_some_and(|(k, _)| k == key))
 }
 
-pub fn prepare_launch(config: &MissionConfig, mut params: Vec<String>, cwd: &Path) -> Result<Prepared> {
+fn prepare_launch(config: &MissionConfig, mut params: Vec<String>, cwd: &Path) -> Result<Prepared> {
     if SYNTHESIZED_INPUTS.iter().any(|key| supplies(&params, key)) {
         return Ok(Prepared::Ready(PreparedLaunch { params, note: None, synth: None }));
     }
@@ -1009,6 +1030,11 @@ pub(crate) mod tests {
     }
 
 
+    fn map_launch_args(config: &MissionConfig, rest: &str) -> Result<Vec<String>> {
+        let (inputs, text) = split_inputs(config, rest)?;
+        add_free_text(config, inputs, text)
+    }
+
     fn input(name: &str) -> MissionInput {
         MissionInput { name: name.to_string(), description: None, required: Some(false), default: None, ignored: None, ignored_reason: None, whole_number: None, extras: Map::new() }
     }
@@ -1150,6 +1176,89 @@ pub(crate) mod tests {
             assert!(err.contains("quotes"), "names the fix: {err}");
             assert!(!err.contains("takes no free text"), "it does take free text: {err}");
         }
+    }
+
+    fn assert_mapped(cfg: &MissionConfig, typed: &str, expected: &[&str]) {
+        assert_eq!(map_launch_args(cfg, typed).unwrap(), expected, "{typed:?}");
+    }
+
+    #[test]
+    fn a_declared_input_inside_the_text_stays_in_the_text() {
+        let cfg = coder_phase_config();
+        assert_mapped(&cfg, "make sure role=admin users can log in", &["task=make sure role=admin users can log in"]);
+        assert_mapped(
+            &cfg,
+            "role=coder make sure role=admin users can log in",
+            &["role=coder", "task=make sure role=admin users can log in"],
+        );
+        assert_mapped(&cfg, "fix the parser task=x", &["task=fix the parser task=x"]);
+        assert_mapped(&config_with(&["rules"], true), "42 rules=a", &["args=42 rules=a"]);
+    }
+
+    #[test]
+    fn text_starting_with_an_undeclared_name_value_is_all_text() {
+        assert_mapped(&coder_phase_config(), "foo=bar role=admin is ignored", &["task=foo=bar role=admin is ignored"]);
+    }
+
+    #[test]
+    fn free_text_keeps_its_spacing_and_lines_after_a_quoted_input() {
+        assert_mapped(
+            &coder_phase_config(),
+            "workdir=\"/tmp/my wt\"\n  branch=b Fix this:\n\n\tif  a:\n\t\tb = 'x\n",
+            &["workdir=/tmp/my wt", "branch=b", "task=Fix this:\n\n\tif  a:\n\t\tb = 'x"],
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn only_the_free_text_value_may_hold_newlines_and_tabs() {
+        for typed in ["fix a\n\tand b", "task=\"fix a\n\tand b\""] {
+            assert_eq!(plan_launch("coder-phase", typed).expect(typed).params, ["task=fix a\n\tand b"]);
+        }
+        for (typed, input) in [
+            ("branch=\"a\nb\" fix it", "`branch`"),
+            ("fix \u{1b}[31mit", "`task`"),
+            ("fix it\rnow", "`task`"),
+            ("fix \u{202e}it", "`task`"),
+        ] {
+            let err = plan_launch("coder-phase", typed).err().expect(typed).to_string();
+            assert!(err.contains(input) && err.contains("control character"), "{typed:?}: {err}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_plan_notes_the_inputs_kept_as_text_and_only_those() {
+        let note = |typed: &str| plan_launch("coder-phase", typed).expect(typed).note;
+        let kept = note("role=coder let role=admin in, then role=x and base=y").expect("noted");
+        assert!(kept.starts_with("`task` keeps these as part of your text") && kept.contains(": `base=`, `role=`. To set"), "{kept}");
+        for typed in ["role=coder let admins in", "foo=bar is text", "task=\"let role=admin in\"", ""] {
+            assert_eq!(note(typed), None, "{typed:?}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn preparing_a_plan_keeps_its_note_beside_the_diff_note() {
+        let repo = temp_repo(2);
+        let mut plan = plan_launch("review", "").expect("planned");
+        let diff_note = ready(plan.prepare(repo.path()).unwrap()).note.expect("one commit to review");
+        plan.note = Some("kept.".to_string());
+        assert_eq!(ready(plan.prepare(repo.path()).unwrap()).note, Some(format!("kept. {diff_note}")));
+    }
+
+    #[test]
+    fn a_refusal_quotes_the_text_on_one_line() {
+        let refused = map_launch_args(&config_with(&["rules"], false), "look\n\u{1b}[2Jdone").unwrap_err().to_string();
+        assert!(refused.contains("`look\\n\\u{1b}[2Jdone` was not passed on"), "{refused:?}");
+        let outside = map_launch_args(&coder_phase_config(), "task=fix a\nand b").unwrap_err().to_string();
+        assert!(outside.contains("`a\\nand b` is outside `task=`"), "{outside:?}");
+    }
+
+    #[test]
+    fn text_beside_a_declared_args_input_is_refused_not_overwritten() {
+        let err = map_launch_args(&config_with(&["args"], true), "args=fix the bug").unwrap_err().to_string();
+        assert!(err.contains("`the bug` is outside `args=`"), "{err}");
     }
 
     #[test]

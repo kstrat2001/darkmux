@@ -148,7 +148,7 @@ enum Consent {
     Unanswered,
 }
 
-/// Each param single-quoted when it needs it.
+/// Each param quoted when it needs it, and always on one line.
 pub(crate) fn launch_command_line(config_id: &str, params: &[String]) -> String {
     let mut line = format!("darkmux mission launch {config_id}");
     for param in params {
@@ -161,7 +161,19 @@ pub(crate) fn launch_command_line(config_id: &str, params: &[String]) -> String 
 fn shell_word(word: &str) -> String {
     let plain = !word.is_empty()
         && word.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | ',' | '@' | '+'));
-    if plain { word.to_string() } else { format!("'{}'", word.replace('\'', "'\\''")) }
+    if plain {
+        word.to_string()
+    } else if word.contains(['\n', '\t']) {
+        ansi_c_quoted(word)
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// `$'..'` keeps a multi-line value on one line, tells a newline from a typed `\n`, and still runs. Why: #4007.
+fn ansi_c_quoted(word: &str) -> String {
+    let escaped = word.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\t', "\\t");
+    format!("$'{escaped}'")
 }
 
 /// Inputs made from the cwd that name files are temporary files gone once this process ends, so the
@@ -279,7 +291,7 @@ fn exit_for_unapproved(consent: Consent) -> Option<i32> {
 fn execute(command: &str, args: &str) -> Result<i32> {
     let plan = crate::acp_panel::plan_launch(command, args).with_context(|| format!("radio: routed command `{command}`"))?;
     let cwd = std::env::current_dir().context("resolving current directory")?;
-    let prepared = match crate::acp_panel::prepare_launch(&plan.config, plan.params.clone(), &cwd)? {
+    let prepared = match plan.prepare(&cwd)? {
         crate::acp_panel::Prepared::Ready(prepared) => prepared,
         crate::acp_panel::Prepared::Nothing(msg) => {
             println!("radio: {msg}");
@@ -594,6 +606,16 @@ mod tests {
             launch_command_line("review", &params),
             "darkmux mission launch review --param rules=a,b --param 'args=fix the bug' --param 't=it'\\''s'"
         );
+    }
+
+    /// `$'..'` is what a shell reads back as the same value, and a typed backslash-n differs from a newline in it.
+    #[test]
+    fn a_multi_line_value_is_printed_on_one_line_a_shell_reads_back() {
+        let line = launch_command_line("coder-phase", &["task=it's a\n\t--param role=x \\n".to_string()]);
+        assert_eq!(line, r"darkmux mission launch coder-phase --param $'task=it\'s a\n\t--param role=x \\n'");
+        let mut out = Vec::new();
+        confirm_launch(std::io::BufReader::new(NoRead), &mut out, false, &line, &[]);
+        assert!(String::from_utf8(out).unwrap().contains(&format!("\n\n    {line}\n\n")));
     }
 
     #[test]

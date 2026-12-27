@@ -497,3 +497,12 @@ fn a_config_with_no_coder_keeps_its_task_out_of_the_mission_brief() {
     assert!(!dry_run_report(&config, &collected).contains("coder's task"));
     assert!(precheck_coder_phase_inputs(&config, &worktree_inputs()).is_ok(), "no coder, so no task is needed");
 }
+
+#[test]
+fn a_dry_run_shows_each_input_on_its_own_line_with_control_characters_as_text() {
+    let mut collected = worktree_inputs();
+    collected.insert("task".to_string(), serde_json::json!("Fix a\nbase = evil\r\u{1b}[2K"));
+    let report = dry_run_report(&shipped("coder-phase.json"), &collected);
+    assert!(report.contains("\n  task = Fix a\\nbase = evil\\u{d}\\u{1b}[2K\n"), "{report:?}");
+    assert!(report.contains("coder's task:\n  Fix a\n  base = evil\\u{d}\\u{1b}[2K\ngraph:"), "{report:?}");
+}

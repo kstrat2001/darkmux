@@ -1326,7 +1326,7 @@ fn dry_run_inputs_section(config: &MissionConfig, collected: &BTreeMap<String, s
     }
     for (k, v) in collected {
         let rendered = match v {
-            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::String(s) => darkmux_types::user_files::escape_text(s),
             other => other.to_string(),
         };
         let launcher_supplied = config.inputs.iter().any(|i| i.is_launcher_supplied() && i.name == *k);
@@ -1339,7 +1339,8 @@ fn dry_run_inputs_section(config: &MissionConfig, collected: &BTreeMap<String, s
 /// Shows a config's `source_input` and the `task` together, as the coder gets them. Why: #4007.
 fn dry_run_coder_task_section(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> String {
     let Some(text) = coder_source_input(config, collected) else { return String::new() };
-    let lines: String = text.lines().map(|line| format!("  {line}\n")).collect();
+    let shown = darkmux_types::user_files::escape_text_keeping_lines(&text);
+    let lines: String = shown.lines().map(|line| format!("  {line}\n")).collect();
     format!("coder's task:\n{lines}")
 }
 
@@ -7305,6 +7306,36 @@ mod tests {
             brief.ends_with("authoritative.\n\nNever touch vendor/.\n\nTask:\nFix `{{workdir}}` in \"a.rs\"\nand b.rs\n</operator-source-input>"),
             "{brief}"
         );
+        drop(guard);
+    }
+
+    /// The panel's and radio's own path, from what was typed to the brief. Why: #4007.
+    #[test]
+    #[serial_test::serial]
+    fn the_task_in_the_coder_brief_is_the_text_typed_in_the_panel() {
+        let guard = LaunchTestGuard::new();
+        let tmp = TempDir::new().unwrap();
+        let typed = "Make sure role=admin users can log in:\n\n\tif  role == \"admin\":\n\t\tbase=main `{{workdir}}`";
+        let line = format!(
+            "/mission launch coder-phase workdir=\"{}\" branch=mission-launch-test-branch \
+             base=mission-launch-tests-definitely-not-a-real-ref role=coder {typed}",
+            tmp.path().join("wt").display()
+        );
+        let Some(crate::acp_panel::PanelInvocation::Mission(crate::acp_panel::MissionVerb::Launch { config_id, rest })) =
+            crate::acp_panel::parse_invocation(&line)
+        else {
+            panic!("a launch line")
+        };
+        let plan = crate::acp_panel::plan_launch(&config_id, &rest).expect("planned");
+        launch(&config_id, None, &plan.params, None).expect_err("an invalid `base` ref stops before any dispatch");
+
+        let mission = load_mission_for_test(&single_mission_id());
+        let phase: Phase = serde_json::from_str(
+            &std::fs::read_to_string(crew::lifecycle::phase_path(&mission.id, &mission.phase_ids[0])).unwrap(),
+        )
+        .unwrap();
+        let brief = coder_phase::coder_brief(&phase, &mission, &[], &[], &[]);
+        assert!(brief.ends_with(&format!("authoritative.\n\n{typed}\n</operator-source-input>")), "{brief}");
         drop(guard);
     }
 
