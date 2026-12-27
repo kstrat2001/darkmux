@@ -890,15 +890,25 @@ fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (
     check_clean(wc, "it wasn't moved")?;
     let (later, all) = to_carry(wc, &a.merged_head, main)?;
     let left = line(wc, &["rev-parse", "HEAD"]).filter(|_| all && was_reviewed(wc, task, &a.merged_head));
+    let new = start_next(st, name, wc, main)?;
+    let carried = carry(wc, &later, &task.branch, &new)?;
+    // An empty pick is no proof that main holds the change: a merge driver can empty one too. Why: #3718.
+    note_left(st, name, left.filter(|_| carried == later.len() as u64))?;
+    Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
+}
+
+/// Switches to a new branch from `main`; its name.
+fn start_next(st: &ClientServerState, name: &str, wc: &WorkCopy, main: &str) -> Result<String, Refused> {
     cp::ensure_identity(wc).map_err(internal)?;
     let new = next_branch(st, name)?;
     client_git::quiet(wc, &["switch", "--quiet", "--no-track", "-c", &new, main]).map_err(|e| conflict(format!("couldn't start the next task: {e}")))?;
-    let carried = carry(wc, &later, &task.branch, &new)?;
-    // An empty pick is no proof that main holds the change: a merge driver can empty one too. Why: #3718.
-    if let Some(tip) = left.filter(|_| carried == later.len() as u64) {
-        crate::client_workspace::record_left(&(st.worktrees_base)().map_err(internal)?, name, &tip);
-    }
-    Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
+    Ok(new)
+}
+
+fn note_left(st: &ClientServerState, name: &str, tip: Option<String>) -> Result<(), Refused> {
+    let Some(tip) = tip else { return Ok(()) };
+    crate::client_workspace::record_left(&(st.worktrees_base)().map_err(internal)?, name, &tip);
+    Ok(())
 }
 
 /// Whether every commit [`to_carry`] left out for being in the review was on the remote.
