@@ -318,8 +318,7 @@ pub(crate) fn status(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Pa
         (Some(d), Some(_)) => count(wc, &format!("HEAD..{d}")),
         _ => None,
     };
-    let dirty = client_git::run(wc, None, &["status", "--porcelain", "--untracked-files=no"])
-        .is_some_and(|o| !o.stdout.is_empty());
+    let dirty = is_dirty(wc).unwrap_or(true);
     let busy = cp::holder_of(&st.works.lock().unwrap(), &st.holds, dir).map(|(holder, work_id)| GitBusy { holder, work_id });
     GitStatus {
         branch,
@@ -566,8 +565,17 @@ fn push(st: &ClientServerState, name: &str, wc: &WorkCopy, args: PushArgs) -> Re
 }
 
 
-fn is_dirty(wc: &WorkCopy) -> bool {
-    client_git::run(wc, None, &["status", "--porcelain", "--untracked-files=no"]).is_some_and(|o| !o.stdout.is_empty())
+/// Whether tracked files have uncommitted changes; `Err` when git cannot say, never "clean". Why: #3718.
+fn is_dirty(wc: &WorkCopy) -> Result<bool, String> {
+    client_git::run_or_why(wc, None, &["status", "--porcelain", "--untracked-files=no"]).map(|o| !o.stdout.is_empty())
+}
+
+fn check_clean(wc: &WorkCopy, so: &str) -> Result<(), Refused> {
+    match is_dirty(wc) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(coded(ClientCode::Dirty, format!("the work copy has uncommitted changes, so {so}"))),
+        Err(e) => Err(conflict(format!("couldn't read whether the work copy has uncommitted changes, so {so}: {e}"))),
+    }
 }
 
 /// Refused for a copy with no remote, no fetched main, no branch, or uncommitted changes.
@@ -578,9 +586,7 @@ fn mergeable_main(wc: &WorkCopy) -> Result<(String, String), Refused> {
     let main = crate::client_workspace::remote_default_of(wc)
         .ok_or_else(|| coded(ClientCode::NoUpstream, "the remote's main branch hasn't been fetched yet: fetch first"))?;
     line(wc, &["branch", "--show-current"]).ok_or_else(|| conflict("the work copy isn't on a branch"))?;
-    if is_dirty(wc) {
-        return Err(coded(ClientCode::Dirty, "the work copy has uncommitted changes, so nothing was brought in"));
-    }
+    check_clean(wc, "nothing was brought in")?;
     let tip = line(wc, &["rev-parse", &main]).ok_or_else(|| conflict(format!("couldn't read {main}")))?;
     Ok((main, tip))
 }
@@ -812,9 +818,7 @@ fn not_moved(wc: &WorkCopy) -> GitNewTask {
 }
 
 fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (task, main): (&Task, &str)) -> Result<GitNewTask, Refused> {
-    if is_dirty(wc) {
-        return Err(coded(ClientCode::Dirty, "the work copy has uncommitted changes, so it wasn't moved"));
-    }
+    check_clean(wc, "it wasn't moved")?;
     let later = to_carry(wc, merged_here(wc, &a.merged_head, task), main)?;
     cp::ensure_identity(wc).map_err(internal)?;
     let new = next_branch(st, name)?;

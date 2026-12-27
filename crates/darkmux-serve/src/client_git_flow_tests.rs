@@ -1,4 +1,4 @@
-//! `new_task`, end to end and with no `git push` in the fixture: the stand-in remote is a bare
+//! `new_task` and removing a workspace, end to end and with no `git push` in the fixture: the stand-in remote is a bare
 //! clone that fetches what the work copy would have pushed.
 
 use super::*;
@@ -403,4 +403,32 @@ async fn a_branch_back_on_the_remote_is_not_taken_for_a_deleted_one() {
     let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
     refused(code, &v, "conflict");
     nothing_moved(&r, &before);
+}
+
+/// What later runs left is kept when git cannot say whether anything is uncommitted.
+#[tokio::test]
+async fn an_unreadable_status_moves_and_discards_nothing() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    run_in(&h, &token, "site", "edit-readme").await;
+    run_in(&h, &token, "site", "edit-other").await;
+    let merged_head = r.sent();
+    r.merges(TASK, "--squash");
+    let merge_sha = r.commits("main", "README.md", "main's own\n");
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    done(&h, &token, "fetch").await;
+    let before = r.head();
+    std::fs::write(r.wt.join("other.txt"), "by hand\n").unwrap();
+    // git reads this key for `status` only, so every other verb still works.
+    run_git(Some(&r.wt), &["config", "status.showUntrackedFiles", "bogus"]);
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    let said = refused(code, &v, "conflict");
+    assert!(said.contains("uncommitted") && said.contains("bogus"), "git's reason: {said}");
+    let (code, v) = verb(&h, &token, "merge_main", serde_json::json!({})).await;
+    refused(code, &v, "conflict");
+    let (_, v) = verb(&h, &token, "status", serde_json::json!({})).await;
+    assert_eq!(v["result"]["dirty"], true, "never called clean: {v}");
+    assert_eq!((r.branch().as_str(), r.head()), (TASK, before));
+    assert_eq!(std::fs::read_to_string(r.wt.join("other.txt")).unwrap(), "by hand\n", "the hand edit is kept");
 }
