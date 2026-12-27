@@ -71,9 +71,16 @@ fn git_watch_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Never acquire optional index locks in a build script that watches `.git/index` (#4023).
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
 /// `git <args>`'s trimmed stdout, or `None` when git is missing or fails.
 fn git_stdout(args: &[&str]) -> Option<String> {
-    Command::new("git")
+    git_command()
         .args(args)
         .output()
         .ok()
@@ -94,7 +101,7 @@ struct GitState {
 fn git_state() -> Option<GitState> {
     let commit = git_stdout(&["rev-parse", "HEAD"])?;
     let short = git_stdout(&["rev-parse", "--short", "HEAD"])?;
-    let dirty = Command::new("git")
+    let dirty = git_command()
         .args(["status", "--porcelain"])
         .output()
         .map(|o| porcelain_is_dirty(&String::from_utf8_lossy(&o.stdout)))
@@ -216,5 +223,55 @@ mod tests {
         let padded = "  69b8fc5032ecd872885780be0bf5b4f7f24844a8\n";
         let (tag, kind) = build_tag(true, None, "5.6.0", Some(padded));
         assert_eq!((tag.as_str(), kind), ("release 69b8fc5", "release"));
+    }
+
+    /// Why: #4023.
+    #[test]
+    fn git_command_status_does_not_rewrite_stat_dirty_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        let tracked = dir.path().join("f.txt");
+        std::fs::write(&tracked, "hello\n").unwrap();
+        run(&["add", "f.txt"]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        // Make the tracked file stat-dirty (newer mtime, same content) without editing it;
+        // without GIT_OPTIONAL_LOCKS=0, `git status --porcelain` refreshes and rewrites `.git/index`.
+        let index = dir.path().join(".git").join("index");
+        let before = std::fs::metadata(&index).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(&tracked, "hello\n").unwrap();
+
+        let clean_out = git_command()
+            .current_dir(dir.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(clean_out.status.success());
+        assert!(!porcelain_is_dirty(&String::from_utf8_lossy(&clean_out.stdout)));
+        let after = std::fs::metadata(&index).unwrap().modified().unwrap();
+        assert_eq!(before, after, "git_command must not rewrite .git/index on stat-dirty files");
+
+        // Real content edits are still reported dirty.
+        std::fs::write(&tracked, "changed\n").unwrap();
+        let dirty_out = git_command()
+            .current_dir(dir.path())
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(porcelain_is_dirty(&String::from_utf8_lossy(&dirty_out.stdout)));
     }
 }

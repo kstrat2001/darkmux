@@ -22,13 +22,9 @@ pub fn resolve_run_path(run_path: &str) -> PathBuf {
 
 /// (#2986) No manifest means the run ended before its provider finished: report its status and error instead.
 fn report_from_lifecycle(rec: &crate::lab::lifecycle::LifecycleRecord) -> InspectionReport {
-    let status = serde_json::to_value(rec.status)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
     let mut notes = vec![
         "the run ended before its provider finished, so it has no manifest".to_string(),
-        format!("status: {status}"),
+        format!("status: {}", rec.status.word()),
     ];
     if let Some(e) = &rec.error {
         notes.push(format!("error: {e}"));

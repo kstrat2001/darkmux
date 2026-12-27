@@ -500,10 +500,13 @@ fn trimmed_secret(stored: String) -> Option<String> {
 #[cfg(target_os = "macos")]
 fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Option<String> {
     let user = std::env::var("USER").ok()?;
-    darkmux_types::dispatch_liveness::liveness_case(
-        &format!("credential-read:{item}"),
-        "flow-sink-init",
-    );
+    let mark = |detail: &str| {
+        // This crate's own tests look up items that do not exist, on threads that can outlive them. Why: #2717.
+        if !cfg!(test) {
+            darkmux_types::dispatch_liveness::liveness_detail(&format!("credential-read:{item}"), "flow-sink-init", detail);
+        }
+    };
+    mark("");
     let start = std::time::Instant::now();
     let outcome = read_keychain_bounded(item, Some(&user), KEYCHAIN_READ_TIMEOUT);
     let ms = start.elapsed().as_millis();
@@ -513,11 +516,7 @@ fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Optio
         KeychainRead::TimedOut => "timeout",
         KeychainRead::Unavailable => "unavailable",
     };
-    darkmux_types::dispatch_liveness::liveness_detail(
-        &format!("credential-read:{item}"),
-        "flow-sink-init",
-        &format!("done tier=keychain outcome={tag} elapsed_ms={ms}"),
-    );
+    mark(&format!("done tier=keychain outcome={tag} elapsed_ms={ms}"));
     match outcome {
         // `security -w` ends what it prints with one newline.
         KeychainRead::Found(v) => Some(v.strip_suffix('\n').map(str::to_string).unwrap_or(v)),
@@ -1052,6 +1051,20 @@ impl RedisSink {
         self.link.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn mark_outage(&self, record_ts: &str) {
+        if let Err(e) = self.watermark.record(record_ts) {
+            eprintln!("flow::RedisSink: could not persist the hub outage watermark: {e:#}");
+        }
+    }
+
+    /// Marked even over an earlier mark, which a running backfill may be about to clear. Work only, as a
+    /// backfill sends. Why: #3736.
+    fn leave_to_backfill(&self, record: &FlowRecord, hub_stream: HubStream) {
+        if hub_stream == HubStream::Work {
+            self.mark_outage(&record.ts);
+        }
+    }
+
     /// Why: #388.
     fn note_failure(&self, err: &anyhow::Error, record_ts: &str) -> bool {
         self.note_failure_of(err, record_ts, "write")
@@ -1059,9 +1072,7 @@ impl RedisSink {
 
     fn note_failure_of(&self, err: &anyhow::Error, record_ts: &str, what: &str) -> bool {
         let n = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Err(e) = self.watermark.record(record_ts) {
-            eprintln!("flow::RedisSink: could not persist the hub outage watermark: {e:#}");
-        }
+        self.mark_outage(record_ts);
         let mut link = self.link_state();
         link.record_failure(record_ts, err.root_cause().to_string());
         let flipped = n >= REDIS_DISABLE_THRESHOLD && !self.disabled.swap(true, Ordering::AcqRel);
@@ -1124,14 +1135,12 @@ impl FlowSink for RedisSink {
         let Some(hub_stream) = crate::hub_route::hub_stream_of_record(record) else {
             return Ok(());
         };
-        // Not due: skip silently and return Ok, never masking the local sink's result: #388.
-        if !self.should_attempt() {
-            return Ok(());
-        }
-        match self.deliver(record, hub_stream) {
+        // Not due: skipped, and still Ok, never masking the local sink's result: #388.
+        let delivery = if self.should_attempt() { self.deliver(record, hub_stream) } else { Ok(Delivery::Skipped) };
+        match delivery {
             Ok(Delivery::Sent) => self.note_success(),
-            // Not sent, not failed: the hub was not asked (#3075).
-            Ok(Delivery::Skipped) => {}
+            // The hub was not asked (#3075), so the daemon's backfill owes it the record: #3736.
+            Ok(Delivery::Skipped) => self.leave_to_backfill(record, hub_stream),
             // Swallowed: Redis is coordination, not the durable record: #388.
             Err(e) => {
                 self.note_failure(&e, &record.ts);

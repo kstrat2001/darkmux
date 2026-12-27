@@ -1920,7 +1920,8 @@ fn delivery_failed(
     let Ok(Some(task)) = outcome_task(config, real_phase_ids, tasks) else { return false };
     let statuses: Vec<NodeStatus> =
         task.step_ids.iter().filter_map(|id| steps.get(id)).map(|s| s.status).collect();
-    statuses.iter().any(|s| matches!(s, NodeStatus::Error | NodeStatus::Abandoned))
+    // Why: #3742.
+    statuses.iter().any(|s| *s != NodeStatus::Complete)
 }
 
 pub(crate) fn promoted_step_body(value: serde_json::Value) -> Option<serde_json::Value> {
@@ -3560,6 +3561,28 @@ mod tests {
             "outcome_from names the FIRST task; the positional default would have picked \
              \"second\" (the last task in the phase) — this pins that outcome_from actually wins"
         );
+    }
+
+    /// Why: #3742.
+    #[test]
+    fn only_a_complete_outcome_from_task_is_a_delivery() {
+        use crew::envelope::MissionOutcomeStatus;
+        for (left, want) in [
+            (NodeStatus::Complete, MissionOutcomeStatus::Clean),
+            (NodeStatus::Planned, MissionOutcomeStatus::Error),
+            (NodeStatus::Running, MissionOutcomeStatus::Error),
+            (NodeStatus::Unknown, MissionOutcomeStatus::Error),
+            (NodeStatus::Abandoned, MissionOutcomeStatus::Error),
+        ] {
+            let (config, real, tasks, mut steps) = two_task_fixture(Some("first-task"));
+            steps.get_mut("first-step").unwrap().status = left;
+            let env = build_envelope("m-1", &config, &real, &tasks, &steps, &[], Default::default());
+            assert_eq!(env.status, want, "{left:?}");
+        }
+        let (config, real, tasks, mut steps) = two_task_fixture(Some("first-task"));
+        steps.get_mut("second-step").unwrap().status = NodeStatus::Planned;
+        let env = build_envelope("m-1", &config, &real, &tasks, &steps, &[], Default::default());
+        assert_eq!(env.status, MissionOutcomeStatus::Degraded, "another task left behind does not fail the delivery");
     }
 
     #[test]
