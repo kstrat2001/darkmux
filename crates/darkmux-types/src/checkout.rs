@@ -4,39 +4,53 @@
 use crate::host_git::HostGit;
 use std::path::{Path, PathBuf};
 
-/// The main worktree; for a submodule its own checkout; for a bare repository or a separate git dir the
-/// current worktree. Never a git directory; `None` outside every checkout. Why: #3800.
-pub fn repo_checkout(here: &Path) -> Option<PathBuf> {
-    checkout_of(main_worktree(here)?, here)
+/// A repository's checkouts, from one look at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkouts {
+    /// The one that holds the repository's `.darkmux/` files: the main worktree, or a submodule's own checkout.
+    /// `None` for a bare repository or a separate git dir, where each worktree holds its own. Why: #3800.
+    pub shared: Option<PathBuf>,
+    /// Every one that is still on disk.
+    pub all: Vec<PathBuf>,
+}
+
+impl Checkouts {
+    /// `None` outside every repository.
+    pub fn around(here: &Path) -> Option<Self> {
+        let listed = parse_worktrees(&worktree_list(here)?);
+        let shared = listed.first().and_then(shared_checkout);
+        let all = listed.into_iter().filter(|w| !w.bare && is_checkout(&w.path)).map(|w| w.path).collect();
+        Some(Self { shared, all })
+    }
+
+    /// The one for work in `folder`. Never a git directory.
+    pub fn of(&self, folder: &Path) -> Option<PathBuf> {
+        self.shared.clone().or_else(|| current_checkout(folder))
+    }
+}
+
+fn shared_checkout(main: &Worktree) -> Option<PathBuf> {
+    match main.bare {
+        true => None,
+        false if is_checkout(&main.path) => Some(main.path.clone()),
+        // git lists the git dir itself for a submodule, which knows its checkout, and for a separate git dir.
+        false => top_level(&HostGit::held_git_dir(&main.path)),
+    }
 }
 
 /// The repository a mission adds worktrees to: the bare repository when there is one, wherever in it `here` is, so
 /// that it outlives every checkout; else [`repo_checkout`]. Why: #3800, #3743.
 pub fn main_repository(here: &Path) -> Option<PathBuf> {
-    let main = main_worktree(here)?;
-    if main.bare {
-        return Some(main.path);
-    }
-    checkout_of(main, here)
-}
-
-fn main_worktree(here: &Path) -> Option<Worktree> {
-    parse_worktrees(&worktree_list(here)?).into_iter().next()
-}
-
-fn checkout_of(main: Worktree, here: &Path) -> Option<PathBuf> {
+    let main = parse_worktrees(&worktree_list(here)?).into_iter().next()?;
     match main.bare {
-        true => current_checkout(here),
-        false if is_checkout(&main.path) => Some(main.path),
-        // git lists the git dir itself for a submodule, which knows its checkout, and for a separate git dir.
-        false => top_level(&HostGit::held_git_dir(main.path)).or_else(|| current_checkout(here)),
+        true => Some(main.path),
+        false => shared_checkout(&main).or_else(|| current_checkout(here)),
     }
 }
 
-/// Every checkout of the repository around `here` that is still on disk.
-pub fn all_checkouts(here: &Path) -> Vec<PathBuf> {
-    let listed = worktree_list(here).map(|raw| parse_worktrees(&raw)).unwrap_or_default();
-    listed.into_iter().filter(|w| !w.bare && is_checkout(&w.path)).map(|w| w.path).collect()
+/// [`Checkouts::of`] the repository around `here`; `None` outside every checkout.
+pub fn repo_checkout(here: &Path) -> Option<PathBuf> {
+    Checkouts::around(here)?.of(here)
 }
 
 pub fn inside_git_dir(here: &Path) -> bool {
@@ -44,7 +58,7 @@ pub fn inside_git_dir(here: &Path) -> bool {
 }
 
 /// The top of the worktree `here` is in, which for a linked worktree is not the main one.
-pub fn current_checkout(here: &Path) -> Option<PathBuf> {
+fn current_checkout(here: &Path) -> Option<PathBuf> {
     top_level(&HostGit::trusted(here))
 }
 
