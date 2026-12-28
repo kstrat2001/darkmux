@@ -862,7 +862,7 @@ fn prepare_or_report(
     cwd: &Path,
     cx: &ConnectionTo<Client>,
 ) -> Result<Option<crate::acp_panel::PreparedLaunch>> {
-    let prepared = match crate::acp_panel::prepare_launch(&plan.config, plan.params.clone(), cwd) {
+    let prepared = match plan.prepare(cwd) {
         Ok(crate::acp_panel::Prepared::Ready(prepared)) => prepared,
         Ok(crate::acp_panel::Prepared::Nothing(msg)) => {
             cx.send_notification(agent_chunk(session_id, msg))?;
@@ -1027,7 +1027,7 @@ async fn confirm_then_execute(
     match answer.refusal_reason("radio launch", "confirmation") {
         None => run_prepared_launch(session_id, plan, prepared, cwd, cx, sessions).await,
         Some(reason) => {
-            let mut text = format!("darkmux: not run. {reason}. The command was:\n\n{}", fenced(&command_line));
+            let mut text = format!("darkmux: not run. {reason}. The command was:\n\n{}", permission_command_text(&command_line));
             if let Some(advice) = crate::radio_cli::synthesized_inputs_advice(&prepared.synthesized_keys()) {
                 text.push_str(&format!("\n\n{advice}"));
             }
@@ -2161,6 +2161,48 @@ mod tests {
         assert!(text.contains("darkmux mission launch echo-fixture"), "the panel names what did not run: {text}");
         let final_response = recv_json(&mut f.reader).await;
         assert_end_turn(&final_response);
+    }
+
+    const CODER_INPUTS: &str = "workdir=/tmp/darkmux-never-made branch=b base=main";
+
+    /// The router answers with two lines of text, a right-to-left letter in the first.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_routed_multi_line_task_is_noted_and_shown_on_one_line_when_asked_and_when_refused() {
+        let crew_tmp = tempfile::TempDir::new().unwrap();
+        let _crew = EnvGuard::set("DARKMUX_HOME", crew_tmp.path());
+        let flows_tmp = tempfile::TempDir::new().unwrap();
+        let _flows = EnvGuard::set("DARKMUX_FLOWS_DIR", flows_tmp.path());
+        let router = |_msg: &str| -> Result<String> {
+            let args = format!("{CODER_INPUTS} look at \u{5d0}\n--param role=a");
+            Ok(serde_json::json!({"command": "coder-phase", "args": args}).to_string())
+        };
+        let (mut writer, mut reader) = spawn_test_agent(router, never_answer);
+        let session_id = handshake(&mut writer, &mut reader, &std::env::temp_dir()).await;
+        send_prompt(&mut writer, &session_id, "look at X").await;
+
+        let _provenance = recv_json(&mut reader).await;
+        let note = recv_json(&mut reader).await;
+        assert!(chunk_text(&note).contains("`task` keeps these as part of your text, so they set no input: `role=`."), "{note}");
+        let shown = r"darkmux mission launch coder-phase --param workdir=/tmp/darkmux-never-made --param branch=b --param base=main --param $'task=look at \u{5d0}\n--param role=a'";
+        let body = answer_permission(&mut writer, &mut reader, selected("reject")).await;
+        assert_eq!(body, format!("```\n{shown}\n```"));
+        let refusal = recv_json(&mut reader).await;
+        assert!(chunk_text(&refusal).ends_with(&format!("The command was:\n\n```\n{shown}\n```")), "{refusal}");
+        assert_end_turn(&recv_json(&mut reader).await);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_typed_dry_run_of_the_coder_is_refused_and_launches_nothing() {
+        let crew_tmp = tempfile::TempDir::new().unwrap();
+        let _crew = EnvGuard::set("DARKMUX_HOME", crew_tmp.path());
+        let (mut writer, mut reader) = spawn_test_agent(|_: &str| panic!("a slash command is never routed"), never_answer);
+        let session_id = handshake(&mut writer, &mut reader, &std::env::temp_dir()).await;
+        send_prompt(&mut writer, &session_id, &format!("/mission launch coder-phase {CODER_INPUTS} dry_run=true")).await;
+        let refusal = recv_json(&mut reader).await;
+        assert!(chunk_text(&refusal).starts_with("darkmux: `dry_run=true` is a terminal option"), "{refusal}");
+        assert_end_turn(&recv_json(&mut reader).await);
     }
 
     async fn routed_review_fixture(commits: usize) -> (RoutedFixture, tempfile::TempDir) {

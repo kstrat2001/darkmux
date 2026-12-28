@@ -14661,7 +14661,7 @@ impl FailingCoder {
 
     fn launch_at(&self, workdir: &str) -> std::process::Command {
         let workdir = format!("workdir={workdir}");
-        self.command(&["mission", "launch", "coder-phase", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"])
+        self.command(&["mission", "launch", "coder-phase", "--param", "task=fix it", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"])
     }
 
     fn mission(&self) -> String {

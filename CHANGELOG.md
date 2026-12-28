@@ -14,6 +14,15 @@ darkmux release.
 
 ## [Unreleased]
 
+### Added
+
+- **`coder-phase` takes the coder's task at launch (#4007).** `darkmux mission launch coder-phase --param task="Fix the failing test in test/a.test.js" ...` works without a copy of the config. A copy's own `source_input` still reaches the coder, ahead of the task, and `--dry-run` shows the two together. Free text from radio and the editor panel becomes the `task`, word for word: spacing and line breaks are kept. There, inputs go before the task: `/mission launch coder-phase workdir=<new-path> branch=<name> base=main Make sure role=admin users can log in` leaves `role=admin` in the task, and darkmux says so. An option such as `dry_run=true` or `--dry-run` before the task is refused with the terminal command to use, so it never starts a real launch.
+
+### Changed
+
+- **A `coder-phase` launch that gives the coder no task is refused (#4007).** Before, it ran with only the built-in's generic description. This also refuses a copy that has no phase `description`, or still has the built-in's, even when its work was described in a custom role. To launch one, pass `--param task="..."` or set `source_input` in the copy. A copy saved before this release must add `task` to its `inputs` before it accepts the parameter.
+- **Text next to a declared `args=` input is refused in the editor panel and radio (#4007).** Before, `/mission launch <config> args=fix the bug` passed on only "the bug". Put the whole value in quotes: `args="fix the bug"`.
+
 ### Fixed
 
 - **A stopped dispatch keeps the files it wrote (#3728).** Without `--workdir`, a run ended by Ctrl-C, `mission abort`, a phase stop, a budget or a heat stop deleted its workspace, and a heat pause printed a resume command naming the deleted folder. The folder now stays, and the error names it and the machine it is on. One that holds nothing is still removed, as is a lab run's, unless a heat pause printed a command that names it. A run that fails by itself or times out kept its folder without saying so: its stderr and its `dispatch.error` record now name it.
