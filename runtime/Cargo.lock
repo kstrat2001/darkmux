@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "darkmux-trajectory"
-version = "5.15.1"
+version = "5.16.0"
 dependencies = [
  "serde",
  "serde_json",

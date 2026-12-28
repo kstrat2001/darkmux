@@ -12,7 +12,9 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
-## [Unreleased]
+## [5.16.0] - 2026-12-28
+
+A reliability release, most of it from a bug sweep. Cleaning up a mission, stopping a dispatch, and removing a client workspace now keep work that exists nowhere else, and name what they kept (aborting a phase that is still open deletes its unsaved work, as before). Secrets no longer show in `config list` or in error records. `coder-phase` takes its task at launch. Scripts should note that an unreadable or empty audit folder, and a mission whose `outcome_from` task did not complete, now exit 1.
 
 ### Added
 
@@ -75,6 +77,8 @@ darkmux release.
 - **A push the remote declines says why (#3719).** When a ruleset, a hook or a secret scan declined it, a paired app was told `remote_moved` and to fetch first, which never helped. It now gets `push_failed` with the remote's own reason. A push that lost a race with another one gets `remote_moved`, whose message now says what helps. Text from git or the remote is cut at 1,500 characters and carries no control character, address credential or token.
 - **Removing a workspace no longer discards uncommitted work without a word (#3721).** `DELETE /client/workspaces/{name}` without `force` is now refused `dirty` when the workspace, a clone or a worktree, holds changed or untracked files, and says how many and which. Ignored files do not count, nor does an env file a preview copied in and nobody changed; one copied in by an older darkmux does. A populated submodule, or a status git cannot read, is refused too. With `force` nothing changes. **An app that knows only `unsaved_commits` here** sees a 409 with a code it already gets from the git route, and should offer `force` for it too.
 - **`darkmux client workspace rm` refuses the same way (#3721).** Without `--force` it keeps a workspace that holds uncommitted work, or commits that are nowhere else, and names them.
+
+[5.16.0]: https://github.com/kstrat2001/darkmux/releases/tag/v5.16.0
 
 ## [5.15.1] - 2026-12-26
 
