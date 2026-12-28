@@ -1,10 +1,10 @@
 {
-  "generated_at_ms": 1798259948847,
+  "generated_at_ms": 1798428097415,
   "missions": [
     {
-      "created_ts": 1798257812,
+      "created_ts": 1798425959,
       "description": "PR review \u2014 demo-review-nameof-recency (crew `deep+diff-review+probe-4b+probe-qwen38`)",
-      "finalized_ts": 1798259744,
+      "finalized_ts": 1798427891,
       "id": "demo-review-nameof-recency",
       "phase_ids": [
         "demo-review-nameof-recency-investigate",
@@ -16,7 +16,7 @@
         "inputs_fingerprint": "0866ce12d4",
         "origin": "builtin"
       },
-      "started_ts": 1798257812,
+      "started_ts": 1798425959,
       "status": "finalized"
     }
   ]
