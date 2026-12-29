@@ -15226,9 +15226,8 @@ fn a_step_that_needs_the_worktree_of_an_aborted_phase_never_starts() {
     }
 }
 
-/// Why: #3763.
-#[test]
-fn aborting_an_earlier_phase_leaves_the_coder_phase_its_sign_off() {
+/// `two-phases`, whose first phase is aborted while it runs, and what its launch said.
+fn coder_phase_after_an_aborted_one(needs_it: bool) -> (FailingCoder, String) {
     let f = FailingCoder::new();
     let command = format!(": > '{root}/started'; while [ ! -e '{root}/go-on' ]; do sleep 0.1; done", root = f.root.display());
     let mut config: serde_json::Value = serde_json::from_str(include_str!("../templates/builtin/mission-configs/coder-phase.json")).unwrap();
@@ -15236,6 +15235,9 @@ fn aborting_an_earlier_phase_leaves_the_coder_phase_its_sign_off() {
     config["phases"].as_array_mut().unwrap().insert(0, serde_json::json!({ "id": "before", "tasks": [
         { "id": "first", "steps": [{ "id": "first-step", "kind": "procedural.shell", "config": { "command": command } }] },
     ] }));
+    if needs_it {
+        config["phases"][1]["tasks"][0]["depends_on"] = serde_json::json!(["first"]);
+    }
     fs::create_dir_all(f.at("state/mission-configs")).unwrap();
     fs::write(f.at("state/mission-configs/two-phases.json"), config.to_string()).unwrap();
     let workdir = format!("workdir={}", f.at("wt").display());
@@ -15252,6 +15254,22 @@ fn aborting_an_earlier_phase_leaves_the_coder_phase_its_sign_off() {
     let (_, said) = ended_saying(launch);
 
     assert_eq!(f.record(&format!("phases/{}.json", phases[0].as_str().unwrap()))["status"], "abandoned", "{said}");
+    (f, said)
+}
+
+/// Why: #3763.
+#[test]
+fn a_coder_phase_that_needs_an_aborted_phase_ends_naming_the_abort() {
+    let (f, said) = coder_phase_after_an_aborted_one(true);
+    assert!(said.contains("the operator aborted the phase") && !said.contains("internal error"), "{said}");
+    assert_eq!(f.record("envelope.json")["stop_reason"], "darkmux mission abort --phase", "{said}");
+    assert!(!f.at("wt").exists(), "nothing of it started: {said}");
+}
+
+/// Why: #3763.
+#[test]
+fn aborting_an_earlier_phase_leaves_the_coder_phase_its_sign_off() {
+    let (f, said) = coder_phase_after_an_aborted_one(false);
     assert!(!said.contains("the operator aborted the phase"), "another phase's abort ended the coder phase: {said}");
     assert_eq!(f.record("mission.json")["status"], "active", "its work waits for sign-off: {said}");
     assert!(f.at("wt/work").exists(), "{said}");

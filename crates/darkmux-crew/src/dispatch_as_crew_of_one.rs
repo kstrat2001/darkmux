@@ -54,22 +54,7 @@ pub(crate) fn dispatch_as_crew_of_one_with(
     let step_id = step.id.clone();
 
     let _launch_lock = launch_lock(&mission_id);
-    lifecycle::save_mission(&mission).context("persisting mission.json for the dispatch run")?;
-
-    // (#1504) `mission.json` exists now, so every failure before `run_step_graph` starts goes through
-    // `reconcile_mint_failure` rather than stranding an Active mission.
-    let setup: Result<()> = (|| {
-        lifecycle::save_phase(&phase).context("persisting phase.json for the dispatch run")?;
-        lifecycle::mission_start_with_reasoning(&mission_id, Some(&format!("darkmux dispatch {}", opts.role_id)))
-            .context("starting the newly-minted dispatch run")?;
-        lifecycle::phase_start(&phase_id).context("starting the dispatch run's phase")?;
-        lifecycle::save_task(&mission_id, &task).context("persisting task.json for the dispatch run")?;
-        Ok(())
-    })();
-    if let Err(e) = setup {
-        lifecycle::reconcile_mint_failure(&mission_id, &format!("dispatch run errored during setup: {e:#}"));
-        return Err(e);
-    }
+    mint(&mission, &phase, &task, &opts.role_id)?;
 
     let mut steps: BTreeMap<String, Step> = BTreeMap::new();
     steps.insert(step_id.clone(), step);
@@ -112,18 +97,40 @@ pub(crate) fn dispatch_as_crew_of_one_with(
         .get(&step_id)
         .ok_or_else(|| anyhow!("dispatch: step `{step_id}` vanished from the run graph"))?;
 
+    end_run(&mission_id, &phase_id, step, refused)
+}
+
+/// Persists the run and starts it.
+fn mint(mission: &Mission, phase: &Phase, task: &Task, role_id: &str) -> Result<()> {
+    lifecycle::save_mission(mission).context("persisting mission.json for the dispatch run")?;
+
+    // (#1504) `mission.json` exists now, so every failure before `run_step_graph` starts goes through
+    // `reconcile_mint_failure` rather than stranding an Active mission.
+    let setup: Result<()> = (|| {
+        lifecycle::save_phase(phase).context("persisting phase.json for the dispatch run")?;
+        lifecycle::mission_start_with_reasoning(&mission.id, Some(&format!("darkmux dispatch {role_id}")))
+            .context("starting the newly-minted dispatch run")?;
+        lifecycle::phase_start(&phase.id).context("starting the dispatch run's phase")?;
+        lifecycle::save_task(&mission.id, task).context("persisting task.json for the dispatch run")?;
+        Ok(())
+    })();
+    setup.inspect_err(|e| lifecycle::reconcile_mint_failure(&mission.id, &format!("dispatch run errored during setup: {e:#}")))
+}
+
+/// Closes the run as its one step ended; `refused` is the refusal code of a dispatch its engine turned away.
+fn end_run(mission_id: &str, phase_id: &str, step: &Step, refused: Option<&'static str>) -> Result<DispatchResult> {
     match outcome_status(step) {
-        NodeStatus::Complete => end_replied(&mission_id, &phase_id, step),
+        NodeStatus::Complete => end_replied(mission_id, phase_id, step),
         NodeStatus::Error => {
             // (#1509) `dispatch()` itself failed, the one case `preserve_dispatch_result` does not catch: a hard failure, so
             // `Error` (phase Abandoned), never a success-shaped `Degraded`.
             let reason = step.output.clone().unwrap_or_default();
-            finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), step.stop_reason.clone());
+            finalize(mission_id, phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), step.stop_reason.clone());
             Err(step_error(reason, refused))
         }
         other => {
             let reason = format!("dispatch: crew-of-one step ended in unexpected status {other:?}");
-            finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), None);
+            finalize(mission_id, phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), None);
             bail!(reason);
         }
     }

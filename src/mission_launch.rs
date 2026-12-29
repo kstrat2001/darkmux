@@ -2305,11 +2305,31 @@ fn gate_outcome_reached_no_gate(outcome: &Result<i32>) -> bool {
     matches!(outcome, Err(_) | Ok(1))
 }
 
-/// The abort that ended a step of `phase_id`; another phase's abort says nothing about this one. Why: #3763.
+/// `phase_id`, and every phase whose work it waits for, directly or through another.
+fn phase_and_those_it_needs<'a>(phase_id: &'a str, tasks: &'a [crew::types::Task]) -> Vec<&'a str> {
+    let mut phases = vec![phase_id];
+    let mut next = 0;
+    while let Some(phase) = phases.get(next).copied() {
+        let needed = tasks.iter().filter(|t| t.phase_id == phase).flat_map(|t| t.depends_on.iter().chain(&t.reads));
+        for dep in needed.filter_map(|id| tasks.iter().find(|t| &t.id == id)) {
+            if !phases.contains(&dep.phase_id.as_str()) {
+                phases.push(&dep.phase_id);
+            }
+        }
+        next += 1;
+    }
+    phases
+}
+
+/// The abort that cut `phase_id` off: its own, or one of a phase it needs. Any other says nothing about it. Why: #3763.
 fn aborted_phase(phase_id: &str, tasks: &[crew::types::Task], steps: &BTreeMap<String, crew::types::Step>) -> Option<&'static str> {
     let stop = crew::step_stop::PHASE_ABORT;
-    let mut of_phase = tasks.iter().filter(|t| t.phase_id == phase_id).flat_map(|t| &t.step_ids).filter_map(|id| steps.get(id));
-    of_phase.any(|s| s.stop_reason.as_deref() == Some(stop)).then_some(stop)
+    let has = |phase: &str, is: &dyn Fn(&crew::types::Step) -> bool| {
+        tasks.iter().filter(|t| t.phase_id == phase).flat_map(|t| &t.step_ids).filter_map(|id| steps.get(id)).any(is)
+    };
+    let cut_off = has(phase_id, &|s| s.status == NodeStatus::Abandoned);
+    let aborted = |phase: &&str| has(phase, &|s| s.stop_reason.as_deref() == Some(stop));
+    (cut_off && phase_and_those_it_needs(phase_id, tasks).iter().any(aborted)).then_some(stop)
 }
 
 /// A phase aborted before its gate has no gate to report: its steps were cut off, not reviewed. Why: #3743.
@@ -7254,12 +7274,33 @@ mod tests {
         assert_eq!(aborted("coder", Some("SIGINT")), None);
         assert_eq!(aborted("other", Some("darkmux mission abort --phase")), None, "another phase was aborted");
         let stop = aborted("coder", Some("darkmux mission abort --phase"));
+        assert!(stop.is_some());
         assert_eq!(coder_phase_outcome(None, || Ok(2)).unwrap(), 2, "the gate decides");
         let outcome = coder_phase_outcome(stop, || panic!("there is no gate to read"));
         assert!(outcome.as_ref().unwrap_err().to_string().contains("`darkmux mission abort --phase`"), "{outcome:?}");
         let (reached_gate, rec) = coder_branch_terminal_bookend(&outcome, stop, "coder-phase", &RunId::mission("m-8").unwrap());
         assert!(!reached_gate);
         assert_eq!(rec.payload_json()["stop_reason"], "darkmux mission abort --phase");
+    }
+
+    /// Why: #3763. `coder` needs `middle`, which needs `first`; nothing needs `other`.
+    #[test]
+    fn a_phase_is_cut_off_by_the_abort_of_one_it_needs_and_of_no_other() {
+        let phases = ["first", "middle", "coder", "other"];
+        let mut tasks = phases.map(|phase| task_with_step(phase, &format!("{phase}-step")));
+        phases.iter().zip(&mut tasks).for_each(|(phase, task)| task.id = phase.to_string());
+        tasks[1].reads = vec!["first".to_string()];
+        tasks[2].depends_on = vec!["middle".to_string()];
+        let cut_off = |aborted: &str, coder: NodeStatus| {
+            let mut steps = phases.map(|phase| scripted_step(&format!("{phase}-step"), NodeStatus::Complete));
+            steps[2].status = coder;
+            let by_abort = steps.iter_mut().find(|s| s.id == format!("{aborted}-step")).unwrap();
+            by_abort.stop_reason = Some("darkmux mission abort --phase".to_string());
+            let steps = steps.into_iter().map(|s| (s.id.clone(), s)).collect();
+            aborted_phase("coder", &tasks, &steps).is_some()
+        };
+        assert_eq!(phases.map(|p| cut_off(p, NodeStatus::Abandoned)), [true, true, true, false]);
+        assert_eq!(phases.map(|p| cut_off(p, NodeStatus::Complete)), [false; 4], "it finished before the abort");
     }
 
     #[test]
