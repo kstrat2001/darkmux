@@ -854,7 +854,7 @@ pub fn launch(
 
     // Coder-phase gate: the phase stays Running, the mission Active, and nothing finalizes. Why: #1284.
     if let Some(handles) = &coder_handles {
-        let stop = aborted_phase(&steps);
+        let stop = aborted_phase(&handles.real_phase_id, &tasks, &steps);
         let outcome = coder_phase_outcome(stop, || coder_phase_gate_outcome(&mission_id, handles, &steps, &registry));
         if gate_outcome_reached_no_gate(&outcome) {
             let e = match &outcome {
@@ -2305,9 +2305,11 @@ fn gate_outcome_reached_no_gate(outcome: &Result<i32>) -> bool {
     matches!(outcome, Err(_) | Ok(1))
 }
 
-fn aborted_phase(steps: &BTreeMap<String, crew::types::Step>) -> Option<&'static str> {
+/// The abort that ended a step of `phase_id`; another phase's abort says nothing about this one. Why: #3763.
+fn aborted_phase(phase_id: &str, tasks: &[crew::types::Task], steps: &BTreeMap<String, crew::types::Step>) -> Option<&'static str> {
     let stop = crew::step_stop::PHASE_ABORT;
-    steps.values().any(|s| s.stop_reason.as_deref() == Some(stop)).then_some(stop)
+    let mut of_phase = tasks.iter().filter(|t| t.phase_id == phase_id).flat_map(|t| &t.step_ids).filter_map(|id| steps.get(id));
+    of_phase.any(|s| s.stop_reason.as_deref() == Some(stop)).then_some(stop)
 }
 
 /// A phase aborted before its gate has no gate to report: its steps were cut off, not reviewed. Why: #3743.
@@ -7246,9 +7248,12 @@ mod tests {
             step.stop_reason = stop.map(str::to_string);
             BTreeMap::from([(step.id.clone(), step)])
         };
-        assert_eq!(aborted_phase(&ended(None)), None);
-        assert_eq!(aborted_phase(&ended(Some("SIGINT"))), None);
-        let stop = aborted_phase(&ended(Some("darkmux mission abort --phase")));
+        let tasks = [task_with_step("coder", "s1"), task_with_step("other", "s2")];
+        let aborted = |phase: &str, stop| aborted_phase(phase, &tasks, &ended(stop));
+        assert_eq!(aborted("coder", None), None);
+        assert_eq!(aborted("coder", Some("SIGINT")), None);
+        assert_eq!(aborted("other", Some("darkmux mission abort --phase")), None, "another phase was aborted");
+        let stop = aborted("coder", Some("darkmux mission abort --phase"));
         assert_eq!(coder_phase_outcome(None, || Ok(2)).unwrap(), 2, "the gate decides");
         let outcome = coder_phase_outcome(stop, || panic!("there is no gate to read"));
         assert!(outcome.as_ref().unwrap_err().to_string().contains("`darkmux mission abort --phase`"), "{outcome:?}");

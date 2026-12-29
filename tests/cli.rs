@@ -15226,6 +15226,37 @@ fn a_step_that_needs_the_worktree_of_an_aborted_phase_never_starts() {
     }
 }
 
+/// Why: #3763.
+#[test]
+fn aborting_an_earlier_phase_leaves_the_coder_phase_its_sign_off() {
+    let f = FailingCoder::new();
+    let command = format!(": > '{root}/started'; while [ ! -e '{root}/go-on' ]; do sleep 0.1; done", root = f.root.display());
+    let mut config: serde_json::Value = serde_json::from_str(include_str!("../templates/builtin/mission-configs/coder-phase.json")).unwrap();
+    config["id"] = "two-phases".into();
+    config["phases"].as_array_mut().unwrap().insert(0, serde_json::json!({ "id": "before", "tasks": [
+        { "id": "first", "steps": [{ "id": "first-step", "kind": "procedural.shell", "config": { "command": command } }] },
+    ] }));
+    fs::create_dir_all(f.at("state/mission-configs")).unwrap();
+    fs::write(f.at("state/mission-configs/two-phases.json"), config.to_string()).unwrap();
+    let workdir = format!("workdir={}", f.at("wt").display());
+    let launch = f.command(&["mission", "launch", "two-phases", "--param", "task=fix it", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"]);
+    let coder = "#!/bin/sh\ncase \"$1\" in\n  image) printf 'sha256:%064d|@version@\\n' 1 ;;\n  \
+        run) echo work > '@root@/wt/work'; echo '{\"result\":\"stop\",\"final_assistant\":\"done\",\"turns\":1}' ;;\nesac\n";
+    let launch = piped(f.under(launch, coder));
+    wait_for(|| f.at("started").exists());
+
+    let (mission, phases) = (f.mission(), f.record("mission.json")["phase_ids"].clone());
+    let (ok, said) = ran(f.command(&["mission", "abort", &mission, "--phase", phases[0].as_str().unwrap()]));
+    assert!(ok, "{said}");
+    fs::write(f.at("go-on"), "").unwrap();
+    let (_, said) = ended_saying(launch);
+
+    assert_eq!(f.record(&format!("phases/{}.json", phases[0].as_str().unwrap()))["status"], "abandoned", "{said}");
+    assert!(!said.contains("the operator aborted the phase"), "another phase's abort ended the coder phase: {said}");
+    assert_eq!(f.record("mission.json")["status"], "active", "its work waits for sign-off: {said}");
+    assert!(f.at("wt/work").exists(), "{said}");
+}
+
 fn piped(mut command: std::process::Command) -> std::process::Child {
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
 }

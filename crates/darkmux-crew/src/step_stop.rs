@@ -46,17 +46,28 @@ pub(crate) fn naming_abort(mut record: FlowRecord) -> FlowRecord {
     record
 }
 
+/// A phase that work is for, and the other phases whose completed work it needs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct WorksFor {
+    pub(crate) phase_id: String,
+    pub(crate) needs: Vec<String>,
+}
+
 #[derive(Clone)]
 pub(crate) struct Scope {
     run: RunId,
-    phase_id: String,
-    needs: Vec<String>,
+    /// One for a step; one for each step of a wave, which stops only once an abort stops them all. Why: #3763.
+    works_for: Vec<WorksFor>,
     last_read: Option<(Instant, bool)>,
 }
 
 impl Scope {
     fn abort(&self) -> Option<&'static str> {
-        aborted_for(self.run.mission_id(), &self.phase_id, &self.needs)
+        let mut stop = None;
+        for WorksFor { phase_id, needs } in &self.works_for {
+            stop = Some(aborted_for(self.run.mission_id(), phase_id, needs)?);
+        }
+        stop
     }
 
     fn abort_lately(&mut self) -> bool {
@@ -88,8 +99,11 @@ pub fn within<T>(run: &RunId, phase_id: &str, work: impl FnOnce() -> T) -> T {
 }
 
 pub(crate) fn within_needing<T>(run: &RunId, phase_id: &str, needs: &[String], work: impl FnOnce() -> T) -> T {
-    let scope = Scope { run: run.clone(), phase_id: phase_id.to_string(), needs: needs.to_vec(), last_read: None };
-    inherit(Some(scope), work)
+    within_wave(run, vec![WorksFor { phase_id: phase_id.to_string(), needs: needs.to_vec() }], work)
+}
+
+pub(crate) fn within_wave<T>(run: &RunId, works_for: Vec<WorksFor>, work: impl FnOnce() -> T) -> T {
+    inherit(Some(Scope { run: run.clone(), works_for, last_read: None }), work)
 }
 
 pub(crate) fn current() -> Option<Scope> {
@@ -127,7 +141,7 @@ fn abort_of_this_step() -> Option<&'static str> {
 /// names. Why: #3763.
 pub(crate) fn of_this_step(reason: impl FnOnce(Option<&str>, Option<&str>) -> Option<String>) -> Option<String> {
     let step = current()?;
-    reason(step.run.mission_id(), Some(&step.phase_id))
+    reason(step.run.mission_id(), step.works_for.first().map(|w| w.phase_id.as_str()))
 }
 
 pub fn is_stopped() -> bool {
