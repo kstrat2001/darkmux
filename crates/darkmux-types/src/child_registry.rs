@@ -17,10 +17,20 @@ pub const ESRCH: i32 = libc::ESRCH;
 /// macOS answers it for a process group whose only member is a zombie.
 pub const EPERM: i32 = libc::EPERM;
 
+/// kill(2) reads 0 and a pid that casts negative as a process group.
+fn names_one_process(pid: u32) -> bool {
+    pid != 0 && pid <= i32::MAX as u32
+}
+
+/// kill(2) reads group 0 as the caller's own, and group 1 as every process.
+fn names_another_group(pgid: u32, own: u32) -> bool {
+    pgid > 1 && names_one_process(pgid) && pgid != own
+}
+
 /// Signal one pid the caller spawned and has not reaped; refuses 0 and anything that casts negative
 /// (a process group). Unlike [`kill_all`], failures are returned.
 pub fn kill_pid(pid: u32, sig: i32) -> std::io::Result<()> {
-    if pid == 0 || pid > i32::MAX as u32 {
+    if !names_one_process(pid) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("refusing to signal pid {pid}: kill(2) would read that as a process GROUP, not one child"),
@@ -37,7 +47,7 @@ pub fn kill_pid(pid: u32, sig: i32) -> std::io::Result<()> {
 /// Why: #3448.
 pub fn kill_group(pgid: u32, sig: i32) -> std::io::Result<()> {
     let own = unsafe { libc::getpgrp() } as u32;
-    if pgid < 2 || pgid > i32::MAX as u32 || pgid == own {
+    if !names_another_group(pgid, own) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("refusing to signal process group {pgid}"),
@@ -107,18 +117,39 @@ mod tests {
         assert!(!CHILDREN.lock().unwrap().contains(&999_999));
     }
 
-    /// `kill(0, ..)` would signal the whole process group and succeed.
+    /// 0 and a negative cast name process groups, and -1 every process the user owns.
     #[test]
-    fn kill_pid_refuses_pid_zero() {
-        let err = kill_pid(0, SIGTERM).expect_err("pid 0 must be refused, never forwarded to kill(2)");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    fn only_a_pid_that_stays_positive_names_one_process() {
+        let last = i32::MAX as u32;
+        assert_eq!([1, 2, last].map(names_one_process), [true; 3]);
+        assert_eq!([0, last + 1, u32::MAX].map(names_one_process), [false; 3]);
     }
 
-    /// A `u32` above `i32::MAX` casts to a negative `pid_t`: a process group.
     #[test]
-    fn kill_pid_refuses_a_pid_that_would_cast_negative() {
-        let err = kill_pid(u32::MAX, SIGTERM).expect_err("a pid that casts negative must be refused");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    fn only_another_real_group_may_be_signaled() {
+        let (own, last) = (500, i32::MAX as u32);
+        assert_eq!([2, 499, 501, last].map(|g| names_another_group(g, own)), [true; 4]);
+        assert_eq!([0, 1, own, last + 1, u32::MAX].map(|g| names_another_group(g, own)), [false; 5]);
+    }
+
+    /// Signal 0 only probes: with a real one, a mutant of the guard signals every process here. Why: #3710.
+    const PROBE: i32 = 0;
+
+    #[test]
+    fn kill_pid_refuses_what_is_not_one_process() {
+        for pid in [0, u32::MAX] {
+            let err = kill_pid(pid, PROBE).expect_err("must be refused, never forwarded to kill(2)");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{pid}");
+        }
+    }
+
+    #[test]
+    fn kill_group_refuses_every_group_but_another_real_one() {
+        let own = unsafe { libc::getpgrp() } as u32;
+        for pgid in [0, 1, own, u32::MAX] {
+            let err = kill_group(pgid, PROBE).expect_err("must be refused, never forwarded to kill(2)");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{pgid}");
+        }
     }
 
     #[test]
