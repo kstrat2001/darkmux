@@ -1,6 +1,8 @@
 //! Middle-replace compaction: a small companion model summarizes the middle of the thread.
 //! Why middle-replace, not a sliding window: #3894. Why CLI args, not env vars: #368.
 
+use std::ops::Range;
+
 use anyhow::{anyhow, Result};
 
 use crate::lmstudio::{ChatRequest, ChatResponse, LmStudioClient, Message};
@@ -12,7 +14,8 @@ pub const DEFAULT_THRESHOLD_RATIO: f32 = 0.5;
 #[cfg(test)]
 pub const DEFAULT_COMPACTOR_MODEL: &str = "darkmux:qwen3-4b-instruct-2507";
 
-/// Keeps the active tool-call thread and the last assistant turn: #3894.
+/// The fewest messages kept at the end; the turn the model has not answered is kept
+/// whole, however long: #3894, #3013.
 const PRESERVE_TAIL: usize = 4;
 
 /// Keeps the system prompt and the task framing: #3894.
@@ -334,6 +337,10 @@ pub fn needs_compaction(
     absolute_tripped || formula_tripped
 }
 
+pub fn compaction_is_due(latest_prompt_tokens: u32, messages: &[Message], cfg: &CompactionConfig) -> bool {
+    needs_compaction(latest_prompt_tokens, messages.len(), cfg) && compactable_middle(messages).is_some()
+}
+
 fn conversation_long_enough_to_compact(message_count: usize) -> bool {
     message_count >= MIN_MESSAGES_TO_COMPACT
 }
@@ -362,6 +369,34 @@ fn snap_boundaries_off_tool_groups(
     (start, end)
 }
 
+/// The model's last message; every result after it has not been sent yet: #3013.
+pub fn unanswered_turn_start(messages: &[Message]) -> usize {
+    messages.iter().rposition(|m| m.role == "assistant").unwrap_or(messages.len())
+}
+
+/// `None` when the middle is empty, or too small for the shortest accepted summary to
+/// shrink: #1389.
+fn compactable_middle(messages: &[Message]) -> Option<Range<usize>> {
+    if !conversation_long_enough_to_compact(messages.len()) {
+        return None;
+    }
+    let (start, end) =
+        snap_boundaries_off_tool_groups(messages, PRESERVE_HEAD, messages.len() - PRESERVE_TAIL);
+    let middle = start..end.min(unanswered_turn_start(messages));
+    let cost = occupancy_cost_of(messages.get(middle.clone())?);
+    (!insufficient_reduction(cost, MIN_SUMMARY_CHARS)).then_some(middle)
+}
+
+fn require_compactable_middle(messages: &[Message]) -> Result<Range<usize>> {
+    compactable_middle(messages).ok_or_else(|| {
+        anyhow!(
+            "nothing to compact in {} messages: what lies between the first {PRESERVE_HEAD} \
+             and the turn the model has not answered is empty or too small to shrink",
+            messages.len()
+        )
+    })
+}
+
 /// Returns the inserted summary's char count: #885.
 pub fn compact(
     client: &LmStudioClient,
@@ -378,20 +413,11 @@ pub fn compact(
              false in this case rather than letting compact() invent a model to address (#2571)"
         )
     })?;
-    let n = messages.len();
-    if !conversation_long_enough_to_compact(n) {
-        return Err(anyhow!(
-            "conversation too short to compact: {n} messages \
-             (need >= {} for middle-replace)",
-            PRESERVE_HEAD + 1 + PRESERVE_TAIL
-        ));
-    }
+    let middle = require_compactable_middle(messages)?;
+    let middle_count = middle.len();
+    let kept_tail = messages.len() - middle.end;
 
-    let (middle_start, middle_end) =
-        snap_boundaries_off_tool_groups(messages, PRESERVE_HEAD, n - PRESERVE_TAIL);
-    let middle_count = middle_end - middle_start;
-
-    let mut middle_messages: Vec<Message> = messages[middle_start..middle_end].to_vec();
+    let mut middle_messages: Vec<Message> = messages[middle.clone()].to_vec();
 
     let compactor_system = Message::system(NARRATIVE_COMPACTOR_SYSTEM_PROMPT);
     // Why measure the framing: #2808.
@@ -435,7 +461,8 @@ pub fn compact(
 
     eprintln!(
         "darkmux-runtime: compaction #{generation} — summarizing {middle_count} middle messages \
-         (preserving {PRESERVE_HEAD} head + {PRESERVE_TAIL} tail)"
+         (preserving {} head + {kept_tail} tail)",
+        middle.start
     );
 
     // Why one retry, then an error: #1389.
@@ -492,7 +519,7 @@ pub fn compact(
 
     let summary_chars = replacement_content.len();
     let replacement = Message::user(replacement_content);
-    messages.splice(middle_start..middle_end, std::iter::once(replacement));
+    messages.splice(middle, std::iter::once(replacement));
 
     Ok(summary_chars)
 }
@@ -515,20 +542,11 @@ pub fn structured_compact(
              letting structured_compact() invent a model to address (#2571)"
         )
     })?;
-    let n = messages.len();
-    if !conversation_long_enough_to_compact(n) {
-        return Err(anyhow!(
-            "conversation too short to compact: {n} messages \
-             (need >= {} for middle-replace)",
-            PRESERVE_HEAD + 1 + PRESERVE_TAIL
-        ));
-    }
+    let middle = require_compactable_middle(messages)?;
+    let middle_count = middle.len();
+    let kept_tail = messages.len() - middle.end;
 
-    let (middle_start, middle_end) =
-        snap_boundaries_off_tool_groups(messages, PRESERVE_HEAD, n - PRESERVE_TAIL);
-    let middle_count = middle_end - middle_start;
-
-    let mut middle_messages: Vec<Message> = messages[middle_start..middle_end].to_vec();
+    let mut middle_messages: Vec<Message> = messages[middle.clone()].to_vec();
     // Measured before any elision: #2808.
     let middle_span_cost = occupancy_cost_of(&middle_messages);
     // Why measure the framing with the real request builder: #2808.
@@ -572,7 +590,8 @@ pub fn structured_compact(
 
     eprintln!(
         "darkmux-runtime: tier-2 compaction #{generation} — \
-         summarizing {middle_count} middle messages (preserving {PRESERVE_HEAD} head + {PRESERVE_TAIL} tail)"
+         summarizing {middle_count} middle messages (preserving {} head + {kept_tail} tail)",
+        middle.start
     );
 
     // Why keep a retry the repair layers mostly make redundant: #401, #354.
@@ -637,7 +656,7 @@ pub fn structured_compact(
         name: None,
         reasoning_content: None,
     };
-    messages.splice(middle_start..middle_end, std::iter::once(replacement));
+    messages.splice(middle, std::iter::once(replacement));
 
     Ok((capped, summary_chars))
 }
@@ -1490,7 +1509,8 @@ mod tests {
         let mut v = vec![Message::system("you are an agent"), Message::user("do the thing")];
         v.push(Message::assistant("calling read"));
         v.push(Message::tool_result("c1", "read", &huge));
-        for n in 0..4 {
+        v.push(Message::assistant("tail 0"));
+        for n in 1..4 {
             v.push(Message::user(format!("tail {n}")));
         }
         let original = render_messages_as_excerpt(&v[2..4]).len();
@@ -2068,24 +2088,22 @@ mod tests {
             name: None,
             reasoning_content: None,
         };
-        let messages = vec![
-            Message::system("sys"),
-            Message::user("seed"),
-            assistant_with_call("c1"),
-            Message::tool_result("c1", "read", "result one"),
-            assistant_with_call("c2"),
-            Message::tool_result("c2", "read", "result two"),
-            Message::user("tail 1"),
-            Message::user("tail 2"),
-            Message::user("tail 3"),
-            Message::user("tail 4"),
-        ];
+        let mut messages = vec![Message::system("sys"), Message::user("seed")];
+        for i in 0..8 {
+            let id = format!("c{i}");
+            messages.push(assistant_with_call(&id));
+            messages.push(Message::tool_result(id, "read", "result one"));
+        }
+        messages.push(Message::assistant("tail 1"));
+        for i in 2..=4 {
+            messages.push(Message::user(format!("tail {i}")));
+        }
         let n = messages.len();
         let middle = &messages[2..n - 4];
         let cost = occupancy_cost_of(middle);
         let rendered = render_messages_as_excerpt(middle).len();
 
-        // Measured for this fixture: cost 92, rendered 226.
+        // Measured for this fixture: cost 368, rendered 904.
         assert!(
             rendered > cost * 2,
             "the render must substantially overstate a tool-bearing middle for \
@@ -2095,7 +2113,7 @@ mod tests {
         let server = GuardedMockServer::start();
         let body = format!(
             r#"{{"objective":"{}","current_truth":{{"active_files":"x.ts"}},"compaction_metadata":{{"schema_version":"0.1","generation":13,"source_message_count":2}}}}"#,
-            "summarized ".repeat(6)
+            "summarized ".repeat(40)
         );
         let _mock = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions");
@@ -2389,6 +2407,142 @@ mod tests {
             orphans,
             messages.iter().map(|m| m.role.as_str()).collect::<Vec<_>>()
         );
+    }
+
+    fn tool_turn(turn: usize, calls: usize, body: &str) -> Vec<Message> {
+        let ids: Vec<String> = (0..calls).map(|c| format!("t{turn}c{c}")).collect();
+        let mut assistant = Message::assistant("");
+        assistant.content = None;
+        assistant.tool_calls = Some(
+            ids.iter()
+                .map(|id| crate::lmstudio::ToolCall {
+                    id: id.clone(),
+                    kind: "function".into(),
+                    function: crate::lmstudio::FunctionCall { name: "read".into(), arguments: "{}".into() },
+                    extra_content: None,
+                })
+                .collect(),
+        );
+        let mut turn = vec![assistant];
+        turn.extend(ids.iter().map(|id| Message::tool_result(id.clone(), "read", format!("{id} {body}"))));
+        turn
+    }
+
+    fn tool_thread(calls_per_turn: &[usize]) -> Vec<Message> {
+        let body = "a line the tool returned ".repeat(40);
+        let mut messages = vec![Message::system("sys"), Message::user("task")];
+        for (turn, calls) in calls_per_turn.iter().enumerate() {
+            messages.extend(tool_turn(turn, *calls, &body));
+        }
+        messages
+    }
+
+    fn compact_once(strategy: CompactionStrategy, server: &GuardedMockServer, messages: &mut Vec<Message>) -> Result<()> {
+        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let cfg = CompactionConfig::never_compact_with_model();
+        match strategy {
+            CompactionStrategy::Narrative => compact(&client, messages, 1, &cfg, &mut Vec::new()).map(|_| ()),
+            CompactionStrategy::StructuredSlot => {
+                structured_compact(&client, messages, 1, &cfg, None, &mut Vec::new()).map(|_| ())
+            }
+        }
+    }
+
+    fn compactor_text(strategy: CompactionStrategy) -> String {
+        match strategy {
+            CompactionStrategy::Narrative => "The earlier turns read the target file and found the boundary bug. ".repeat(4),
+            CompactionStrategy::StructuredSlot => r#"{"objective":"fix the parser","current_truth":{},"compaction_metadata":{"schema_version":"0.1","generation":1,"source_message_count":4}}"#.to_string(),
+        }
+    }
+
+    const BOTH_STRATEGIES: [CompactionStrategy; 2] =
+        [CompactionStrategy::Narrative, CompactionStrategy::StructuredSlot];
+
+    fn as_json(messages: &[Message]) -> Vec<serde_json::Value> {
+        messages.iter().map(|m| serde_json::to_value(m).unwrap()).collect()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_compaction_keeps_the_whole_turn_the_model_has_not_answered() {
+        for strategy in BOTH_STRATEGIES {
+            for calls in 1..=6 {
+                let server = GuardedMockServer::start();
+                let mock = server.mock(|when, then| {
+                    when.method(POST).path("/v1/chat/completions");
+                    then.status(200).json_body(chat_response_with_json_content(&compactor_text(strategy)));
+                });
+                let mut messages = tool_thread(&[4, 2, calls]);
+                let unanswered = as_json(&messages[messages.len() - 1 - calls..]);
+                compact_once(strategy, &server, &mut messages)
+                    .unwrap_or_else(|e| panic!("{strategy:?}, {calls} calls: {e}"));
+                assert_eq!(mock.hits(), 1, "{strategy:?}, {calls} calls");
+                assert_eq!(
+                    as_json(&messages[messages.len().saturating_sub(1 + calls)..]),
+                    unanswered,
+                    "{strategy:?}: a last turn of {calls} calls must survive whole"
+                );
+                assert!(
+                    !messages.iter().any(|m| m.tool_call_id.as_deref() == Some("t0c0")),
+                    "{strategy:?}, {calls} calls: the answered first turn is what goes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_thread_with_nothing_before_the_unanswered_turn_never_reaches_the_compactor() {
+        for strategy in BOTH_STRATEGIES {
+            for calls in [4, 6] {
+                let server = GuardedMockServer::start();
+                let _never = server.mock_expect_zero("there is nothing to summarize", |when, then| {
+                    when.method(POST).path("/v1/chat/completions");
+                    then.status(200).json_body(chat_response_with_json_content(&compactor_text(strategy)));
+                });
+                let mut messages = tool_thread(&[calls]);
+                let before = as_json(&messages);
+                let err = compact_once(strategy, &server, &mut messages).expect_err("nothing to compact").to_string();
+                assert!(err.contains("nothing to compact"), "{strategy:?}, {calls} calls: {err}");
+                assert_eq!(as_json(&messages), before, "{strategy:?}, {calls} calls: the thread is untouched");
+            }
+        }
+    }
+
+    #[test]
+    fn the_compactable_middle_ends_where_the_unanswered_turn_starts() {
+        for (calls_per_turn, middle) in [
+            (vec![2], None),
+            (vec![4], None),
+            (vec![4, 1], Some(2..7)),
+            (vec![4, 4], Some(2..7)),
+            (vec![4, 6], Some(2..7)),
+            (vec![1, 1, 1], Some(2..4)),
+            (vec![1, 1, 3], Some(2..6)),
+            (vec![1, 1, 4], Some(2..6)),
+        ] {
+            assert_eq!(compactable_middle(&tool_thread(&calls_per_turn)), middle, "{calls_per_turn:?}");
+        }
+        for len in 0..4 {
+            assert_eq!(compactable_middle(&tool_thread(&[4])[..len]), None, "{len} messages");
+        }
+        let no_task = [vec![Message::system("sys")], tool_turn(0, 6, "body")].concat();
+        assert_eq!(compactable_middle(&no_task), None, "the turn starts inside the head");
+        let mut answer_in_head = no_task.clone();
+        answer_in_head[1].tool_calls = None;
+        assert_eq!(compactable_middle(&answer_in_head), None, "the turn starts before the middle could");
+    }
+
+    #[test]
+    fn a_middle_no_accepted_summary_could_shrink_is_not_compactable() {
+        let cfg = CompactionConfig { threshold_tokens: 1, ..CompactionConfig::never_compact_with_model() };
+        for (middle_bytes, due) in [(0, false), (MIN_SUMMARY_CHARS, false), (MIN_SUMMARY_CHARS * 2, true)] {
+            let mut messages = tool_thread(&[4]);
+            messages.insert(2, Message::user("m".repeat(middle_bytes)));
+            assert!(needs_compaction(1, messages.len(), &cfg), "{middle_bytes}: over the trigger");
+            assert_eq!(compaction_is_due(1, &messages, &cfg), due, "{middle_bytes}");
+            assert!(!compaction_is_due(0, &messages, &cfg), "{middle_bytes}: under the trigger");
+        }
     }
 
     /// Why: #885.
@@ -4075,7 +4229,7 @@ mod tests {
         let server = GuardedMockServer::start();
         let long_summary = "This summary is deliberately verbose and long enough to clear the \
                             degenerate-output floor, but the conversation middle it replaces is \
-                            tiny, so installing it would barely reduce — or even grow — the \
+                            small, so installing it would barely reduce — or even grow — the \
                             transcript, which the min-reduction guard must reject outright."
             .to_string();
         let mock = server.mock(|when, then| {
@@ -4087,10 +4241,10 @@ mod tests {
         let mut messages = vec![
             Message::system("sys"),
             Message::user("task"),
-            Message::user("a"),
-            Message::user("b"),
-            Message::user("c"),
-            Message::user("d"),
+            Message::user("a".repeat(75)),
+            Message::user("b".repeat(75)),
+            Message::user("c".repeat(75)),
+            Message::user("d".repeat(75)),
             Message::user("e"),
             Message::user("f"),
             Message::user("g"),

@@ -2596,3 +2596,28 @@ fn an_edit_breaks_a_suite_that_turns_red_or_loses_a_passing_test() {
     assert!(!edit_breaks_suite(&started_red, &run(1, 1, &["a"])), "it was red before the edit");
     assert!(edit_breaks_suite(&started_red, &run(1, 2, &[])), "red before, and it lost a test");
 }
+
+#[test]
+fn grading_through_links_leaves_the_fixture_and_the_result_alone() {
+    let t = TempDir::new().unwrap();
+    let f = fixture(t.path());
+    let r = result_from(t.path(), &f);
+    write(&r, "test/b.t", "value=1");
+    for tree in [&f, &r] {
+        write(tree, ".git/HEAD", "ref");
+        write(tree, "target/out", "built");
+    }
+    let links = t.path().join("links");
+    fs::create_dir_all(&links).unwrap();
+    std::os::unix::fs::symlink(&f, links.join("f")).unwrap();
+    std::os::unix::fs::symlink(&r, links.join("r")).unwrap();
+
+    let record = run(&spec(), &links.join("f"), &links.join("r"), DispatchEnd::Completed, Some("done"), t.path()).unwrap();
+
+    for tree in [&f, &r] {
+        assert_eq!(fs::read_to_string(tree.join(".git/HEAD")).ok().as_deref(), Some("ref"), "{}", tree.display());
+        assert_eq!(fs::read_to_string(tree.join("target/out")).ok().as_deref(), Some("built"), "{}", tree.display());
+        assert_eq!(fs::read_to_string(tree.join("src/a.txt")).ok().as_deref(), Some("value=1\nother=2\n"), "a bug was planted in {}", tree.display());
+    }
+    assert!(failed(&record).is_empty(), "{:?}", record.checks);
+}

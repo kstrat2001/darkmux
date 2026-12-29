@@ -667,7 +667,7 @@ fn a_streamed_error_object_matches() {
 fn a_compaction_parse_failure_matches() {
     let extra = [
         "--no-stream", "--json", "--compactor-model", "util-model", "--compact-threshold-tokens", "1000",
-        "--max-turns", "3", "--compact-strategy", "structured-slot",
+        "--max-turns", "4", "--compact-strategy", "structured-slot",
     ];
     let args: Vec<String> = dispatch(&extra).into_iter().filter(|a| a != "--context-window" && a != "32000").collect();
     let o = assert_parity("compaction parse failure", case(&args.iter().map(String::as_str).collect::<Vec<_>>(), compaction_bad_slots));

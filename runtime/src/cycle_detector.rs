@@ -100,8 +100,7 @@ impl UnbrokenRepeat {
     /// Returns the streak only on the turn that brings it to [`UNBROKEN_REPEAT_LIMIT`].
     pub fn record(&mut self, turn: u32, tool_name: &str, raw_args: &str, result: &str) -> Option<usize> {
         use std::hash::{Hash, Hasher};
-        // A series of different edits to one file is work, so compare full arguments.
-        let args = if matches!(tool_name, "edit" | "write") { raw_args.to_string() } else { canonical_args(tool_name, raw_args) };
+        let args = same_call_args(tool_name, raw_args);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (tool_name, args, result).hash(&mut h);
         let key = h.finish();
@@ -115,6 +114,14 @@ impl UnbrokenRepeat {
         self.last_turn = turn;
         (next_turn && self.streak == UNBROKEN_REPEAT_LIMIT).then_some(self.streak)
     }
+}
+
+/// A series of different edits to one file is work, so an edit keeps its full arguments: #3707.
+pub fn same_call_args(tool_name: &str, raw_args: &str) -> String {
+    if matches!(tool_name, "edit" | "write") {
+        return raw_args.to_string();
+    }
+    canonical_args(tool_name, raw_args)
 }
 
 /// What makes two calls the same for cycle detection, per tool: #483. Why an edit

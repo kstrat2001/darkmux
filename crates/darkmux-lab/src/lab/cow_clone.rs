@@ -2,71 +2,98 @@
 //! Why: #488.
 
 use anyhow::{anyhow, Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(crate) fn cow_clone_dir(src: &Path, dst: &Path) -> Result<()> {
-    if !src.exists() {
-        return Err(anyhow!("source dir does not exist: {}", src.display()));
+    let real = real_source(src)?.ok_or_else(|| anyhow!("source dir does not exist: {}", src.display()))?;
+    check_destination(dst)?;
+    clone_with(&cow_attempts(), &real, dst)
+}
+
+/// `None` when nothing is there. `cp` copies a linked source as a link, so a clone of one would be the original.
+/// Why: #488.
+pub(crate) fn real_source(src: &Path) -> Result<Option<PathBuf>> {
+    match src.canonicalize() {
+        Ok(real) => Ok(Some(real)),
+        Err(e) => match std::fs::read_link(src) {
+            Ok(target) => Err(e).with_context(|| {
+                format!(
+                    "the source folder {} is a symlink to {}, which cannot be opened. Point it at the folder to copy, or delete it",
+                    src.display(),
+                    target.display()
+                )
+            }),
+            Err(_) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(e).with_context(|| format!("opening the source folder {}", src.display())),
+        },
     }
+}
+
+fn check_destination(dst: &Path) -> Result<()> {
     if dst.exists() {
         return Err(anyhow!(
             "destination already exists: {} (clone refuses to overwrite)",
             dst.display()
         ));
     }
-    if let Some(parent) = dst.parent() {
-        if !parent.exists() {
-            return Err(anyhow!(
-                "destination parent does not exist: {} (caller must create)",
-                parent.display()
-            ));
-        }
+    match dst.parent() {
+        Some(parent) if !parent.exists() => Err(anyhow!(
+            "destination parent does not exist: {} (caller must create)",
+            parent.display()
+        )),
+        _ => Ok(()),
     }
+}
 
-    // The first failure is kept across fallbacks: a clonefile error says more than the plain copy's. Why: #3953.
-    let attempts = cow_attempts();
-    let mut first_err: Option<String> = None;
-    let mut last_err: Option<String> = None;
-    for attempt in &attempts {
-        let mut cmd = Command::new("cp");
-        for arg in attempt.iter() {
-            cmd.arg(arg);
-        }
-        cmd.arg(src);
-        cmd.arg(dst);
-        match cmd.output() {
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => {
-                let msg = format!(
-                    "cp {:?} returned status {}: {}",
-                    attempt,
-                    out.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                if first_err.is_none() {
-                    first_err = Some(msg.clone());
-                }
-                last_err = Some(msg);
-                let _ = std::fs::remove_dir_all(dst);
-            }
-            Err(e) => {
-                let msg = format!("cp {:?} failed to spawn: {}", attempt, e);
-                if first_err.is_none() {
-                    first_err = Some(msg.clone());
-                }
-                last_err = Some(msg);
-            }
+fn clone_with(attempts: &[Vec<&str>], src: &Path, dst: &Path) -> Result<()> {
+    let mut errors: Vec<String> = Vec::new();
+    for attempt in attempts {
+        match run_cp(attempt, src, dst) {
+            Ok(()) => return refuse_linked_clone(src, dst),
+            Err(msg) => errors.push(msg),
         }
     }
+    // The first failure is kept across fallbacks: a clonefile error says more than the plain copy's. Why: #3953.
     Err(anyhow!(
         "all cp attempts failed for {} → {}:\n  first attempt: {}\n  last attempt:  {}",
         src.display(),
         dst.display(),
-        first_err.unwrap_or_else(|| "no attempts ran".into()),
-        last_err.unwrap_or_else(|| "no attempts ran".into())
+        errors.first().map_or("no attempts ran", String::as_str),
+        errors.last().map_or("no attempts ran", String::as_str)
     ))
     .context("cow_clone_dir")
+}
+
+fn run_cp(attempt: &[&str], src: &Path, dst: &Path) -> std::result::Result<(), String> {
+    let out = Command::new("cp")
+        .args(attempt)
+        .arg(src)
+        .arg(dst)
+        .output()
+        .map_err(|e| format!("cp {attempt:?} failed to spawn: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_dir_all(dst);
+    Err(format!(
+        "cp {:?} returned status {}: {}",
+        attempt,
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
+}
+
+/// Before anything prunes or writes the clone: through a link, both would reach the original. Why: #488.
+fn refuse_linked_clone(src: &Path, dst: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(anyhow!(
+            "the clone of {} at {} is a symlink, not a copy; darkmux changes nothing through it",
+            src.display(),
+            dst.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Clones verbatim, then prunes the clone: filtering during the copy would lose the fast clonefile path. Why: #609.
@@ -238,5 +265,108 @@ mod tests {
             "node_modules must survive the clone (in-sandbox tests need deps)"
         );
         assert!(dst.join("keep.txt").exists(), "real content must survive");
+    }
+
+    /// A project with what a run would prune (`.git`, `target`), and its file listing.
+    fn project(tmp: &TempDir) -> std::path::PathBuf {
+        let real = tmp.path().join("code/project");
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::fs::create_dir_all(real.join("target")).unwrap();
+        std::fs::write(real.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(real.join("target/out"), "built").unwrap();
+        std::fs::write(real.join("a.txt"), "alpha").unwrap();
+        real
+    }
+
+    fn assert_untouched(real: &Path) {
+        assert_eq!(std::fs::read_to_string(real.join(".git/HEAD")).ok().as_deref(), Some("ref"), "the original lost its .git");
+        assert_eq!(std::fs::read_to_string(real.join("target/out")).ok().as_deref(), Some("built"), "the original lost its target");
+        assert_eq!(std::fs::read_to_string(real.join("a.txt")).ok().as_deref(), Some("alpha"), "the original was edited");
+        assert_eq!(std::fs::read_dir(real).unwrap().count(), 3, "the original gained a file");
+    }
+
+    fn link(tmp: &TempDir, target: &Path) -> std::path::PathBuf {
+        let at = tmp.path().join("sandboxes/w");
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, &at).unwrap();
+        at
+    }
+
+    #[test]
+    fn a_linked_source_is_copied_and_the_original_is_untouched() {
+        for relative in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let real = project(&tmp);
+            let src = if relative { link(&tmp, Path::new("../code/project")) } else { link(&tmp, &real) };
+            let dst = tmp.path().join("dst");
+
+            cow_clone_dir_excluding(&src, &dst, &[".git", "target"]).unwrap();
+            assert_untouched(&real);
+            assert!(std::fs::symlink_metadata(&dst).unwrap().is_dir(), "relative={relative}: the clone is not a folder");
+            assert!(!dst.join(".git").exists() && !dst.join("target").exists(), "relative={relative}: not pruned");
+
+            std::fs::write(dst.join("a.txt"), "edited").unwrap();
+            std::fs::write(dst.join("new.txt"), "new").unwrap();
+            assert_untouched(&real);
+        }
+    }
+
+    #[test]
+    fn a_link_that_leads_nowhere_is_refused_by_name() {
+        let tmp = TempDir::new().unwrap();
+        let src = link(&tmp, Path::new("../code/moved-away"));
+        let dst = tmp.path().join("dst");
+        let err = format!("{:#}", cow_clone_dir(&src, &dst).unwrap_err());
+        assert!(err.contains("is a symlink") && err.contains("sandboxes/w") && err.contains("../code/moved-away"), "{err}");
+        assert!(std::fs::symlink_metadata(&dst).is_err(), "a refusal leaves no clone");
+    }
+    #[test]
+    fn every_copy_command_copies_a_linked_source() {
+        let mut attempts = cow_attempts();
+        attempts.push(vec!["-r"]);
+        for attempt in attempts {
+            let tmp = TempDir::new().unwrap();
+            let real = project(&tmp);
+            let src = real_source(&link(&tmp, &real)).unwrap().unwrap();
+            let dst = tmp.path().join("dst");
+            clone_with(std::slice::from_ref(&attempt), &src, &dst).unwrap();
+            assert!(std::fs::symlink_metadata(&dst).unwrap().is_dir(), "{attempt:?}");
+            std::fs::write(dst.join("a.txt"), "edited").unwrap();
+            assert_untouched(&real);
+        }
+    }
+
+    #[test]
+    fn a_clone_that_is_still_a_link_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let real = project(&tmp);
+        let src = link(&tmp, &real);
+        let dst = tmp.path().join("dst");
+        let err = clone_with(&[vec!["-R", "-P"]], &src, &dst).unwrap_err().to_string();
+        assert!(std::fs::symlink_metadata(&dst).unwrap().file_type().is_symlink(), "precondition: cp copied the link");
+        assert!(err.contains("is a symlink, not a copy"), "{err}");
+        assert_untouched(&real);
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_opened_is_an_error_and_not_a_missing_one() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(real_source(&tmp.path().join("nothing")).unwrap(), None);
+        std::fs::write(tmp.path().join("file"), "x").unwrap();
+        let err = format!("{:#}", real_source(&tmp.path().join("file/below")).unwrap_err());
+        assert!(err.contains("opening the source folder"), "{err}");
+        let at = tmp.path().join("loop");
+        std::os::unix::fs::symlink("loop", &at).unwrap();
+        let err = format!("{:#}", real_source(&at).unwrap_err());
+        assert!(err.contains("is a symlink to loop"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_copy_names_the_first_and_the_last_attempt() {
+        let tmp = TempDir::new().unwrap();
+        let attempts = [vec!["--no-such-option-1"], vec!["--no-such-option-2"]];
+        let err = format!("{:#}", clone_with(&attempts, &project(&tmp), &tmp.path().join("dst")).unwrap_err());
+        assert!(err.contains("first attempt: cp [\"--no-such-option-1\"]"), "{err}");
+        assert!(err.contains("last attempt:  cp [\"--no-such-option-2\"]"), "{err}");
     }
 }
