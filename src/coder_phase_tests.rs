@@ -2789,17 +2789,21 @@ edit loop detected on src/widget.rs in an earlier dispatch
     fn a_mission_abort_keeps_the_unsaved_work_of_a_phase_that_ended_by_itself_first() {
         type End = fn(&str) -> Result<crew::types::Phase>;
         let ends: [(&str, End); 2] = [("completed", crew::lifecycle::phase_complete), ("failed", crew::lifecycle::phase_abandon)];
-        for (how, end) in ends {
+        for ((how, end), committed) in ends.into_iter().flat_map(|e| [(e, false), (e, true)]) {
             let _g = CrewEnvGuard::new();
             let f = PlantedWorktree::new();
             seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
             std::fs::write(f.wt.join("work"), "x").unwrap();
+            if committed {
+                darkmux_types::host_git::fixture::git(&f.wt, &["add", "work"]);
+                darkmux_types::host_git::fixture::git(&f.wt, &["commit", "-q", "-m", "work"]);
+            }
             let (m, read_running) = load_mission_and_phases("m").unwrap();
             end("p1").unwrap();
             let _cwd = CwdGuard::enter(&f.repo);
             terminate(&m, read_running, MissionTerminal::Abort, None);
             assert_eq!(mission_status_now("m"), crew::types::MissionStatus::Aborted);
-            assert!(f.wt.join("work").exists() && f.branch_exists("phase"), "{how} by itself, and its work was deleted");
+            assert!(f.wt.join("work").exists() && f.branch_exists("phase"), "{how} by itself, and its work was deleted (committed: {committed})");
         }
 
         let _g = CrewEnvGuard::new();
