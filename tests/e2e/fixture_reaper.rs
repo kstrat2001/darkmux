@@ -139,7 +139,13 @@ fn registry_file_name(owner_pid: u32, nanos: u128) -> String {
 
 /// The manifest's own `target/`, so a lane run and an ordinary run sweep each other's leftovers. Why: #3953.
 fn registry_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/.e2e-fixtures")
+    registry_dir_for(std::fs::read_link("/proc/self/ns/pid").ok().as_deref())
+}
+
+/// One per PID namespace: a live owner in another one reads as dead. Why: #3710.
+fn registry_dir_for(pid_namespace: Option<&Path>) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/.e2e-fixtures");
+    pid_namespace.map_or(dir.clone(), |ns| dir.join(ns))
 }
 
 /// Returns how many processes it signaled.
@@ -699,6 +705,13 @@ mod tests {
             "two FixtureGroups armed in the same microsecond of the same process got the same \
              registry path, so each can delete the other's live record (#2716)"
         );
+    }
+
+    #[test]
+    fn a_sweep_never_judges_a_record_from_another_pid_namespace() {
+        let (one, two) = (Path::new("pid:[4026531836]"), Path::new("pid:[4026532201]"));
+        assert_ne!(registry_dir_for(Some(one)), registry_dir_for(Some(two)));
+        assert!(registry_dir_for(Some(one)).starts_with(registry_dir_for(None)));
     }
 
     #[test]

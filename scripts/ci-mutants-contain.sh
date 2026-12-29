@@ -8,9 +8,10 @@
 #
 # A mutant can signal every process with `kill(-1)`, lose the kill that ends a
 # forking child, or allocate forever. So each test gets its own PID namespace,
-# which ends with it; 4 GiB of data per process (not RLIMIT_AS, since glibc
-# reserves address space it never uses); and the first place in line when memory
-# runs out. The group bounds the sum of all of them, all but 3 GiB of the runner.
+# which ends with it, and its own $TMPDIR; 4 GiB of data per process (not
+# RLIMIT_AS, since glibc reserves address space it never uses); and the first
+# place in line when memory runs out. The group bounds the sum of all of them,
+# all but 3 GiB of the runner.
 set -euo pipefail
 
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -25,15 +26,33 @@ fail() {
 
 run() {
   echo 1000 > /proc/self/oom_score_adj
-  # The inner `sh` is the namespace's PID 1, so the test itself is not.
+  TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/t-XXXXXX")
+  export TMPDIR
+  # The inner `sh` is the namespace's PID 1, so the test itself is not. `setsid`:
+  # a session or group led from outside the namespace reads as 0 inside it.
   exec unshare --user --map-current-user --pid --fork --kill-child --mount-proc \
-    sh -c 'prlimit --data='"$CAP"' -- "$@"; exit $?' sh "$@"
+    sh -c 'setsid prlimit --data='"$CAP"' -- "$@"; code=$?; rm -rf "$TMPDIR"; exit $code' sh "$@"
 }
 
 join() {
   echo "$PPID" | sudo tee "$GROUP/cgroup.procs" > /dev/null
   grep -q "/${GROUP##*/}\$" "/proc/$PPID/cgroup" || fail "the step's shell did not join $GROUP"
   echo "memory group: $(cat "$GROUP/memory.max") bytes for this step" >&2
+}
+
+# Every test is pid 2 of its own namespace and cannot see the others, so state
+# named by pid, or swept because its owner looks dead, must not be shared.
+prove_apart() {
+  local tests=() name
+  mkdir "$1"
+  for name in one two; do
+    TMPDIR=$1 "$SELF" run sh -c 'touch "$TMPDIR/$1"; sleep 1; [ "$(ls "$TMPDIR")" = "$1" ]' sh "$name" &
+    tests+=($!)
+  done
+  wait "${tests[0]}" && wait "${tests[1]}" || fail "two tests at once share a temp directory"
+  rmdir "$1" || fail "a test left its temp directory behind"
+  "$SELF" run python3 -c 'import os, sys; sys.exit(min(os.getsid(0), os.getpgid(0)) < 1)' \
+    || fail "a test's session or process group is outside its namespace"
 }
 
 prove() {
@@ -57,6 +76,8 @@ prove() {
   sleep 0.5
   after=$(wc -c < "$dir/beat")
   [ "$before" = "$after" ] || fail "a process a test left behind is still running"
+
+  prove_apart "$dir/tmp"
 
   if "$SELF" run python3 -c "bytearray($CAP)" 2> /dev/null; then
     fail "a test allocated more than its cap"

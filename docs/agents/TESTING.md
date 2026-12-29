@@ -37,6 +37,9 @@ only macOS compiles is mutated nowhere (each plan lists it), and `runtime/` and
 the bundler are mutated only on the lines a PR changes. Each mutated test runs
 in its own process namespace with a memory cap (`scripts/ci-mutants-contain.sh`),
 so a mutant cannot signal the runner, outlive its test or take all the memory.
+In there every test is pid 2 and sees no other test's process, so each also gets
+its own `$TMPDIR`. A test that shares any other directory between processes must
+not name files in it by pid, or delete what a dead-looking owner left.
 
 The state between nights is `state.json` on the `mutation-sweep` branch. Until a
 sweep records one, `SWEEP_SEED` in `quality.yml` is the starting commit. To test
