@@ -3533,6 +3533,20 @@ mod tests {
         assert_eq!(steps["made-step"].status, NodeStatus::Complete, "what happened stays recorded");
     }
 
+    /// A cleanup step of an aborted phase still sums up what its own phase completed. Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_step_of_an_aborted_phase_still_reads_what_its_own_phase_completed() {
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let (mut tasks, steps) = work_that_needs_an_earlier_phase();
+        crate::step_stop::tests::abort_phase(&crate::test_run(), "p1");
+        for (phase, expected) in [("p1", "/the/worktree"), ("p2", "the operator aborted the phase of `made`")] {
+            tasks.get_mut("either").unwrap().phase_id = phase.to_string();
+            let inputs = step_inputs(&crate::test_run(), &steps["either-step"], &tasks["either"], &tasks, &steps);
+            assert!(inputs["made"].contains(expected), "{phase}: {inputs:?}");
+        }
+    }
+
     fn run_gated(
         tasks: &BTreeMap<String, Task>,
         steps: &mut BTreeMap<String, Step>,
