@@ -1007,16 +1007,15 @@ impl Teardown<'_> {
             root,
             wt,
         };
-        let branch = match what_is_at(&git.root, &git.wt) {
+        let at = what_is_at(&git.root, &git.wt);
+        if let Some(why) = git.why_left(&at, writing) {
+            return git.leave_alone(&why);
+        }
+        let branch = match at {
             AtPath::Nothing if git.record == WorktreeRecord::NotMade || git.branch.is_none() => return Found::Nothing,
             AtPath::Nothing => git.tear_down_branch(writing),
-            AtPath::NotOurs(why) => return git.leave_alone(writing.unwrap_or(&why)),
-            AtPath::Ours { admin, git_replaced } => {
-                if let Some(why) = git.why_left(&admin, git_replaced, writing) {
-                    return git.leave_alone(&why);
-                }
-                git.tear_down_worktree(&admin, git_replaced)
-            }
+            AtPath::NotOurs(why) => return git.leave_alone(&why),
+            AtPath::Ours { admin, git_replaced } => git.tear_down_worktree(&admin, git_replaced),
         };
         let branch = branch.unwrap_or_else(|| conventions_branch(phase, self.mission, self.conv));
         Found::Ours { branch, worktree: git.wt.display().to_string() }
@@ -1050,10 +1049,15 @@ struct PhaseGit {
 }
 
 impl PhaseGit {
-    /// Why the worktree must stay. A launch that still runs comes first: only once it is gone do the records say what it
-    /// left. Why: #3763.
-    fn why_left(&self, admin: &Path, git_replaced: bool, writing: Option<&str>) -> Option<String> {
-        writing.map(String::from).or_else(|| self.not_proven(admin, git_replaced))
+    /// Why what is at the path must stay. A launch that still runs comes first: only once it is gone do git and the
+    /// records say what it left. Why: #3763.
+    fn why_left(&self, at: &AtPath, writing: Option<&str>) -> Option<String> {
+        let writing = writing.map(String::from);
+        match at {
+            AtPath::Nothing => None,
+            AtPath::NotOurs(why) => writing.or_else(|| Some(why.clone())),
+            AtPath::Ours { admin, git_replaced } => writing.or_else(|| self.not_proven(admin, *git_replaced)),
+        }
     }
 
     /// Why the records do not prove the worktree at `admin` is this phase's; `None` when they do. A phase still open

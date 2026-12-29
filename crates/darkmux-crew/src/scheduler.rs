@@ -4709,23 +4709,27 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn an_abort_before_a_waves_model_loads_loads_nothing() {
-        let _state = darkmux_types::test_isolation::IsolatedState::new();
-        let loads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let config = json!({ "model": "map-model", "user_template": "check {item}", "n_ctx": 8000, "collection": ["x"] });
-        let (tasks, mut steps) = graph(vec![kinded_step("map", "dispatch.map", config, &[])]);
-        let (loads_for_factory, phase) = (loads.clone(), tasks["map"].phase_id.clone());
-        let factory = move || -> Box<dyn ModelHost> {
-            crate::step_stop::tests::abort_phase(&crate::test_run(), &phase);
-            Box::new(RecordingHost { loads: loads_for_factory.clone(), residents: vec![] })
-        };
-        let facts = Facts { budget: darkmux_gestalt::Budget { max_darkmux_bytes: Some(20_000_000_000) }, ..Default::default() };
-        let est = FixedEstimator(BTreeMap::from([("map-model".to_string(), 5_000_000_000)]));
-        run_step_graph(&crate::test_run(), &mut steps, &tasks, &StepKindRegistry::with_builtins(), &facts, &est, &factory,
-            &mut |_r| {}, &mut |_s| {}, None, None, &[]).unwrap();
-        assert!(loads.lock().unwrap().is_empty(), "no model loads for an aborted phase");
-        let map = &steps["map-step"];
-        assert_eq!((map.status, map.stop_reason.as_deref()), (NodeStatus::Abandoned, Some("darkmux mission abort --phase")));
-        assert!(map.output.as_deref().unwrap().contains("was not loaded"), "{:?}", map.output);
+        for aborted in ["p1", "earlier"] {
+            let _state = darkmux_types::test_isolation::IsolatedState::new();
+            let loads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let config = json!({ "model": "map-model", "user_template": "check {item}", "n_ctx": 8000, "collection": ["x"] });
+            let (mut needed, mut done) = task_and_step("needed", &[]);
+            (needed.phase_id, done.status, done.output) = ("earlier".to_string(), NodeStatus::Complete, Some("x".to_string()));
+            let (tasks, mut steps) = graph(vec![(needed, done), kinded_step("map", "dispatch.map", config, &["needed"])]);
+            let loads_for_factory = loads.clone();
+            let factory = move || -> Box<dyn ModelHost> {
+                crate::step_stop::tests::abort_phase(&crate::test_run(), aborted);
+                Box::new(RecordingHost { loads: loads_for_factory.clone(), residents: vec![] })
+            };
+            let facts = Facts { budget: darkmux_gestalt::Budget { max_darkmux_bytes: Some(20_000_000_000) }, ..Default::default() };
+            let est = FixedEstimator(BTreeMap::from([("map-model".to_string(), 5_000_000_000)]));
+            run_step_graph(&crate::test_run(), &mut steps, &tasks, &StepKindRegistry::with_builtins(), &facts, &est, &factory,
+                &mut |_r| {}, &mut |_s| {}, None, None, &[]).unwrap();
+            assert_eq!(*loads.lock().unwrap(), Vec::<String>::new(), "{aborted}");
+            let step = &steps["map-step"];
+            assert_eq!((step.status, step.stop_reason.as_deref()), (NodeStatus::Abandoned, Some("darkmux mission abort --phase")), "{aborted}");
+            assert!(step.output.as_deref().unwrap().contains("was not loaded"), "{:?}", step.output);
+        }
     }
 
     /// (#3514) Planned against this machine, this wave would be `wont_fit` on a small CI runner.

@@ -2386,8 +2386,9 @@ edit loop detected on src/widget.rs in an earlier dispatch
                 ended_here: true,
                 by_request: true,
             };
-            assert_eq!(git.why_left(&f.admin, false, Some("its launch is still running")).as_deref(), Some("its launch is still running"));
-            git.why_left(&f.admin, false, None).unwrap()
+            let at = AtPath::Ours { admin: f.admin.clone(), git_replaced: false };
+            assert_eq!(git.why_left(&at, Some("its launch is still running")).as_deref(), Some("its launch is still running"));
+            git.why_left(&at, None).unwrap()
         };
         let command = delete_command(&f.repo, &f.wt, Some("phase"), false);
         assert!(why(LONG_AGO, crew::types::NodeStatus::Abandoned).contains(&command));
@@ -2706,7 +2707,12 @@ edit loop detected on src/widget.rs in an earlier dispatch
     #[serial_test::serial]
     fn only_an_abort_that_ends_a_phase_waits_for_the_launch() {
         use MissionTerminal::{Abort, Finalize};
-        for (kind, status) in [(Abort, PhaseStatus::Complete), (Finalize, PhaseStatus::Running)] {
+        let cases = [
+            (Abort, PhaseStatus::Complete, PhaseStatus::Complete),
+            (Abort, PhaseStatus::Complete, PhaseStatus::Running),
+            (Finalize, PhaseStatus::Running, PhaseStatus::Running),
+        ];
+        for (kind, status, read) in cases {
             let _g = CrewEnvGuard::new();
             let f = PlantedWorktree::new();
             seed_worktree_phase(&f, status, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
@@ -2714,9 +2720,9 @@ edit loop detected on src/widget.rs in an earlier dispatch
             let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
             let stop_wait = std::time::Duration::from_secs(60);
             let began = std::time::Instant::now();
-            Teardown { root: Some(&f.repo), mission: &m, conv: None, kind, stop_wait }.run(&[phase("p1", "m", status)], || {});
-            assert!(began.elapsed() < stop_wait / 2, "{status:?}: it waited");
-            assert!(f.wt.exists() && f.branch_exists("phase"), "{status:?}: the launch still runs");
+            Teardown { root: Some(&f.repo), mission: &m, conv: None, kind, stop_wait }.run(&[phase("p1", "m", read)], || {});
+            assert!(began.elapsed() < stop_wait / 2, "{status:?}, read as {read:?}: it waited");
+            assert!(f.wt.exists() && f.branch_exists("phase"), "{status:?}, read as {read:?}: the launch still runs");
         }
     }
 
@@ -2822,6 +2828,42 @@ edit loop detected on src/widget.rs in an earlier dispatch
         drop(launch);
         close_without_its_launch("m");
         assert_eq!(mission_status_now("m"), Finalized);
+
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        let launch = crew::lifecycle::hold_launch_lock("m").unwrap().unwrap();
+        let _cwd = CwdGuard::enter(&f.repo);
+        let while_it_ran = std::thread::scope(|s| {
+            let ending = s.spawn(move || {
+                while phase_status_now("p1") != PhaseStatus::Abandoned {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let status = mission_status_now("m");
+                drop(launch);
+                status
+            });
+            abort("m", Some("p1")).unwrap();
+            ending.join().unwrap()
+        });
+        assert_eq!((while_it_ran, mission_status_now("m")), (Active, Finalized), "it closed the mission once the launch had gone");
+    }
+
+    /// git has not registered the worktree yet, so the folder there reads as another's. Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_folder_git_does_not_know_yet_is_left_to_the_launch_that_still_runs() {
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Running, FAR_FUTURE)));
+        assert!(matches!(what_is_at(&f.repo, &f.wt), AtPath::Ours { .. }));
+        std::fs::remove_file(f.admin.join("gitdir")).unwrap();
+        let at = what_is_at(&f.repo, &f.wt);
+        let git = |record| PhaseGit { root: f.repo.clone(), wt: f.wt.clone(), record, branch: None, ended_here: true, by_request: true };
+        let why = |writing| git(worktree_record("m", "p1")).why_left(&at, writing).unwrap();
+        assert_eq!(why(Some("its launch is still running")), "its launch is still running");
+        assert!(why(None).contains("has no worktree registered"), "{}", why(None));
     }
 
     /// Why: #3743.
