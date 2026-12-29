@@ -600,7 +600,8 @@ pub struct DispatchEndPayload {
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub error: Option<String>,
     /// On a `dispatch.error` only: the operator's stop that ended the execution, named (`SIGINT`,
-    /// `SIGTERM`, `SIGHUP`, or `interrupted` when a host raised its own interrupt). Present
+    /// `SIGTERM`, `SIGHUP`, `darkmux mission abort`, `darkmux mission abort --phase`, or
+    /// `interrupted` when a host raised its own interrupt). Present
     /// means the operator stopped it, the way a `budget.stop` that names a reason does: the
     /// lifecycle rule (`ui/src/lib/lifecycle.ts`, `crates/darkmux-serve/src/run_lifecycle.rs`)
     /// reads it as abandoned, aborted, never as an error. Absent (every terminal written before

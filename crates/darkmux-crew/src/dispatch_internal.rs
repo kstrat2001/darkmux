@@ -2805,10 +2805,10 @@ pub(crate) fn remote_chat_completion(
             );
             darkmux_types::interrupt::sleep(std::time::Duration::from_secs(delay));
         }
-        if darkmux_types::interrupt::is_set() {
-            let shown = darkmux_types::url_authority::redact_url(url);
-            anyhow::bail!("{}: the request to {shown} was not sent", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
-        }
+        crate::step_stop::bail_if_stopped(&format!(
+            "the request to {} was not sent",
+            darkmux_types::url_authority::redact_url(url)
+        ))?;
         let attempt = remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut());
         match attempt.map_err(|e| without_key(e, &key)) {
             Ok(v) => return Ok(v),
@@ -3087,9 +3087,8 @@ fn failed_curl_exit(
     // breaking. A successful reply is never reclassified.
     if darkmux_types::interrupt::is_set() && !out.status.success() {
         return Some(HostedCallError::Other(anyhow!(
-            "hosted dispatch {} (SIGINT/SIGTERM/SIGHUP): \
-             the request to {shown} was killed mid-flight",
-            darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL
+            "hosted dispatch {}: the request to {shown} was killed mid-flight",
+            stopped_by()
         )));
     }
     if out.status.success() {
@@ -4009,6 +4008,13 @@ fn terminal_payload(exit_code: i32, payload: DispatchEndPayload) -> (darkmux_flo
     }
 }
 
+fn stopped_by() -> String {
+    match darkmux_types::interrupt::interrupted_by() {
+        signal @ darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL => format!("{signal} (SIGINT/SIGTERM/SIGHUP)"),
+        abort => abort.to_string(),
+    }
+}
+
 /// (#2131) Gated on a failed exit: both signals are sticky and must not turn a clean exit into an interrupt.
 fn run_was_killed(local_stop: &DispatchStop, exited_cleanly: bool) -> bool {
     !exited_cleanly && (darkmux_types::interrupt::is_set() || local_stop.is_requested())
@@ -4024,10 +4030,7 @@ fn killed_mid_run_error(sandbox: &darkmux_sandbox::SandboxHandle, local_stop: &D
     let dispatch = if sandbox.backend.on_host() { "darkmux-runtime dispatch" } else { "darkmux-runtime container dispatch" };
     match (darkmux_types::interrupt::is_set(), local_stop.reason()) {
         (false, Some(reason)) => anyhow!("{dispatch} was stopped ({reason}) : {what} was {ended} mid-run"),
-        _ => anyhow!(
-            "{dispatch} {} (SIGINT/SIGTERM/SIGHUP): {what} was {ended} mid-run",
-            darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL
-        ),
+        _ => anyhow!("{dispatch} {}: {what} was {ended} mid-run", stopped_by()),
     }
 }
 
@@ -4844,9 +4847,7 @@ pub(crate) fn palette_is_read_only(palette: &crate::types::ToolPalette) -> bool 
 
 pub fn dispatch(mut opts: DispatchOpts) -> Result<DispatchResult> {
     // A stopped run starts nothing and opens no `dispatch.start`; every host-side caller comes through here.
-    if darkmux_types::interrupt::is_set() {
-        bail!("{}: the dispatch of role `{}` did not start", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL, opts.role_id);
-    }
+    crate::step_stop::bail_if_stopped(&format!("the dispatch of role `{}` did not start", opts.role_id))?;
     // (#2947) Bad enum config refuses first, for every host-side dispatch. Not gated on `skip_preflight`: a bad value
     // is not a stale probe result.
     crate::user_files::preflight_with(darkmux_types::config_enum::Scope::Dispatch, opts.config_path.as_deref())?;
@@ -7918,9 +7919,9 @@ impl DispatchSampler {
 
     /// Checked on every tick, so an abort reaches a dispatch any pause has parked. Why: #3763.
     fn check_run_stop(&self, records: &SamplerRecords) {
-        if let Some(reason) =
-            crate::budget::run_abort_reason(records.session.mission_id(), records.phase_id.as_deref())
-        {
+        use crate::budget::run_abort_reason;
+        let own = run_abort_reason(records.session.mission_id(), records.phase_id.as_deref());
+        if let Some(reason) = own.or_else(|| crate::step_stop::of_this_step(run_abort_reason)) {
             self.local_stop.request(reason);
         }
     }

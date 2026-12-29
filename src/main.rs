@@ -1070,6 +1070,8 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     // Why: #2262.
     crate::launch_guard::arm();
     let _reap_watchdog = crate::launch_guard::spawn_reap_watchdog();
+    let session = opts.session.clone();
+    let _abort_watcher = crate::launch_guard::spawn_abort_watcher(session.mission_id());
 
     // The local half runs as a crew of one through the mission scheduler, closing a residency-lease bypass.
     // Why: #1509, #1487.
@@ -1077,6 +1079,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
         Ok(r) => r,
         Err(e) => {
             print_refusal_envelope(json, &e);
+            crate::launch_guard::note_mission_abort(session.mission_id());
             // A signal-ended dispatch exits 130, as `mission launch` does; `report_*` so the message prints first.
             // Why: #2462.
             crate::launch_guard::report_reap_and_exit_on_signal(&e);

@@ -162,7 +162,7 @@ pub fn run_bounded(cmd: Command, timeout: Duration) -> Bounded {
 
 pub fn run_bounded_with_cuts(cmd: Command, timeout: Duration) -> (Bounded, OutputCut) {
     // (#3074) A signal that landed before this spawn must stop the command from ever starting.
-    if darkmux_types::interrupt::is_set() {
+    if crate::step_stop::is_stopped() {
         return (Bounded::Interrupted, OutputCut::default());
     }
     spawn_and_poll(cmd, timeout, OUTPUT_CAP_BYTES)
@@ -170,7 +170,7 @@ pub fn run_bounded_with_cuts(cmd: Command, timeout: Duration) -> (Bounded, Outpu
 
 /// (#3740) For a caller that must read a long but bounded listing whole.
 pub fn run_bounded_capped(cmd: Command, timeout: Duration, cap: usize) -> (Bounded, OutputCut) {
-    if darkmux_types::interrupt::is_set() {
+    if crate::step_stop::is_stopped() {
         return (Bounded::Interrupted, OutputCut::default());
     }
     spawn_and_poll(cmd, timeout, cap)
@@ -178,7 +178,7 @@ pub fn run_bounded_capped(cmd: Command, timeout: Duration, cap: usize) -> (Bound
 
 /// Also whether the command began: it was spawned and its stdout opens with `opening`. Why: #3861.
 pub fn run_bounded_opening(cmd: Command, timeout: Duration, opening: &str) -> (Bounded, bool) {
-    if darkmux_types::interrupt::is_set() {
+    if crate::step_stop::is_stopped() {
         return (Bounded::Interrupted, false);
     }
     let ((ran, _), drains) = spawn_and_watch(cmd, timeout, OUTPUT_CAP_BYTES);
@@ -254,7 +254,7 @@ fn poll_child(child: &mut std::process::Child, pid: u32, timeout: Duration, drai
             // Unwaitable (already reaped by something else): treat it as finished rather than spinning forever.
             Err(e) => return (Bounded::SpawnFailed(e), OutputCut::default()),
         }
-        if let Some(stopped) = stop_reason(darkmux_types::interrupt::is_set(), started.elapsed(), timeout) {
+        if let Some(stopped) = stop_reason(crate::step_stop::is_stopped_lately(), started.elapsed(), timeout) {
             kill_group(pid);
             let _ = child.wait();
             sweep_group(pid);
@@ -350,6 +350,29 @@ mod tests {
         let out = run_bounded(Command::new("/nonexistent/darkmux-3074"), Duration::from_secs(5));
         darkmux_types::interrupt::reset_for_test();
         assert!(matches!(out, Bounded::Interrupted), "got {out:?}");
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_of_its_phase_stops_a_running_command_and_starts_no_other() {
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let run_id = crate::test_run();
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            crate::step_stop::tests::abort_phase(&crate::test_run(), "p1");
+        });
+        crate::step_stop::within(&run_id, "p1", || {
+            let running = run_bounded(sh("sleep 30"), Duration::from_secs(20));
+            assert!(matches!(running, Bounded::Interrupted), "got {running:?}");
+            let (absent, wait) = (|| Command::new("/nonexistent/darkmux-3763"), Duration::from_secs(5));
+            let next = [
+                run_bounded(absent(), wait),
+                run_bounded_capped(absent(), wait, 1024).0,
+                run_bounded_opening(absent(), wait, "x").0,
+            ];
+            assert!(next.iter().all(|ran| matches!(ran, Bounded::Interrupted)), "got {next:?}");
+        });
     }
 
     fn sh(command: &str) -> Command {

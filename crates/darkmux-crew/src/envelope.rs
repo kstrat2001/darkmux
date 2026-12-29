@@ -260,10 +260,11 @@ fn classify_phase_refusal(
     }
 }
 
-/// Benign only when already `Finalized`; anything else, an unreadable mission included, is drift (#1433).
+/// Benign when already ended: [`follow_abort`] makes the envelope agree with an `Aborted` mission. Anything else, an
+/// unreadable mission included, is drift (#1433).
 fn classify_mission_close_refusal(current: Option<MissionStatus>) -> FinalizeRefusal {
     match current {
-        Some(MissionStatus::Finalized) => FinalizeRefusal::Benign,
+        Some(MissionStatus::Finalized | MissionStatus::Aborted) => FinalizeRefusal::Benign,
         _ => FinalizeRefusal::Drift,
     }
 }
@@ -279,7 +280,43 @@ fn missing_machine_uid_warning(emitted: &crate::records_emitted::RecordsEmitted)
 }
 
 pub fn finalize_mission(envelope: &MissionEnvelope) {
-    finalize_mission_with_payload(envelope, None)
+    finalize_mission_with_payload(envelope, None);
+}
+
+/// What `darkmux mission abort` recorded is how the run ended, whatever the launch had concluded by itself. Why: #3158.
+fn follow_abort(envelope: &mut MissionEnvelope) {
+    let stop = crate::step_stop::aborted(Some(&envelope.mission_id), None);
+    if let Some(stop) = stop {
+        follow_mission_abort(envelope, stop);
+    }
+    let mission_id = &envelope.mission_id;
+    let cut = envelope.phases.iter_mut().filter(|p| phase_was_cut(mission_id, p, stop.is_some()));
+    for phase in cut {
+        phase.outcome = PhaseOutcomeKind::Abandoned;
+        phase.reason = Some("the operator aborted it (`darkmux mission abort`)".to_string());
+        if envelope.status == MissionOutcomeStatus::Clean {
+            envelope.status = MissionOutcomeStatus::Degraded;
+        }
+    }
+}
+
+fn follow_mission_abort(envelope: &mut MissionEnvelope, stop: &str) {
+    envelope.stop_reason.get_or_insert_with(|| stop.to_string());
+    if envelope.status != MissionOutcomeStatus::Error {
+        envelope.status = MissionOutcomeStatus::Error;
+        envelope.outcome = None;
+        envelope.reason = Some(format!("the operator aborted the mission (`{stop}`)"));
+    }
+}
+
+/// An abort of the mission ends every phase that had not ended yet. Why: #3158.
+fn phase_was_cut(mission_id: &str, phase: &PhaseOutcome, mission_aborted: bool) -> bool {
+    let went_on = matches!(phase.outcome, PhaseOutcomeKind::Complete | PhaseOutcomeKind::Degraded);
+    went_on && match crate::budget::status_at(&lifecycle::phase_path(mission_id, &phase.phase_id)).as_deref() {
+        Some("abandoned") => true,
+        Some("planned" | "running") => mission_aborted,
+        _ => false,
+    }
 }
 
 /// A non-clean ending while the operator stopped this process is that stop (the same decider `run.error` uses).
@@ -289,14 +326,23 @@ fn stamp_operator_stop(envelope: &mut MissionEnvelope) {
     }
 }
 
+fn end_run(envelope: &mut MissionEnvelope, close: impl FnOnce(&MissionEnvelope)) {
+    follow_abort(envelope);
+    stamp_operator_stop(envelope);
+    close(envelope);
+    // An abort that landed during the close refused it, so it is read once more. Why: #3158.
+    follow_abort(envelope);
+}
+
 /// (#2301) The generic launcher promotes its last phase's last JSON-object output to the `mission close` payload;
-/// a `None` payload is byte-identical to [`finalize_mission`].
-pub fn finalize_mission_with_payload(envelope: &MissionEnvelope, payload: Option<serde_json::Value>) {
+/// a `None` payload is byte-identical to [`finalize_mission`]. Returns the envelope as saved.
+pub fn finalize_mission_with_payload(envelope: &MissionEnvelope, payload: Option<serde_json::Value>) -> MissionEnvelope {
     // (#2421) Owned so `records_emitted` can be attached before the save; nothing else changes.
     let mut envelope = envelope.clone();
-    stamp_operator_stop(&mut envelope);
-    drive_phases(&envelope);
-    close_mission(&envelope, payload);
+    end_run(&mut envelope, |ending| {
+        drive_phases(ending);
+        close_mission(ending, payload);
+    });
 
     // (#2421) Always attached; an unloadable mission degrades to an all-zero block plus a named warning.
     let (records_emitted, records_emitted_warnings) = records_emitted_block(&envelope.mission_id);
@@ -306,6 +352,7 @@ pub fn finalize_mission_with_payload(envelope: &MissionEnvelope, payload: Option
     envelope.records_emitted = Some(records_emitted);
 
     let _ = lifecycle::save_envelope(&envelope.mission_id, &envelope);
+    envelope
 }
 
 fn drive_phases(envelope: &MissionEnvelope) {
@@ -503,7 +550,7 @@ mod tests {
         );
         assert_eq!(
             classify_mission_close_refusal(Some(MissionStatus::Aborted)),
-            FinalizeRefusal::Drift
+            FinalizeRefusal::Benign
         );
         assert_eq!(classify_mission_close_refusal(None), FinalizeRefusal::Drift);
     }
@@ -590,6 +637,73 @@ mod tests {
         assert_eq!(degraded.as_deref(), Some("SIGTERM"), "a crew-of-one dispatch the stop cut short (a non-zero exit) is Degraded");
         assert_eq!(clean, None, "a clean end is never a stop");
         assert_eq!(bound, None, "the run's own bound is not the operator's stop");
+    }
+
+    /// Why: #3158.
+    #[serial_test::serial]
+    #[test]
+    fn an_abort_the_launch_never_noticed_still_decides_the_envelope() {
+        let _g = CrewGuard::new();
+        seed_mission("m1");
+        seed_phase("m1", "p1");
+        seed_phase("m1", "p2");
+        lifecycle::phase_complete("p1").unwrap();
+        let _its_phases_are_still_open = lifecycle::mission_abort_begin("m1").unwrap();
+        let saved = finalize_mission_with_payload(&MissionEnvelope::new("m1", MissionOutcomeStatus::Clean, &["p1", "p2"]), None);
+        assert_eq!(phase_status("m1", "p2"), PhaseStatus::Abandoned, "an open phase of an aborted mission is not completed");
+        assert_eq!((saved.status, saved.stop_reason.as_deref()), (MissionOutcomeStatus::Error, Some("darkmux mission abort")));
+        assert!(saved.reason.unwrap().contains("the operator aborted the mission"));
+        let outcomes: Vec<_> = saved.phases.iter().map(|p| p.outcome).collect();
+        assert_eq!(outcomes, [PhaseOutcomeKind::Complete, PhaseOutcomeKind::Abandoned], "each as its phase file says");
+        assert_eq!(lifecycle::load_envelope("m1").unwrap().unwrap().status, MissionOutcomeStatus::Error);
+        assert_eq!(mission_status("m1"), MissionStatus::Aborted);
+
+        let mut errored = MissionEnvelope::new("m1", MissionOutcomeStatus::Error, &[]);
+        errored.reason = Some("its own reason".into());
+        let saved = finalize_mission_with_payload(&errored, None);
+        assert_eq!((saved.reason.as_deref(), saved.stop_reason.as_deref()), (Some("its own reason"), Some("darkmux mission abort")));
+    }
+
+    /// Why: #3158.
+    #[serial_test::serial]
+    #[test]
+    fn an_abort_that_lands_while_the_run_closes_still_decides_the_envelope() {
+        let _g = CrewGuard::new();
+        seed_mission("m1");
+        let mut envelope = MissionEnvelope::new("m1", MissionOutcomeStatus::Clean, &[]);
+        end_run(&mut envelope, |closing| {
+            assert_eq!(closing.status, MissionOutcomeStatus::Clean, "nothing had aborted it yet");
+            lifecycle::mission_abort_begin("m1").unwrap().finish();
+            close_mission(closing, None);
+        });
+        assert_eq!((envelope.status, envelope.stop_reason.as_deref()), (MissionOutcomeStatus::Error, Some("darkmux mission abort")));
+        assert_eq!(mission_status("m1"), MissionStatus::Aborted, "the close does not overwrite the abort");
+        let mut late = MissionEnvelope::new("m1", MissionOutcomeStatus::Clean, &[]);
+        end_run(&mut late, |closing| assert_eq!(closing.status, MissionOutcomeStatus::Error, "the close records the abort"));
+    }
+
+    /// Why: #3158.
+    #[serial_test::serial]
+    #[test]
+    fn an_aborted_phase_is_never_reported_complete_nor_its_run_clean() {
+        let _g = CrewGuard::new();
+        for (id, ran_to, reads) in [
+            ("m-clean", MissionOutcomeStatus::Clean, MissionOutcomeStatus::Degraded),
+            ("m-degraded", MissionOutcomeStatus::Degraded, MissionOutcomeStatus::Degraded),
+        ] {
+            seed_mission(id);
+            for phase in ["p1", "p2"] {
+                seed_phase(id, &format!("{id}-{phase}"));
+            }
+            let (p1, p2) = (format!("{id}-p1"), format!("{id}-p2"));
+            lifecycle::phase_abort(&p1).unwrap();
+            let saved = finalize_mission_with_payload(&MissionEnvelope::new(id, ran_to, &[&p1, &p2]), None);
+            assert_eq!((saved.status, saved.stop_reason), (reads, None), "{id}");
+            assert_eq!(saved.phases[0].outcome, PhaseOutcomeKind::Abandoned);
+            assert!(saved.phases[0].reason.as_deref().unwrap().contains("aborted"));
+            assert_eq!(saved.phases[1].outcome, PhaseOutcomeKind::Complete);
+            assert_eq!((phase_status(id, &p1), mission_status(id)), (PhaseStatus::Abandoned, MissionStatus::Finalized));
+        }
     }
 
     #[serial_test::serial]

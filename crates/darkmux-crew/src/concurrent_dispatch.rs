@@ -53,7 +53,8 @@ struct TrackOut<'a, T> {
     on_queued: &'a (dyn Fn(usize) + Sync),
 }
 
-/// Workers inherit the spawning thread's name so the env-read audit can attribute their reads. Why: #2632.
+/// Workers inherit the spawning thread's step and its name, so the env-read audit can attribute their reads.
+/// Why: #2632.
 pub(crate) fn spawn_scoped_named<'scope, 'env, F, T>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     f: F,
@@ -66,9 +67,10 @@ where
         .name()
         .unwrap_or("darkmux-worker")
         .to_string();
+    let step = crate::step_stop::current();
     std::thread::Builder::new()
         .name(name)
-        .spawn_scoped(scope, f)
+        .spawn_scoped(scope, || crate::step_stop::inherit(step, f))
         .expect("darkmux: failed to spawn scoped worker thread")
 }
 
@@ -82,12 +84,13 @@ where
         .name()
         .unwrap_or("darkmux-worker")
         .to_string();
+    let step = crate::step_stop::current();
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
             // (#2642) Counted inside the thread, never at the call site, so a failed spawn cannot leak an increment.
             let _counter_guard = DetachedThreadCounterGuard::new();
-            f()
+            crate::step_stop::inherit(step, f)
         })
         .expect("darkmux: failed to spawn worker thread")
 }
@@ -471,6 +474,7 @@ pub(crate) fn ensure_wave_loaded(
     utility_binding: Option<&str>,
     room: &crate::lms_room::ServerRoom<'_>,
 ) -> Result<()> {
+    crate::step_stop::bail_if_stopped("the wave's model was not loaded")?;
     let unique = collapse_duplicates(placements);
 
     // (#1487, #2651) Write this guard's lease before planning, so a concurrent reconcile sees it pinned early.
@@ -1016,6 +1020,24 @@ mod tests {
         fn drop(&mut self) {
             self.tracker.current.fetch_sub(1, Ordering::SeqCst);
         }
+    }
+
+    /// Why: #3763.
+    #[serial_test::serial]
+    #[test]
+    fn no_wave_loads_its_model_once_its_phase_was_aborted() {
+        let _env = LeaseTestEnv::new();
+        let est = FixedEstimator(BTreeMap::from([("m".to_string(), 1_000u64)]));
+        let mut host = MockHost::new().cataloged("m", 1_000);
+        let wave = [Placement { model_key: "m".into(), identifier: "darkmux:m".into(), min_ctx: 4_096, seat: "step:s".into() }];
+        let lease_guard = residency_lease::LeaseGuard::acquire();
+        crate::step_stop::tests::abort_phase(&crate::test_run(), "p1");
+        let mut load = || ensure_wave_loaded(&wave, &est, &mut host, &lease_guard, None);
+        let err = crate::step_stop::within(&crate::test_run(), "p1", &mut load).unwrap_err().to_string();
+        assert!(err.contains("darkmux mission abort --phase"), "{err}");
+        crate::step_stop::within(&crate::test_run(), "p2", &mut load).unwrap();
+        let loads = host.ops.iter().filter(|op| matches!(op, darkmux_gestalt::mock::HostOp::Load { .. })).count();
+        assert_eq!(loads, 1, "only the phase that goes on loads it: {:?}", host.ops);
     }
 
     #[serial_test::serial]

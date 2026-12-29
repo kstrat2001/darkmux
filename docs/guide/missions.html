@@ -209,8 +209,8 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close t
     <h2>Finish or abort</h2>
     <ul>
       <li><code>darkmux mission finalize &lt;mission-id&gt;</code> means success: open phases become <code>Complete</code>, and the worktrees and branches the mission made are deleted, except work found nowhere else.</li>
-      <li><code>darkmux mission abort &lt;mission-id&gt;</code> means it was dropped: open phases become <code>Abandoned</code>, a coder still running is stopped, and the worktrees and branches the mission made are deleted. For a phase that was still open, that includes unsaved work; the output says how many uncommitted files were lost and which commit the branch was at. A worktree you locked is kept.</li>
-      <li><code>darkmux mission abort &lt;mission-id&gt; --phase &lt;id&gt;</code> does that for one phase and leaves the rest of the mission alone.</li>
+      <li><code>darkmux mission abort &lt;mission-id&gt;</code> means it was dropped. Its launch stops: the step that is running is ended, no further step or model call starts, and open phases become <code>Abandoned</code>. The run reads as aborted, and the launch exits 130, as after Ctrl-C. Then the worktrees and branches the mission made are deleted. For a phase that was still open, that includes unsaved work; the output says how many uncommitted files were lost and which commit the branch was at. A worktree you locked is kept.</li>
+      <li><code>darkmux mission abort &lt;mission-id&gt; --phase &lt;id&gt;</code> does that for one phase and leaves the rest of the mission alone: the other phases go on, except a task that needs one of its steps. A call already sent to a hosted model is waited for, and its reply is not used. A launch that was still running then ends as <code>degraded</code>, or as aborted when it is a coder run or a single <code>darkmux dispatch</code>, which has no other phase.</li>
     </ul>
     <p>Either command also cleans up after a launch that already failed, and changes no recorded outcome. For a phase that has already ended, <code>abort</code> keeps what <code>finalize</code> keeps:</p>
     <ul>

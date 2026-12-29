@@ -967,7 +967,7 @@ pub struct MapItemResult {
 impl MapItemResult {
     /// Read as the item ends, so an item that failed before any stop keeps reading as failed.
     fn ended(self) -> Self {
-        Self { cut_by_stop: !self.ok && darkmux_types::interrupt::is_set(), ..self }
+        Self { cut_by_stop: !self.ok && crate::step_stop::is_stopped(), ..self }
     }
 }
 
@@ -1247,7 +1247,7 @@ impl DispatchMapStepKind {
         let temperature = call.temperature();
         let mut results: Vec<MapItemResult> = Vec::with_capacity(items.len());
         // A stop ends the map: no item starts after it, and the items it kept from starting are not run, never failed.
-        let not_stopped = |_: &(usize, &serde_json::Value)| !darkmux_types::interrupt::is_set();
+        let not_stopped = |_: &(usize, &serde_json::Value)| !crate::step_stop::is_stopped();
         for (index, item) in items.iter().enumerate().take_while(not_stopped) {
             let execution = &ExecutionId::mint();
             let records = ExecutionBookends {
@@ -1360,7 +1360,7 @@ impl MapRun {
             // The interrupt marker tells a stopped step from one that failed on its own.
             MapVerdict::Stopped { total, cut, not_run } => Err(anyhow!(
                 "{}: step `{step_id}` dispatch.map stopped with {not_run} of {total} item(s) not run and {cut} cut off",
-                darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL
+                crate::step_stop::interrupted_by()
             )),
             MapVerdict::AllFailed { total, first_error } => Err(anyhow!(
                 "step `{step_id}` dispatch.map: all {total} item(s) failed; first error: {first_error}"
@@ -1417,7 +1417,7 @@ impl<'a> StepBookend<'a> {
     fn close(&mut self, finished: darkmux_flow::FlowRecord) {
         self.on_abort = None;
         if let Some(c) = self.ctx {
-            c.emit(finished);
+            c.emit(crate::step_stop::naming_abort(finished));
         }
     }
 
@@ -1437,7 +1437,7 @@ impl<'a> StepBookend<'a> {
     fn emit_abort(&mut self) {
         if let (Some(mut rec), Some(c)) = (self.on_abort.take(), self.ctx) {
             rec.ts = darkmux_flow::ts_utc_now();
-            c.emit(rec.naming_operator_stop());
+            c.emit(crate::step_stop::naming_abort(rec.naming_operator_stop()));
         }
     }
 }
@@ -1551,7 +1551,7 @@ fn map_item_token_payload(
 const RETRY_ON_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(200);
 
 fn map_attempt_not_stopped() -> Result<()> {
-    darkmux_types::interrupt::bail_if_set("the dispatch.map item's next attempt was not sent")
+    crate::step_stop::bail_if_stopped("the dispatch.map item's next attempt was not sent")
 }
 
 /// (#3445) A cap hit with no answer fails the item; it is not the "dispatched, said nothing" empty success.
@@ -2276,27 +2276,34 @@ mod tests {
                 "s1",
             )
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = StepRunCtx::new(crate::test_run(), Some(tx), None, std::sync::Arc::new(crate::step_kinds::ArtifactBus::new()));
-        let bookend = StepBookend::new(
-            Some(&ctx),
-            rec(darkmux_flow::Payload::DispatchStart(DispatchStartPayload::default())),
-            rec(darkmux_flow::Payload::DispatchError(DispatchEndPayload::aborted(None))),
-        );
-        darkmux_types::interrupt::simulate_sigterm_for_test();
-        drop(bookend);
-        darkmux_types::interrupt::reset_for_test();
-        drop(ctx);
-        let stops: Vec<Option<String>> = rx
-            .into_iter()
-            .filter_map(|sig| match sig {
-                crate::step_kinds::WaveSignal::Record(darkmux_flow::FlowRecord {
-                    payload: Some(darkmux_flow::Payload::DispatchError(p)), ..
-                }) => Some(p.stop_reason),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stops, [Some("SIGTERM".to_string())]);
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let abort_phase = || crate::step_stop::tests::abort_phase(&crate::test_run(), "p1");
+        for (stop, named) in [
+            (&darkmux_types::interrupt::simulate_sigterm_for_test as &dyn Fn(), "SIGTERM"),
+            (&abort_phase, "darkmux mission abort --phase"),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = StepRunCtx::new(crate::test_run(), Some(tx), None, std::sync::Arc::new(crate::step_kinds::ArtifactBus::new()));
+            let bookend = StepBookend::new(
+                Some(&ctx),
+                rec(darkmux_flow::Payload::DispatchStart(DispatchStartPayload::default())),
+                rec(darkmux_flow::Payload::DispatchError(DispatchEndPayload::aborted(None))),
+            );
+            stop();
+            crate::step_stop::within(&crate::test_run(), "p1", || drop(bookend));
+            darkmux_types::interrupt::reset_for_test();
+            drop(ctx);
+            let stops: Vec<Option<String>> = rx
+                .into_iter()
+                .filter_map(|sig| match sig {
+                    crate::step_kinds::WaveSignal::Record(darkmux_flow::FlowRecord {
+                        payload: Some(darkmux_flow::Payload::DispatchError(p)), ..
+                    }) => Some(p.stop_reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops, [Some(named.to_string())]);
+        }
     }
     use std::sync::Arc;
     use serde_json::json;
@@ -5632,6 +5639,51 @@ mod tests {
                 let err = result.expect_err("a stopped map never ends as a success").to_string();
                 assert!(err.contains(marker) && err.contains("4 of 5 item(s) not run"), "{case}: {err}");
             }
+        }
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_of_its_phase_during_a_maps_first_call_sends_nothing_more() {
+        let run = crate::test_run();
+        for call_cut in [true, false] {
+            let _state = darkmux_types::test_isolation::IsolatedState::new();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&calls);
+            let ovr: MapDispatchOverride = Arc::new(move |_call: &OverrideDispatchCall<'_>| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::step_stop::tests::abort_phase(&crate::test_run(), "p1");
+                anyhow::ensure!(!call_cut, "the endpoint closed the connection");
+                Ok(crate::single_shot::SingleShotReply {
+                    content: "answer".into(),
+                    model: None,
+                    counts: Default::default(),
+                    finish_reason: None,
+                })
+            });
+            let config = json!({ "model": "m", "user_template": "check {item}", "collection": ["a", "b", "c"], "retry_on_error": 2 });
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = StepRunCtx::new(run.clone(), Some(tx), Some(ovr), Arc::new(crate::step_kinds::ArtifactBus::new()));
+            let result = crate::step_stop::within(&run, "p1", || {
+                DispatchMapStepKind.run(&map_step(config), &empty_task(), &BTreeMap::new(), &ctx)
+            });
+            drop(ctx);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "call cut: {call_cut}: no model call after the abort");
+            let err = result.expect_err("a stopped map never ends as a success").to_string();
+            let cut = format!("2 of 3 item(s) not run and {} cut off", usize::from(call_cut));
+            assert!(err.contains(&cut) && err.contains("`darkmux mission abort --phase`"), "{err}");
+            let stops: Vec<Option<String>> = rx
+                .into_iter()
+                .filter_map(|sig| match sig {
+                    crate::step_kinds::WaveSignal::Record(darkmux_flow::FlowRecord {
+                        payload: Some(darkmux_flow::Payload::DispatchError(p)), ..
+                    }) => Some(p.stop_reason),
+                    _ => None,
+                })
+                .collect();
+            let expected = if call_cut { vec![Some("darkmux mission abort --phase".to_string())] } else { vec![] };
+            assert_eq!(stops, expected, "the call the abort cut off names it");
         }
     }
 

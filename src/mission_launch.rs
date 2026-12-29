@@ -335,6 +335,14 @@ pub fn launch(
         origin: Some(spec_origin_for(loaded.source)),
     };
 
+    // How a teardown knows this launch may still be writing in its worktree. Held before the mission can be seen, so an
+    // abort always waits for it. Why: #3743, #3763.
+    let _launch_lock = crew::lifecycle::hold_launch_lock(&mission_id)
+        .unwrap_or_else(|e| {
+            eprintln!("{}", style::warn(&format!("mission launch: could not take the launch lock: {e:#}")));
+            None
+        });
+
     // A failure here has no `real_phase_ids` to reconcile from, so `reconcile_mint_failure` closes it. Why: #1504.
     let source_input = coder_source_input(config, &collected);
     let real_phase_ids = match ensure_mission_and_phases_with_provenance_and_start_payload(
@@ -346,21 +354,8 @@ pub fn launch(
         Some(serde_json::json!({ "graph": prune_report })),
     ) {
             Ok(v) => v,
-            Err(e) => {
-                crew::lifecycle::reconcile_mint_failure(
-                    &mission_id,
-                    &format!("mission launch errored during mint: {e:#}"),
-                );
-                return Err(e);
-            }
+            Err(e) => return Err(mint_failed(&mission_id, e)),
         };
-
-    // How a teardown knows this launch may still be writing in its worktree. Why: #3743.
-    let _launch_lock = crew::lifecycle::hold_launch_lock(&mission_id)
-        .unwrap_or_else(|e| {
-            eprintln!("{}", style::warn(&format!("mission launch: could not take the launch lock: {e:#}")));
-            None
-        });
 
     // Dropped before every `reap_and_exit_on_signal`: `process::exit` runs no destructors. Why: #2877.
     let mission_presence = flow::session_presence::spawn_session_emitter(&SessionId::run(run.clone()), None, None);
@@ -456,7 +451,7 @@ pub fn launch(
             .filter(|t| &t.phase_id == real_phase_id)
             .map(|t| t.id.clone())
             .collect();
-        write_phase_task_ids(&mission_id, real_phase_id, ids);
+        edit_phase_task_ids(&mission_id, real_phase_id, |listed| *listed = ids);
     }
 
     if tasks.is_empty() {
@@ -549,6 +544,7 @@ pub fn launch(
     });
     // `run_step_graph` blocks this thread with no polling seam, so a watchdog reaps registered children on a signal. Why: #2131.
     let _watchdog_stop_guard = crate::launch_guard::spawn_reap_watchdog();
+    let _abort_watcher = crate::launch_guard::spawn_abort_watcher(Some(&mission_id));
 
     // The coder stamp targets an inert field; `grow_phase` must get the raw `Option`, never this. Why: #2595.
     let resolved_timeout_seconds = timeout_seconds.unwrap_or(600);
@@ -632,6 +628,7 @@ pub fn launch(
         // A zero-copy grow from an errored producer closes the phase `Abandoned`, not `Complete`. Why: #2310.
         let mut phase_producer_errored = false;
         match grow_phase(
+            &run,
             phase,
             &real_phase_id,
             &grow_real_ids,
@@ -703,22 +700,7 @@ pub fn launch(
                         &run,
                         darkmux_flow::Payload::MissionGrow(payload),
                     ));
-                    for task in &grown_tasks {
-                        if let Err(e) = crew::lifecycle::save_task(&mission_id, task) {
-                            eprintln!(
-                                "{}",
-                                style::dim(&format!("mission launch: grown task persist warning: {e:#}"))
-                            );
-                        }
-                    }
-                    for step in grown_steps.values() {
-                        if let Err(e) = crew::lifecycle::save_step(&mission_id, &real_phase_id, step) {
-                            eprintln!(
-                                "{}",
-                                style::dim(&format!("mission launch: grown step persist warning: {e:#}"))
-                            );
-                        }
-                    }
+                    persist_grown(&mission_id, &real_phase_id, &grown_tasks, &grown_steps);
                     append_phase_task_ids(&mission_id, &real_phase_id, &event.minted);
                     for task in grown_tasks {
                         tasks_by_id.insert(task.id.clone(), task.clone());
@@ -747,7 +729,7 @@ pub fn launch(
         }
 
         // Phase entry: the in-pass cascade cannot reach a later phase's dependents, so it is applied here. Why: #2310.
-        crew::scheduler::cascade_dead_dependents(&tasks_by_id, &mut steps, &mut |step| {
+        crew::scheduler::cascade_dead_dependents(&run, &tasks_by_id, &mut steps, &mut |step| {
             persist_step_for_phase(&mission_id, &tasks_by_id, step);
         });
 
@@ -803,23 +785,11 @@ pub fn launch(
         );
         collect_degraded(&graph_result, &mut degraded_steps);
         // An `Ok` pass during a signal is still an interrupted run: it closes through the error path. Why: #3074.
-        graph_result = fail_if_interrupted(graph_result);
+        graph_result = fail_if_interrupted(&mission_id, graph_result);
         if graph_result.is_err() {
             break;
         }
-
-        // Phase exit: a step still `Planned` can never run, so it is abandoned in memory and on disk. Why: #2310.
-        let phase_task_ids: Vec<String> = tasks_by_id
-            .values()
-            .filter(|t| t.phase_id == real_phase_id)
-            .map(|t| t.id.clone())
-            .collect();
-        crew::scheduler::abandon_stranded_steps(
-            phase_task_ids,
-            &tasks_by_id,
-            &mut steps,
-            &mut |step| persist_step_for_phase(&mission_id, &tasks_by_id, step),
-        );
+        end_unrun_steps(&mission_id, &real_phase_id, &tasks_by_id, &mut steps);
     }
 
     // Loaded, appended to and saved, never rewritten, so a concurrent writer's entries survive. Why: #2300.
@@ -841,7 +811,7 @@ pub fn launch(
     // A scheduler `Err` reconciles the mission to a terminal Error before propagating. Why: #1406.
     // A signal after the last pass closes through this error path too. Why: #3074.
     wait_for_late_signal_probe();
-    graph_result = fail_if_interrupted(graph_result);
+    graph_result = fail_if_interrupted(&mission_id, graph_result);
     if let Err(e) = graph_result {
         // Explicit close with the real error text, which also disarms the finalize guard. Why: #1877, #2131.
         guard.close(|| {
@@ -852,7 +822,7 @@ pub fn launch(
                 &tasks,
                 &mut steps,
                 &e,
-                RunLoss { degraded: degraded_steps.len(), growth },
+                RunLoss { degraded: degraded_steps.len(), growth, stop: None },
             )
         });
         bookend.close(
@@ -884,7 +854,8 @@ pub fn launch(
 
     // Coder-phase gate: the phase stays Running, the mission Active, and nothing finalizes. Why: #1284.
     if let Some(handles) = &coder_handles {
-        let outcome = coder_phase_gate_outcome(&mission_id, handles, &steps, &registry);
+        let stop = aborted_phase(&handles.real_phase_id, &tasks, &steps);
+        let outcome = coder_phase_outcome(stop, || coder_phase_gate_outcome(&mission_id, handles, &steps, &registry));
         if gate_outcome_reached_no_gate(&outcome) {
             let e = match &outcome {
                 Err(e) => anyhow!("{e:#}"),
@@ -898,7 +869,7 @@ pub fn launch(
                     &tasks,
                     &mut steps,
                     &e,
-                    RunLoss { degraded: degraded_steps.len(), growth },
+                    RunLoss { degraded: degraded_steps.len(), growth, stop },
                 )
             });
         } else {
@@ -908,7 +879,7 @@ pub fn launch(
         // Audited unconditionally: the gate holds whatever graph shape a `cmd` config declares. Why: #1685.
         let success = matches!(&outcome, Ok(code) if *code == 0);
         // `success` gates the audit; the bookend keys on reaching the gate instead. Why: #1877.
-        let (_reached_gate, record) = coder_branch_terminal_bookend(&outcome, config_id, &run);
+        let (_reached_gate, record) = coder_branch_terminal_bookend(&outcome, stop, config_id, &run);
         bookend.close("run", record);
         emit_launch_cmd_audit(config, &collected, &run, gate_confirmed.get(), success);
         // A signal after the gate still exits 130 with the mission Active: the gate outcome stands. Why: #2131.
@@ -920,10 +891,9 @@ pub fn launch(
     let mut envelope = build_envelope(&mission_id, config, &real_phase_ids, &tasks, &steps, &degraded_steps, growth);
     // Stamped here: only this path has a finished run to time. Why: #2678.
     envelope.wall_ms = Some(run_started.elapsed().as_millis() as u64);
-    let status = envelope.status;
     // An unknown `outcome_from` task id is a loud launch failure, not a null close payload. Why: #2310.
     let close_payload = run_summary_payload(config, &real_phase_ids, &tasks, &steps)?;
-    guard.close(|| crew::envelope::finalize_mission_with_payload(&envelope, close_payload));
+    let status = guard.close(|| finalize_run(&envelope, close_payload));
 
     print_run_summary(&mission_id, &steps, status, degraded_steps.len());
 
@@ -949,11 +919,65 @@ pub fn launch(
     Ok(exit_code)
 }
 
+/// An abort that lands during the mint refuses the rest of it, and the launch exits as stopped. Why: #3763.
+fn mint_failed(mission_id: &str, e: anyhow::Error) -> anyhow::Error {
+    crew::lifecycle::reconcile_mint_failure(mission_id, &format!("mission launch errored during mint: {e:#}"));
+    crate::launch_guard::note_mission_abort(Some(mission_id));
+    crate::launch_guard::report_reap_and_exit_on_signal(&e);
+    e
+}
+
+/// As saved: an abort that landed after the last step decides the status and the exit code. Why: #3158.
+fn finalize_run(
+    envelope: &crew::envelope::MissionEnvelope,
+    payload: Option<serde_json::Value>,
+) -> crew::envelope::MissionOutcomeStatus {
+    let status = crew::envelope::finalize_mission_with_payload(envelope, payload).status;
+    crate::launch_guard::note_mission_abort(Some(&envelope.mission_id));
+    status
+}
+
+fn persist_grown(
+    mission_id: &str,
+    phase_id: &str,
+    tasks: &[crew::types::Task],
+    steps: &BTreeMap<String, crew::types::Step>,
+) {
+    for task in tasks {
+        if let Err(e) = crew::lifecycle::save_task(mission_id, task) {
+            eprintln!("{}", style::dim(&format!("mission launch: grown task persist warning: {e:#}")));
+        }
+    }
+    for step in steps.values() {
+        if let Err(e) = crew::lifecycle::save_step(mission_id, phase_id, step) {
+            eprintln!("{}", style::dim(&format!("mission launch: grown step persist warning: {e:#}")));
+        }
+    }
+}
+
+/// Phase exit: a step still `Planned` can never run, so it is abandoned in memory and on disk, by the operator's
+/// abort of the phase when there was one. Why: #2310, #3158.
+fn end_unrun_steps(
+    mission_id: &str,
+    phase_id: &str,
+    tasks: &BTreeMap<String, crew::types::Task>,
+    steps: &mut BTreeMap<String, crew::types::Step>,
+) {
+    let of_phase: Vec<String> = tasks.values().filter(|t| t.phase_id == phase_id).map(|t| t.id.clone()).collect();
+    let persist = &mut |step: &crew::types::Step| persist_step_for_phase(mission_id, tasks, step);
+    if crew::step_stop::aborted(Some(mission_id), Some(phase_id)).is_some() {
+        crew::scheduler::abandon_aborted_phase_steps(&of_phase, tasks, steps, persist);
+    }
+    crew::scheduler::abandon_stranded_steps(of_phase, tasks, steps, persist);
+}
+
 fn fail_if_interrupted(
+    mission_id: &str,
     result: Result<crew::scheduler::SchedulerReport>,
 ) -> Result<crew::scheduler::SchedulerReport> {
+    crate::launch_guard::note_mission_abort(Some(mission_id));
     let report = result?;
-    crate::launch_guard::bail_if_operator_signal("mission launch observed a signal before finalizing")?;
+    crate::launch_guard::bail_if_operator_signal("mission launch stopped before finalizing")?;
     Ok(report)
 }
 
@@ -1014,6 +1038,7 @@ fn stamp_unit_timeout(steps: &mut BTreeMap<String, crew::types::Step>, timeout_s
 
 #[allow(clippy::too_many_arguments)]
 fn grow_phase(
+    run: &RunId,
     phase: &mission_config::PhaseConfig,
     real_phase_id: &str,
     real_task_ids: &BTreeMap<String, Vec<String>>,
@@ -1025,6 +1050,7 @@ fn grow_phase(
     timeout_seconds: Option<u32>,
 ) -> Result<Vec<GrowthBatch>> {
     let grow = PhaseGrowth {
+        run,
         phase,
         real_phase_id,
         real_task_ids,
@@ -1038,9 +1064,9 @@ fn grow_phase(
     let mut out: Vec<GrowthBatch> = Vec::new();
     for task_cfg in &phase.tasks {
         let Some(spec) = &task_cfg.grow else { continue };
-        let (last_step_id, last_step) = grow.producing_step(task_cfg, spec)?;
-        if last_step.status != crew::types::NodeStatus::Complete {
-            out.push(grow.zero_copies(task_cfg, spec, last_step_id, last_step.status));
+        let (last_step_id, last_step, status) = grow.producing_step(task_cfg, spec)?;
+        if status != crew::types::NodeStatus::Complete {
+            out.push(grow.zero_copies(task_cfg, spec, last_step_id, status));
             continue;
         }
         out.push(grow.copies(task_cfg, spec, last_step_id, last_step)?);
@@ -1050,6 +1076,7 @@ fn grow_phase(
 
 /// [`grow_phase`]'s inputs, shared by every template in the phase.
 struct PhaseGrowth<'a> {
+    run: &'a RunId,
     phase: &'a mission_config::PhaseConfig,
     real_phase_id: &'a str,
     real_task_ids: &'a BTreeMap<String, Vec<String>>,
@@ -1066,7 +1093,7 @@ impl<'a> PhaseGrowth<'a> {
         &self,
         task_cfg: &mission_config::TaskConfig,
         spec: &mission_config::GrowSpec,
-    ) -> Result<(&'a String, &'a crew::types::Step)> {
+    ) -> Result<(&'a String, &'a crew::types::Step, crew::types::NodeStatus)> {
         let real_from = self
             .real_task_ids
             .get(&spec.from)
@@ -1102,7 +1129,7 @@ impl<'a> PhaseGrowth<'a> {
                 spec.from
             )
         })?;
-        Ok((last_step_id, last_step))
+        Ok((last_step_id, last_step, crew::scheduler::read_from_a_later_phase(self.run, producer, last_step.status)))
     }
 
     /// An errored producer grows zero copies and the launch continues, so later phases still run. Why: #2310.
@@ -1209,12 +1236,8 @@ impl<'a> PhaseGrowth<'a> {
 }
 
 /// Warn-and-continue: `task_ids` is a rendering convenience; each Task carries its own `phase_id`. Why: #2300.
-fn write_phase_task_ids(mission_id: &str, phase_id: &str, ids: Vec<String>) {
-    let result = load_phase_for_brief(mission_id, phase_id).and_then(|mut phase| {
-        phase.task_ids = ids;
-        crew::lifecycle::save_phase(&phase)
-    });
-    if let Err(e) = result {
+fn edit_phase_task_ids(mission_id: &str, phase_id: &str, edit: impl FnOnce(&mut Vec<String>)) {
+    if let Err(e) = crew::lifecycle::edit_phase_task_ids(mission_id, phase_id, edit) {
         eprintln!(
             "{}",
             style::dim(&format!("mission launch: phase `{phase_id}` task_ids warning: {e:#}"))
@@ -1224,17 +1247,17 @@ fn write_phase_task_ids(mission_id: &str, phase_id: &str, ids: Vec<String>) {
 
 /// Dedups so a re-entered phase never double-lists a task. Why: #2300.
 fn append_phase_task_ids(mission_id: &str, phase_id: &str, ids: &[String]) {
-    if ids.is_empty() {
-        return;
+    if !ids.is_empty() {
+        edit_phase_task_ids(mission_id, phase_id, |listed| list_each_once(listed, ids));
     }
-    let existing = load_phase_for_brief(mission_id, phase_id).map(|p| p.task_ids).unwrap_or_default();
-    let mut merged = existing;
+}
+
+fn list_each_once(listed: &mut Vec<String>, ids: &[String]) {
     for id in ids {
-        if !merged.iter().any(|e| e == id) {
-            merged.push(id.clone());
+        if !listed.contains(id) {
+            listed.push(id.clone());
         }
     }
-    write_phase_task_ids(mission_id, phase_id, merged);
 }
 
 /// A grow phase with no steps is invisible to the lazy start and close, so it is opened and closed here:
@@ -1247,7 +1270,8 @@ fn close_grown_nothing_phase(
     closed: &mut std::collections::HashSet<String>,
     producer_errored: bool,
 ) {
-    if !started.insert(real_phase_id.to_string()) {
+    let aborted = crew::step_stop::aborted(Some(mission_id), Some(real_phase_id)).is_some();
+    if aborted || !started.insert(real_phase_id.to_string()) {
         return;
     }
     lazy_close_prior_phases(mission_id, phase_order, real_phase_id, closed);
@@ -2281,9 +2305,45 @@ fn gate_outcome_reached_no_gate(outcome: &Result<i32>) -> bool {
     matches!(outcome, Err(_) | Ok(1))
 }
 
+/// `phase_id`, and every phase whose work it waits for, directly or through another.
+fn phase_and_those_it_needs<'a>(phase_id: &'a str, tasks: &'a [crew::types::Task]) -> Vec<&'a str> {
+    let mut phases = vec![phase_id];
+    let mut next = 0;
+    while let Some(phase) = phases.get(next).copied() {
+        let needed = tasks.iter().filter(|t| t.phase_id == phase).flat_map(|t| t.depends_on.iter().chain(&t.reads));
+        for dep in needed.filter_map(|id| tasks.iter().find(|t| &t.id == id)) {
+            if !phases.contains(&dep.phase_id.as_str()) {
+                phases.push(&dep.phase_id);
+            }
+        }
+        next += 1;
+    }
+    phases
+}
+
+/// The abort that cut `phase_id` off: its own, or one of a phase it needs. Any other says nothing about it. Why: #3763.
+fn aborted_phase(phase_id: &str, tasks: &[crew::types::Task], steps: &BTreeMap<String, crew::types::Step>) -> Option<&'static str> {
+    let stop = crew::step_stop::PHASE_ABORT;
+    let has = |phase: &str, is: &dyn Fn(&crew::types::Step) -> bool| {
+        tasks.iter().filter(|t| t.phase_id == phase).flat_map(|t| &t.step_ids).filter_map(|id| steps.get(id)).any(is)
+    };
+    let cut_off = has(phase_id, &|s| s.status == NodeStatus::Abandoned);
+    let aborted = |phase: &&str| has(phase, &|s| s.stop_reason.as_deref() == Some(stop));
+    (cut_off && phase_and_those_it_needs(phase_id, tasks).iter().any(aborted)).then_some(stop)
+}
+
+/// A phase aborted before its gate has no gate to report: its steps were cut off, not reviewed. Why: #3743.
+fn coder_phase_outcome(stop: Option<&'static str>, at_gate: impl FnOnce() -> Result<i32>) -> Result<i32> {
+    match stop {
+        Some(stop) => bail!("the operator aborted the phase (`{stop}`)"),
+        None => at_gate(),
+    }
+}
+
 /// Complete vs error keys on reaching the gate, not `Ok(0)`: QA findings (2, 3) are finished work. Why: #1877.
 fn coder_branch_terminal_bookend(
     outcome: &Result<i32>,
+    stop: Option<&'static str>,
     config_id: &str,
     run: &RunId,
 ) -> (bool, flow::FlowRecord) {
@@ -2292,7 +2352,11 @@ fn coder_branch_terminal_bookend(
         if reached_gate { flow::Edge::Complete } else { flow::Edge::Error },
         config_id,
         run,
-        RunPayload { gate: Some("coder-phase".to_string()), ..RunPayload::ended(reached_gate) },
+        RunPayload {
+            gate: Some("coder-phase".to_string()),
+            stop_reason: stop.map(str::to_string),
+            ..RunPayload::ended(reached_gate)
+        },
     );
     (reached_gate, record)
 }
@@ -2628,7 +2692,8 @@ pub(crate) fn lazy_start_phase_for_step(
     let status = load_phase_for_brief(mission_id, phase_id)
         .map(|p| p.status)
         .unwrap_or(PhaseStatus::Planned);
-    if matches!(status, PhaseStatus::Planned | PhaseStatus::Abandoned) {
+    // Never an `Abandoned` one: only `darkmux mission abort --phase` ends a phase before it starts. Why: #3743.
+    if status == PhaseStatus::Planned {
         if let Err(e) = crew::lifecycle::phase_start(phase_id) {
             eprintln!(
                 "{}",
@@ -2850,7 +2915,7 @@ fn build_envelope(
 
     let (completed, errored, never_ran) = partition_step_outcomes(steps);
 
-    let tally = run_tally(config, real_phase_ids, tasks, steps, RunLoss { degraded: degraded.len(), growth });
+    let tally = run_tally(config, real_phase_ids, tasks, steps, RunLoss { degraded: degraded.len(), growth, stop: None });
     let status = MissionOutcomeStatus::decide(&tally);
 
     let reason = if let Some(bound) = wall_clock_bound_reason(status, &tally) {
@@ -2889,6 +2954,7 @@ fn build_envelope(
 struct RunLoss {
     degraded: usize,
     growth: crew::envelope::GrowthTally,
+    stop: Option<&'static str>,
 }
 
 /// Shared by `build_envelope` and the error-path reconcile, so the two cannot drift. Why: #3039.
@@ -3066,6 +3132,7 @@ fn finalize_reconciled_mission(
     let mut envelope = MissionEnvelope::new(mission_id, status, &[]);
     envelope.phases = derive_phase_outcomes(config, real_phase_ids, tasks, steps);
     envelope.reason = Some(wall_clock_bound_reason(status, &tally).unwrap_or(reason));
+    envelope.stop_reason = loss.stop.map(str::to_string);
     if reconciled > 0 {
         let ended = if darkmux_types::interrupt::stop_reason().is_some() { "abandoned (the operator stopped the run)" } else { "error" };
         envelope.warnings = vec![format!("{reconciled} running step(s) reconciled to {ended} on the failure path")];
@@ -3080,6 +3147,8 @@ fn finalize_reconciled_mission(
         "abandoned_steps": never_ran,
     });
     crew::envelope::finalize_mission(&envelope);
+    // Those the close cannot reach: their phase had already ended when they were saved. Why: #3158.
+    crew::lifecycle::reconcile_terminal_steps(mission_id);
 }
 
 fn print_run_summary(
@@ -3218,16 +3287,67 @@ mod tests {
     fn fail_if_interrupted_turns_an_ok_pass_into_an_error_only_after_a_signal() {
         // Raises the process-wide interrupt flag. Why: #3100.
         darkmux_types::run_in_own_process!();
+        let _guard = LaunchTestGuard::new();
         darkmux_types::interrupt::reset_for_test();
-        assert!(fail_if_interrupted(Ok(crew::scheduler::SchedulerReport::default())).is_ok());
+        assert!(fail_if_interrupted("m-none", Ok(crew::scheduler::SchedulerReport::default())).is_ok());
         darkmux_types::interrupt::raise_for_test();
-        let err = fail_if_interrupted(Ok(crew::scheduler::SchedulerReport::default())).unwrap_err();
+        let err = fail_if_interrupted("m-none", Ok(crew::scheduler::SchedulerReport::default())).unwrap_err();
         assert!(err.to_string().contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL), "{err:#}");
-        let own = fail_if_interrupted(Err(anyhow!("its own failure"))).unwrap_err();
+        let own = fail_if_interrupted("m-none", Err(anyhow!("its own failure"))).unwrap_err();
         assert_eq!(own.to_string(), "its own failure");
         darkmux_types::interrupt::reset_for_test();
     }
 
+
+    /// Why: #3158, #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_no_watcher_saw_still_stops_the_pass_and_decides_how_the_run_exits() {
+        // Raises the process-wide interrupt flag. Why: #3100.
+        darkmux_types::run_in_own_process!();
+        let _guard = LaunchTestGuard::new();
+        let config: MissionConfig = serde_json::from_str(FREEFORM_CONFIG).unwrap();
+        let mission_id = "aborted-unseen";
+        ensure_mission_and_phases_with_provenance(mission_id, &config, None, None).unwrap();
+        crew::lifecycle::mission_abort_begin(mission_id).unwrap().finish();
+        let stop = || {
+            let named = darkmux_types::interrupt::stop_reason();
+            darkmux_types::interrupt::reset_for_test();
+            named
+        };
+        darkmux_types::interrupt::reset_for_test();
+        let err = fail_if_interrupted(mission_id, Ok(crew::scheduler::SchedulerReport::default())).unwrap_err().to_string();
+        assert!(err.contains("`darkmux mission abort`"), "{err}");
+        assert_eq!(stop(), Some("darkmux mission abort"));
+
+        let clean = crew::envelope::MissionEnvelope::new(mission_id, crew::envelope::MissionOutcomeStatus::Clean, &[]);
+        assert_eq!(finalize_run(&clean, None), crew::envelope::MissionOutcomeStatus::Error);
+        assert_eq!(stop(), Some("darkmux mission abort"), "so the launch exits 130");
+    }
+
+    #[test]
+    fn a_task_is_listed_on_its_phase_once_however_often_it_is_added() {
+        let mut listed = vec!["a".to_string()];
+        list_each_once(&mut listed, &["b".to_string(), "a".to_string(), "b".to_string()]);
+        assert_eq!(listed, ["a", "b"]);
+    }
+
+    /// The abort ended the phases before the launch had saved their steps. Why: #3158.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_that_ends_in_error_leaves_no_step_open_under_a_phase_that_had_already_ended() {
+        let _guard = LaunchTestGuard::new();
+        let config: MissionConfig = serde_json::from_str(FREEFORM_CONFIG).unwrap();
+        let mission_id = "aborted-as-written";
+        let real_phase_ids = ensure_mission_and_phases_with_provenance(mission_id, &config, None, None).unwrap();
+        let _ = crew::lifecycle::mission_abort_begin(mission_id).unwrap().finish();
+        let task = task_with_step(&real_phase_ids["p1"], "s1");
+        let mut steps = BTreeMap::from([("s1".to_string(), scripted_step("s1", NodeStatus::Planned))]);
+        crew::lifecycle::save_step(mission_id, &task.phase_id, &steps["s1"]).unwrap();
+        reconcile_and_finalize_on_error(mission_id, &config, &real_phase_ids, std::slice::from_ref(&task), &mut steps, &anyhow!("stopped"));
+        let ended = crew::lifecycle::load_step(mission_id, &task.phase_id, "s1").unwrap();
+        assert_eq!((ended.status, ended.stop_reason.as_deref()), (NodeStatus::Abandoned, Some("darkmux mission abort")));
+    }
 
     fn staffed_task(id: &str, role_id: Option<&str>, profile_name: Option<&str>, step_ids: &[&str]) -> crew::types::Task {
         crew::types::Task {
@@ -6110,6 +6230,23 @@ mod tests {
         assert!(closed.contains(&p1), "closed set records the successful reconcile");
     }
 
+    /// Why: #3743.
+    #[test]
+    #[serial_test::serial]
+    fn an_aborted_phase_is_never_started_again() {
+        let _guard = LaunchTestGuard::new();
+        let config: MissionConfig = serde_json::from_str(FREEFORM_CONFIG).unwrap();
+        let mission_id = "aborted-phase-stays";
+        let real_phase_ids = ensure_mission_and_phases_with_provenance(mission_id, &config, None, None).unwrap();
+        let p1 = real_phase_ids["p1"].clone();
+        crew::lifecycle::phase_abort(&p1).unwrap();
+        let (mut started, mut closed) = Default::default();
+        close_grown_nothing_phase(mission_id, &p1, std::slice::from_ref(&p1), &mut started, &mut closed, false);
+        assert_eq!(phase_status_on_disk(mission_id, &p1), PhaseStatus::Abandoned, "a phase that grew nothing");
+        lazy_start_phase_for_step(mission_id, &p1, NodeStatus::Running, &mut started);
+        assert_eq!(phase_status_on_disk(mission_id, &p1), PhaseStatus::Abandoned, "a step that raced the abort");
+    }
+
     /// Why: #1503.
     #[test]
     #[serial_test::serial]
@@ -6959,7 +7096,7 @@ mod tests {
         let real = derive_phase_ids("gen3lossrec", &config);
         let (rp1, rp2) = (real["p1"].clone(), real["p2"].clone());
         let tasks = [task_with_step(&rp1, "p1-step"), task_with_step(&rp2, "p2-step")];
-        let build = |mid: &str, loss: RunLoss| {
+        let build_envelope = |mid: &str, loss: RunLoss| {
             let real = derive_phase_ids(mid, &config);
             seed_mission_with_phases(mid, &[(&real["p1"], PhaseStatus::Running), (&real["p2"], PhaseStatus::Running)]);
             let tasks: Vec<_> = tasks.iter().cloned().map(|mut t| { t.phase_id = t.phase_id.replace("gen3lossrec", mid); t }).collect();
@@ -6970,11 +7107,14 @@ mod tests {
             steps.insert("p2-step".to_string(), scripted_step("p2-step", NodeStatus::Complete));
             let err = anyhow::anyhow!("scheduler stopped");
             reconcile_and_finalize_on_error_with_loss(mid, &config, &real, &tasks, &mut steps, &err, loss);
-            crew::lifecycle::load_envelope(mid).unwrap().expect("envelope").status
+            crew::lifecycle::load_envelope(mid).unwrap().expect("envelope")
         };
+        let build = |mid: &str, loss: RunLoss| build_envelope(mid, loss).status;
         use crew::envelope::{GrowthTally, MissionOutcomeStatus};
+        let stopped = build_envelope("gen3lossc", RunLoss { stop: Some("darkmux mission abort --phase"), ..RunLoss::default() });
+        assert_eq!(stopped.stop_reason.as_deref(), Some("darkmux mission abort --phase"));
         let nothing_grown = GrowthTally { copies_grown: 0, producers_total: 1, producers_errored: 1 };
-        assert_eq!(build("gen3lossa", RunLoss { degraded: 0, growth: nothing_grown }), MissionOutcomeStatus::Error);
+        assert_eq!(build("gen3lossa", RunLoss { degraded: 0, growth: nothing_grown, stop: None }), MissionOutcomeStatus::Error);
         assert_eq!(build("gen3lossb", RunLoss::default()), MissionOutcomeStatus::Degraded);
     }
 
@@ -7112,7 +7252,7 @@ mod tests {
 
     #[test]
     fn coder_branch_terminal_bookend_ok_0_clean_reaches_the_gate() {
-        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(0), "coder-phase", &RunId::mission("m-1").unwrap());
+        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(0), None, "coder-phase", &RunId::mission("m-1").unwrap());
         assert!(reached_gate);
         assert_eq!(rec.action, darkmux_flow::FlowAction::RunComplete);
         assert!(matches!(rec.level, flow::Level::Info), "{:?}", rec.level);
@@ -7120,9 +7260,52 @@ mod tests {
         assert_eq!(rec.payload_json()["gate"], serde_json::json!("coder-phase"));
     }
 
+    /// Why: #3743.
+    #[test]
+    fn an_aborted_coder_phase_never_reaches_its_gate_and_its_run_names_the_abort() {
+        let ended = |stop: Option<&str>| {
+            let mut step = scripted_step("s1", NodeStatus::Abandoned);
+            step.stop_reason = stop.map(str::to_string);
+            BTreeMap::from([(step.id.clone(), step)])
+        };
+        let tasks = [task_with_step("coder", "s1"), task_with_step("other", "s2")];
+        let aborted = |phase: &str, stop| aborted_phase(phase, &tasks, &ended(stop));
+        assert_eq!(aborted("coder", None), None);
+        assert_eq!(aborted("coder", Some("SIGINT")), None);
+        assert_eq!(aborted("other", Some("darkmux mission abort --phase")), None, "another phase was aborted");
+        let stop = aborted("coder", Some("darkmux mission abort --phase"));
+        assert!(stop.is_some());
+        assert_eq!(coder_phase_outcome(None, || Ok(2)).unwrap(), 2, "the gate decides");
+        let outcome = coder_phase_outcome(stop, || panic!("there is no gate to read"));
+        assert!(outcome.as_ref().unwrap_err().to_string().contains("`darkmux mission abort --phase`"), "{outcome:?}");
+        let (reached_gate, rec) = coder_branch_terminal_bookend(&outcome, stop, "coder-phase", &RunId::mission("m-8").unwrap());
+        assert!(!reached_gate);
+        assert_eq!(rec.payload_json()["stop_reason"], "darkmux mission abort --phase");
+    }
+
+    /// Why: #3763. `coder` needs `middle`, which needs `first`; nothing needs `other`.
+    #[test]
+    fn a_phase_is_cut_off_by_the_abort_of_one_it_needs_and_of_no_other() {
+        let phases = ["first", "middle", "coder", "other"];
+        let mut tasks = phases.map(|phase| task_with_step(phase, &format!("{phase}-step")));
+        phases.iter().zip(&mut tasks).for_each(|(phase, task)| task.id = phase.to_string());
+        tasks[1].reads = vec!["first".to_string()];
+        tasks[2].depends_on = vec!["middle".to_string()];
+        let cut_off = |aborted: &str, coder: NodeStatus| {
+            let mut steps = phases.map(|phase| scripted_step(&format!("{phase}-step"), NodeStatus::Complete));
+            steps[2].status = coder;
+            let by_abort = steps.iter_mut().find(|s| s.id == format!("{aborted}-step")).unwrap();
+            by_abort.stop_reason = Some("darkmux mission abort --phase".to_string());
+            let steps = steps.into_iter().map(|s| (s.id.clone(), s)).collect();
+            aborted_phase("coder", &tasks, &steps).is_some()
+        };
+        assert_eq!(phases.map(|p| cut_off(p, NodeStatus::Abandoned)), [true, true, true, false]);
+        assert_eq!(phases.map(|p| cut_off(p, NodeStatus::Complete)), [false; 4], "it finished before the abort");
+    }
+
     #[test]
     fn coder_branch_terminal_bookend_ok_2_qa_blockers_still_reaches_the_gate() {
-        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(2), "coder-phase", &RunId::mission("m-2").unwrap());
+        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(2), None, "coder-phase", &RunId::mission("m-2").unwrap());
         assert!(reached_gate, "Ok(2) (QA blockers) must still reach the gate");
         assert_eq!(rec.action, darkmux_flow::FlowAction::RunComplete);
         assert!(matches!(rec.level, flow::Level::Info), "{:?}", rec.level);
@@ -7130,7 +7313,7 @@ mod tests {
 
     #[test]
     fn coder_branch_terminal_bookend_ok_3_qa_unavailable_still_reaches_the_gate() {
-        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(3), "coder-phase", &RunId::mission("m-3").unwrap());
+        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(3), None, "coder-phase", &RunId::mission("m-3").unwrap());
         assert!(reached_gate, "Ok(3) (QA unavailable) must still reach the gate");
         assert_eq!(rec.action, darkmux_flow::FlowAction::RunComplete);
         assert!(matches!(rec.level, flow::Level::Info), "{:?}", rec.level);
@@ -7138,7 +7321,7 @@ mod tests {
 
     #[test]
     fn coder_branch_terminal_bookend_ok_1_coder_dispatch_failure_never_reaches_the_gate() {
-        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(1), "coder-phase", &RunId::mission("m-4").unwrap());
+        let (reached_gate, rec) = coder_branch_terminal_bookend(&Ok(1), None, "coder-phase", &RunId::mission("m-4").unwrap());
         assert!(!reached_gate);
         assert_eq!(rec.action, darkmux_flow::FlowAction::RunError);
         assert!(matches!(rec.level, flow::Level::Error), "{:?}", rec.level);
@@ -7148,7 +7331,7 @@ mod tests {
     #[test]
     fn coder_branch_terminal_bookend_err_worktree_failure_never_reaches_the_gate() {
         let (reached_gate, rec) =
-            coder_branch_terminal_bookend(&Err(anyhow!("worktree already exists")), "coder-phase", &RunId::mission("m-5").unwrap());
+            coder_branch_terminal_bookend(&Err(anyhow!("worktree already exists")), None, "coder-phase", &RunId::mission("m-5").unwrap());
         assert!(!reached_gate);
         assert_eq!(rec.action, darkmux_flow::FlowAction::RunError);
         assert!(matches!(rec.level, flow::Level::Error), "{:?}", rec.level);
@@ -7157,7 +7340,7 @@ mod tests {
     /// Why: #1877.
     #[test]
     fn coder_branch_terminal_bookend_payload_never_carries_an_error_key() {
-        let (_, rec) = coder_branch_terminal_bookend(&Err(anyhow!("boom")), "coder-phase", &RunId::mission("m-6").unwrap());
+        let (_, rec) = coder_branch_terminal_bookend(&Err(anyhow!("boom")), None, "coder-phase", &RunId::mission("m-6").unwrap());
         let payload = rec.payload_json();
         assert!(
             payload.get("error").is_none(),
@@ -7855,7 +8038,7 @@ mod tests {
             let (mut phase, real_task_ids, tasks_by_id, steps) = two_template_crawl_phase_fixture();
             let grow = phase.tasks[0].grow.as_mut().unwrap();
             grow.config.as_object_mut().unwrap().insert("draws".to_string(), serde_json::json!(draws));
-            let grown = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
+            let grown = grow_phase(&crate::test_run(), &phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
             match (refused, grown) {
                 (true, Err(e)) => {
                     let msg = format!("{e:#}");
@@ -7875,6 +8058,7 @@ mod tests {
         let collected = BTreeMap::new();
 
         let batches = grow_phase(
+            &crate::test_run(),
             &phase,
             "crawl-phase",
             &real_task_ids,
@@ -7914,6 +8098,7 @@ mod tests {
         let collected = BTreeMap::new();
 
         let batches = grow_phase(
+            &crate::test_run(),
             &phase,
             "crawl-phase",
             &real_task_ids,
@@ -7965,7 +8150,7 @@ mod tests {
         let (phase, real_task_ids, tasks_by_id, steps) = fixture;
         let declared_inputs = std::collections::BTreeSet::new();
         let collected = BTreeMap::new();
-        let grown = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
+        let grown = grow_phase(&crate::test_run(), &phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
         match grown {
             Ok(_) => panic!("the grow is refused"),
             Err(e) => format!("{e:#}"),
@@ -8022,7 +8207,7 @@ mod tests {
         let (phase, real_task_ids, tasks_by_id, mut steps) = two_template_crawl_phase_fixture();
         steps.get_mut("plan-step").unwrap().status = NodeStatus::Error;
         let all_known = &[darkmux_lab::crawl::unit_step::DISPATCH_UNIT_KIND];
-        let batches = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &Default::default(), &BTreeMap::new(), Some(900))
+        let batches = grow_phase(&crate::test_run(), &phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &Default::default(), &BTreeMap::new(), Some(900))
             .expect("an errored producer grows zero copies, never refuses the launch");
         assert_eq!(batches.len(), 2);
         for (event, grown_tasks, grown_steps, producer_error) in &batches {

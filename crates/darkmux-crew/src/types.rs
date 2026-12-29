@@ -433,8 +433,7 @@ pub struct Phase {
     pub status: PhaseStatus,
     #[cfg_attr(feature = "ts-export", ts(type = "number"))]
     pub created_ts: u64,
-    /// When the phase first transitioned to `Running` (or last transitioned
-    /// to `Running` after being `Abandoned` and restarted). None until
+    /// When the phase transitioned to `Running`, which it does once. None until
     /// the phase's first step starts. Wall-clock UI shows live elapsed when
     /// `status == Running` (now - started_ts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,9 +445,8 @@ pub struct Phase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(type = "number", optional))]
     pub completed_ts: Option<u64>,
-    /// When the phase transitioned to `Abandoned`. Cleared when the
-    /// phase restarts — the state machine treats `Abandoned → Running` as a
-    /// legal restart.
+    /// When the phase transitioned to `Abandoned`. Abandoned is terminal, as
+    /// Complete is: the phase never starts again (#3763).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(type = "number", optional))]
     pub abandoned_ts: Option<u64>,
@@ -586,7 +584,11 @@ impl Step {
     /// (#3158) The one place a failed step's status is decided, so scheduler and reconcile agree. A run's own wall-clock
     /// bound is not an operator's stop: a step it cuts off stays an error.
     pub fn end_unfinished(&mut self) {
-        match darkmux_types::interrupt::stop_reason() {
+        self.end_stopped_by(darkmux_types::interrupt::stop_reason());
+    }
+
+    pub(crate) fn end_stopped_by(&mut self, stop: Option<&str>) {
+        match stop {
             Some(stop) => {
                 self.status = NodeStatus::Abandoned;
                 self.stop_reason = Some(stop.to_string());
