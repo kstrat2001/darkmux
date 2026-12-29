@@ -1425,20 +1425,20 @@ impl<'a> AgentLoop<'a> {
             tokens_before,
             tokens_after,
         );
-        // Why a compaction that stays above its trigger is unproductive: #2793.
-        let trigger = self.cfg.effective_trigger_tokens();
-        let consecutive_unproductive_compactions =
-            self.unproductive_compactions.record(answered_tokens(&self.messages), trigger);
-        // Why no latch: #2805.
-        if unproductive_compactions_escalate(consecutive_unproductive_compactions) {
-            return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, tokens_after, trigger));
-        }
-        // Why a successful compaction can still be a loop: #3013.
+        // Why a successful compaction can still be a loop, named before the general case: #3013.
         self.compaction_repeat.compacted();
         if reread_loop_escalates(self.compaction_repeat.consecutive()) {
             announce_reread_loop(self.compaction_repeat.consecutive());
             let final_answer = self.turn.pending_answer();
             return Some(self.escalate(EscalationReason::CompactionRereadLoop, final_answer));
+        }
+        // Why a compaction that stays above its trigger is unproductive: #2793.
+        let trigger = self.cfg.effective_trigger_tokens();
+        let consecutive_unproductive_compactions =
+            self.unproductive_compactions.record(compacted(&self.messages, tokens_after), trigger);
+        // Why no latch: #2805.
+        if unproductive_compactions_escalate(consecutive_unproductive_compactions) {
+            return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, tokens_after, trigger));
         }
         // Why staleness tracking restarts: #854.
         self.state.frozen_prompt_turns = 0;

@@ -242,8 +242,14 @@ When nothing is left between the two, or too little for a summary to shrink, the
 runtime skips the compaction without calling the compactor. An unanswered turn
 that is itself over the trigger stays as it is. If the next request would not fit
 the context window, the pre-send bound cuts the newest tool results and says so
-in their text. The check for compactions that do not help
-(`escalation_compaction_unproductive`) leaves that turn out of its measure.
+in their text.
+
+`escalation_compaction_unproductive` ends a run after five compactions in a row
+that did not help. A compaction that leaves the thread at or above the trigger
+counts when the part before the unanswered turn is over the trigger by itself, or
+when the unanswered turn only repeats calls the model already made during this run
+of compactions. Any other compaction restarts the count, so a run whose large
+turns keep making new calls goes on.
 
 Supporting mechanisms, all shipped:
 

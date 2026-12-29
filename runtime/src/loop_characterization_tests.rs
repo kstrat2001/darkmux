@@ -1769,5 +1769,50 @@ fn rereading_a_kept_turn_after_every_compaction_still_escalates() {
     );
 }
 
+fn with_bash(reads: serde_json::Value) -> serde_json::Value {
+    let mut batch = reads.as_array().unwrap().clone();
+    let mut bash = calls(&[("bash", r#"{"command":"echo hi"}"#)])[0].clone();
+    bash["id"] = "call_bash".into();
+    batch.push(bash);
+    batch.into()
+}
+
+/// Each turn alone is over the trigger, and the reread detector sees none of these shapes: #2805.
+#[test]
+#[serial_test::serial]
+fn a_run_that_only_repeats_large_turns_still_escalates() {
+    const TURNS: usize = 16;
+    let files = Files::new(8, 6_000);
+    // The shape, its first turn with a middle to compact, and its turns.
+    let shapes: [(&str, usize, Vec<serde_json::Value>); 4] = [
+        ("two alternating batches of four", 1, vec![files.read(0..4), files.read(4..8)]),
+        ("two alternating batches of two", 1, vec![files.read(0..2), files.read(2..4)]),
+        ("three alternating reads", 2, vec![files.read(0..1), files.read(1..2), files.read(2..3)]),
+        ("one batch with a command in it", 1, vec![with_bash(files.read(0..2))]),
+    ];
+    for (shape, first_compacted, turns) in shapes {
+        let mut replies = Vec::new();
+        for turn in 0..TURNS {
+            replies.push(reply(None, Some(turns[turn % turns.len()].clone()), "tool_calls", 2_500, 50));
+            if turn >= first_compacted {
+                replies.push(compactor_reply(compaction::CompactionStrategy::Narrative));
+            }
+        }
+        let mut s = Scenario::new("repeated_large_turns", replies);
+        s.tools = vec![Tool::Read, Tool::Bash];
+        s.max_turns = Some(TURNS as u32);
+        s.cfg = compaction_cfg(None);
+        let ran = run_scenario(s);
+        assert_eq!(
+            ran.result.as_ref().unwrap_or_else(|e| panic!("{shape}: {e}")).terminal_reason,
+            TerminalReason::EscalationTriggered(EscalationReason::CompactionUnproductive),
+            "{shape}"
+        );
+        let compactions = events_of(&ran, "compaction");
+        let limit = turns.len() + UNPRODUCTIVE_COMPACTION_TURNS as usize;
+        assert!(compactions <= limit, "{shape}: {compactions} compactions, at most five after the last new call");
+    }
+}
+
 #[path = "cut_turn_loop_tests.rs"]
 mod cut_turn_loop;
