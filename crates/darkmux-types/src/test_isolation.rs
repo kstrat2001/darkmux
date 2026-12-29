@@ -422,6 +422,25 @@ pub fn process_scratch_dir(prefix: &str) -> PathBuf {
     dir
 }
 
+/// Publish the executable `dir/name`, written only when absent or different (#3953). Its staging name never
+/// relies on the pid, which test threads and PID namespaces share. Why: #3710.
+pub fn publish_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    if std::fs::read_to_string(&path).is_ok_and(|b| b == body) {
+        return path;
+    }
+    let staging = tempfile::tempdir_in(dir).expect("a staging directory beside the stand-in");
+    let tmp = staging.path().join(name);
+    std::fs::write(&tmp, body).expect("writing an executable stand-in");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).expect("marking it executable");
+    }
+    std::fs::rename(&tmp, &path).expect("publishing it");
+    path
+}
+
 /// Set on a test binary that [`rerun_in_own_process`] started. Why: #3100.
 pub const OWN_PROCESS_VAR: &str = "DARKMUX_TEST_OWN_PROCESS";
 
@@ -491,6 +510,25 @@ macro_rules! run_in_own_process {
 
 #[cfg(test)]
 mod tests {
+    /// Threads share a pid, as two tests in PID namespaces of their own do.
+    #[test]
+    fn concurrent_first_publishes_of_one_executable_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "#!/bin/sh\nexit 7\n";
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    super::publish_executable(dir.path(), "fake", body);
+                });
+            }
+        });
+        let fake = dir.path().join("fake");
+        assert_eq!(std::process::Command::new(&fake).status().unwrap().code(), Some(7));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
+    }
+
     #[test]
     fn a_marker_path_names_the_enclosing_test() {
         assert_eq!(

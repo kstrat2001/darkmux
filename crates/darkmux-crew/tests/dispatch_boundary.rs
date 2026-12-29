@@ -104,15 +104,7 @@ fn fake_bin() -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("crew-dispatch-boundary-fakes");
     fs::create_dir_all(&dir).unwrap();
     for (name, body) in [("docker", FAKE_DOCKER), ("lms", FAKE_LMS)] {
-        let path = dir.join(name);
-        if fs::read_to_string(&path).ok().as_deref() == Some(body) {
-            continue;
-        }
-        let tmp = dir.join(format!("{name}.tmp.{}", std::process::id()));
-        fs::write(&tmp, body).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::rename(&tmp, &path).unwrap();
+        darkmux_types::test_isolation::publish_executable(&dir, name, body);
     }
     dir
 }

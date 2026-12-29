@@ -540,8 +540,9 @@ mod tests {
         let dir = tmp.path().join("liveness");
         fs::create_dir_all(&dir).unwrap();
         let old = SystemTime::now() - Duration::from_secs(1);
-        for i in 0..50u32 {
-            let p = dir.join(format!("{i}.log"));
+        // Above any real pid: in a PID namespace this process's own is a small one. Why: #3710.
+        for pid in (u32::MAX - 49)..=u32::MAX {
+            let p = dir.join(format!("{pid}.log"));
             fs::write(&p, "x").unwrap();
             set_mtime(&p, old);
         }

@@ -17,8 +17,34 @@ shards do not run on main at all, and the workspace crates are mutated by the
 nightly sweep instead. **Label a PR `full-ci`** to run the leak check, the root
 mutation shards and coverage before merge: do it for release candidates and for
 anything risky (test isolation, state paths, new test infrastructure). Without
-the label, a leak is caught on main after merge, and a test that cannot fail by
-the next nightly sweep.
+the label, a leak is caught on main after merge, and a test that cannot fail
+shows up in a later nightly sweep's report, if you read it.
+
+**What the nightly mutation sweep guarantees (#3710).** The workspace holds over
+30,000 mutants and a night has room for about 3,000, so a night tests:
+
+- **what changed since the last sweep**, up to half the night. Usually that is
+  the night after the merge. A busy day's files that do not fit, and files whose
+  shard was cut off, wait and go first the next night. A file that fails three
+  nights is named in the run summary and left to the rotation;
+- **the next stretch of the whole tree**, in file order. One cycle takes about
+  two weeks of quiet nights and up to four of busy ones, so code nobody touches
+  is tested about that often.
+
+What it does not do: a surviving mutant is a number in the run summary and never
+a red run. Red means mutants went untested, or the tool did not run. Code that
+only macOS compiles is mutated nowhere (each plan lists it), and `runtime/` and
+the bundler are mutated only on the lines a PR changes. Each mutated test runs
+in its own process namespace with a memory cap (`scripts/ci-mutants-contain.sh`),
+so a mutant cannot signal the runner, outlive its test or take all the memory.
+In there every test is pid 2 and sees no other test's process, so each also gets
+its own `$TMPDIR`. A test that shares any other directory between processes must
+not name files in it by pid, or delete what a dead-looking owner left.
+
+The state between nights is `state.json` on the `mutation-sweep` branch. Until a
+sweep records one, `SWEEP_SEED` in `quality.yml` is the starting commit. To test
+every mutant of a few files now, dispatch `quality` with `files` set to their
+paths; it records nothing.
 
 Everything below wraps **`cargo nextest`**, which is CONTRIBUTING.md's documented
 loop. Install it: `cargo install cargo-nextest --locked`.
@@ -125,6 +151,16 @@ In `ci.yml` the `what changed` job makes that decision on Linux, along with the
 paths filters (#4004). A "(macos-latest)" job with nothing to do then runs on
 Linux and reports green under its usual name; its evidence is in the `what
 changed` summary. If that job fails or gives no answer, every Mac job runs.
+
+**A job GitHub never started is re-run for you.** GitHub drops a hosted job it
+finds no runner for after about 15 minutes; the run then ends red though no
+code ran. `rerun-dropped-jobs.yml` re-runs such jobs of a `CI` or `quality`
+run, up to three attempts in all, and only when every job that is not green was
+dropped that way and the commit is still the tip of its branch. One job that
+really failed, timed out or lost its runner midway keeps the whole run red, and
+so does a newer push: a red run on an older main commit can be a dropped job
+that nobody re-ran. `python3 scripts/ci-rerun-dropped.py <run-id> --dry-run`
+says which it is.
 
 ## Releasing — the gate, and where the steps live
 

@@ -2061,12 +2061,14 @@ fn a_refused_read_at_the_call_site_is_no_answer() {
     assert_eq!(socket_inodes_in(Err(std::io::ErrorKind::PermissionDenied), || None), Some(vec![]), "gone by the time its stat is read");
 }
 
-/// Pid 1 is another user's, unless the tests run as root.
+/// Pid 1 is another user's, unless the tests run as root or in a pid namespace of their own. Why: #3710.
 #[cfg(unix)]
 #[test]
 fn another_users_open_files_are_no_answer() {
     // SAFETY: a plain query of this process.
-    if unsafe { libc::geteuid() } == 0 {
+    let me = unsafe { libc::geteuid() };
+    let pid_1_is_ours = std::fs::metadata("/proc/1").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == me);
+    if me == 0 || pid_1_is_ours {
         return;
     }
     if cfg!(target_os = "macos") {

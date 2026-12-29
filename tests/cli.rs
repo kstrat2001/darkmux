@@ -83,25 +83,13 @@ fn docker_shim_dir() -> std::path::PathBuf {
     DIR.get_or_init(|| {
         let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-docker-shim");
         fs::create_dir_all(&dir).unwrap();
-        let shim = dir.join("docker");
-        let tmp = dir.join(format!("docker.{}", std::process::id()));
-        fs::write(
-            &tmp,
-            format!(
-                "#!/bin/sh\n\
-                 echo \"tests/cli.rs docker shim: refused \\`docker $*\\`; CLI tests never reach \
-                 the host's Docker (#2923). Put a fake docker on PATH for this test.\" >&2\n\
-                 exit {DOCKER_SHIM_EXIT}\n"
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        // Atomic publish: a parallel test process must never exec a half-written shim.
-        fs::rename(&tmp, &shim).unwrap();
+        let shim = format!(
+            "#!/bin/sh\n\
+             echo \"tests/cli.rs docker shim: refused \\`docker $*\\`; CLI tests never reach \
+             the host's Docker (#2923). Put a fake docker on PATH for this test.\" >&2\n\
+             exit {DOCKER_SHIM_EXIT}\n"
+        );
+        darkmux_types::test_isolation::publish_executable(&dir, "docker", &shim);
         dir
     })
     .clone()
@@ -3270,19 +3258,7 @@ fn stable_cli_fakes() -> std::path::PathBuf {
         if [ \"$1\" = ps ] && [ -f \"$FAKE_DOCKER_STATE_DIR/lms-ps.json\" ]; then cat \"$FAKE_DOCKER_STATE_DIR/lms-ps.json\"; exit 0; fi\n\
         echo '[]'\nexit 0\n";
     for (name, body) in [("docker", docker), ("lms", lms)] {
-        let path = dir.join(name);
-        if fs::read_to_string(&path).ok().as_deref() == Some(body) {
-            continue;
-        }
-        // Atomic rename, and an unchanged fake is never rewritten: a re-created file is new to macOS (#3953).
-        let tmp = dir.join(format!("{name}.tmp.{}", std::process::id()));
-        fs::write(&tmp, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        fs::rename(&tmp, &path).unwrap();
+        darkmux_types::test_isolation::publish_executable(&dir, name, body);
     }
     dir
 }
@@ -14089,7 +14065,8 @@ fn doctor_keeps_its_rows_and_withholds_the_execution_surface_from_a_remote_viewe
         assert!(local.contains(s), "this machine reads `{s}` in doctor:\n{local}");
     }
     // The parse error names type and position only: a wrong-typed value may be a pasted credential. Why: #3642.
-    assert!(local.contains("does not parse"), "{local}");
+    // Doctor wraps long rows: compare on single-spaced text.
+    assert!(local.split_whitespace().collect::<Vec<_>>().join(" ").contains("does not parse"), "{local}");
     assert!(!local.contains("/opt/fake-wrongtype-path"), "the wrong-typed value is quoted nowhere:\n{local}");
     assert!(names_tmpdir(&local), "this machine reads its temp directory:\n{local}");
 }

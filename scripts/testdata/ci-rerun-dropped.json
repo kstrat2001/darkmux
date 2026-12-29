@@ -1,0 +1,151 @@
+{
+ "dropped_only": {
+  "run": {"id": 52220084371, "name": "CI", "event": "push", "head_branch": "main", "head_sha": "45f408b61bc51bf534fbb78cdacec020ffbb0bc6", "run_attempt": 1, "conclusion": "failure", "workflow_id": 274470405, "head_repository": {"full_name": "kstrat2001/darkmux"}},
+  "jobs": [
+   {"id": 161483714275, "name": "viewer e2e (headless XSS gate)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062279", "steps": 12},
+   {"id": 161483714516, "name": "fleet e2e (ubuntu-latest, real redis)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062280", "steps": 15},
+   {"id": 161483714601, "name": "Linux check (self-hosted Omarchy)", "status": "completed", "conclusion": "success", "runner_name": "self-hosted", "steps": 7},
+   {"id": 161483714611, "name": "cargo audit (RUSTSEC advisories)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062281", "steps": 8},
+   {"id": 161483714625, "name": "ui bundle + tests + parity", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062285", "steps": 20},
+   {"id": 161483714640, "name": "what changed (picks the runners)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062282", "steps": 8},
+   {"id": 161483715006, "name": "docs drift guard (retired terms)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062283", "steps": 23},
+   {"id": 161483939052, "name": "runtime crate — test + lint (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161483939120, "name": "build + test + lint (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062289", "steps": 14},
+   {"id": 161483939141, "name": "MSRV — check each package on its declared rust-version (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161483939182, "name": "isolation leak check (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062290", "steps": 9}
+  ],
+  "annotations": {
+   "161483939052": ["The job was not acquired by Runner of type hosted even after multiple attempts"],
+   "161483939141": ["The job was not acquired by Runner of type hosted even after multiple attempts"]
+  }
+ },
+ "real_failure_and_drops": {
+  "run": {"id": 51939371094, "name": "CI", "event": "push", "head_branch": "main", "head_sha": "24b2d6778d50de6852cb649c8a75dd2766db17ac", "run_attempt": 1, "conclusion": "failure", "workflow_id": 274470405, "head_repository": {"full_name": "kstrat2001/darkmux"}},
+  "jobs": [
+   {"id": 160586154420, "name": "what changed (picks the runners)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061783", "steps": 8},
+   {"id": 160586154661, "name": "fleet e2e (ubuntu-latest, real redis)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061784", "steps": 15},
+   {"id": 160586154681, "name": "docs drift guard (retired terms)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061785", "steps": 23},
+   {"id": 160586154704, "name": "viewer e2e (headless XSS gate)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061788", "steps": 12},
+   {"id": 160586154717, "name": "ui bundle + tests + parity", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061789", "steps": 21},
+   {"id": 160586154778, "name": "Linux check (self-hosted Omarchy)", "status": "completed", "conclusion": "success", "runner_name": "self-hosted", "steps": 7},
+   {"id": 160586154811, "name": "cargo audit (RUSTSEC advisories)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061786", "steps": 8},
+   {"id": 160586254917, "name": "MSRV — check each package on its declared rust-version (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 160586254943, "name": "isolation leak check (macos-latest)", "status": "completed", "conclusion": "failure", "runner_name": "GitHub Actions 1000061810", "steps": 11},
+   {"id": 160586254947, "name": "runtime crate — test + lint (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 160586254962, "name": "build + test + lint (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000061793", "steps": 14}
+  ],
+  "annotations": {
+   "160586254917": ["The job was not acquired by Runner of type hosted even after multiple attempts"],
+   "160586254943": ["Process completed with exit code 101."],
+   "160586254947": ["The job was not acquired by Runner of type hosted even after multiple attempts"]
+  }
+ },
+ "superseded_with_drops": {
+  "run": {"id": 52108040736, "name": "CI", "event": "pull_request", "head_branch": "fix/before-5-16", "head_sha": "37c7ba7ae397d0807fe5675e945d1eb85f14421d", "run_attempt": 1, "conclusion": "cancelled", "workflow_id": 274470405, "head_repository": {"full_name": "kstrat2001/darkmux"}},
+  "jobs": [
+   {"id": 161124420419, "name": "Linux check (self-hosted Omarchy)", "status": "completed", "conclusion": "cancelled", "runner_name": "self-hosted", "steps": 7},
+   {"id": 161124420608, "name": "viewer e2e (headless XSS gate)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062102", "steps": 11},
+   {"id": 161124420692, "name": "cargo audit (RUSTSEC advisories)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062103", "steps": 8},
+   {"id": 161124420719, "name": "docs drift guard (retired terms)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062104", "steps": 23},
+   {"id": 161124420766, "name": "what changed (picks the runners)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062105", "steps": 8},
+   {"id": 161124420863, "name": "fleet e2e (ubuntu-latest, real redis)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062106", "steps": 15},
+   {"id": 161124420888, "name": "ui bundle + tests + parity", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062107", "steps": 20},
+   {"id": 161124511086, "name": "MSRV — check each package on its declared rust-version (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161124511148, "name": "build + test + lint (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161124511165, "name": "isolation leak check (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000062111", "steps": 9},
+   {"id": 161124511167, "name": "runtime crate — test + lint (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0}
+  ],
+  "annotations": {
+   "161124420419": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4032/merge exists", "The operation was canceled."],
+   "161124511086": ["The job was not acquired by Runner of type hosted even after multiple attempts"],
+   "161124511148": ["The job was not acquired by Runner of type hosted even after multiple attempts"],
+   "161124511167": ["The job was not acquired by Runner of type hosted even after multiple attempts"]
+  }
+ },
+ "superseded_before_start": {
+  "run": {"id": 52216372738, "name": "CI", "event": "pull_request", "head_branch": "release-5.16.0", "head_sha": "64608cc8353b2ab6cb78b3b64ecd0d0c75760ce2", "run_attempt": 1, "conclusion": "cancelled", "workflow_id": 274470405, "head_repository": {"full_name": "kstrat2001/darkmux"}},
+  "jobs": [
+   {"id": 161471803953, "name": "fleet e2e (ubuntu-latest, real redis)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471804265, "name": "what changed (picks the runners)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471804282, "name": "cargo audit (RUSTSEC advisories)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471804309, "name": "ui bundle + tests + parity", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471804318, "name": "docs drift guard (retired terms)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471804383, "name": "viewer e2e (headless XSS gate)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471804447, "name": "Linux check (self-hosted Omarchy)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 161471812692, "name": "runtime crate — test + lint (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": null, "steps": 0},
+   {"id": 161471812839, "name": "isolation leak check (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": null, "steps": 0},
+   {"id": 161471813088, "name": "build + test + lint (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": null, "steps": 0},
+   {"id": 161471813687, "name": "MSRV — check each package on its declared rust-version (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": null, "steps": 0}
+  ],
+  "annotations": {
+   "161471803953": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471804265": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471804282": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471804309": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471804318": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471804383": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471804447": ["Canceling since a higher priority waiting request for CI-pull_request-refs/pull/4034/merge exists"],
+   "161471812692": [],
+   "161471812839": [],
+   "161471813088": [],
+   "161471813687": []
+  }
+ },
+ "third_attempt_dropped": {
+  "run": {"id": 51557102604, "name": "CI", "event": "push", "head_branch": "main", "head_sha": "4a5f5a98e0c13bd2fa792f14ad72ec7951a7762b", "run_attempt": 3, "conclusion": "failure", "workflow_id": 274470405, "head_repository": {"full_name": "kstrat2001/darkmux"}},
+  "jobs": [
+   {"id": 159379261900, "name": "isolation leak check (macos-latest)", "status": "completed", "conclusion": "cancelled", "runner_name": "", "steps": 0},
+   {"id": 159379262449, "name": "runtime crate — test + lint (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060694", "steps": 12},
+   {"id": 159379264752, "name": "ui bundle + tests + parity", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060672", "steps": 20},
+   {"id": 159379265221, "name": "MSRV — check each package on its declared rust-version (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060671", "steps": 11},
+   {"id": 159379315380, "name": "fleet e2e (ubuntu-latest, real redis)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060666", "steps": 15},
+   {"id": 159379319445, "name": "Linux check (self-hosted Omarchy)", "status": "completed", "conclusion": "success", "runner_name": "self-hosted", "steps": 7},
+   {"id": 159379329736, "name": "cargo audit (RUSTSEC advisories)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060667", "steps": 8},
+   {"id": 159379331112, "name": "docs drift guard (retired terms)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060665", "steps": 22},
+   {"id": 159379348188, "name": "viewer e2e (headless XSS gate)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060673", "steps": 11},
+   {"id": 159379353819, "name": "build + test + lint (macos-latest)", "status": "completed", "conclusion": "success", "runner_name": "GitHub Actions 1000060668", "steps": 18}
+  ],
+  "annotations": {
+   "159379261900": ["The job was not acquired by Runner of type hosted even after multiple attempts"]
+  }
+ },
+ "nightly_timeouts": {
+  "run": {"id": 52124060481, "name": "quality", "event": "schedule", "head_branch": "main", "head_sha": "2e6978af015851f88ea1301dd36e6258eb9b8cf8", "run_attempt": 1, "conclusion": "failure", "workflow_id": 326830198, "head_repository": {"full_name": "kstrat2001/darkmux"}},
+  "jobs": [
+   {"id": 161175368369, "name": "mutation — full workspace sweep (nightly, sharded) (root, 3/4, 3-4)", "status": "completed", "conclusion": "failure", "runner_name": "GitHub Actions 1000062202", "steps": 13},
+   {"id": 161175368424, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 1/7, 1-7)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062203", "steps": 14},
+   {"id": 161175368452, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 0/7, 0-7)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062205", "steps": 14},
+   {"id": 161175368543, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 4/7, 4-7)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062204", "steps": 14},
+   {"id": 161175368550, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 2/7, 2-7)", "status": "completed", "conclusion": "failure", "runner_name": "GitHub Actions 1000062207", "steps": 13},
+   {"id": 161175368620, "name": "mutation — full workspace sweep (nightly, sharded) (root, 0/4, 0-4)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062210", "steps": 14},
+   {"id": 161175368657, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 5/7, 5-7)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062211", "steps": 14},
+   {"id": 161175368683, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 3/7, 3-7)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062212", "steps": 14},
+   {"id": 161175368703, "name": "mutation — full workspace sweep (nightly, sharded) (root, 1/4, 1-4)", "status": "completed", "conclusion": "failure", "runner_name": "GitHub Actions 1000062208", "steps": 13},
+   {"id": 161175368705, "name": "mutation — full workspace sweep (nightly, sharded) (root, 2/4, 2-4)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062209", "steps": 14},
+   {"id": 161228649891, "name": "mutation — full workspace sweep (nightly, sharded) (crew, darkmux-crew, 6/7, 6-7)", "status": "completed", "conclusion": "failure", "runner_name": "GitHub Actions 1000062221", "steps": 13},
+   {"id": 161293900563, "name": "mutation — full workspace sweep (nightly, sharded) (lab, darkmux-lab, 3/4, 3-4)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062225", "steps": 14},
+   {"id": 161293918780, "name": "mutation — full workspace sweep (nightly, sharded) (serve, darkmux-serve, 0/3, 0-3)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062226", "steps": 14},
+   {"id": 161293931862, "name": "mutation — full workspace sweep (nightly, sharded) (serve, darkmux-serve, 1/3, 1-3)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062227", "steps": 14},
+   {"id": 161293993358, "name": "mutation — full workspace sweep (nightly, sharded) (serve, darkmux-serve, 2/3, 2-3)", "status": "completed", "conclusion": "cancelled", "runner_name": "GitHub Actions 1000062228", "steps": 14},
+   {"id": 161323353936, "name": "mutation — full workspace sweep (nightly, sharded) (types, darkmux-types, solo)", "status": "completed", "conclusion": "failure", "runner_name": "GitHub Actions 1000062232", "steps": 14}
+  ],
+  "annotations": {
+   "161175368369": ["The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error."],
+   "161175368424": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161175368452": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161175368543": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161175368550": ["The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error."],
+   "161175368620": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161175368657": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161175368683": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161175368703": ["The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error."],
+   "161175368705": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161228649891": ["The hosted runner lost communication with the server. Anything in your workflow that terminates the runner process, starves it for CPU/Memory, or blocks its network access can cause this error."],
+   "161293900563": ["The job has exceeded the maximum execution time of 5h0m0s"],
+   "161293918780": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161293931862": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161293993358": ["The job has exceeded the maximum execution time of 5h0m0s", "Process completed with exit code 1.", "The operation was canceled."],
+   "161323353936": ["The operation was canceled."]
+  }
+ }
+}

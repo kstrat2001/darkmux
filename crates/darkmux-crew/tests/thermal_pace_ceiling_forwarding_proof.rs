@@ -67,46 +67,9 @@ fn stable_fake_bin() -> std::path::PathBuf {
         "#!/bin/sh\nif [ \"$1\" = \"ps\" ]; then\nprintf '%s\\n' \"${LMS_PS_VAR}\"\nexit 0\nfi\nexit 0\n"
     );
     for (name, body) in [("docker", docker), ("lms", lms)] {
-        write_executable_once(&dir.join(name), &body);
+        darkmux_types::test_isolation::publish_executable(&dir, name, &body);
     }
     dir
-}
-
-/// Written only when absent or different, via a temp file and a rename, so no process execs a half-written fake.
-/// The temp name is unique per call: test threads share a pid.
-fn write_executable_once(path: &Path, body: &str) {
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if fs::read_to_string(path).ok().as_deref() == Some(body) {
-        return;
-    }
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, body).expect("writing a fake");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    fs::rename(&tmp, path).expect("publishing a fake");
-}
-
-#[test]
-fn concurrent_first_writes_of_one_fake_all_succeed() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let target = dir.path().join("fake");
-    let start = std::sync::Barrier::new(8);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..8)
-            .map(|_| scope.spawn(|| {
-                start.wait();
-                write_executable_once(&target, "#!/bin/sh\nexit 0\n");
-            }))
-            .collect();
-        for h in handles {
-            h.join().expect("a concurrent first write panicked");
-        }
-    });
-    assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\nexit 0\n");
 }
 
 /// Serial: it asserts on the fakes' mtime, which any other test here can change by writing them.

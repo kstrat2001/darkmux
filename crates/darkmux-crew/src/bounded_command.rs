@@ -483,16 +483,32 @@ mod tests {
     }
 
     /// At most four live children at a time, so a run holds the burst small on any machine.
-    fn forking_loop(m: &str, started: &std::path::Path) -> String {
+    fn forking_loop(m: &str, started: &std::path::Path, seconds: u32) -> String {
         format!(
-            ": > '{}'; while :; do sleep {m} & a=$!; sleep {m} & b=$!; sleep {m} & c=$!; sleep {m} & d=$!; \
-             kill $a $b $c $d 2>/dev/null; done",
+            ": > '{}'; end=$(($(date +%s) + {seconds})); n=0; \
+             while :; do sleep {m} & a=$!; sleep {m} & b=$!; sleep {m} & c=$!; sleep {m} & d=$!; \
+             kill $a $b $c $d 2>/dev/null; n=$((n + 1)); \
+             [ $((n % 50)) -eq 0 ] && [ $(date +%s) -ge $end ] && exit 0; done",
             started.display()
         )
     }
 
+    /// Why: #3710. A mutant that never kills it must not leave it forking for the rest of a shard.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn a_forking_loop_nothing_kills_ends_by_itself() {
+        let (m, dir) = (marker(12), tempfile::tempdir().unwrap());
+        let out = run_bounded(sh(&forking_loop(&m, &dir.path().join("started"), 1)), Duration::from_secs(20));
+        let _ = Command::new("pkill").args(["-f", &format!("sleep {m}")]).status();
+        assert!(matches!(out, Bounded::Finished { success: true, .. }), "{out:?}");
+    }
+
     /// One run's kill lands mid-fork about a third of the time, so with the sweep removed these all but surely fail.
     const FORK_TRIALS: usize = 16;
+
+    /// Past every bound the tests set, so the loop never ends before its kill.
+    const FORK_SECONDS: u32 = 90;
 
     fn run_trials(dir: &std::path::Path, run: impl Fn(&std::path::Path) -> Bounded + Sync) -> Vec<Bounded> {
         std::thread::scope(|scope| {
@@ -519,7 +535,7 @@ mod tests {
     #[cfg(unix)]
     fn a_command_forking_when_its_bound_runs_out_leaves_nothing_running() {
         let (m, dir) = (marker(9), tempfile::tempdir().unwrap());
-        let outs = run_trials(dir.path(), |started| run_bounded(sh(&forking_loop(&m, started)), Duration::from_millis(100)));
+        let outs = run_trials(dir.path(), |started| run_bounded(sh(&forking_loop(&m, started, FORK_SECONDS)), Duration::from_millis(100)));
         assert!(outs.iter().all(|o| matches!(o, Bounded::TimedOut { .. })), "{outs:?}");
         assert_none_left(&m, "timeout");
     }
@@ -544,7 +560,7 @@ mod tests {
                 darkmux_types::interrupt::simulate_sigterm_for_test();
             })
         };
-        let outs = run_trials(dir.path(), |started| run_bounded(sh(&forking_loop(&m, started)), Duration::from_secs(60)));
+        let outs = run_trials(dir.path(), |started| run_bounded(sh(&forking_loop(&m, started, FORK_SECONDS)), Duration::from_secs(60)));
         let raised = raiser.join();
         darkmux_types::interrupt::reset_for_test();
         raised.expect("the raiser must see every command running, then raise the flag");
@@ -558,7 +574,7 @@ mod tests {
     fn a_finished_command_whose_leftover_is_forking_leaves_nothing_running() {
         let (m, dir) = (marker(11), tempfile::tempdir().unwrap());
         let outs = run_trials(dir.path(), |started| {
-            run_bounded(sh(&format!("( {} ) & :", forking_loop(&m, started))), Duration::from_secs(60))
+            run_bounded(sh(&format!("( {} ) & :", forking_loop(&m, started, FORK_SECONDS))), Duration::from_secs(60))
         });
         assert!(outs.iter().all(|o| matches!(o, Bounded::Finished { success: true, .. })), "{outs:?}");
         assert_none_left(&m, "finished");

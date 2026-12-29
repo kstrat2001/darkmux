@@ -75,7 +75,7 @@ env:
 # results could not have gated anything.
 #
 # `cancel-in-progress` is deliberately PR-ONLY. A push to main gates releases
-# and the nightly sweep is the full-workspace mutation run — neither may be
+# and a nightly run is that day's only one — neither may be
 # killed by a later one. (#2896) Each main push now gets its own group (keyed by
 # commit, below), so they run rather than queue. The event name is in the group
 # key so a schedule and a main push do not serialize against each other either.
@@ -1165,6 +1165,10 @@ jobs:
         # workflow-path, expiry or name check, or any part of the binding of a
         # record to the tree its run demonstrably tested, turns it red.
         run: python3 scripts/ci-tree-pass.py --self-test
+      - name: Dropped-job re-run rules self-test (#4004)
+        run: python3 scripts/ci-rerun-dropped.py --self-test
+      - name: Nightly mutation sweep choice self-test (#3710)
+        run: python3 scripts/ci-mutants-nightly.py --self-test
       - name: Demo world build and export self-tests (#3806)
         # What a rebuild deletes, and which exports are refused. The live half needs a daemon.
         run: |
