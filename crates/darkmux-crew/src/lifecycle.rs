@@ -907,7 +907,11 @@ fn end_mission(mission: &mut Mission, terminal: MissionStatus) -> Result<()> {
 }
 
 #[must_use]
-pub struct AbortedMission(Mission);
+pub struct AbortedMission {
+    mission: Mission,
+    /// As they were when the abort was recorded, read under the same lock.
+    phases: Vec<Phase>,
+}
 
 /// Written before any phase ends: it is what stops the mission's launch, which reads an abandoned phase alone as an
 /// abort of that phase and goes on to the next one. Why: #3763.
@@ -916,15 +920,25 @@ pub fn mission_abort_begin(id: &str) -> Result<AbortedMission> {
 }
 
 fn begin_abort(id: &str, reasoning: Option<&str>, payload: Option<serde_json::Value>) -> Result<AbortedMission> {
-    let mission = change_mission(id, |mission| end_mission(mission, MissionStatus::Aborted))?;
+    let mut phases = Vec::new();
+    let mission = change_mission(id, |mission| {
+        phases = mission.phase_ids.iter().filter_map(|phase_id| load_phase(id, phase_id).ok()).collect();
+        end_mission(mission, MissionStatus::Aborted)
+    })?;
     emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionAbort, reasoning, payload);
-    Ok(AbortedMission(mission))
+    Ok(AbortedMission { mission, phases })
 }
 
 impl AbortedMission {
+    /// `phases`, each as it was when the abort was recorded; one this mission did not list stays as given. Why: #3763.
+    pub fn phases_as_found(&self, phases: Vec<Phase>) -> Vec<Phase> {
+        let found = |given: Phase| self.phases.iter().find(|p| p.id == given.id).cloned().unwrap_or(given);
+        phases.into_iter().map(found).collect()
+    }
+
     pub fn finish(self) -> Mission {
-        reconcile_mission_phases_terminal(&self.0.id);
-        self.0
+        reconcile_mission_phases_terminal(&self.mission.id);
+        self.mission
     }
 }
 

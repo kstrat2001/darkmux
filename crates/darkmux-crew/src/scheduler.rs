@@ -326,6 +326,11 @@ fn in_aborted_phase(run: &RunId, task: &Task) -> bool {
     run.mission_id().is_some_and(|mission_id| crate::step_stop::phase_abandoned(mission_id, &task.phase_id))
 }
 
+/// How a later phase must read a producer that ended `ended`: completed work of an aborted phase is not used. Why: #3763.
+pub fn read_from_a_later_phase(run: &RunId, producer: &Task, ended: NodeStatus) -> NodeStatus {
+    if ended == NodeStatus::Complete && in_aborted_phase(run, producer) { NodeStatus::Abandoned } else { ended }
+}
+
 /// Why nothing that needs `task` runs, although `task` itself completed. Why: #3763.
 fn aborted_phase_reason(task: &Task) -> String {
     format!("the operator aborted the phase of `{}` (`{}`), so its work is not used", task.id, crate::step_stop::PHASE_ABORT)

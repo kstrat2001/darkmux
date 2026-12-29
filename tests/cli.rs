@@ -4424,6 +4424,35 @@ fn aborting_one_phase_stops_only_that_phase() {
     assert!(launch.handles_of("run.error").is_empty());
 }
 
+/// `grow` names what it reads without a `depends_on`. Why: #3763.
+#[test]
+fn nothing_grows_from_what_an_aborted_phase_completed() {
+    let items = r#"echo '{"units":[{"id":"x"}]}'"#;
+    let grows = |id: &str, from: &str| {
+        let mut task = shell_task(id, &[], "true");
+        task["grow"] = serde_json::json!({ "from": from, "items": "units", "id": "{{item.id}}", "config": {} });
+        task
+    };
+    let mut launch = AbortableLaunch::start(serde_json::json!([
+        { "id": "zero", "tasks": [shell_task("z", &[], items)] },
+        { "id": "one", "tasks": [shell_task("a", &[], items), shell_task("b", &["a"], "sleep 60")] },
+        { "id": "two", "tasks": [grows("of-a", "a")] },
+        { "id": "three", "tasks": [grows("of-z", "z")] },
+    ]));
+    launch.wait_for("the held step", |l| l.ran().len() == 3);
+    let phase = format!("{}-one", launch.mission_id);
+    let said = launch.cli(&["mission", "abort", &launch.mission_id.clone(), "--phase", &phase]);
+    assert_eq!(launch.exit_code(), Some(0), "{said}");
+
+    assert_eq!(launch.ran(), ["z", "a", "b", "of-z"], "no copy grew from `a`, though it completed");
+    assert_eq!(launch.step("one", "a-step").0, "complete");
+    let phases = ["zero", "one", "two", "three"].map(|p| launch.phase_status(p));
+    assert_eq!(phases, ["complete", "abandoned", "abandoned", "complete"].map(serde_json::Value::from));
+    let records = flow_actions(&launch.flows);
+    let grown = &records.iter().find(|r| r["action"] == "mission.grow").unwrap()["payload"];
+    assert_eq!((&grown["reason"], &grown["producer_status"]), (&"producer_errored".into(), &"abandoned".into()), "{grown}");
+}
+
 fn call_hanging_endpoint(port: u16) -> impl FnOnce(&mut std::process::Command, &std::path::Path) {
     move |command, home| {
         let profiles = home.join("profiles.json");

@@ -628,6 +628,7 @@ pub fn launch(
         // A zero-copy grow from an errored producer closes the phase `Abandoned`, not `Complete`. Why: #2310.
         let mut phase_producer_errored = false;
         match grow_phase(
+            &run,
             phase,
             &real_phase_id,
             &grow_real_ids,
@@ -1037,6 +1038,7 @@ fn stamp_unit_timeout(steps: &mut BTreeMap<String, crew::types::Step>, timeout_s
 
 #[allow(clippy::too_many_arguments)]
 fn grow_phase(
+    run: &RunId,
     phase: &mission_config::PhaseConfig,
     real_phase_id: &str,
     real_task_ids: &BTreeMap<String, Vec<String>>,
@@ -1048,6 +1050,7 @@ fn grow_phase(
     timeout_seconds: Option<u32>,
 ) -> Result<Vec<GrowthBatch>> {
     let grow = PhaseGrowth {
+        run,
         phase,
         real_phase_id,
         real_task_ids,
@@ -1061,9 +1064,9 @@ fn grow_phase(
     let mut out: Vec<GrowthBatch> = Vec::new();
     for task_cfg in &phase.tasks {
         let Some(spec) = &task_cfg.grow else { continue };
-        let (last_step_id, last_step) = grow.producing_step(task_cfg, spec)?;
-        if last_step.status != crew::types::NodeStatus::Complete {
-            out.push(grow.zero_copies(task_cfg, spec, last_step_id, last_step.status));
+        let (last_step_id, last_step, status) = grow.producing_step(task_cfg, spec)?;
+        if status != crew::types::NodeStatus::Complete {
+            out.push(grow.zero_copies(task_cfg, spec, last_step_id, status));
             continue;
         }
         out.push(grow.copies(task_cfg, spec, last_step_id, last_step)?);
@@ -1073,6 +1076,7 @@ fn grow_phase(
 
 /// [`grow_phase`]'s inputs, shared by every template in the phase.
 struct PhaseGrowth<'a> {
+    run: &'a RunId,
     phase: &'a mission_config::PhaseConfig,
     real_phase_id: &'a str,
     real_task_ids: &'a BTreeMap<String, Vec<String>>,
@@ -1089,7 +1093,7 @@ impl<'a> PhaseGrowth<'a> {
         &self,
         task_cfg: &mission_config::TaskConfig,
         spec: &mission_config::GrowSpec,
-    ) -> Result<(&'a String, &'a crew::types::Step)> {
+    ) -> Result<(&'a String, &'a crew::types::Step, crew::types::NodeStatus)> {
         let real_from = self
             .real_task_ids
             .get(&spec.from)
@@ -1125,7 +1129,7 @@ impl<'a> PhaseGrowth<'a> {
                 spec.from
             )
         })?;
-        Ok((last_step_id, last_step))
+        Ok((last_step_id, last_step, crew::scheduler::read_from_a_later_phase(self.run, producer, last_step.status)))
     }
 
     /// An errored producer grows zero copies and the launch continues, so later phases still run. Why: #2310.
@@ -7988,7 +7992,7 @@ mod tests {
             let (mut phase, real_task_ids, tasks_by_id, steps) = two_template_crawl_phase_fixture();
             let grow = phase.tasks[0].grow.as_mut().unwrap();
             grow.config.as_object_mut().unwrap().insert("draws".to_string(), serde_json::json!(draws));
-            let grown = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
+            let grown = grow_phase(&crate::test_run(), &phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
             match (refused, grown) {
                 (true, Err(e)) => {
                     let msg = format!("{e:#}");
@@ -8008,6 +8012,7 @@ mod tests {
         let collected = BTreeMap::new();
 
         let batches = grow_phase(
+            &crate::test_run(),
             &phase,
             "crawl-phase",
             &real_task_ids,
@@ -8047,6 +8052,7 @@ mod tests {
         let collected = BTreeMap::new();
 
         let batches = grow_phase(
+            &crate::test_run(),
             &phase,
             "crawl-phase",
             &real_task_ids,
@@ -8098,7 +8104,7 @@ mod tests {
         let (phase, real_task_ids, tasks_by_id, steps) = fixture;
         let declared_inputs = std::collections::BTreeSet::new();
         let collected = BTreeMap::new();
-        let grown = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
+        let grown = grow_phase(&crate::test_run(), &phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &declared_inputs, &collected, None);
         match grown {
             Ok(_) => panic!("the grow is refused"),
             Err(e) => format!("{e:#}"),
@@ -8155,7 +8161,7 @@ mod tests {
         let (phase, real_task_ids, tasks_by_id, mut steps) = two_template_crawl_phase_fixture();
         steps.get_mut("plan-step").unwrap().status = NodeStatus::Error;
         let all_known = &[darkmux_lab::crawl::unit_step::DISPATCH_UNIT_KIND];
-        let batches = grow_phase(&phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &Default::default(), &BTreeMap::new(), Some(900))
+        let batches = grow_phase(&crate::test_run(), &phase, "crawl-phase", &real_task_ids, &tasks_by_id, &steps, all_known, &Default::default(), &BTreeMap::new(), Some(900))
             .expect("an errored producer grows zero copies, never refuses the launch");
         assert_eq!(batches.len(), 2);
         for (event, grown_tasks, grown_steps, producer_error) in &batches {

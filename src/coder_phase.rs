@@ -807,6 +807,13 @@ fn finalize_mission_if_complete(mission_id: &str) {
     crew::envelope::finalize_mission(&envelope);
 }
 
+/// A launch that still runs closes its own mission, and its envelope says how. Why: #3763.
+fn close_without_its_launch(mission_id: &str) {
+    if crew::lifecycle::launch_state(mission_id) != crew::lifecycle::LaunchState::Running {
+        finalize_mission_if_complete(mission_id);
+    }
+}
+
 /// Both tear down whatever exists, then close the mission; they differ only in the terminal. Why: #1463.
 #[derive(Clone, Copy, PartialEq)]
 enum MissionTerminal {
@@ -888,17 +895,15 @@ impl Teardown<'_> {
         let aborts = self.kind == MissionTerminal::Abort;
         let told_to_stop = crew::step_stop::aborted(Some(&self.mission.id), None).is_some();
         self.wait_for_the_launch(aborts && told_to_stop);
-        for phase in phases.iter().filter(|p| open(p)) {
-            self.end_phase(phase);
-        }
+        let ended: Vec<bool> = phases.iter().map(|p| open(p) && self.end_phase(p)).collect();
         close();
-        self.wait_for_the_launch(aborts && !told_to_stop && phases.iter().any(open));
+        self.wait_for_the_launch(aborts && !told_to_stop && ended.contains(&true));
         let writing = left.or_else(|| self.still_writing());
         let mut any = false;
-        for phase in phases {
-            let found = self.tear_down(phase, open(phase), writing);
+        for (phase, ended) in phases.iter().zip(ended) {
+            let found = self.tear_down(phase, ended, writing);
             any |= !matches!(found, Found::Nothing);
-            if open(phase) {
+            if ended {
                 self.record_end(phase, found);
             }
         }
@@ -957,9 +962,11 @@ impl Teardown<'_> {
         flip.or_else(|e| already_abandoned(phase, self.kind).ok_or(e))
     }
 
-    fn end_phase(&self, phase: &crew::types::Phase) {
+    /// Whether this command, or the launch it stopped, ended the phase: only then may its unsaved work go. Why: #3763.
+    fn end_phase(&self, phase: &crew::types::Phase) -> bool {
         let to = self.kind.phase_status_label();
-        match self.flip_phase(phase) {
+        let flipped = self.flip_phase(phase);
+        match &flipped {
             Ok(_) => println!("{}", style::success(&format!("✓ phase {} → {to}", phase.id))),
             Err(e) => eprintln!(
                 "{}",
@@ -970,6 +977,7 @@ impl Teardown<'_> {
                 ))
             ),
         }
+        flipped.is_ok()
     }
 
     fn record_end(&self, phase: &crew::types::Phase, found: Found) {
@@ -989,22 +997,22 @@ impl Teardown<'_> {
         );
     }
 
-    fn tear_down(&self, phase: &crew::types::Phase, was_open: bool, writing: Option<&str>) -> Found {
+    fn tear_down(&self, phase: &crew::types::Phase, ended_here: bool, writing: Option<&str>) -> Found {
         let Some((root, wt)) = teardown_target(&self.mission.id, &phase.id, self.root) else { return Found::LeftAlone };
         let git = PhaseGit {
             record: worktree_record(&self.mission.id, &phase.id),
             branch: resolve_run_branch(&self.mission.id, &phase.id),
-            by_request: was_open && self.kind == MissionTerminal::Abort,
-            was_open,
+            by_request: ended_here && self.kind == MissionTerminal::Abort,
+            ended_here,
             root,
             wt,
         };
         let branch = match what_is_at(&git.root, &git.wt) {
             AtPath::Nothing if git.record == WorktreeRecord::NotMade || git.branch.is_none() => return Found::Nothing,
             AtPath::Nothing => git.tear_down_branch(writing),
-            AtPath::NotOurs(why) => return git.leave_alone(&why),
+            AtPath::NotOurs(why) => return git.leave_alone(writing.unwrap_or(&why)),
             AtPath::Ours { admin, git_replaced } => {
-                if let Some(why) = git.not_proven(&admin, git_replaced).or(writing.map(String::from)) {
+                if let Some(why) = git.why_left(&admin, git_replaced, writing) {
                     return git.leave_alone(&why);
                 }
                 git.tear_down_worktree(&admin, git_replaced)
@@ -1015,8 +1023,10 @@ impl Teardown<'_> {
     }
 }
 
-/// The launch this abort stopped may have ended the phase first: that is the end the abort asked for. Why: #3763.
+/// A launch that stops because its mission was aborted may end the phase first, which is the end the abort asked for. In
+/// a mission that goes on, the launch abandons only a phase that failed by itself. Why: #3763.
 fn already_abandoned(phase: &crew::types::Phase, kind: MissionTerminal) -> Option<crew::types::Phase> {
+    crew::step_stop::aborted(Some(&phase.mission_id), None)?;
     let now = load_phase_record(&phase.mission_id, &phase.id).ok()?;
     (kind == MissionTerminal::Abort && now.status == crew::types::PhaseStatus::Abandoned).then_some(now)
 }
@@ -1034,19 +1044,25 @@ struct PhaseGit {
     wt: PathBuf,
     record: WorktreeRecord,
     branch: Option<String>,
-    was_open: bool,
-    /// An abort of a phase that was open deletes unsaved work too; every other teardown keeps it. Why: #44, #3743.
+    ended_here: bool,
+    /// An abort that ended the phase deletes unsaved work too; every other teardown keeps it. Why: #44, #3743.
     by_request: bool,
 }
 
 impl PhaseGit {
+    /// Why the worktree must stay. A launch that still runs comes first: only once it is gone do the records say what it
+    /// left. Why: #3763.
+    fn why_left(&self, admin: &Path, git_replaced: bool, writing: Option<&str>) -> Option<String> {
+        writing.map(String::from).or_else(|| self.not_proven(admin, git_replaced))
+    }
+
     /// Why the records do not prove the worktree at `admin` is this phase's; `None` when they do. A phase still open
     /// with no step record is an older run's, taken at its task record's word. Why: #3743.
     fn not_proven(&self, admin: &Path, git_replaced: bool) -> Option<String> {
         let made_in = match self.record {
             WorktreeRecord::Made(Some(ran)) => ran,
             WorktreeRecord::StoppedMaking(started) => (started, u64::MAX),
-            WorktreeRecord::Made(None) | WorktreeRecord::NoStep if self.was_open => return None,
+            WorktreeRecord::Made(None) | WorktreeRecord::NoStep if self.ended_here => return None,
             _ => return Some("this phase has no record of making it".to_string()),
         };
         if !added_in(admin, made_in) {
@@ -1171,29 +1187,33 @@ fn repo_conventions() -> Option<crate::conventions::Conventions> {
 }
 
 fn terminate_mission(mission_id: &str, kind: MissionTerminal, reasoning: Option<&str>) -> Result<i32> {
-    let (mission, mine) = load_mission_and_phases(mission_id)?;
-
+    let (mission, phases) = load_mission_and_phases(mission_id)?;
     println!(
         "{}",
         style::header(&format!("▶ mission {}: {}", kind.verb(), mission_id))
     );
-
-    // A pure-planning mission can be closed from a non-git dir: phases still flip. Why: #1463.
-    let root = repo_root().ok();
-    let conv = repo_conventions();
-    let teardown = Teardown { root: root.as_deref(), mission: &mission, conv: conv.as_ref(), kind, stop_wait: STOP_WAIT };
-    let ending = Ending::begin(mission_id, kind);
-    teardown.run(&mine, || {
-        ending.close(mission_id, reasoning);
-        // Reconcile the steps whatever the close did: `mission status`'s step drift rules suggest this command. Why: #2310.
-        echo_reconciled_steps(mission_id);
-    });
-
+    terminate(&mission, phases, kind, reasoning);
     // Only a finalize cues the debrief; an abort is a kill. Why: #1000.
     if kind == MissionTerminal::Finalize {
         nudge_mission_debrief(mission_id);
     }
     Ok(0)
+}
+
+/// `phases` as they were read before the abort was recorded: a launch may have ended one since. Why: #3763.
+fn terminate(mission: &crew::types::Mission, phases: Vec<crew::types::Phase>, kind: MissionTerminal, reasoning: Option<&str>) {
+    let mission_id = &mission.id;
+
+    // A pure-planning mission can be closed from a non-git dir: phases still flip. Why: #1463.
+    let root = repo_root().ok();
+    let conv = repo_conventions();
+    let teardown = Teardown { root: root.as_deref(), mission, conv: conv.as_ref(), kind, stop_wait: STOP_WAIT };
+    let ending = Ending::begin(mission_id, kind);
+    teardown.run(&ending.phases_as_found(phases), || {
+        ending.close(mission_id, reasoning);
+        // Reconcile the steps whatever the close did: `mission status`'s step drift rules suggest this command. Why: #2310.
+        echo_reconciled_steps(mission_id);
+    });
 }
 
 fn load_mission_and_phases(mission_id: &str) -> Result<(crew::types::Mission, Vec<crew::types::Phase>)> {
@@ -1225,6 +1245,17 @@ impl Ending {
         match kind {
             MissionTerminal::Finalize => Self::Finalize,
             MissionTerminal::Abort => Self::Abort(Box::new(crew::lifecycle::mission_abort_begin(mission_id))),
+        }
+    }
+
+    /// `phases`, with what each was when the abort was recorded: one that ended before it ended by itself. Why: #3763.
+    fn phases_as_found(&self, phases: Vec<crew::types::Phase>) -> Vec<crew::types::Phase> {
+        match self {
+            Self::Abort(begun) => match begun.as_ref() {
+                Ok(aborted) => aborted.phases_as_found(phases),
+                Err(_) => phases,
+            },
+            Self::Finalize => phases,
         }
     }
 
@@ -1296,8 +1327,9 @@ pub fn abort(mission_id: &str, phase_id: Option<&str>) -> Result<i32> {
     );
     let kind = MissionTerminal::Abort;
     let teardown = Teardown { root: Some(&root), mission, conv: conv.as_ref(), kind, stop_wait: STOP_WAIT };
+    teardown.run(&[phase], || {});
     // Abandoning this phase may have left every phase terminal. Why: #1433.
-    teardown.run(&[phase], || finalize_mission_if_complete(mission_id));
+    close_without_its_launch(mission_id);
     Ok(0)
 }
 
