@@ -21,7 +21,14 @@ pub fn aborted(mission_id: Option<&str>, phase_id: Option<&str>) -> Option<&'sta
     phase_abandoned(mission_id, phase_id?).then_some(PHASE_ABORT)
 }
 
-fn phase_abandoned(mission_id: &str, phase_id: &str) -> bool {
+/// The abort that ends a step of `phase_id`: its own, or that of a phase whose completed work it `needs`. Why: #3763.
+pub(crate) fn aborted_for(mission_id: Option<&str>, phase_id: &str, needs: &[String]) -> Option<&'static str> {
+    let mission_id = mission_id?;
+    let needed = || needs.iter().any(|p| phase_abandoned(mission_id, p));
+    aborted(Some(mission_id), Some(phase_id)).or_else(|| needed().then_some(PHASE_ABORT))
+}
+
+pub(crate) fn phase_abandoned(mission_id: &str, phase_id: &str) -> bool {
     status_is(&crate::lifecycle::phase_path(mission_id, phase_id), "abandoned")
 }
 
@@ -43,12 +50,13 @@ pub(crate) fn naming_abort(mut record: FlowRecord) -> FlowRecord {
 pub(crate) struct Scope {
     run: RunId,
     phase_id: String,
+    needs: Vec<String>,
     last_read: Option<(Instant, bool)>,
 }
 
 impl Scope {
     fn abort(&self) -> Option<&'static str> {
-        aborted(self.run.mission_id(), Some(&self.phase_id))
+        aborted_for(self.run.mission_id(), &self.phase_id, &self.needs)
     }
 
     fn abort_lately(&mut self) -> bool {
@@ -76,7 +84,12 @@ impl Drop for Leave {
 }
 
 pub fn within<T>(run: &RunId, phase_id: &str, work: impl FnOnce() -> T) -> T {
-    inherit(Some(Scope { run: run.clone(), phase_id: phase_id.to_string(), last_read: None }), work)
+    within_needing(run, phase_id, &[], work)
+}
+
+pub(crate) fn within_needing<T>(run: &RunId, phase_id: &str, needs: &[String], work: impl FnOnce() -> T) -> T {
+    let scope = Scope { run: run.clone(), phase_id: phase_id.to_string(), needs: needs.to_vec(), last_read: None };
+    inherit(Some(scope), work)
 }
 
 pub(crate) fn current() -> Option<Scope> {
@@ -93,11 +106,12 @@ pub(crate) fn inherit<T>(scope: Option<Scope>, work: impl FnOnce() -> T) -> T {
 pub(crate) fn run_step<T>(
     run: &RunId,
     phase_id: &str,
+    needs: &[String],
     kind: &dyn crate::step_kinds::StepKind,
     work: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     let unless_aborted = |exempt: bool, context: &str| if exempt { Ok(()) } else { bail_if_aborted(context) };
-    within(run, phase_id, || {
+    within_needing(run, phase_id, needs, || {
         unless_aborted(kind.runs_after_interrupt(), "the step did not start")?;
         let done = work()?;
         unless_aborted(kind.result_outlives_abort(), "the step ended after the abort, so its result is not used")?;

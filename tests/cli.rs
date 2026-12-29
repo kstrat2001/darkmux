@@ -15070,44 +15070,123 @@ fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
     }
 }
 
+/// Its launch, whose `git worktree add` is done and is held there until `go-on`.
+fn launch_held_while_git_makes_the_worktree(f: &FailingCoder, mut launch: std::process::Command) -> std::process::Child {
+    use std::os::unix::fs::PermissionsExt;
+    let slow = format!(
+        "#!/bin/sh\nPATH='{}'\ngit \"$@\"\ncode=$?\ncase \" $* \" in *' worktree add '*)\n  : > '{root}/made'\n  \
+         i=0; while [ ! -e '{root}/go-on' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;;\nesac\nexit $code\n",
+        std::env::var("PATH").unwrap(),
+        root = f.root.display()
+    );
+    fs::write(f.at("bin/git"), slow).unwrap();
+    fs::set_permissions(f.at("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let child = launch.spawn().unwrap();
+    wait_for(|| f.at("made").exists());
+    child
+}
+
 /// git finished the checkout, and the abort lands before the step that ran it ends. Why: #3743, #3763.
 #[test]
 fn aborting_while_the_worktree_is_being_made_removes_it_and_its_branch() {
     use darkmux_types::host_git::fixture::git;
-    use std::os::unix::fs::PermissionsExt;
     for whole_mission in [true, false] {
         let f = FailingCoder::new();
-        let mut launch = f.launch_under(LASTING_DOCKER);
-        let slow = format!(
-            "#!/bin/sh\nPATH='{}'\ngit \"$@\"\ncode=$?\ncase \" $* \" in *' worktree add '*)\n  : > '{root}/made'\n  \
-             i=0; while [ ! -e '{root}/go-on' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;;\nesac\nexit $code\n",
-            std::env::var("PATH").unwrap(),
-            root = f.root.display()
-        );
-        fs::write(f.at("bin/git"), slow).unwrap();
-        fs::set_permissions(f.at("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = launch.spawn().unwrap();
-        wait_for(|| f.at("made").exists());
+        let mut child = launch_held_while_git_makes_the_worktree(&f, f.launch_under(LASTING_DOCKER));
 
         let mission = f.mission();
         let phase = f.record("mission.json")["phase_ids"][0].as_str().unwrap().to_string();
         let scope: Vec<&str> = if whole_mission { vec![] } else { vec!["--phase", &phase] };
         let args: Vec<&str> = ["mission", "abort", &mission].into_iter().chain(scope).collect();
-        let abort = f.command(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let abort = piped(f.command(&args));
         let (file, ended) = if whole_mission { ("mission.json".to_string(), "aborted") } else { (format!("phases/{phase}.json"), "abandoned") };
         wait_for(|| f.record(&file)["status"] == ended);
         fs::write(f.at("go-on"), "").unwrap();
-        let out = abort.wait_with_output().unwrap();
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let (ok, said) = ended_saying(abort);
         assert!(!child.wait().unwrap().success());
 
-        assert!(out.status.success() && !f.at("wt").exists(), "the worktree is still there: {said}");
+        assert!(ok && !f.at("wt").exists(), "the worktree is still there: {said}");
         assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
         assert!(!f.at("listed").exists(), "the coder never started: {said}");
         assert_eq!(f.record(&format!("phases/{phase}.json"))["status"], "abandoned");
         let stop = if whole_mission { "darkmux mission abort" } else { "darkmux mission abort --phase" };
         assert_eq!(f.record("envelope.json")["stop_reason"], stop, "the run reads as aborted");
     }
+}
+
+/// The worktree step is recorded complete, so that the abort can delete what it made. Why: #3763.
+#[test]
+fn a_step_that_needs_the_worktree_of_an_aborted_phase_never_starts() {
+    let f = FailingCoder::new();
+    let step = |id: &str, then: &str| {
+        let command = format!("echo {id} >> '{root}/ran'; {then}", root = f.root.display());
+        serde_json::json!([{ "id": format!("{id}-step"), "kind": "procedural.shell", "config": { "command": command } }])
+    };
+    let writes = format!(": > '{}/work'", f.at("wt").display());
+    let mut config: serde_json::Value = serde_json::from_str(include_str!("../templates/builtin/mission-configs/coder-phase.json")).unwrap();
+    config["id"] = "two-phases".into();
+    config["phases"].as_array_mut().unwrap().push(serde_json::json!({ "id": "two", "tasks": [
+        { "id": "needs", "depends_on": ["build-worktree"], "steps": step("needs", &writes) },
+        { "id": "after", "depends_on": ["needs"], "steps": step("after", &writes) },
+        { "id": "alone", "steps": step("alone", "true") },
+    ] }));
+    fs::create_dir_all(f.at("state/mission-configs")).unwrap();
+    fs::write(f.at("state/mission-configs/two-phases.json"), config.to_string()).unwrap();
+    let workdir = format!("workdir={}", f.at("wt").display());
+    let launch = f.command(&["mission", "launch", "two-phases", "--param", "task=fix it", "--param", &workdir, "--param", "branch=feat/x", "--param", "base=main"]);
+    let mut launch = f.under(launch, LASTING_DOCKER);
+    launch.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = launch_held_while_git_makes_the_worktree(&f, launch);
+
+    let (mission, phases) = (f.mission(), f.record("mission.json")["phase_ids"].clone());
+    let (one, two) = (phases[0].as_str().unwrap(), phases[1].as_str().unwrap());
+    let abort = piped(f.command(&["mission", "abort", &mission, "--phase", one]));
+    wait_for(|| f.record(&format!("phases/{one}.json"))["status"] == "abandoned");
+    fs::write(f.at("go-on"), "").unwrap();
+    let (ok, said) = ended_saying(abort);
+    child.wait().unwrap();
+
+    assert_eq!(fs::read_to_string(f.at("ran")).unwrap_or_default(), "alone\n", "only the step that needs nothing of the aborted phase ran: {said}");
+    assert!(ok && !f.at("wt").exists() && !said.contains("uncommitted"), "nothing was written there, and it is gone: {said}");
+    for id in ["needs", "after"] {
+        let step = f.record(&format!("steps/{two}/{id}-step.json"));
+        assert_eq!(step["status"], "abandoned", "{step}");
+        assert!(step["output"].as_str().unwrap().contains("the operator aborted the phase of `"), "{step}");
+    }
+}
+
+fn piped(mut command: std::process::Command) -> std::process::Child {
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+}
+
+fn ended_saying(child: std::process::Child) -> (bool, String) {
+    let out = child.wait_with_output().unwrap();
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// The coder fails while the abort asks Docker what still runs, so its launch ends the phase first. Why: #3763.
+#[test]
+fn an_abort_of_a_phase_that_ends_by_itself_first_keeps_its_unsaved_work() {
+    let f = FailingCoder::new();
+    let held_ps = "  ps) if [ -n \"$HOLD_PS\" ]; then touch asked; i=0; while [ ! -e ended ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; fi\n     ";
+    let docker = LASTING_DOCKER.replace("  ps) ", held_ps);
+    let mut child = f.launch_under(&docker).spawn().unwrap();
+    wait_for(|| f.at("listed").exists());
+    fs::write(f.at("wt/work"), "x").unwrap();
+
+    let phase = f.record("mission.json")["phase_ids"][0].as_str().unwrap().to_string();
+    let mut abort = f.under(f.command(&["mission", "abort", &f.mission(), "--phase", &phase]), &docker);
+    abort.env("HOLD_PS", "1");
+    let abort = piped(abort);
+    wait_for(|| f.at("asked").exists());
+    fs::write(f.at("go"), "").unwrap();
+    child.wait().unwrap();
+    fs::write(f.at("ended"), "").unwrap();
+    let (ok, said) = ended_saying(abort);
+
+    assert_eq!(f.record(&format!("phases/{phase}.json"))["status"], "complete", "the launch had ended it: {said}");
+    assert!(ok && f.at("wt/work").exists(), "it deleted the work of a phase it did not abort: {said}");
+    assert!(said.contains("worktree remove --force"), "and says how to delete it: {said}");
 }
 
 /// Why: #3743.

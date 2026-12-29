@@ -106,7 +106,7 @@ fn a_step_never_starts_after_the_abort_and_its_work_is_not_used_when_it_ends_aft
     let _state = IsolatedState::new();
     let started = Cell::new(0);
     let attempt = |phase: &str, kind: Kind| {
-        run_step(&run(), phase, &kind, || {
+        run_step(&run(), phase, &[], &kind, || {
             started.set(started.get() + 1);
             abort_phase(&run(), phase);
             Ok("done")

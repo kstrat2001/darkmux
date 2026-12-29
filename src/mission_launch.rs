@@ -728,7 +728,7 @@ pub fn launch(
         }
 
         // Phase entry: the in-pass cascade cannot reach a later phase's dependents, so it is applied here. Why: #2310.
-        crew::scheduler::cascade_dead_dependents(&tasks_by_id, &mut steps, &mut |step| {
+        crew::scheduler::cascade_dead_dependents(&run, &tasks_by_id, &mut steps, &mut |step| {
             persist_step_for_phase(&mission_id, &tasks_by_id, step);
         });
 
