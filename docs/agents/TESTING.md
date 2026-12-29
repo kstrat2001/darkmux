@@ -126,6 +126,16 @@ paths filters (#4004). A "(macos-latest)" job with nothing to do then runs on
 Linux and reports green under its usual name; its evidence is in the `what
 changed` summary. If that job fails or gives no answer, every Mac job runs.
 
+**A job GitHub never started is re-run for you.** GitHub drops a hosted job it
+finds no runner for after about 15 minutes; the run then ends red though no
+code ran. `rerun-dropped-jobs.yml` re-runs such jobs of a `CI` or `quality`
+run, up to three attempts in all, and only when every job that is not green was
+dropped that way and the commit is still the tip of its branch. One job that
+really failed, timed out or lost its runner midway keeps the whole run red, and
+so does a newer push: a red run on an older main commit can be a dropped job
+that nobody re-ran. `python3 scripts/ci-rerun-dropped.py <run-id> --dry-run`
+says which it is.
+
 ## Releasing — the gate, and where the steps live
 
 **Cutting a release? Invoke the `darkmux-point-release` skill and follow it.

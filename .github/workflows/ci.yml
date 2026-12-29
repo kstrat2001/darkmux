@@ -1165,6 +1165,8 @@ jobs:
         # workflow-path, expiry or name check, or any part of the binding of a
         # record to the tree its run demonstrably tested, turns it red.
         run: python3 scripts/ci-tree-pass.py --self-test
+      - name: Dropped-job re-run rules self-test (#4004)
+        run: python3 scripts/ci-rerun-dropped.py --self-test
       - name: Demo world build and export self-tests (#3806)
         # What a rebuild deletes, and which exports are refused. The live half needs a daemon.
         run: |
