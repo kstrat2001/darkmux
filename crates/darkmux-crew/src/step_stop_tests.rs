@@ -3,7 +3,6 @@ use crate::concurrent_dispatch::spawn_scoped_named;
 use darkmux_types::test_isolation::IsolatedState;
 use std::cell::Cell;
 
-/// What `darkmux mission abort` leaves for a launch to read, as `crate::step_stop::tests::record` for other modules.
 pub(crate) fn record(path: std::path::PathBuf, status: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, serde_json::json!({ "status": status }).to_string()).unwrap();
@@ -118,4 +117,15 @@ fn a_failed_execution_names_the_abort_and_a_finished_one_does_not() {
     assert_eq!(stop_named(Payload::DispatchComplete(DispatchEndPayload::new(1)), Some("p1")), None);
     let signaled = Payload::DispatchError(DispatchEndPayload { stop_reason: Some("SIGTERM".into()), ..DispatchEndPayload::new(0) });
     assert_eq!(stop_named(signaled, Some("p1")).as_deref(), Some("SIGTERM"), "the stop it already names stands");
+}
+
+#[test]
+#[serial_test::serial]
+fn no_hosted_request_is_sent_for_an_aborted_phase() {
+    let _state = IsolatedState::new();
+    abort_phase(&run(), "p1");
+    let send = || crate::dispatch_internal::remote_chat_completion("http://127.0.0.1:1/v1", None, &serde_json::json!({}), 5, None);
+    let refused = |phase| within(&run(), phase, send).unwrap_err().to_string();
+    assert!(refused("p1").contains("was not sent"), "{}", refused("p1"));
+    assert!(!refused("p2").contains("was not sent"), "another phase's request goes out, and this one finds no server");
 }

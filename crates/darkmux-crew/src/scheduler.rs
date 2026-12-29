@@ -300,7 +300,6 @@ fn step_abort(run: &RunId, step: &Step, tasks: &BTreeMap<String, Task>) -> Optio
     crate::step_stop::aborted(run.mission_id(), tasks.get(&step.task_id).map(|t| t.phase_id.as_str()))
 }
 
-/// The phase a wave's steps belong to: a launch runs one graph per phase.
 fn wave_phase(ready_ids: &[String], steps: &BTreeMap<String, Step>, tasks: &BTreeMap<String, Task>) -> String {
     let first = ready_ids.first().and_then(|id| steps.get(id));
     first.and_then(|s| tasks.get(&s.task_id)).map(|t| t.phase_id.clone()).unwrap_or_default()
@@ -703,7 +702,6 @@ pub fn run_step_graph(
     Ok(report)
 }
 
-/// The operator's stop a step that did not finish ended by: this process's own first, then a recorded abort.
 fn step_stop_reason(run: &RunId, step: &Step, tasks: &BTreeMap<String, Task>) -> Option<&'static str> {
     darkmux_types::interrupt::stop_reason().or_else(|| step_abort(run, step, tasks))
 }
@@ -3363,7 +3361,6 @@ mod tests {
     }
 
 
-    /// Records the operator's abort from inside its own work, then finishes as if nothing happened.
     struct AbortingKind {
         whole_mission: bool,
         ran: Arc<std::sync::atomic::AtomicUsize>,
@@ -3394,7 +3391,6 @@ mod tests {
             let _state = darkmux_types::test_isolation::IsolatedState::new();
             let (mut cleanup, record) = kinded_step("rec", "test.record_only", json!({}), &["a", "b"]);
             cleanup.run_on = vec!["complete".to_string(), "error".to_string()];
-            // `a` and `b` are ready together but share one slot; `later` waits for `a`.
             let (mut tasks, mut steps) = graph(vec![
                 kinded_step("a", "test.aborting", json!({}), &[]),
                 kinded_step("b", "test.aborting", json!({}), &[]),
@@ -4554,6 +4550,30 @@ mod tests {
         let loaded = loads.lock().unwrap().clone();
         assert!(loaded.contains(&"map-model".to_string()), "the wave loader loaded the map's model: {loaded:?}");
     }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_before_a_waves_model_loads_loads_nothing() {
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let loads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let config = json!({ "model": "map-model", "user_template": "check {item}", "n_ctx": 8000, "collection": ["x"] });
+        let (tasks, mut steps) = graph(vec![kinded_step("map", "dispatch.map", config, &[])]);
+        let (loads_for_factory, phase) = (loads.clone(), tasks["map"].phase_id.clone());
+        let factory = move || -> Box<dyn ModelHost> {
+            crate::step_stop::tests::abort_phase(&crate::test_run(), &phase);
+            Box::new(RecordingHost { loads: loads_for_factory.clone(), residents: vec![] })
+        };
+        let facts = Facts { budget: darkmux_gestalt::Budget { max_darkmux_bytes: Some(20_000_000_000) }, ..Default::default() };
+        let est = FixedEstimator(BTreeMap::from([("map-model".to_string(), 5_000_000_000)]));
+        run_step_graph(&crate::test_run(), &mut steps, &tasks, &StepKindRegistry::with_builtins(), &facts, &est, &factory,
+            &mut |_r| {}, &mut |_s| {}, None, None, &[]).unwrap();
+        assert!(loads.lock().unwrap().is_empty(), "no model loads for an aborted phase");
+        let map = &steps["map-step"];
+        assert_eq!((map.status, map.stop_reason.as_deref()), (NodeStatus::Abandoned, Some("darkmux mission abort --phase")));
+        assert!(map.output.as_deref().unwrap().contains("was not loaded"), "{:?}", map.output);
+    }
+
     /// (#3514) Planned against this machine, this wave would be `wont_fit` on a small CI runner.
     #[test]
     #[serial_test::serial]

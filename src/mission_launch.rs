@@ -897,9 +897,7 @@ pub fn launch(
     envelope.wall_ms = Some(run_started.elapsed().as_millis() as u64);
     // An unknown `outcome_from` task id is a loud launch failure, not a null close payload. Why: #2310.
     let close_payload = run_summary_payload(config, &real_phase_ids, &tasks, &steps)?;
-    // As saved: an abort that landed after the last step decides the status. Why: #3158.
-    let status = guard.close(|| crew::envelope::finalize_mission_with_payload(&envelope, close_payload)).status;
-    crate::launch_guard::note_mission_abort(Some(&mission_id));
+    let status = guard.close(|| finalize_run(&envelope, close_payload));
 
     print_run_summary(&mission_id, &steps, status, degraded_steps.len());
 
@@ -923,6 +921,16 @@ pub fn launch(
     drop(mission_presence);
     crate::launch_guard::reap_and_exit_on_signal();
     Ok(exit_code)
+}
+
+/// As saved: an abort that landed after the last step decides the status and the exit code. Why: #3158.
+fn finalize_run(
+    envelope: &crew::envelope::MissionEnvelope,
+    payload: Option<serde_json::Value>,
+) -> crew::envelope::MissionOutcomeStatus {
+    let status = crew::envelope::finalize_mission_with_payload(envelope, payload).status;
+    crate::launch_guard::note_mission_abort(Some(&envelope.mission_id));
+    status
 }
 
 fn persist_grown(
@@ -959,7 +967,6 @@ fn end_unrun_steps(
     crew::scheduler::abandon_stranded_steps(of_phase, tasks, steps, persist);
 }
 
-/// A signal, or an abort another process recorded, that the pass itself did not fail on.
 fn fail_if_interrupted(
     mission_id: &str,
     result: Result<crew::scheduler::SchedulerReport>,
@@ -2295,7 +2302,6 @@ fn gate_outcome_reached_no_gate(outcome: &Result<i32>) -> bool {
     matches!(outcome, Err(_) | Ok(1))
 }
 
-/// The operator's abort of a coder run's one phase, which is an abort of the run.
 fn aborted_phase(steps: &BTreeMap<String, crew::types::Step>) -> Option<&'static str> {
     let stop = crew::step_stop::PHASE_ABORT;
     steps.values().any(|s| s.stop_reason.as_deref() == Some(stop)).then_some(stop)
@@ -2923,7 +2929,6 @@ fn build_envelope(
 struct RunLoss {
     degraded: usize,
     growth: crew::envelope::GrowthTally,
-    /// The operator's stop of the run, when this process was not the one stopped.
     stop: Option<&'static str>,
 }
 
@@ -3266,6 +3271,32 @@ mod tests {
         darkmux_types::interrupt::reset_for_test();
     }
 
+
+    /// Why: #3158, #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_no_watcher_saw_still_stops_the_pass_and_decides_how_the_run_exits() {
+        // Raises the process-wide interrupt flag. Why: #3100.
+        darkmux_types::run_in_own_process!();
+        let _guard = LaunchTestGuard::new();
+        let config: MissionConfig = serde_json::from_str(FREEFORM_CONFIG).unwrap();
+        let mission_id = "aborted-unseen";
+        ensure_mission_and_phases_with_provenance(mission_id, &config, None, None).unwrap();
+        crew::lifecycle::mission_abort_begin(mission_id).unwrap().finish(None, None);
+        let stop = || {
+            let named = darkmux_types::interrupt::stop_reason();
+            darkmux_types::interrupt::reset_for_test();
+            named
+        };
+        darkmux_types::interrupt::reset_for_test();
+        let err = fail_if_interrupted(mission_id, Ok(crew::scheduler::SchedulerReport::default())).unwrap_err().to_string();
+        assert!(err.contains("`darkmux mission abort`"), "{err}");
+        assert_eq!(stop(), Some("darkmux mission abort"));
+
+        let clean = crew::envelope::MissionEnvelope::new(mission_id, crew::envelope::MissionOutcomeStatus::Clean, &[]);
+        assert_eq!(finalize_run(&clean, None), crew::envelope::MissionOutcomeStatus::Error);
+        assert_eq!(stop(), Some("darkmux mission abort"), "so the launch exits 130");
+    }
 
     fn staffed_task(id: &str, role_id: Option<&str>, profile_name: Option<&str>, step_ids: &[&str]) -> crew::types::Task {
         crew::types::Task {
@@ -7014,7 +7045,7 @@ mod tests {
         let real = derive_phase_ids("gen3lossrec", &config);
         let (rp1, rp2) = (real["p1"].clone(), real["p2"].clone());
         let tasks = [task_with_step(&rp1, "p1-step"), task_with_step(&rp2, "p2-step")];
-        let build = |mid: &str, loss: RunLoss| {
+        let build_envelope = |mid: &str, loss: RunLoss| {
             let real = derive_phase_ids(mid, &config);
             seed_mission_with_phases(mid, &[(&real["p1"], PhaseStatus::Running), (&real["p2"], PhaseStatus::Running)]);
             let tasks: Vec<_> = tasks.iter().cloned().map(|mut t| { t.phase_id = t.phase_id.replace("gen3lossrec", mid); t }).collect();
@@ -7025,9 +7056,12 @@ mod tests {
             steps.insert("p2-step".to_string(), scripted_step("p2-step", NodeStatus::Complete));
             let err = anyhow::anyhow!("scheduler stopped");
             reconcile_and_finalize_on_error_with_loss(mid, &config, &real, &tasks, &mut steps, &err, loss);
-            crew::lifecycle::load_envelope(mid).unwrap().expect("envelope").status
+            crew::lifecycle::load_envelope(mid).unwrap().expect("envelope")
         };
+        let build = |mid: &str, loss: RunLoss| build_envelope(mid, loss).status;
         use crew::envelope::{GrowthTally, MissionOutcomeStatus};
+        let stopped = build_envelope("gen3lossc", RunLoss { stop: Some("darkmux mission abort --phase"), ..RunLoss::default() });
+        assert_eq!(stopped.stop_reason.as_deref(), Some("darkmux mission abort --phase"));
         let nothing_grown = GrowthTally { copies_grown: 0, producers_total: 1, producers_errored: 1 };
         assert_eq!(build("gen3lossa", RunLoss { degraded: 0, growth: nothing_grown, stop: None }), MissionOutcomeStatus::Error);
         assert_eq!(build("gen3lossb", RunLoss::default()), MissionOutcomeStatus::Degraded);

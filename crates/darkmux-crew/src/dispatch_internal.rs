@@ -4008,7 +4008,6 @@ fn terminal_payload(exit_code: i32, payload: DispatchEndPayload) -> (darkmux_flo
     }
 }
 
-/// What ended a call this process's own stop cut off.
 fn stopped_by() -> String {
     match darkmux_types::interrupt::interrupted_by() {
         signal @ darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL => format!("{signal} (SIGINT/SIGTERM/SIGHUP)"),

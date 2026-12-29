@@ -589,7 +589,6 @@ impl Step {
         self.end_stopped_by(darkmux_types::interrupt::stop_reason());
     }
 
-    /// [`Step::end_unfinished`] for a caller that knows a stop this process was not interrupted by.
     pub(crate) fn end_stopped_by(&mut self, stop: Option<&str>) {
         match stop {
             Some(stop) => {

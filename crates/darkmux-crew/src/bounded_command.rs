@@ -365,8 +365,13 @@ mod tests {
         crate::step_stop::within(&run_id, "p1", || {
             let running = run_bounded(sh("sleep 30"), Duration::from_secs(20));
             assert!(matches!(running, Bounded::Interrupted), "got {running:?}");
-            let next = run_bounded(Command::new("/nonexistent/darkmux-3763"), Duration::from_secs(5));
-            assert!(matches!(next, Bounded::Interrupted), "got {next:?}");
+            let (absent, wait) = (|| Command::new("/nonexistent/darkmux-3763"), Duration::from_secs(5));
+            let next = [
+                run_bounded(absent(), wait),
+                run_bounded_capped(absent(), wait, 1024).0,
+                run_bounded_opening(absent(), wait, "x").0,
+            ];
+            assert!(next.iter().all(|ran| matches!(ran, Bounded::Interrupted)), "got {next:?}");
         });
     }
 

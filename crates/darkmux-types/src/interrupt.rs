@@ -11,7 +11,6 @@ static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// Whether the run's own wall-clock bound, not a signal, raised [`INTERRUPTED`]. Never resets.
 static BOUND_EXCEEDED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `darkmux mission abort`, seen from this process, raised [`INTERRUPTED`]. Never resets.
 static MISSION_ABORTED: AtomicBool = AtomicBool::new(false);
 
 /// Drives the second-signal escape hatch only.
@@ -79,10 +78,8 @@ pub fn install_hup() {
 /// `mission_launch` reads it.
 pub const INTERRUPTED_BY_SIGNAL: &str = "interrupted by an operator signal";
 
-/// The stop an aborted mission's launch names ([`stop_reason`]).
 pub const MISSION_ABORT: &str = "darkmux mission abort";
 
-/// What raised the flag, for an error that says why something did not run.
 pub fn interrupted_by() -> &'static str {
     if MISSION_ABORTED.load(Ordering::SeqCst) {
         "interrupted by `darkmux mission abort`"
@@ -200,7 +197,7 @@ pub fn mark_interrupted() {
 /// The mission this process runs was aborted from another one; a stop that came first stays the cause. Answers
 /// whether this call was the first stop. Why: #3763.
 pub fn mark_mission_aborted() -> bool {
-    let first = true;
+    let first = !is_set();
     if first {
         MISSION_ABORTED.store(true, Ordering::SeqCst);
     }

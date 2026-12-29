@@ -875,16 +875,20 @@ struct Teardown<'a> {
 }
 
 impl Teardown<'_> {
-    /// Ends the open phases, then `close`s the mission, and only then deletes: ending a phase is what stops the
-    /// dispatch still writing in its worktree. Why: #3743.
+    /// Deletes only once the launch has stopped writing in the worktrees. A launch whose mission already reads aborted
+    /// is waited for first, so the records it ends itself are not written from here too. Why: #3743, #3763.
     fn run(&self, phases: &[crew::types::Phase], close: impl FnOnce()) {
         let open = |p: &crew::types::Phase| !matches!(p.status, crew::types::PhaseStatus::Complete | crew::types::PhaseStatus::Abandoned);
         let left = self.left_by_a_dead_launch(phases);
+        let waits = self.kind == MissionTerminal::Abort && phases.iter().any(open);
+        let told_to_stop = crew::step_stop::aborted(Some(&self.mission.id), None).is_some();
+        self.wait_for_the_launch(waits && told_to_stop);
         for phase in phases.iter().filter(|p| open(p)) {
             self.end_phase(phase);
         }
         close();
-        let writing = left.or_else(|| self.still_writing(phases.iter().any(open)));
+        self.wait_for_the_launch(waits && !told_to_stop);
+        let writing = left.or_else(|| self.still_writing());
         let mut any = false;
         for phase in phases {
             let found = self.tear_down(phase, open(phase), writing);
@@ -916,21 +920,25 @@ impl Teardown<'_> {
             .then_some("darkmux cannot tell whether its launch still runs. If it does not, run this again")
     }
 
-    /// Why the launch may still be writing in the mission's worktrees. Only an abort stops one, so only it waits.
-    fn still_writing(&self, ended_a_phase: bool) -> Option<&'static str> {
+    fn wait_for_the_launch(&self, waits: bool) {
         use crew::lifecycle::{launch_state, LaunchState::Running};
         let id = &self.mission.id;
-        if ended_a_phase && self.kind == MissionTerminal::Abort && launch_state(id) == Running {
+        if waits && launch_state(id) == Running {
             println!("{}", style::dim(&format!("waiting up to {}s for the launch to stop", self.stop_wait.as_secs())));
             let until = std::time::Instant::now() + self.stop_wait;
             while launch_state(id) == Running && std::time::Instant::now() < until {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
-        (launch_state(id) == Running).then_some("its launch is still running. Run this again once it has stopped")
     }
 
-    fn end_phase(&self, phase: &crew::types::Phase) {
+    /// Why the launch may still be writing in the mission's worktrees.
+    fn still_writing(&self) -> Option<&'static str> {
+        use crew::lifecycle::{launch_state, LaunchState::Running};
+        (launch_state(&self.mission.id) == Running).then_some("its launch is still running. Run this again once it has stopped")
+    }
+
+    fn flip_phase(&self, phase: &crew::types::Phase) -> Result<crew::types::Phase> {
         use crew::types::PhaseStatus;
         // `phase_start_for_reconcile`: it must succeed on an already-terminal mission. Why: #1507.
         let flip = match self.kind {
@@ -941,8 +949,12 @@ impl Teardown<'_> {
                 _ => crew::lifecycle::phase_complete(&phase.id),
             },
         };
+        flip.or_else(|e| already_abandoned(phase, self.kind).ok_or(e))
+    }
+
+    fn end_phase(&self, phase: &crew::types::Phase) {
         let to = self.kind.phase_status_label();
-        match flip.or_else(|e| already_abandoned(phase, self.kind).ok_or(e)) {
+        match self.flip_phase(phase) {
             Ok(_) => println!("{}", style::success(&format!("✓ phase {} → {to}", phase.id))),
             Err(e) => eprintln!(
                 "{}",

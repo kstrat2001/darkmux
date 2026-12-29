@@ -258,53 +258,13 @@ fn save_state<T: serde::Serialize>(kind: StateKind, path: &std::path::Path, valu
 }
 
 fn save_value(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
-    let parent = path.parent().map(|p| p.to_path_buf());
-    if let Some(parent) = parent.as_ref() {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let body = serde_json::to_string_pretty(value)
         .with_context(|| format!("serializing to {}", path.display()))?;
-    let tmp = path.with_extension("json.tmp");
-    write_owner_only(&tmp, (body + "\n").as_bytes())
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("renaming {} -> {}", tmp.display(), path.display()))?;
-    if let Some(parent) = parent {
-        fsync_dir(&parent)
-            .with_context(|| format!("fsync parent dir {}", parent.display()))?;
-    }
-    Ok(())
-}
-
-/// Why: #255. Mode `0o600` on POSIX, and an fsync before the handle drops so the atomic rename is durable.
-fn write_owner_only(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("opening {} for owner-only write", path.display()))?;
-        // `OpenOptions::mode` is a no-op on a pre-existing file, so the mode is set again. Why: #255.
-        let perms = std::fs::Permissions::from_mode(0o600);
-        std::fs::set_permissions(path, perms)
-            .with_context(|| format!("setting 0o600 on {}", path.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("writing bytes to {}", path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("fsync {}", path.display()))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes)
-            .with_context(|| format!("writing {}", path.display()))
-    }
+    replace_atomic(path, (body + "\n").as_bytes(), || Ok(()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,7 +276,7 @@ pub(crate) enum Committed {
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// (#3074) Unique per call (pid plus a counter), so two writers in one process never share a temp inode. A crash
+/// (#3074) Unique per call (pid plus a counter), so two writers never share a temp inode. A crash
 /// leaves a harmless `.<name>.tmp.*` orphan; readers open only the final name.
 fn unique_tmp_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
     let name = path
@@ -896,7 +856,6 @@ fn save_ended(mut mission: Mission, terminal: MissionStatus) -> Result<Mission> 
     Ok(mission)
 }
 
-/// A mission recorded as aborted whose phases may still be open: [`AbortedMission::finish`] ends them.
 #[must_use]
 pub struct AbortedMission(Mission);
 
@@ -1519,6 +1478,23 @@ mod tests {
         assert!(!tmp_path.exists(), "atomic save should rename, leaving no .tmp");
     }
 
+
+    /// A launch and an abort save the same records at once. Why: #3763.
+    #[serial_test::serial]
+    #[test]
+    fn two_writers_of_one_record_never_share_a_temp_file() {
+        let _g = CrewGuard::new();
+        seed_phase("s-two", PhaseStatus::Planned);
+        let phase = load_phase("test-mission", "s-two").unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..25).for_each(|_| save_phase(&phase).unwrap()));
+            }
+        });
+        load_phase("test-mission", "s-two").unwrap();
+        let left: Vec<_> = fs::read_dir(phases_dir("test-mission")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["s-two.json"], "no temp file is left");
+    }
 
     fn records_with_action(guard: &CrewGuard, action: &str) -> Vec<serde_json::Value> {
         let day = darkmux_flow::day_utc_now();

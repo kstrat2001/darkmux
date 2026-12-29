@@ -44,7 +44,6 @@ impl Drop for WatchdogStopGuard {
     }
 }
 
-/// How long an aborted mission's launch may take to notice: one small file read per interval.
 const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `darkmux mission abort` runs in another process and signals nothing: this reads what it wrote, so a launch with a
@@ -66,7 +65,6 @@ fn watch_for_abort(mission_id: Option<&str>, stop: &std::sync::atomic::AtomicBoo
     }
 }
 
-/// Raises this process's stop when its mission reads aborted on disk, and answers whether it does.
 pub(crate) fn note_mission_abort(mission_id: Option<&str>) -> bool {
     let aborted = crate::crew::step_stop::aborted(mission_id, None).is_some();
     if aborted && darkmux_types::interrupt::mark_mission_aborted() {

@@ -1875,16 +1875,51 @@ edit loop detected on src/widget.rs in an earlier dispatch
     /// Why: #3763.
     #[test]
     #[serial_test::serial]
+    fn an_abort_lets_its_launch_end_its_own_phases_first() {
+        let _g = CrewEnvGuard::new();
+        seed_finalize_mission("m", &[("p1", PhaseStatus::Running)]);
+        let _begun = crew::lifecycle::mission_abort_begin("m").unwrap();
+        let mission = load_mission_record("m").unwrap();
+        let lock = crew::lifecycle::hold_launch_lock("m").unwrap().unwrap();
+        let ended_early = std::thread::scope(|s| {
+            let launch = s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let status = load_phase_record("m", "p1").unwrap().status;
+                drop(lock);
+                status != PhaseStatus::Running
+            });
+            let stop_wait = std::time::Duration::from_secs(20);
+            let teardown = Teardown { root: None, mission: &mission, conv: None, kind: MissionTerminal::Abort, stop_wait };
+            teardown.run(&[phase("p1", "m", PhaseStatus::Running)], || {});
+            launch.join().unwrap()
+        });
+        assert!(!ended_early, "the launch still ran, and its phase was ended under it");
+        assert_eq!(load_phase_record("m", "p1").unwrap().status, PhaseStatus::Abandoned, "ended once the launch had gone");
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
     fn an_abort_accepts_a_phase_its_launch_already_ended() {
         let _g = CrewEnvGuard::new();
+        seed_finalize_mission("m", &[("p1", PhaseStatus::Running)]);
+        let mission = load_mission_record("m").unwrap();
         let open = phase("p1", "m", PhaseStatus::Running);
         let ended_as = |status, kind| {
             crew::lifecycle::save_phase(&phase("p1", "m", status)).unwrap();
-            already_abandoned(&open, kind).is_some()
+            let teardown = Teardown { root: None, mission: &mission, conv: None, kind, stop_wait: std::time::Duration::ZERO };
+            teardown.flip_phase(&open).is_ok()
         };
         assert!(ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort));
         assert!(!ended_as(PhaseStatus::Complete, MissionTerminal::Abort));
         assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Finalize));
+
+        let step: crew::types::Step =
+            serde_json::from_value(serde_json::json!({ "id": "s1", "task_id": "t1", "kind": "procedural.shell", "status": "planned" })).unwrap();
+        crew::lifecycle::save_step("m", "p1", &step).unwrap();
+        assert!(ended_as(PhaseStatus::Running, MissionTerminal::Abort));
+        let ended = crew::lifecycle::load_step("m", "p1", "s1").unwrap();
+        assert_eq!(ended.stop_reason.as_deref(), Some("darkmux mission abort --phase"), "with no launch left to name it");
     }
 
     #[test]

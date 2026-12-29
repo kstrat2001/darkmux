@@ -4213,7 +4213,6 @@ fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
     assert!(debrief_text.contains("[aborted]"), "the debrief text reads aborted:\n{debrief_text}");
 }
 
-/// A shell-steps-only launch, stopped from other processes. Each step appends its name to `ran` as it starts.
 struct AbortableLaunch {
     home: TempDir,
     flows: TempDir,
@@ -4244,22 +4243,36 @@ impl AbortableLaunch {
             "id": "abort-test", "name": "Abort Test", "schema_version": "2.3", "phases": phases,
         });
         fs::write(configs.join("abort-test.json"), config.to_string()).unwrap();
+        let launch = Self::spawn(home, flows, repo, &["mission", "launch", "abort-test"], set);
+        launch.wait_for("a step to start", |l| !l.ran().is_empty());
+        launch.minted()
+    }
+
+    fn spawn(
+        home: TempDir,
+        flows: TempDir,
+        repo: TempDir,
+        args: &[&str],
+        set: impl FnOnce(&mut std::process::Command, &std::path::Path),
+    ) -> Self {
         let mut command = darkmux_std_cmd();
         set(&mut command, home.path());
         let child = command
             .env("DARKMUX_HOME", home.path())
             .env("DARKMUX_FLOWS_DIR", flows.path())
             .env("ABORT_TEST_RAN", home.path().join("ran"))
-            .args(["mission", "launch", "abort-test"])
+            .args(args)
             .current_dir(repo.path())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("spawning darkmux mission launch abort-test");
-        let mut launch = Self { home, flows, repo, child, mission_id: String::new() };
-        launch.wait_for("a step to start", |l| !l.ran().is_empty());
-        launch.mission_id = one_mission_dir(&launch.home).file_name().unwrap().to_string_lossy().to_string();
-        launch
+            .unwrap_or_else(|e| panic!("spawning darkmux {args:?}: {e}"));
+        Self { home, flows, repo, child, mission_id: String::new() }
+    }
+
+    fn minted(mut self) -> Self {
+        self.mission_id = one_mission_dir(&self.home).file_name().unwrap().to_string_lossy().to_string();
+        self
     }
 
     fn wait_for(&self, what: &str, mut is_so: impl FnMut(&Self) -> bool) {
@@ -4308,7 +4321,6 @@ impl AbortableLaunch {
         self.json(&format!("phases/{}-{phase}.json", self.mission_id))["status"].clone()
     }
 
-    /// The step's recorded status and the stop it names.
     fn step(&self, phase: &str, step: &str) -> (String, Option<String>) {
         let s = self.json(&format!("steps/{}-{phase}/{step}.json", self.mission_id));
         (s["status"].as_str().unwrap().to_string(), s["stop_reason"].as_str().map(str::to_string))
@@ -4333,7 +4345,6 @@ fn shell_task(id: &str, depends_on: &[&str], then: &str) -> serde_json::Value {
     })
 }
 
-/// A cleanup step: ready once `after` ends however it ends, and record-only, so it runs after a stop.
 fn summary_task(after: &str) -> serde_json::Value {
     serde_json::json!({
         "id": "summary", "depends_on": [after], "run_on": ["complete", "error"],
@@ -4409,6 +4420,71 @@ fn aborting_one_phase_stops_only_that_phase() {
     assert!(launch.handles_of("run.error").is_empty());
 }
 
+fn call_hanging_endpoint(port: u16) -> impl FnOnce(&mut std::process::Command, &std::path::Path) {
+    move |command, home| {
+        let profiles = home.join("profiles.json");
+        fs::write(&profiles, hanging_endpoint_profiles_json(port)).unwrap();
+        command.env("DARKMUX_PROFILES", profiles);
+    }
+}
+
+fn assert_the_abort_cut_its_one_call(mut launch: AbortableLaunch, stub: &HangingStubServer, ran: &[&str]) {
+    launch.cli(&["mission", "abort", &launch.mission_id.clone()]);
+    assert_eq!(launch.exit_code(), Some(130), "a call in flight does not hold up the stop");
+    assert!(stub.wait_for_a_connection_to_close(std::time::Duration::from_secs(3)), "the call was cut off");
+    assert!(!stub.wait_for_a_connection(std::time::Duration::ZERO), "no second call was sent");
+    assert_eq!(launch.ran(), ran, "no step after the call started");
+    assert_eq!(launch.json("mission.json")["status"], "aborted");
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &"darkmux mission abort".into()), "{envelope}");
+    let stops = stops_named(&flow_actions(&launch.flows), "dispatch.error");
+    assert_eq!(stops, [serde_json::json!("darkmux mission abort")]);
+}
+
+/// Why: #3763.
+#[test]
+fn aborting_a_mission_ends_a_model_call_in_flight_and_sends_no_other() {
+    let stub = HangingStubServer::start();
+    let mut call = shell_task("call", &["a"], "true");
+    call["steps"][0]["kind"] = "dispatch.internal".into();
+    call["steps"][0]["config"] = serde_json::json!({ "role_id": "pr-reviewer", "message": "hang please" });
+    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("a", &[], "true"), call, shell_task("b", &["call"], "true")] }]);
+    let launch = AbortableLaunch::start_with(phases, call_hanging_endpoint(stub.port));
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(20)), "the model call never went out");
+    assert_the_abort_cut_its_one_call(launch, &stub, &["a"]);
+}
+
+/// Why: #3763.
+#[test]
+fn aborting_the_mission_of_a_single_dispatch_ends_it_too() {
+    let stub = HangingStubServer::start();
+    let (home, flows, repo) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let args = ["dispatch", "pr-reviewer", "hang please"];
+    let launch = AbortableLaunch::spawn(home, flows, repo, &args, call_hanging_endpoint(stub.port));
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(20)), "the model call never went out");
+    assert_the_abort_cut_its_one_call(launch.minted(), &stub, &[]);
+}
+
+/// Why: #3763.
+#[test]
+fn a_dispatch_the_abort_failed_before_its_launcher_looked_again_still_exits_as_stopped() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, flows, repo) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let curl = "#!/bin/sh\nfor m in \"$DARKMUX_HOME\"/missions/*/mission.json; do\n\
+                sed 's/\"active\"/\"aborted\"/' \"$m\" > \"$m.new\" && mv \"$m.new\" \"$m\"\ndone\nexit 7\n";
+    let mut launch = AbortableLaunch::spawn(home, flows, repo, &["dispatch", "pr-reviewer", "hi"], |command, home| {
+        call_hanging_endpoint(1)(command, home);
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("curl"), curl).unwrap();
+        fs::set_permissions(bin.join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        command.env("PATH", format!("{}:{}:{path}", bin.display(), docker_shim_dir().display()));
+    });
+    assert_eq!(launch.exit_code(), Some(130));
+    assert_eq!(launch.minted().json("mission.json")["status"], "aborted");
+}
+
 // The seam this drives is compiled out of a release binary (#3074).
 #[test]
 #[cfg(debug_assertions)]
@@ -4421,7 +4497,9 @@ fn an_abort_after_the_last_step_still_ends_the_run_aborted() {
     launch.cli(&["mission", "abort", &launch.mission_id.clone()]);
     assert_eq!(launch.exit_code(), Some(130));
     assert_eq!(launch.step("one", "a-step"), ("complete".to_string(), None), "it ended before the abort");
+    assert_eq!(launch.phase_status("one"), "abandoned", "its phase was still open");
     let envelope = launch.json("envelope.json");
+    assert_eq!(envelope["phases"][0]["outcome"], "abandoned", "{envelope}");
     assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &"darkmux mission abort".into()), "{envelope}");
     assert_eq!(launch.json("mission.json")["status"], "aborted");
     assert!(launch.handles_of("run.complete").is_empty() && launch.handles_of("run.error").len() == 1);

@@ -2276,27 +2276,34 @@ mod tests {
                 "s1",
             )
         };
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = StepRunCtx::new(crate::test_run(), Some(tx), None, std::sync::Arc::new(crate::step_kinds::ArtifactBus::new()));
-        let bookend = StepBookend::new(
-            Some(&ctx),
-            rec(darkmux_flow::Payload::DispatchStart(DispatchStartPayload::default())),
-            rec(darkmux_flow::Payload::DispatchError(DispatchEndPayload::aborted(None))),
-        );
-        darkmux_types::interrupt::simulate_sigterm_for_test();
-        drop(bookend);
-        darkmux_types::interrupt::reset_for_test();
-        drop(ctx);
-        let stops: Vec<Option<String>> = rx
-            .into_iter()
-            .filter_map(|sig| match sig {
-                crate::step_kinds::WaveSignal::Record(darkmux_flow::FlowRecord {
-                    payload: Some(darkmux_flow::Payload::DispatchError(p)), ..
-                }) => Some(p.stop_reason),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(stops, [Some("SIGTERM".to_string())]);
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let abort_phase = || crate::step_stop::tests::abort_phase(&crate::test_run(), "p1");
+        for (stop, named) in [
+            (&darkmux_types::interrupt::simulate_sigterm_for_test as &dyn Fn(), "SIGTERM"),
+            (&abort_phase, "darkmux mission abort --phase"),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = StepRunCtx::new(crate::test_run(), Some(tx), None, std::sync::Arc::new(crate::step_kinds::ArtifactBus::new()));
+            let bookend = StepBookend::new(
+                Some(&ctx),
+                rec(darkmux_flow::Payload::DispatchStart(DispatchStartPayload::default())),
+                rec(darkmux_flow::Payload::DispatchError(DispatchEndPayload::aborted(None))),
+            );
+            stop();
+            crate::step_stop::within(&crate::test_run(), "p1", || drop(bookend));
+            darkmux_types::interrupt::reset_for_test();
+            drop(ctx);
+            let stops: Vec<Option<String>> = rx
+                .into_iter()
+                .filter_map(|sig| match sig {
+                    crate::step_kinds::WaveSignal::Record(darkmux_flow::FlowRecord {
+                        payload: Some(darkmux_flow::Payload::DispatchError(p)), ..
+                    }) => Some(p.stop_reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops, [Some(named.to_string())]);
+        }
     }
     use std::sync::Arc;
     use serde_json::json;
@@ -5664,7 +5671,8 @@ mod tests {
             drop(ctx);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "call cut: {call_cut}: no model call after the abort");
             let err = result.expect_err("a stopped map never ends as a success").to_string();
-            assert!(err.contains("2 of 3 item(s) not run") && err.contains("`darkmux mission abort --phase`"), "{err}");
+            let cut = format!("2 of 3 item(s) not run and {} cut off", usize::from(call_cut));
+            assert!(err.contains(&cut) && err.contains("`darkmux mission abort --phase`"), "{err}");
             let stops: Vec<Option<String>> = rx
                 .into_iter()
                 .filter_map(|sig| match sig {

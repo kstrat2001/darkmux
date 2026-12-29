@@ -1341,7 +1341,6 @@ fn an_abort_recorded_by_another_process_ends_a_running_dispatch_and_starts_no_ot
     own_process!();
     let rig = Rig::new();
     rig.container(ONE_TURN, ENVELOPE, "", 137);
-    // Runs until it is killed by name, as a real container does.
     rig.fake(
         "run-script",
         "i=0\nuntil grep -aqs '^kill' \"$FAKE_DOCKER_STATE_DIR\"/docker-calls/* || [ \"$i\" -ge 600 ]; do sleep 0.05; i=$((i+1)); done\n",

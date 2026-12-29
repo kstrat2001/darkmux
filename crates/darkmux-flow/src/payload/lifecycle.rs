@@ -466,9 +466,9 @@ pub struct RunPayload {
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub gate: Option<String>,
     /// On a `run.error` only: the operator's stop that ended the run, named
-    /// (`SIGINT`, `SIGTERM`, `SIGHUP`, `darkmux mission abort` when another
-    /// process aborted the mission, or `interrupted` when a host raised its
-    /// own interrupt), the same fact and spelling a `dispatch.error`'s
+    /// (`SIGINT`, `SIGTERM`, `SIGHUP`, `darkmux mission abort`,
+    /// `darkmux mission abort --phase` when the aborted phase was a coder run's
+    /// own, or `interrupted` when a host raised its own interrupt), the same fact and spelling a `dispatch.error`'s
     /// `stop_reason` carries. Present means the operator stopped it: the
     /// lifecycle rule reads it as abandoned, aborted, never as an error.
     /// Absent (every terminal written before flow schema 2.2.0) means darkmux

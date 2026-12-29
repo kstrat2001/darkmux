@@ -837,9 +837,9 @@ pub(crate) enum MissionCmd {
         force: bool,
     },
     /// Abort a mission: the KILL terminal. By default the WHOLE
-    /// mission: closes the mission, flips all non-terminal phases to
-    /// `Abandoned`, waits up to 30 seconds for its running launch to stop (it
-    /// starts no further step and exits 130), then
+    /// mission: marks the mission aborted, waits up to 30 seconds for its
+    /// running launch to stop (it starts no further step and exits 130), flips
+    /// all non-terminal phases to `Abandoned`, then
     /// deletes the worktrees and branches the mission made. For a phase that
     /// was still open that includes uncommitted files and commits found nowhere
     /// else, and the output gives their count and the last commit; a locked
