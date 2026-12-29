@@ -402,6 +402,17 @@ pub(super) fn stale_count_crossed(s: &LoopState) -> bool {
     s.frozen_prompt_turns == STALE_PROMPT_TOKENS_TURNS
 }
 
+/// The turn the model has not answered is not the compactor's to shrink: #2805.
+pub(super) fn compacted(messages: &[Message], tokens: u32) -> crate::unproductive_compactions::Compacted<'_> {
+    let (answered, unanswered) = messages.split_at(compaction::unanswered_turn_start(messages));
+    let (sys_chars, prompt_chars) = measure_request_context(answered);
+    crate::unproductive_compactions::Compacted {
+        tokens,
+        answered_tokens: ((sys_chars + prompt_chars) / 4) as u32,
+        unanswered_calls: unanswered.first().and_then(|m| m.tool_calls.as_deref()).unwrap_or_default(),
+    }
+}
+
 /// (#2805) Enough compactions in a row left the thread above its trigger.
 pub(super) fn unproductive_compactions_escalate(consecutive: u32) -> bool {
     consecutive >= UNPRODUCTIVE_COMPACTION_TURNS

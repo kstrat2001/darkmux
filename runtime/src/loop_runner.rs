@@ -5770,7 +5770,7 @@ mod tests {
     /// Loop grain on purpose: the unit tests pass with the call site reverted: #2792.
     #[test]
     #[serial_test::serial]
-    fn a_tiny_middle_under_a_huge_tail_skips_the_compaction_instead_of_killing_the_dispatch() {
+    fn a_small_middle_under_a_huge_tail_skips_the_compaction_instead_of_killing_the_dispatch() {
         let cfg = compaction::CompactionConfig {
             compactor_context_window: None,
             threshold_tokens: 5000,
@@ -5826,7 +5826,7 @@ mod tests {
         let initial = vec![
             Message::system("test system"),
             Message::user("seed"),
-            Message::user("tiny middle"),
+            Message::user("small middle ".repeat(20)),
             Message::assistant("ok"),
             Message::user("go"),
             Message::assistant("sure"),
@@ -6026,7 +6026,7 @@ mod tests {
         let initial = vec![
             Message::system("test system"),
             Message::user("seed"),
-            Message::user("tiny middle"),
+            Message::user("small middle ".repeat(20)),
             Message::assistant("ok"),
             Message::user("go"),
             Message::assistant("sure"),
@@ -10144,7 +10144,7 @@ mod tests {
         let checkpoint_messages = vec![
             Message::system("test system"),
             Message::user("seed"),
-            Message::user("tiny middle"),
+            Message::user("small middle ".repeat(20)),
             Message::assistant("ok"),
             Message::user("go"),
             assistant_turn,

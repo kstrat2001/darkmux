@@ -873,3 +873,32 @@ fn a_run_its_grader_was_stopped_in_ends_interrupted_never_complete() {
     assert_eq!(rec.status, lifecycle::LifecycleStatus::Interrupted);
     assert_eq!(rec.error.as_deref(), Some("interrupted while running the suite"));
 }
+
+#[test]
+#[serial_test::serial]
+fn a_batch_on_a_linked_source_copies_it_and_a_dead_link_stops_before_the_provider() {
+    let lab = Lab::scripted(&["wlink"]);
+    script(Script { ok: true, write_manifest: true, ..Default::default() });
+    let project = TempDir::new().unwrap();
+    fs::create_dir_all(project.path().join(".git")).unwrap();
+    fs::write(project.path().join(".git/HEAD"), "ref").unwrap();
+    fs::write(project.path().join("a.txt"), "a").unwrap();
+    let source = lab.source_sandbox("wlink");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(project.path(), &source).unwrap();
+
+    for run in lab.run("wlink", 2).unwrap() {
+        let sandbox = run.run_dir.join("sandbox");
+        assert!(fs::symlink_metadata(&sandbox).unwrap().is_dir(), "the run's sandbox is the original");
+        assert!(sandbox.join("a.txt").is_file() && !sandbox.join(".git").exists());
+        fs::write(sandbox.join("a.txt"), "edited").unwrap();
+    }
+    assert_eq!(fs::read_to_string(project.path().join(".git/HEAD")).ok().as_deref(), Some("ref"));
+    assert_eq!(fs::read_to_string(project.path().join("a.txt")).unwrap(), "a");
+
+    drop(project);
+    script(Script { ok: true, ..Default::default() });
+    let err = format!("{:#}", lab.run("wlink", 1).unwrap_err());
+    assert!(err.contains("is a symlink"), "{err}");
+    assert_eq!(SCRIPT_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0, "the provider ran");
+}

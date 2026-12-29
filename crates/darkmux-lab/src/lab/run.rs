@@ -1,6 +1,6 @@
 
 use crate::lab::artifact_dirs;
-use crate::lab::cow_clone::cow_clone_dir_excluding;
+use crate::lab::cow_clone::{cow_clone_dir_excluding, real_source};
 use crate::lab::lifecycle;
 use crate::lab::manifest::{ManifestFixture, RunManifest, MANIFEST_FILE};
 use darkmux_types::session_id::{RunId, SessionId};
@@ -603,12 +603,12 @@ fn warn(quiet: bool, msg: &str) {
 
 /// The baseline hash is of the clone, so a writer racing the source cannot skew it. Why: #489.
 fn materialize_sandbox(source: &Path, per_run: &Path, eval_dir: Option<&str>, quiet: bool) -> Result<Option<String>> {
-    if !source.exists() {
+    let Some(source) = real_source(source)? else {
         fs::create_dir_all(per_run)
             .with_context(|| format!("creating empty per-run sandbox {}", per_run.display()))?;
         return Ok(None);
-    }
-    clone_source(source, per_run, eval_dir)?;
+    };
+    clone_source(&source, per_run, eval_dir)?;
     Ok(baseline_hash(per_run, quiet))
 }
 
@@ -1595,6 +1595,48 @@ mod tests {
         let per_run = tmp.path().join("run/sandbox");
         assert_eq!(materialize_sandbox(&tmp.path().join("no-such-source"), &per_run, Some("eval"), true).unwrap(), None);
         assert!(per_run.is_dir());
+    }
+
+    #[test]
+    fn a_run_on_a_linked_sandbox_folder_leaves_the_original_alone() {
+        let tmp = TempDir::new().unwrap();
+        let paths = paths::DarkmuxPaths::under_root(tmp.path().join("home"));
+        let real = tmp.path().join("code/project");
+        for dir in [".git", "target", "eval"] {
+            std::fs::create_dir_all(real.join(dir)).unwrap();
+            std::fs::write(real.join(dir).join("kept"), dir).unwrap();
+        }
+        std::fs::write(real.join("a.txt"), "a").unwrap();
+        std::fs::create_dir_all(&paths.sandboxes).unwrap();
+        std::os::unix::fs::symlink(&real, paths.sandboxes.join("w")).unwrap();
+        let doc = serde_json::json!({"workload": {"id": "w", "provider": "prompt", "prompt": "p"}});
+        std::fs::create_dir_all(paths.root.join("workloads")).unwrap();
+        std::fs::write(paths.root.join("workloads/w.json"), doc.to_string()).unwrap();
+        let loaded = load("w", Some(&paths.root)).unwrap();
+        let source = resolve_source_sandbox(&loaded, &paths).unwrap();
+        let per_run = tmp.path().join("run/sandbox");
+        std::fs::create_dir_all(tmp.path().join("run")).unwrap();
+
+        materialize_sandbox(&source, &per_run, Some("eval"), true).unwrap();
+        std::fs::write(per_run.join("a.txt"), "edited by the model").unwrap();
+
+        for dir in [".git", "target", "eval"] {
+            assert!(real.join(dir).join("kept").is_file(), "the run deleted the original's {dir}");
+            assert!(!per_run.join(dir).exists(), "{dir} reached the run's sandbox");
+        }
+        assert_eq!(std::fs::read_to_string(real.join("a.txt")).unwrap(), "a");
+    }
+
+    #[test]
+    fn a_sandbox_link_that_leads_nowhere_is_refused_not_run_empty() {
+        let tmp = TempDir::new().unwrap();
+        let source = tmp.path().join("w");
+        std::os::unix::fs::symlink("moved-away", &source).unwrap();
+        let per_run = tmp.path().join("run/sandbox");
+        std::fs::create_dir_all(tmp.path().join("run")).unwrap();
+        let err = format!("{:#}", materialize_sandbox(&source, &per_run, None, true).unwrap_err());
+        assert!(err.contains("is a symlink") && err.contains("moved-away"), "{err}");
+        assert!(!per_run.exists());
     }
 
     fn walkdir_files(dir: &Path) -> Vec<std::path::PathBuf> {
