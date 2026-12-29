@@ -17,8 +17,31 @@ shards do not run on main at all, and the workspace crates are mutated by the
 nightly sweep instead. **Label a PR `full-ci`** to run the leak check, the root
 mutation shards and coverage before merge: do it for release candidates and for
 anything risky (test isolation, state paths, new test infrastructure). Without
-the label, a leak is caught on main after merge, and a test that cannot fail by
-the next nightly sweep.
+the label, a leak is caught on main after merge, and a test that cannot fail
+shows up in a later nightly sweep's report, if you read it.
+
+**What the nightly mutation sweep guarantees (#3710).** The workspace holds over
+30,000 mutants and a night has room for about 3,000, so a night tests:
+
+- **what changed since the last sweep**, up to half the night. Usually that is
+  the night after the merge. A busy day's files that do not fit, and files whose
+  shard was cut off, wait and go first the next night. A file that fails three
+  nights is named in the run summary and left to the rotation;
+- **the next stretch of the whole tree**, in file order. One cycle takes about
+  two weeks of quiet nights and up to four of busy ones, so code nobody touches
+  is tested about that often.
+
+What it does not do: a surviving mutant is a number in the run summary and never
+a red run. Red means mutants went untested, or the tool did not run. Code that
+only macOS compiles is mutated nowhere (each plan lists it), and `runtime/` and
+the bundler are mutated only on the lines a PR changes. Each mutated test runs
+in its own process namespace with a memory cap (`scripts/ci-mutants-contain.sh`),
+so a mutant cannot signal the runner, outlive its test or take all the memory.
+
+The state between nights is `state.json` on the `mutation-sweep` branch. Until a
+sweep records one, `SWEEP_SEED` in `quality.yml` is the starting commit. To test
+every mutant of a few files now, dispatch `quality` with `files` set to their
+paths; it records nothing.
 
 Everything below wraps **`cargo nextest`**, which is CONTRIBUTING.md's documented
 loop. Install it: `cargo install cargo-nextest --locked`.

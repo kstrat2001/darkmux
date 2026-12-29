@@ -1746,8 +1746,8 @@ def main(
 # Platform split and shard plan for the mutation jobs.
 #
 # Every mutation job runs on Linux runners: the PR-diff jobs since 2026-10-07,
-# the nightly sweep since #3242 (which uses `--plan` for the split alone, over
-# a whole package instead of a diff). Some of this repo's code is
+# the nightly sweep since #3242 (over a diff that `ci-mutants-nightly.py`
+# writes, since #3710). Some of this repo's code is
 # compiled only on macOS (`#[cfg(target_os = "macos")]` items, a module whose
 # file opens with `#![cfg(...)]`). cargo-mutants does not evaluate platform
 # `cfg` attributes (27.1.0 skips only `cfg(test)`, `#[test]`-like attributes
