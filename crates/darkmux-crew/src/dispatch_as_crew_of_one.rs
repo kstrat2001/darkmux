@@ -53,6 +53,7 @@ pub(crate) fn dispatch_as_crew_of_one_with(
     let task_id = task.id.clone();
     let step_id = step.id.clone();
 
+    let _launch_lock = launch_lock(&mission_id);
     lifecycle::save_mission(&mission).context("persisting mission.json for the dispatch run")?;
 
     // (#1504) `mission.json` exists now, so every failure before `run_step_graph` starts goes through
@@ -112,31 +113,7 @@ pub(crate) fn dispatch_as_crew_of_one_with(
         .ok_or_else(|| anyhow!("dispatch: step `{step_id}` vanished from the run graph"))?;
 
     match outcome_status(step) {
-        NodeStatus::Complete => {
-            let raw: RawDispatchOutcome = serde_json::from_str(step.output.as_deref().unwrap_or_default())
-                .context("dispatch: could not parse the crew-of-one step's packed DispatchResult")?;
-            let result = DispatchResult {
-                exit_code: raw.exit_code,
-                stdout: raw.stdout,
-                stderr: raw.stderr,
-                session_id: raw.session_id,
-                runtimes: Default::default(),
-                execution: raw.execution_id,
-                out_dir: raw.out_dir,
-                // The packed step output carries the envelope, not the fold.
-                trajectory: None,
-            };
-            // (#3158) The run ends as its one execution did: a non-zero exit is an errored step, as in `mission launch`, so its
-            // row and a flow-only view agree. The exit code stays data on the result.
-            let errored = ResultClass::of_exit(result.exit_code) == ResultClass::Error;
-            let status = MissionOutcomeStatus::decide(&RunTally {
-                completed: usize::from(!errored),
-                errored: usize::from(errored),
-                ..Default::default()
-            });
-            finalize(&mission_id, &phase_id, status, step_result_reason(result.exit_code), None);
-            Ok(result)
-        }
+        NodeStatus::Complete => end_replied(&mission_id, &phase_id, step),
         NodeStatus::Error => {
             // (#1509) `dispatch()` itself failed, the one case `preserve_dispatch_result` does not catch: a hard failure, so
             // `Error` (phase Abandoned), never a success-shaped `Degraded`.
@@ -150,6 +127,54 @@ pub(crate) fn dispatch_as_crew_of_one_with(
             bail!(reason);
         }
     }
+}
+
+/// The dispatch's own result, or the abort that ended its run first.
+fn end_replied(mission_id: &str, phase_id: &str, step: &Step) -> Result<DispatchResult> {
+    let raw: RawDispatchOutcome = serde_json::from_str(step.output.as_deref().unwrap_or_default())
+        .context("dispatch: could not parse the crew-of-one step's packed DispatchResult")?;
+    let result = DispatchResult {
+        exit_code: raw.exit_code,
+        stdout: raw.stdout,
+        stderr: raw.stderr,
+        session_id: raw.session_id,
+        runtimes: Default::default(),
+        execution: raw.execution_id,
+        out_dir: raw.out_dir,
+        // The packed step output carries the envelope, not the fold.
+        trajectory: None,
+    };
+    // (#3158) The run ends as its one execution did: a non-zero exit is an errored step, as in `mission launch`, so its
+    // row and a flow-only view agree. The exit code stays data on the result.
+    let errored = ResultClass::of_exit(result.exit_code) == ResultClass::Error;
+    if let Some(stop) = aborted_before_its_end(mission_id, phase_id, errored) {
+        let reason = format!("interrupted by `{stop}`: the dispatch ended after the abort, so its result is not used");
+        finalize(mission_id, phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), Some(stop.to_string()));
+        bail!(reason);
+    }
+    let status = MissionOutcomeStatus::decide(&RunTally {
+        completed: usize::from(!errored),
+        errored: usize::from(errored),
+        ..Default::default()
+    });
+    finalize(mission_id, phase_id, status, step_result_reason(result.exit_code), None);
+    Ok(result)
+}
+
+/// Ends the phase as its dispatch did, so an abort from now on is refused; the abort that ended the phase or mission
+/// first, when there is one. Why: #3763.
+fn aborted_before_its_end(mission_id: &str, phase_id: &str, errored: bool) -> Option<&'static str> {
+    let abort = || crate::step_stop::aborted(Some(mission_id), Some(phase_id));
+    let end = if errored { lifecycle::phase_abandon } else { lifecycle::phase_complete };
+    abort().or_else(|| end(phase_id).err().and_then(|_| abort()))
+}
+
+/// An abort waits for the process that holds it, and leaves the envelope to it. Why: #3763.
+fn launch_lock(mission_id: &str) -> Option<darkmux_types::flock::FlockGuard> {
+    lifecycle::hold_launch_lock(mission_id).unwrap_or_else(|e| {
+        eprintln!("darkmux dispatch: could not take the launch lock: {e:#}");
+        None
+    })
 }
 
 /// The run's error for its errored step's `reason`: (#3505) carrying the
@@ -561,6 +586,105 @@ mod tests {
         assert!(err.contains("darkmux mission abort --phase"), "{err}");
         let envelope = lifecycle::load_envelope(&mission_id).unwrap().unwrap();
         assert_eq!((envelope.status, envelope.stop_reason.as_deref()), (MissionOutcomeStatus::Error, Some("darkmux mission abort --phase")));
+    }
+
+    /// Runs `during` as its work, then replies; its result is taken whatever landed meanwhile, as when an abort lands
+    /// just after the step's last look for one.
+    struct RepliesAnyway {
+        during: fn(&Task),
+        exit_code: i32,
+    }
+
+    impl crate::step_kinds::StepKind for RepliesAnyway {
+        fn id(&self) -> &'static str {
+            STEP_KIND
+        }
+        fn run(&self, _s: &Step, t: &Task, _i: &BTreeMap<String, String>, c: &crate::step_kinds::StepRunCtx) -> Result<StepOutcome> {
+            (self.during)(t);
+            let raw = RawDispatchOutcome {
+                exit_code: self.exit_code,
+                stdout: "reply".to_string(),
+                stderr: String::new(),
+                session_id: SessionId::run(c.run_id().clone()),
+                execution_id: None,
+                out_dir: None,
+            };
+            Ok(StepOutcome { output: serde_json::to_string(&raw)?, flow_records: Vec::new(), degraded: None })
+        }
+        fn seat(&self, _s: &Step, _t: &Task, _i: &BTreeMap<String, String>, _c: &crate::step_kinds::StepRunCtx) -> crate::step_kinds::SeatClaim {
+            crate::step_kinds::SeatClaim::NoModel
+        }
+        fn result_outlives_abort(&self) -> bool {
+            true
+        }
+    }
+
+    fn dispatched(kind: RepliesAnyway) -> (Result<DispatchResult>, MissionEnvelope, PhaseStatus) {
+        let registry = StepKindRegistry::new();
+        registry.register(Arc::new(kind)).unwrap();
+        let opts = test_opts("coder", "hi");
+        let mission_id = opts.session.mission_id().unwrap().to_string();
+        let result = dispatch_as_crew_of_one_with(opts, &registry, &|| Box::new(MockHost::new()));
+        let phase = lifecycle::load_phase(&mission_id, &format!("{mission_id}-phase")).unwrap();
+        (result, lifecycle::load_envelope(&mission_id).unwrap().unwrap(), phase.status)
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_aborted_just_after_its_step_ended_still_ends_its_run_aborted() {
+        let _g = RunGuard::new();
+        let abort_phase: fn(&Task) = |t| drop(lifecycle::phase_abort(&t.phase_id).unwrap());
+        for exit_code in [0, 1] {
+            let (result, envelope, phase) = dispatched(RepliesAnyway { during: abort_phase, exit_code });
+            let said = result.expect_err("the run was aborted").to_string();
+            assert!(said.contains("interrupted by `darkmux mission abort --phase`"), "{said}");
+            assert_eq!((envelope.status, envelope.stop_reason.as_deref()), (MissionOutcomeStatus::Error, Some("darkmux mission abort --phase")));
+            assert_eq!(phase, PhaseStatus::Abandoned);
+        }
+        for (exit_code, phase_ends) in [(0, PhaseStatus::Complete), (1, PhaseStatus::Abandoned)] {
+            let (result, envelope, phase) = dispatched(RepliesAnyway { during: |_| {}, exit_code });
+            assert_eq!((result.unwrap().exit_code, envelope.stop_reason, phase), (exit_code, None, phase_ends));
+        }
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_and_an_abort_always_agree_on_which_of_them_ended_the_phase() {
+        let _g = RunGuard::new();
+        for n in 0..60 {
+            let (mission_id, errored) = (format!("m-{n}"), n % 2 == 0);
+            let opts = test_opts("coder", "hi");
+            let (mission, phase, _, _) = build_graph(&opts, &mission_id);
+            lifecycle::save_mission(&mission).unwrap();
+            lifecycle::save_phase(&Phase { status: PhaseStatus::Running, ..phase.clone() }).unwrap();
+            let both = std::sync::Barrier::new(2);
+            let (aborted, stop) = std::thread::scope(|s| {
+                let abort = s.spawn(|| {
+                    both.wait();
+                    lifecycle::phase_abort(&phase.id).is_ok()
+                });
+                both.wait();
+                let stop = aborted_before_its_end(&mission_id, &phase.id, errored);
+                (abort.join().unwrap(), stop)
+            });
+            assert_eq!(stop.is_some(), aborted, "run {n}: the abort took the phase: {aborted}, the dispatch saw {stop:?}");
+        }
+    }
+
+    /// So that an abort waits for it, and leaves the envelope to it. Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_holds_its_launch_lock_until_its_run_has_closed() {
+        let _g = RunGuard::new();
+        let state = |t: &Task| {
+            let mission_id = t.phase_id.strip_suffix("-phase").unwrap();
+            assert_eq!(lifecycle::launch_state(mission_id), lifecycle::LaunchState::Running);
+        };
+        let (result, envelope, _) = dispatched(RepliesAnyway { during: state, exit_code: 0 });
+        assert_eq!(result.unwrap().stdout, "reply");
+        assert_eq!(lifecycle::launch_state(&envelope.mission_id), lifecycle::LaunchState::Ended);
     }
 
     /// Stands in for `DispatchInternalStepKind` with no Docker or LM Studio: records each `(message, session_id)` and

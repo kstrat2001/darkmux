@@ -30,8 +30,7 @@ export type Phase = { id: string, mission_id: string, description: string,
  */
 display_name?: string, status: PhaseStatus, created_ts: number, 
 /**
- * When the phase first transitioned to `Running` (or last transitioned
- * to `Running` after being `Abandoned` and restarted). None until
+ * When the phase transitioned to `Running`, which it does once. None until
  * the phase's first step starts. Wall-clock UI shows live elapsed when
  * `status == Running` (now - started_ts).
  */
@@ -43,9 +42,8 @@ started_ts?: number,
  */
 completed_ts?: number, 
 /**
- * When the phase transitioned to `Abandoned`. Cleared when the
- * phase restarts — the state machine treats `Abandoned → Running` as a
- * legal restart.
+ * When the phase transitioned to `Abandoned`. Abandoned is terminal, as
+ * Complete is: the phase never starts again (#3763).
  */
 abandoned_ts?: number, 
 /**

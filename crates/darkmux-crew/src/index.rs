@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS phases (
     created_ts      INTEGER NOT NULL,
     started_ts      INTEGER,  -- Running transition; #95
     completed_ts    INTEGER,  -- Complete transition (terminal); #95
-    abandoned_ts    INTEGER,  -- Abandoned transition (cleared on restart); #95
+    abandoned_ts    INTEGER,  -- Abandoned transition (terminal); #95
     PRIMARY KEY (id, mission_id)
 );
 
