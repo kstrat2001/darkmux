@@ -586,7 +586,12 @@ impl Step {
     /// (#3158) The one place a failed step's status is decided, so scheduler and reconcile agree. A run's own wall-clock
     /// bound is not an operator's stop: a step it cuts off stays an error.
     pub fn end_unfinished(&mut self) {
-        match darkmux_types::interrupt::stop_reason() {
+        self.end_stopped_by(darkmux_types::interrupt::stop_reason());
+    }
+
+    /// [`Step::end_unfinished`] for a caller that knows a stop this process was not interrupted by.
+    pub(crate) fn end_stopped_by(&mut self, stop: Option<&str>) {
+        match stop {
             Some(stop) => {
                 self.status = NodeStatus::Abandoned;
                 self.stop_reason = Some(stop.to_string());

@@ -771,7 +771,7 @@ pub(crate) enum MissionCmd {
     /// exactly like every other config. The retired launcher's bespoke
     /// `3` (kill file) and its between-units skip loop are gone with it;
     /// SIGINT/SIGTERM/SIGHUP still exit `130` through this launcher's own
-    /// shared guard.
+    /// shared guard, and so does `darkmux mission abort` from another process.
     Launch {
         /// Mission config id to launch: a built-in (e.g. `coder-phase`)
         /// or a hand-written user-tier config.
@@ -837,8 +837,9 @@ pub(crate) enum MissionCmd {
         force: bool,
     },
     /// Abort a mission: the KILL terminal. By default the WHOLE
-    /// mission: flips all non-terminal phases to `Abandoned`, closes the
-    /// mission, waits up to 30 seconds for its running launch to stop, then
+    /// mission: closes the mission, flips all non-terminal phases to
+    /// `Abandoned`, waits up to 30 seconds for its running launch to stop (it
+    /// starts no further step and exits 130), then
     /// deletes the worktrees and branches the mission made. For a phase that
     /// was still open that includes uncommitted files and commits found nowhere
     /// else, and the output gives their count and the last commit; a locked
@@ -853,7 +854,8 @@ pub(crate) enum MissionCmd {
     Abort {
         /// Mission id.
         mission_id: String,
-        /// Scope the teardown to one phase (the narrow single-run abort).
+        /// Scope the teardown to one phase (the narrow single-run abort); a
+        /// running launch goes on with the other phases.
         /// When omitted, the WHOLE mission is aborted: every non-terminal
         /// phase Abandoned, the mission closed, and every phase torn down. On
         /// a phase that already ended, it changes no recorded outcome.

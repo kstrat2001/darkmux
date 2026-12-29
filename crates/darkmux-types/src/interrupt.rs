@@ -11,6 +11,9 @@ static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// Whether the run's own wall-clock bound, not a signal, raised [`INTERRUPTED`]. Never resets.
 static BOUND_EXCEEDED: AtomicBool = AtomicBool::new(false);
 
+/// Whether `darkmux mission abort`, seen from this process, raised [`INTERRUPTED`]. Never resets.
+static MISSION_ABORTED: AtomicBool = AtomicBool::new(false);
+
 /// Drives the second-signal escape hatch only.
 static SIGINT_COUNT: AtomicU32 = AtomicU32::new(0);
 
@@ -76,10 +79,22 @@ pub fn install_hup() {
 /// `mission_launch` reads it.
 pub const INTERRUPTED_BY_SIGNAL: &str = "interrupted by an operator signal";
 
+/// The stop an aborted mission's launch names ([`stop_reason`]).
+pub const MISSION_ABORT: &str = "darkmux mission abort";
+
+/// What raised the flag, for an error that says why something did not run.
+pub fn interrupted_by() -> &'static str {
+    if MISSION_ABORTED.load(Ordering::SeqCst) {
+        "interrupted by `darkmux mission abort`"
+    } else {
+        INTERRUPTED_BY_SIGNAL
+    }
+}
+
 /// Why: #3074.
 pub fn bail_if_set(context: &str) -> anyhow::Result<()> {
     if is_set() {
-        anyhow::bail!("{INTERRUPTED_BY_SIGNAL}: {context}");
+        anyhow::bail!("{}: {context}", interrupted_by());
     }
     Ok(())
 }
@@ -98,11 +113,14 @@ pub fn received_signal() -> Option<i32> {
     }
 }
 
-/// The one decider of an operator's stop: the signal's name, `interrupted` for a host's own shutdown,
-/// and `None` for the wall-clock bound. Why: #2462, #3158.
+/// The one decider of an operator's stop: the signal's name, [`MISSION_ABORT`], `interrupted` for a host's own
+/// shutdown, and `None` for the wall-clock bound. Why: #2462, #3158.
 pub fn stop_reason() -> Option<&'static str> {
     if !is_set() || bound_exceeded() {
         return None;
+    }
+    if MISSION_ABORTED.load(Ordering::SeqCst) {
+        return Some(MISSION_ABORT);
     }
     Some(match received_signal() {
         Some(libc::SIGINT) => "SIGINT",
@@ -179,6 +197,17 @@ pub fn mark_interrupted() {
     wake_sleepers();
 }
 
+/// The mission this process runs was aborted from another one; a stop that came first stays the cause. Answers
+/// whether this call was the first stop. Why: #3763.
+pub fn mark_mission_aborted() -> bool {
+    let first = true;
+    if first {
+        MISSION_ABORTED.store(true, Ordering::SeqCst);
+    }
+    mark_interrupted();
+    first
+}
+
 /// Why: #2678, #3074.
 pub fn mark_bound_exceeded() {
     if !is_set() {
@@ -242,6 +271,7 @@ pub fn reset_for_test() {
     INTERRUPTED.store(false, Ordering::SeqCst);
     drain_wake_pipe();
     BOUND_EXCEEDED.store(false, Ordering::SeqCst);
+    MISSION_ABORTED.store(false, Ordering::SeqCst);
     LAST_SIGNAL.store(0, Ordering::SeqCst);
     SIGINT_COUNT.store(0, Ordering::SeqCst);
     SIGTERM_COUNT.store(0, Ordering::SeqCst);
@@ -293,6 +323,31 @@ mod tests {
         mark_interrupted();
         let err = bail_if_set("before wave").unwrap_err().to_string();
         assert!(err.contains(INTERRUPTED_BY_SIGNAL) && err.contains("before wave"), "{err}");
+        reset_for_test();
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_mission_abort_names_itself_unless_another_stop_came_first() {
+        crate::run_in_own_process!();
+        reset_for_test();
+        assert!(mark_mission_aborted(), "nothing had stopped it");
+        assert!(is_set());
+        assert_eq!(stop_reason(), Some(MISSION_ABORT));
+        let err = bail_if_set("before wave").unwrap_err().to_string();
+        assert_eq!(err, "interrupted by `darkmux mission abort`: before wave");
+        assert!(!mark_mission_aborted(), "it is the same stop");
+
+        reset_for_test();
+        on_sigterm(libc::SIGTERM);
+        assert!(!mark_mission_aborted());
+        assert_eq!((stop_reason(), interrupted_by()), (Some("SIGTERM"), INTERRUPTED_BY_SIGNAL));
+
+        reset_for_test();
+        mark_bound_exceeded();
+        assert!(!mark_mission_aborted());
+        assert_eq!(stop_reason(), None, "the bound stays the cause");
         reset_for_test();
     }
 

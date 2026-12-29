@@ -44,6 +44,37 @@ impl Drop for WatchdogStopGuard {
     }
 }
 
+/// How long an aborted mission's launch may take to notice: one small file read per interval.
+const ABORT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `darkmux mission abort` runs in another process and signals nothing: this reads what it wrote, so a launch with a
+/// step in flight stops as on a signal. Skipped under `cfg(test)`, as [`spawn_reap_watchdog`] is. Why: #3763.
+pub(crate) fn spawn_abort_watcher(mission_id: Option<&str>) -> WatchdogStopGuard {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = WatchdogStopGuard(std::sync::Arc::clone(&stop));
+    if !cfg!(test) {
+        let mission_id = mission_id.map(str::to_string);
+        std::thread::spawn(move || watch_for_abort(mission_id.as_deref(), &stop, ABORT_POLL));
+    }
+    guard
+}
+
+fn watch_for_abort(mission_id: Option<&str>, stop: &std::sync::atomic::AtomicBool, poll: std::time::Duration) {
+    let over = || stop.load(std::sync::atomic::Ordering::SeqCst) || darkmux_types::interrupt::is_set();
+    while !over() && !note_mission_abort(mission_id) {
+        std::thread::sleep(poll);
+    }
+}
+
+/// Raises this process's stop when its mission reads aborted on disk, and answers whether it does.
+pub(crate) fn note_mission_abort(mission_id: Option<&str>) -> bool {
+    let aborted = crate::crew::step_stop::aborted(mission_id, None).is_some();
+    if aborted && darkmux_types::interrupt::mark_mission_aborted() {
+        eprintln!("{}", darkmux_types::style::warn("the mission was aborted (`darkmux mission abort`): no further step starts"));
+    }
+    aborted
+}
+
 /// Call once the terminal record is durable: killing a child does not end this process, so it exits `128 + signo` here.
 /// A no-op with no signal observed. When not to call it: #2462, #2477.
 pub(crate) fn reap_and_exit_on_signal() {
@@ -266,6 +297,38 @@ mod tests {
         darkmux_types::interrupt::reset_for_test();
         assert!(!after_signal, "(#3074) an operator signal came first: the bound is not the cause");
         assert!(alone, "no signal: the bound is the cause");
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn a_watched_mission_stops_this_process_once_it_reads_aborted_and_never_before() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // It raises the process-wide interrupt flag. Why: #3100.
+        darkmux_types::run_in_own_process!();
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        darkmux_types::interrupt::reset_for_test();
+        let poll = std::time::Duration::from_millis(5);
+        let path = crew::lifecycle::mission_path("m-watched");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"status":"active"}"#).unwrap();
+
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let watcher = s.spawn(|| watch_for_abort(Some("m-watched"), &over, poll));
+            std::thread::sleep(poll * 10);
+            assert!(!watcher.is_finished() && !darkmux_types::interrupt::is_set(), "the mission still runs");
+            over.store(true, Ordering::SeqCst);
+            watcher.join().unwrap();
+        });
+        assert!(!darkmux_types::interrupt::is_set(), "a launch that ended by itself was not stopped");
+        assert!(!note_mission_abort(Some("m-watched")));
+
+        std::fs::write(&path, r#"{"status":"aborted"}"#).unwrap();
+        watch_for_abort(Some("m-watched"), &AtomicBool::new(false), poll);
+        let (stop, code) = (darkmux_types::interrupt::stop_reason(), signal_exit_code());
+        darkmux_types::interrupt::reset_for_test();
+        assert_eq!((stop, code), (Some("darkmux mission abort"), Some(130)));
     }
 
     /// Why: #2462.

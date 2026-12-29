@@ -274,22 +274,36 @@ pub struct SchedulerReport {
     pub step_records: Vec<StepRecord>,
 }
 
-/// (#3074) After a signal only `runs_after_interrupt` kinds are ready; the launcher closes the run as an error.
+/// (#3074) After a signal, or an abort of the mission or phase, only `runs_after_interrupt` kinds are ready.
 fn next_wave_ready_ids(
+    run: &RunId,
     steps: &BTreeMap<String, Step>,
     tasks: &BTreeMap<String, Task>,
     kinds: &StepKindRegistry,
 ) -> Vec<String> {
-    let interrupted = darkmux_types::interrupt::is_set();
     steps
         .values()
-        .filter(|s| !interrupted || kinds.get(&s.kind).is_ok_and(|k| k.runs_after_interrupt()))
         .filter(|s| {
             let task = tasks.get(&s.task_id).cloned().unwrap_or_else(|| synthetic_task(s));
             step_is_ready(s, &task, tasks, steps)
         })
+        .filter(|s| {
+            kinds.get(&s.kind).is_ok_and(|k| k.runs_after_interrupt())
+                || !(darkmux_types::interrupt::is_set() || step_abort(run, s, tasks).is_some())
+        })
         .map(|s| s.id.clone())
         .collect()
+}
+
+/// The abort `darkmux mission abort` recorded for this step's mission or phase. Why: #3763.
+fn step_abort(run: &RunId, step: &Step, tasks: &BTreeMap<String, Task>) -> Option<&'static str> {
+    crate::step_stop::aborted(run.mission_id(), tasks.get(&step.task_id).map(|t| t.phase_id.as_str()))
+}
+
+/// The phase a wave's steps belong to: a launch runs one graph per phase.
+fn wave_phase(ready_ids: &[String], steps: &BTreeMap<String, Step>, tasks: &BTreeMap<String, Task>) -> String {
+    let first = ready_ids.first().and_then(|id| steps.get(id));
+    first.and_then(|s| tasks.get(&s.task_id)).map(|t| t.phase_id.clone()).unwrap_or_default()
 }
 
 /// Walk `steps` to completion, one `run_bounded` wave per ready set, until nothing is ready. A step with
@@ -399,7 +413,7 @@ pub fn run_step_graph(
     let mut gate_deferred: HashSet<String> = HashSet::new();
 
     loop {
-        let ready_ids = next_wave_ready_ids(steps, tasks, kinds);
+        let ready_ids = next_wave_ready_ids(run, steps, tasks, kinds);
 
         if ready_ids.is_empty() {
             break;
@@ -540,17 +554,19 @@ pub fn run_step_graph(
             persist(&step_snapshot);
             // (#1483) The wrapper's own sender for this step's terminal; drops with the closure.
             let term_tx = tx.clone();
+            let job_run = run.clone();
             let job: crate::concurrent_dispatch::DispatchJob<StepJobResult> =
                 Box::new(move || {
-                    // (#2517) `started_ts` from the worker, at the real dispatch instant, never at wave admission.
-                    let _ = term_tx.send(crate::step_kinds::WaveSignal::StepDispatching {
-                        index: idx,
-                        at: now_unix(),
-                    });
                     // (#1877) Per-step duration around `run_streaming` on this worker, never the wave's clock.
                     let step_t0 = Instant::now();
-                    let result =
-                        kind.run(&step_snapshot, &task_snapshot, &input, &ctx);
+                    let result = crate::step_stop::run_step(&job_run, &task_snapshot.phase_id, kind.runs_after_interrupt(), || {
+                        // (#2517) `started_ts` from the worker, at the real dispatch instant, never at wave admission.
+                        let _ = term_tx.send(crate::step_kinds::WaveSignal::StepDispatching {
+                            index: idx,
+                            at: now_unix(),
+                        });
+                        kind.run(&step_snapshot, &task_snapshot, &input, &ctx)
+                    });
                     let wall_ms = step_t0.elapsed().as_millis() as u64;
                     // That step's OWN finish time — not the wave's flush time.
                     let at = now_unix();
@@ -598,10 +614,11 @@ pub fn run_step_graph(
         // (#1483) `applied` marks steps already flushed live; the reconcile handles only steps that streamed
         // no terminal: a panic (#1452) or a refused or failed wave load (#1877).
         let mut applied: HashSet<usize> = HashSet::new();
+        let phase = wave_phase(&ready_ids, steps, tasks);
         let results = std::thread::scope(|scope| {
             // (#2632) Named so the env-read audit attributes this thread's reads.
             let worker = crate::concurrent_dispatch::spawn_scoped_named(scope, move || {
-                crate::concurrent_dispatch::run_bounded(
+                crate::step_stop::within(run, &phase, || crate::concurrent_dispatch::run_bounded(
                     jobs,
                     facts,
                     est,
@@ -611,7 +628,7 @@ pub fn run_step_graph(
                     // (#3514) Planned against this machine only when the host's loads take its memory.
                     None,
                     &on_queued,
-                )
+                ))
             });
             for sig in rx.iter() {
                 match sig {
@@ -686,6 +703,11 @@ pub fn run_step_graph(
     Ok(report)
 }
 
+/// The operator's stop a step that did not finish ended by: this process's own first, then a recorded abort.
+fn step_stop_reason(run: &RunId, step: &Step, tasks: &BTreeMap<String, Task>) -> Option<&'static str> {
+    darkmux_types::interrupt::stop_reason().or_else(|| step_abort(run, step, tasks))
+}
+
 /// (#1483) One step's terminal transition, shared by the gate-decline path, the live drain and the
 /// reconcile. (#1877) Only the live drain has a real `wall_ms`, and only then is a `StepRecord` pushed.
 #[allow(clippy::too_many_arguments)]
@@ -704,6 +726,7 @@ fn apply_step_terminal(
     degraded: Option<String>,
 ) {
     let more_steps_follow = later_step_planned(id, tasks, steps);
+    let stop = step_stop_reason(run, &steps[id], tasks);
     let step = steps.get_mut(id).expect("id came from ready_ids itself");
     for record in flow_records {
         emit(record);
@@ -737,8 +760,8 @@ fn apply_step_terminal(
         }
         Err(message) => {
             // An operator's stop ends the step abandoned (aborted), not
-            // errored: `Step::end_unfinished` is the one decider.
-            step.end_unfinished();
+            // errored: `Step::end_stopped_by` is the one decider.
+            step.end_stopped_by(stop);
             step.completed_ts = Some(at);
             step.output = Some(message.clone());
             emit(step_error_record(run, step, &message));
@@ -933,6 +956,23 @@ pub fn abandon_stranded_steps(
         }
     }
     abandoned
+}
+
+/// End every step of an aborted phase that never started: abandoned, naming the abort. Why: #3158.
+pub fn abandon_aborted_phase_steps(
+    task_ids: &[String],
+    tasks: &BTreeMap<String, Task>,
+    steps: &mut BTreeMap<String, Step>,
+    persist: &mut dyn FnMut(&Step),
+) {
+    let of_phase = task_ids.iter().filter_map(|id| tasks.get(id)).flat_map(|t| &t.step_ids);
+    for id in of_phase {
+        let Some(step) = steps.get_mut(id).filter(|s| s.status == NodeStatus::Planned) else { continue };
+        step.end_stopped_by(Some(crate::step_stop::PHASE_ABORT));
+        step.completed_ts = Some(now_unix());
+        step.output = Some(format!("not started: the operator aborted its phase (`{}`)", crate::step_stop::PHASE_ABORT));
+        persist(step);
+    }
 }
 
 struct StepJobResult {
@@ -3322,6 +3362,92 @@ mod tests {
         assert!(steps.values().all(|s| s.status == NodeStatus::Abandoned), "an operator's stop ends them abandoned");
     }
 
+
+    /// Records the operator's abort from inside its own work, then finishes as if nothing happened.
+    struct AbortingKind {
+        whole_mission: bool,
+        ran: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl StepKind for AbortingKind {
+        fn seat(&self, _s: &Step, _t: &Task, _i: &BTreeMap<String, String>, _ctx: &StepRunCtx) -> SeatClaim {
+            SeatClaim::UnmanagedEndpoint(crate::step_kinds::EndpointSlot::new("test-endpoint", None))
+        }
+        fn id(&self) -> &'static str {
+            "test.aborting"
+        }
+        fn run(&self, _s: &Step, t: &Task, _i: &BTreeMap<String, String>, _ctx: &StepRunCtx) -> Result<StepOutcome> {
+            self.ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.whole_mission {
+                crate::step_stop::tests::abort_mission(&crate::test_run());
+            } else {
+                crate::step_stop::tests::abort_phase(&crate::test_run(), &t.phase_id);
+            }
+            Ok(StepOutcome { output: "finished anyway".to_string(), flow_records: vec![], degraded: None })
+        }
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn after_an_abort_no_step_starts_and_a_finishing_one_ends_aborted_while_cleanup_still_runs() {
+        for (whole_mission, stop) in [(true, "darkmux mission abort"), (false, "darkmux mission abort --phase")] {
+            let _state = darkmux_types::test_isolation::IsolatedState::new();
+            let (mut cleanup, record) = kinded_step("rec", "test.record_only", json!({}), &["a", "b"]);
+            cleanup.run_on = vec!["complete".to_string(), "error".to_string()];
+            // `a` and `b` are ready together but share one slot; `later` waits for `a`.
+            let (mut tasks, mut steps) = graph(vec![
+                kinded_step("a", "test.aborting", json!({}), &[]),
+                kinded_step("b", "test.aborting", json!({}), &[]),
+                kinded_step("later", "procedural.noop", json!({}), &[]),
+                (cleanup, record),
+            ]);
+            tasks.get_mut("later").unwrap().depends_on = vec!["a".to_string()];
+            tasks.get_mut("later").unwrap().run_on = vec!["complete".to_string(), "error".to_string()];
+            let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let kinds = StepKindRegistry::with_builtins();
+            kinds.register(Arc::new(RecordOnlyKind)).unwrap();
+            kinds.register(Arc::new(AbortingKind { whole_mission, ran: Arc::clone(&ran) })).unwrap();
+            let mut emitted: Vec<FlowRecord> = Vec::new();
+            let report = run_step_graph(
+                &crate::test_run(),
+                &mut steps,
+                &tasks,
+                &kinds,
+                &Facts::default(),
+                &FixedEstimator::default(),
+                &mock_host_factory,
+                &mut |r| emitted.push(r),
+                &mut |_step| {},
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1, "{stop}: the queued sibling never started");
+            for id in ["a-step", "b-step"] {
+                let step = &steps[id];
+                assert_eq!((step.status, step.stop_reason.as_deref()), (NodeStatus::Abandoned, Some(stop)), "{id}");
+            }
+            assert_eq!(steps["later-step"].status, NodeStatus::Planned, "{stop}: no wave after the abort");
+            assert_eq!(report.completed, ["rec-step"], "{stop}");
+            assert!(report.errored.is_empty(), "{stop}: aborted, not failed");
+            let stops: Vec<_> = emitted
+                .iter()
+                .filter_map(|r| match &r.payload {
+                    Some(darkmux_flow::Payload::StepError(p)) => p.stop_reason.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops, [stop, stop]);
+
+            abandon_aborted_phase_steps(&["a".to_string(), "later".to_string()], &tasks, &mut steps, &mut |_| {});
+            let later = &steps["later-step"];
+            assert_eq!((later.status, later.stop_reason.as_deref()), (NodeStatus::Abandoned, Some("darkmux mission abort --phase")));
+            assert!(later.output.as_deref().unwrap().starts_with("not started"), "{:?}", later.output);
+            assert!(steps["a-step"].output.as_deref().unwrap().contains("not used"), "an ended step is left as it is");
+        }
+    }
 
     #[test]
     fn every_step_kind_gets_a_record_without_opting_in() {

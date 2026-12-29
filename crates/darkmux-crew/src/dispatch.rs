@@ -482,7 +482,7 @@ pub fn build_dispatch_record(
         payload,
         role_id,
     );
-    crew_fields(base, session, darkmux_flow::FlowSource::CrewDispatch, model, phase_id)
+    crate::step_stop::naming_abort(crew_fields(base, session, darkmux_flow::FlowSource::CrewDispatch, model, phase_id))
 }
 
 /// Not execution-grain, so it carries no execution id.

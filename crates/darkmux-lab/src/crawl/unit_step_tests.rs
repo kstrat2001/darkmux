@@ -827,6 +827,38 @@ fn draws_dispatches_the_unit_n_times_and_dedups_matching_finding_refs() {
     assert!(draw2_findings.contains("unnamed-predicate"), "{draw2_findings}");
 }
 
+/// Why: #3763.
+#[test]
+#[serial_test::serial] // scopes DARKMUX_HOME
+fn an_abort_of_its_phase_starts_no_further_draw_and_ends_the_unit_interrupted() {
+    for draw_fails in [false, true] {
+        let home = TempDir::new().unwrap();
+        let _g = HomeGuard::set(home.path());
+        save_phase(PHASE, MISSION);
+        let ws = TempDir::new().unwrap();
+        let plan = write_plan(ws.path(), "unnamed-predicate", "u-0001", &"a".repeat(40));
+        let out = seeded_out_dir(ws.path(), 1);
+        let calls = Arc::new(std::sync::Mutex::new(0usize));
+        let captured = calls.clone();
+        let kind = DispatchUnitStepKind::with_dispatch(Arc::new(move |_opts: DispatchOpts| {
+            *captured.lock().unwrap() += 1;
+            darkmux_crew::lifecycle::phase_abort(PHASE).unwrap();
+            anyhow::ensure!(!draw_fails, "the dispatch was stopped");
+            ok_result(envelope("stop", 50, 10, 1_000), out.clone())
+        }));
+        let step = unit_step(serde_json::json!({
+            "plan": plan.to_string_lossy(), "unit": "u-0001", "rule": "unnamed-predicate", "draws": 3
+        }));
+        let run = darkmux_types::session_id::RunId::mission(MISSION).unwrap();
+        let ctx = darkmux_crew::step_kinds::StepRunCtx::solo(run.clone());
+        let result = darkmux_crew::step_stop::within(&run, PHASE, || kind.run(&step, &unit_task(), &BTreeMap::new(), &ctx));
+        assert_eq!(*calls.lock().unwrap(), 1, "draw fails: {draw_fails}: no draw may start after the abort");
+        let err = format!("{:#}", result.expect_err("a unit the abort cut short never ends complete"));
+        assert!(err.contains(INTERRUPTED_MARKER), "draw fails: {draw_fails}: the summary reads it interrupted: {err}");
+        assert!(draw_fails || err.contains("`darkmux mission abort --phase`"), "{err}");
+    }
+}
+
 /// Why: #3646.
 #[test]
 #[serial_test::serial] // scopes DARKMUX_HOME; raises the process-wide interrupt flag

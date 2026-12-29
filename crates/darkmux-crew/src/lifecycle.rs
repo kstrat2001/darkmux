@@ -558,7 +558,7 @@ fn emit_mission_transition_record_with_reasoning_and_payload(
 
 /// (#1504) `Abandoned`, not `Error`: this cannot see whether a live step failed. Best-effort; it warns only for a
 /// `Running` step, a real backstop catch (#1959).
-fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str) -> Vec<String> {
+fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str, stop: Option<&str>) -> Vec<String> {
     let Ok(steps) = load_steps_for_phase(mission_id, phase_id) else {
         return Vec::new();
     };
@@ -570,7 +570,7 @@ fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str) -> Vec<Strin
         let was_running = step.status == NodeStatus::Running;
         step.status = NodeStatus::Abandoned;
         // Named, so the step reads "aborted" as the run's row does (#3158).
-        step.stop_reason = darkmux_types::interrupt::stop_reason().map(str::to_string);
+        step.stop_reason = stop.map(str::to_string);
         if step.completed_ts.is_none() {
             step.completed_ts = Some(now_unix());
         }
@@ -599,6 +599,12 @@ fn reconcile_phase_steps_terminal(mission_id: &str, phase_id: &str) -> Vec<Strin
     warned
 }
 
+/// The operator's stop the live steps of a mission end by: this process's own, or the abort recorded on disk, which
+/// `darkmux mission abort` writes from a process nothing interrupted. Why: #3158.
+fn operator_stop(mission_id: &str) -> Option<&'static str> {
+    darkmux_types::interrupt::stop_reason().or_else(|| crate::step_stop::aborted(Some(mission_id), None))
+}
+
 /// (#2310) Rolls live steps under an already-terminal phase or mission, which `phase_abandon` cannot reach, so the
 /// drift rules' `mission finalize` remedy clears the row. Idempotent and best-effort.
 pub fn reconcile_terminal_steps(mission_id: &str) -> Vec<String> {
@@ -610,6 +616,7 @@ pub fn reconcile_terminal_steps(mission_id: &str) -> Vec<String> {
     let Ok(phases) = load_phases() else {
         return Vec::new();
     };
+    let stop = operator_stop(mission_id);
     let mut rolled = Vec::new();
     for phase in phases.iter().filter(|p| p.mission_id == mission_id) {
         let phase_terminal =
@@ -625,6 +632,7 @@ pub fn reconcile_terminal_steps(mission_id: &str) -> Vec<String> {
                 continue;
             }
             step.status = NodeStatus::Abandoned;
+            step.stop_reason = stop.map(str::to_string);
             if step.completed_ts.is_none() {
                 step.completed_ts = Some(now_unix());
             }
@@ -752,7 +760,7 @@ pub fn phase_complete(id: &str) -> Result<Phase> {
         PhaseStatus::Unknown => return Err(unknown_status("phase", id)),
     }
     // (#1504) Reconcile before the terminal write, so a crash between the two leaves a legal shape on disk.
-    reconcile_phase_steps_terminal(&phase.mission_id, id);
+    reconcile_phase_steps_terminal(&phase.mission_id, id, operator_stop(&phase.mission_id));
     phase.status = PhaseStatus::Complete;
     phase.completed_ts = Some(now_unix());
     save_phase(&phase)?;
@@ -762,6 +770,15 @@ pub fn phase_complete(id: &str) -> Result<Phase> {
 
 /// (#1504) Reconciles the phase's steps first: see [`reconcile_phase_steps_terminal`].
 pub fn phase_abandon(id: &str) -> Result<Phase> {
+    phase_abandon_by(id, None)
+}
+
+/// `darkmux mission abort` ends this phase: its live steps name the abort. Why: #3158.
+pub fn phase_abort(id: &str) -> Result<Phase> {
+    phase_abandon_by(id, Some(crate::step_stop::PHASE_ABORT))
+}
+
+fn phase_abandon_by(id: &str, stop: Option<&'static str>) -> Result<Phase> {
     let mut phase = load_phase_by_id(id)?;
     match phase.status {
         PhaseStatus::Planned | PhaseStatus::Running => {}
@@ -770,7 +787,7 @@ pub fn phase_abandon(id: &str) -> Result<Phase> {
         PhaseStatus::Unknown => return Err(unknown_status("phase", id)),
     }
     // (#1504) Reconcile before the terminal write: see `phase_complete`.
-    reconcile_phase_steps_terminal(&phase.mission_id, id);
+    reconcile_phase_steps_terminal(&phase.mission_id, id, operator_stop(&phase.mission_id).or(stop));
     phase.status = PhaseStatus::Abandoned;
     phase.abandoned_ts = Some(now_unix());
     save_phase(&phase)?;
@@ -851,25 +868,51 @@ pub fn mission_terminal_with_reasoning_and_payload(
         matches!(terminal, MissionStatus::Finalized | MissionStatus::Aborted),
         "only Finalized/Aborted are terminals"
     );
-    let mut mission = load_mission(id)?;
+    if terminal == MissionStatus::Aborted {
+        return Ok(mission_abort_begin(id)?.finish(reasoning, payload));
+    }
+    let mission = load_open_mission(id)?;
+    reconcile_mission_phases_terminal(id);
+    let mission = save_ended(mission, terminal)?;
+    emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionClose, reasoning, payload);
+    Ok(mission)
+}
+
+fn load_open_mission(id: &str) -> Result<Mission> {
+    let mission = load_mission(id)?;
     match mission.status {
-        MissionStatus::Active => {}
+        MissionStatus::Active => Ok(mission),
         MissionStatus::Finalized => bail!("mission `{id}` is already Finalized"),
         MissionStatus::Aborted => bail!("mission `{id}` is already Aborted"),
-        MissionStatus::Unknown => return Err(unknown_status("mission", id)),
+        MissionStatus::Unknown => Err(unknown_status("mission", id)),
     }
-    reconcile_mission_phases_terminal(id);
+}
+
+/// (#1627) `finalized_ts` is the one terminal timestamp for either status; `status` says how it ended.
+fn save_ended(mut mission: Mission, terminal: MissionStatus) -> Result<Mission> {
     mission.status = terminal;
-    // (#1627) `finalized_ts` is the one terminal timestamp for either status; `status` says how it ended.
     mission.finalized_ts = Some(now_unix());
     save_mission(&mission)?;
-    let action = if matches!(terminal, MissionStatus::Aborted) {
-        darkmux_flow::FlowAction::MissionAbort
-    } else {
-        darkmux_flow::FlowAction::MissionClose
-    };
-    emit_mission_transition_record_with_reasoning_and_payload(id, action, reasoning, payload);
     Ok(mission)
+}
+
+/// A mission recorded as aborted whose phases may still be open: [`AbortedMission::finish`] ends them.
+#[must_use]
+pub struct AbortedMission(Mission);
+
+/// Written before any phase ends: it is what stops the mission's launch, which reads an abandoned phase alone as an
+/// abort of that phase and goes on to the next one. Why: #3763.
+pub fn mission_abort_begin(id: &str) -> Result<AbortedMission> {
+    Ok(AbortedMission(save_ended(load_open_mission(id)?, MissionStatus::Aborted)?))
+}
+
+impl AbortedMission {
+    pub fn finish(self, reasoning: Option<&str>, payload: Option<serde_json::Value>) -> Mission {
+        let id = &self.0.id;
+        reconcile_mission_phases_terminal(id);
+        emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionAbort, reasoning, payload);
+        self.0
+    }
 }
 
 
@@ -1136,6 +1179,47 @@ mod tests {
         s
     }
 
+    fn stop_of(phase_id: &str, step_id: &str) -> Option<String> {
+        load_step("test-mission", phase_id, step_id).unwrap().stop_reason
+    }
+
+    /// Why: #3763.
+    #[serial_test::serial]
+    #[test]
+    fn an_abort_is_recorded_on_the_mission_before_any_phase_ends_and_every_step_names_it() {
+        let _g = CrewGuard::new();
+        seed_mission("test-mission", MissionStatus::Active);
+        for (phase, status) in [("p1", PhaseStatus::Running), ("p2", PhaseStatus::Planned)] {
+            seed_phase(phase, status);
+            seed_step("test-mission", phase, &format!("{phase}-step"), crate::types::NodeStatus::Planned);
+        }
+        let begun = mission_abort_begin("test-mission").unwrap();
+        assert_eq!(load_mission("test-mission").unwrap().status, MissionStatus::Aborted);
+        assert_eq!(load_phase_by_id("p1").unwrap().status, PhaseStatus::Running, "its phases are still to end");
+        assert!(mission_abort_begin("test-mission").is_err(), "an ended mission is not aborted twice");
+        phase_abort("p1").unwrap();
+        begun.finish(None, None);
+        assert_eq!(load_phase_by_id("p2").unwrap().status, PhaseStatus::Abandoned);
+        assert_eq!([stop_of("p1", "p1-step"), stop_of("p2", "p2-step")], [Some("darkmux mission abort".into()), Some("darkmux mission abort".into())]);
+        seed_step("test-mission", "p2", "late-step", crate::types::NodeStatus::Running);
+        reconcile_terminal_steps("test-mission");
+        assert_eq!(stop_of("p2", "late-step").as_deref(), Some("darkmux mission abort"));
+    }
+
+    /// Why: #3158.
+    #[serial_test::serial]
+    #[test]
+    fn only_an_aborted_phase_names_a_stop_on_the_steps_it_ends() {
+        let _g = CrewGuard::new();
+        for phase in ["p-abort", "p-abandon"] {
+            seed_phase(phase, PhaseStatus::Running);
+            seed_step("test-mission", phase, "s", crate::types::NodeStatus::Planned);
+        }
+        phase_abort("p-abort").unwrap();
+        phase_abandon("p-abandon").unwrap();
+        assert_eq!((stop_of("p-abort", "s").as_deref(), stop_of("p-abandon", "s")), (Some("darkmux mission abort --phase"), None));
+    }
+
     #[serial_test::serial]
     #[test]
     fn phase_complete_reconciles_a_running_step_to_abandoned() {
@@ -1181,9 +1265,9 @@ mod tests {
         seed_phase("p-plain", PhaseStatus::Running);
         seed_step("test-mission", "p-plain", "plain-step", crate::types::NodeStatus::Planned);
         darkmux_types::interrupt::reset_for_test();
-        reconcile_phase_steps_terminal("test-mission", "p-plain");
+        reconcile_phase_steps_terminal("test-mission", "p-plain", operator_stop("test-mission"));
         darkmux_types::interrupt::simulate_sigterm_for_test();
-        reconcile_phase_steps_terminal("test-mission", "p-stop");
+        reconcile_phase_steps_terminal("test-mission", "p-stop", operator_stop("test-mission"));
         darkmux_types::interrupt::reset_for_test();
         let stopped = load_step("test-mission", "p-stop", "stopped-step").unwrap();
         let plain = load_step("test-mission", "p-plain", "plain-step").unwrap();
@@ -1201,7 +1285,7 @@ mod tests {
         seed_step("test-mission", "p-warn", "never-started-step", crate::types::NodeStatus::Planned);
         seed_step("test-mission", "p-warn", "mid-flight-step", crate::types::NodeStatus::Running);
 
-        let warned = reconcile_phase_steps_terminal("test-mission", "p-warn");
+        let warned = reconcile_phase_steps_terminal("test-mission", "p-warn", None);
 
         assert_eq!(
             warned,

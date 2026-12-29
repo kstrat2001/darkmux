@@ -1855,10 +1855,36 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(ids, ["b", "a", "z"]);
     }
 
+    /// The launch reads an abandoned phase alone as an abort of that phase, and goes on. Why: #1627, #3763.
     #[test]
-    fn each_terminal_verb_writes_its_own_mission_status() {
-        assert_eq!(mission_terminal_status(MissionTerminal::Finalize), crew::types::MissionStatus::Finalized);
-        assert_eq!(mission_terminal_status(MissionTerminal::Abort), crew::types::MissionStatus::Aborted);
+    #[serial_test::serial]
+    fn an_abort_is_on_the_mission_before_its_phases_end_and_a_finalize_only_after() {
+        use crew::types::MissionStatus::{Aborted, Active, Finalized};
+        for (kind, at_begin, ended) in [(MissionTerminal::Abort, Aborted, Aborted), (MissionTerminal::Finalize, Active, Finalized)] {
+            let _g = CrewEnvGuard::new();
+            let _cwd = NonGitCwdGuard::new();
+            seed_finalize_mission("m-order", &[("m-order-p1", PhaseStatus::Running)]);
+            let ending = Ending::begin("m-order", kind);
+            assert_eq!(load_mission_record("m-order").unwrap().status, at_begin);
+            assert_eq!(load_phase_record("m-order", "m-order-p1").unwrap().status, PhaseStatus::Running);
+            ending.close("m-order", None);
+            assert_eq!(load_mission_record("m-order").unwrap().status, ended);
+        }
+    }
+
+    /// Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_accepts_a_phase_its_launch_already_ended() {
+        let _g = CrewEnvGuard::new();
+        let open = phase("p1", "m", PhaseStatus::Running);
+        let ended_as = |status, kind| {
+            crew::lifecycle::save_phase(&phase("p1", "m", status)).unwrap();
+            already_abandoned(&open, kind).is_some()
+        };
+        assert!(ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort));
+        assert!(!ended_as(PhaseStatus::Complete, MissionTerminal::Abort));
+        assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Finalize));
     }
 
     #[test]

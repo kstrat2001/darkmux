@@ -934,7 +934,7 @@ impl Teardown<'_> {
         use crew::types::PhaseStatus;
         // `phase_start_for_reconcile`: it must succeed on an already-terminal mission. Why: #1507.
         let flip = match self.kind {
-            MissionTerminal::Abort => crew::lifecycle::phase_abandon(&phase.id),
+            MissionTerminal::Abort => crew::lifecycle::phase_abort(&phase.id),
             MissionTerminal::Finalize => match phase.status {
                 PhaseStatus::Planned => crew::lifecycle::phase_start_for_reconcile(&phase.id)
                     .and_then(|_| crew::lifecycle::phase_complete(&phase.id)),
@@ -942,7 +942,7 @@ impl Teardown<'_> {
             },
         };
         let to = self.kind.phase_status_label();
-        match flip {
+        match flip.or_else(|e| already_abandoned(phase, self.kind).ok_or(e)) {
             Ok(_) => println!("{}", style::success(&format!("✓ phase {} → {to}", phase.id))),
             Err(e) => eprintln!(
                 "{}",
@@ -996,6 +996,12 @@ impl Teardown<'_> {
         let branch = branch.unwrap_or_else(|| conventions_branch(phase, self.mission, self.conv));
         Found::Ours { branch, worktree: git.wt.display().to_string() }
     }
+}
+
+/// The launch this abort stopped may have ended the phase first: that is the end the abort asked for. Why: #3763.
+fn already_abandoned(phase: &crew::types::Phase, kind: MissionTerminal) -> Option<crew::types::Phase> {
+    let now = load_phase_record(&phase.mission_id, &phase.id).ok()?;
+    (kind == MissionTerminal::Abort && now.status == crew::types::PhaseStatus::Abandoned).then_some(now)
 }
 
 enum Found {
@@ -1159,8 +1165,9 @@ fn terminate_mission(mission_id: &str, kind: MissionTerminal, reasoning: Option<
     let root = repo_root().ok();
     let conv = repo_conventions();
     let teardown = Teardown { root: root.as_deref(), mission: &mission, conv: conv.as_ref(), kind, stop_wait: STOP_WAIT };
+    let ending = Ending::begin(mission_id, kind);
     teardown.run(&mine, || {
-        close_mission(mission_id, mission_terminal_status(kind), reasoning);
+        ending.close(mission_id, reasoning);
         // Reconcile the steps whatever the close did: `mission status`'s step drift rules suggest this command. Why: #2310.
         echo_reconciled_steps(mission_id);
     });
@@ -1189,19 +1196,34 @@ fn phases_in_mission_order(mission: &crew::types::Mission, phases: Vec<crew::typ
     mine
 }
 
-/// The terminal names which verb ran. Why: #1627.
-fn mission_terminal_status(kind: MissionTerminal) -> crew::types::MissionStatus {
-    match kind {
-        MissionTerminal::Abort => crew::types::MissionStatus::Aborted,
-        MissionTerminal::Finalize => crew::types::MissionStatus::Finalized,
+/// How the mission itself ends. The terminal names which verb ran. Why: #1627.
+enum Ending {
+    Finalize,
+    /// Recorded before its phases end, so its launch stops instead of going on to the next phase. Why: #3763.
+    Abort(Box<Result<crew::lifecycle::AbortedMission>>),
+}
+
+impl Ending {
+    fn begin(mission_id: &str, kind: MissionTerminal) -> Self {
+        match kind {
+            MissionTerminal::Finalize => Self::Finalize,
+            MissionTerminal::Abort => Self::Abort(Box::new(crew::lifecycle::mission_abort_begin(mission_id))),
+        }
+    }
+
+    fn close(self, mission_id: &str, reasoning: Option<&str>) {
+        report_close(mission_id, match self {
+            Self::Finalize => crew::lifecycle::mission_close_with_reasoning(mission_id, reasoning),
+            Self::Abort(begun) => (*begun).map(|m| m.finish(reasoning, None)),
+        });
     }
 }
 
-fn close_mission(mission_id: &str, terminal: crew::types::MissionStatus, reasoning: Option<&str>) {
-    match crew::lifecycle::mission_terminal_with_reasoning(mission_id, terminal, reasoning) {
+fn report_close(mission_id: &str, closed: Result<crew::types::Mission>) {
+    match closed {
         Ok(m) => {
             // Echo the terminal actually written: `mission status` and this line must agree. Why: #1660.
-            println!("{}", style::success(&terminal_echo_line(&m, terminal)));
+            println!("{}", style::success(&terminal_echo_line(&m, m.status)));
         }
         Err(e) => eprintln!(
             "{}",

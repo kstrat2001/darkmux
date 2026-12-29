@@ -1167,7 +1167,7 @@ impl StepKind for DispatchUnitStepKind {
 }
 
 fn no_stop_yet(_draw: &usize) -> bool {
-    !darkmux_types::interrupt::is_set()
+    !darkmux_crew::step_stop::is_stopped()
 }
 
 /// When a stop kept some draws from starting, an `Err` carrying the interrupt marker: the scheduler abandons the
@@ -1182,7 +1182,7 @@ fn unit_step_outcome(
         record.result = INTERRUPTED_RESULT.to_string();
         bail!(
             "{}: `{DISPATCH_UNIT_KIND}`: unit `{}` stopped after {draws_ran} of {draws} draw(s); the rest were not run (outcome: {})",
-            darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL,
+            darkmux_crew::step_stop::interrupted_by(),
             record.unit,
             serde_json::to_string(&record).unwrap_or_default()
         );
@@ -1198,7 +1198,7 @@ fn unit_step_outcome(
 fn draw_outcome(unit_id: &str, outcome: &Result<DispatchResult>, elapsed_ms: u64) -> UnitDispatchOutcome {
     match outcome {
         // Checked as this draw fails, not in the summary. Why: #2593.
-        Err(_) if darkmux_types::interrupt::is_set() => {
+        Err(_) if darkmux_crew::step_stop::is_stopped() => {
             (INTERRUPTED_RESULT.to_string(), elapsed_ms, 0, 0, None, None, 0, None)
         }
         Err(_) => ("error".to_string(), elapsed_ms, 0, 0, None, None, 0, None),

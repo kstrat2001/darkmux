@@ -65,10 +65,10 @@ pub struct StepErrorPayload {
     /// Why the step errored: the error's message on one line, control and
     /// invisible characters dropped, bounded to a few hundred columns.
     pub cause: String,
-    /// The operator's stop that ended the step (`SIGINT`, `SIGTERM`, `SIGHUP`
-    /// or `interrupted`), named by the one decider
-    /// (`darkmux_types::interrupt::stop_reason`) as on a `dispatch.error` and a
-    /// `run.error`: present means a person stopped it, so the step is abandoned
+    /// The operator's stop that ended the step (`SIGINT`, `SIGTERM`, `SIGHUP`,
+    /// `interrupted`, `darkmux mission abort`, or
+    /// `darkmux mission abort --phase` when only its phase was aborted), named
+    /// as on a `dispatch.error` and a `run.error`: present means a person stopped it, so the step is abandoned
     /// (aborted), not errored. Absent for a step that failed on its own, under
     /// the run's own wall-clock bound, and on every record written before this
     /// (flow schema 2.2.0, additive).
@@ -466,7 +466,8 @@ pub struct RunPayload {
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub gate: Option<String>,
     /// On a `run.error` only: the operator's stop that ended the run, named
-    /// (`SIGINT`, `SIGTERM`, `SIGHUP`, or `interrupted` when a host raised its
+    /// (`SIGINT`, `SIGTERM`, `SIGHUP`, `darkmux mission abort` when another
+    /// process aborted the mission, or `interrupted` when a host raised its
     /// own interrupt), the same fact and spelling a `dispatch.error`'s
     /// `stop_reason` carries. Present means the operator stopped it: the
     /// lifecycle rule reads it as abandoned, aborted, never as an error.

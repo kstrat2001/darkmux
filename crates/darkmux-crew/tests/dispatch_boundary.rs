@@ -1334,6 +1334,40 @@ fn an_interrupt_mid_run_kills_the_container_and_closes_with_an_error() {
     assert_eq!(auto_workspaces(&rig), Vec::<PathBuf>::new(), "a run that changed nothing leaves no folder");
 }
 
+/// Why: #3763.
+#[test]
+#[serial]
+fn an_abort_recorded_by_another_process_ends_a_running_dispatch_and_starts_no_other() {
+    own_process!();
+    let rig = Rig::new();
+    rig.container(ONE_TURN, ENVELOPE, "", 137);
+    // Runs until it is killed by name, as a real container does.
+    rig.fake(
+        "run-script",
+        "i=0\nuntil grep -aqs '^kill' \"$FAKE_DOCKER_STATE_DIR\"/docker-calls/* || [ \"$i\" -ge 600 ]; do sleep 0.05; i=$((i+1)); done\n",
+    );
+    let run_id = darkmux_types::session_id::RunId::mission("m-aborted").unwrap();
+    let session = darkmux_types::session_id::SessionId::adhoc(run_id.clone(), "coder", "n1".to_string());
+    let opts = DispatchOpts { session, ..rig.opts() };
+    let mission = darkmux_crew::lifecycle::mission_path(run_id.mission_id().unwrap());
+    let aborter = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        fs::create_dir_all(mission.parent().unwrap()).unwrap();
+        fs::write(mission, r#"{"status":"aborted"}"#).unwrap();
+    });
+    let (res, _) = run(&rig, opts);
+    aborter.join().unwrap();
+    res.expect_err("an aborted run is an Err");
+    assert_eq!(bookends(&rig), vec!["dispatch.start", "dispatch.error"]);
+    assert_eq!(payload(&rig.record("dispatch.error"))["stop_reason"], "darkmux mission abort");
+
+    let (docker_calls, records) = (rig.docker_verbs(), rig.actions());
+    let (res, _) = darkmux_crew::step_stop::within(&run_id, "p1", || run(&rig, rig.opts()));
+    let err = format!("{:#}", res.expect_err("an aborted mission starts no dispatch"));
+    assert!(err.contains("`darkmux mission abort`") && err.contains("did not start"), "{err}");
+    assert_eq!((rig.docker_verbs(), rig.actions()), (docker_calls, records), "nothing ran and nothing was recorded");
+}
+
 /// Runs `before_the_stop` in the fake container's shell (`$ws` is the workspace), then stops the dispatch as Ctrl-C does.
 fn stopped_run(rig: &Rig, opts: DispatchOpts, before_the_stop: &str) -> (String, String) {
     rig.container(ONE_TURN, ENVELOPE, "", 0);

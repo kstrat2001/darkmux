@@ -115,6 +115,7 @@ pub mod utility;
 pub mod step_output;
 pub mod step_config;
 pub mod step_kinds;
+pub mod step_stop;
 pub mod telemetry_sampler;
 // (#2774) Validated severity bands for the thermal ladder's soft tiers.
 pub mod thermal_bands;

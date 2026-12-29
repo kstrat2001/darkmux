@@ -471,7 +471,7 @@ pub(crate) fn refused_edit_line(endpoint_id: &str, why: &str) -> String {
 
 pub(crate) use darkmux_flow::first_refusal;
 
-fn status_at(path: &Path) -> Option<String> {
+pub(crate) fn status_at(path: &Path) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     Some(v.get("status")?.as_str()?.to_ascii_lowercase())
