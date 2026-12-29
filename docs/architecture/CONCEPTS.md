@@ -226,9 +226,24 @@ dispatched role. Two strategies (`runtime/src/compaction.rs:396, 498`):
   as a synthetic system message; the raw JSON is persisted to disk for replay and
   methodology research.
 
-Both **replace the middle conversation slice**, preserving `PRESERVE_HEAD = 2`
-leading and `PRESERVE_TAIL = 4` trailing messages
-(`runtime/src/compaction.rs:65-70`).
+Both **replace the middle conversation slice** (`compactable_middle` in
+`runtime/src/compaction.rs`). They keep the first two messages (`PRESERVE_HEAD`)
+and the end of the thread:
+
+- **The turn the model has not answered is kept whole:** its last message and
+  every tool result after it, however many. The model is always sent a result
+  before a later compaction can summarize it.
+- **About four trailing messages are kept** (`PRESERVE_TAIL`) when that turn is
+  shorter. The boundary never splits a tool call from its results, so the kept
+  tail can start later than four from the end, but never inside the unanswered
+  turn.
+
+When nothing is left between the two, or too little for a summary to shrink, the
+runtime skips the compaction without calling the compactor. An unanswered turn
+that is itself over the trigger stays as it is. If the next request would not fit
+the context window, the pre-send bound cuts the newest tool results and says so
+in their text. The check for compactions that do not help
+(`escalation_compaction_unproductive`) leaves that turn out of its measure.
 
 Supporting mechanisms, all shipped:
 

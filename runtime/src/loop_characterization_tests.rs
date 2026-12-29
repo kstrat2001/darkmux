@@ -1550,5 +1550,224 @@ fn a_structured_reply_cut_after_its_first_key_is_skipped_not_installed() {
     assert_an_empty_structured_reply_is_skipped("structured_cut_at_first_key", r#"{"objective":""#);
 }
 
+// A compaction never takes a tool result the model has not been sent: #3013.
+
+struct Files {
+    dir: tempfile::TempDir,
+    chars: usize,
+}
+
+impl Files {
+    fn new(count: usize, chars: usize) -> Self {
+        let dir = tempfile::Builder::new().prefix("unanswered-turn").tempdir().unwrap();
+        for i in 0..count {
+            std::fs::write(dir.path().join(format!("f{i}.txt")), Self::text(i, chars)).unwrap();
+        }
+        std::env::set_var(crate::tools::workspace::WORKSPACE_ENV, dir.path());
+        Self { dir, chars }
+    }
+
+    fn text(i: usize, chars: usize) -> String {
+        format!("f{i}:{}", "x".repeat(chars))
+    }
+
+    fn body(&self, i: usize) -> String {
+        Self::text(i, self.chars)
+    }
+
+    fn read(&self, files: std::ops::Range<usize>) -> serde_json::Value {
+        let args: Vec<String> = files
+            .map(|i| {
+                let path = self.dir.path().join(format!("f{i}.txt"));
+                serde_json::json!({"path": path, "offset": 1, "limit": 0}).to_string()
+            })
+            .collect();
+        calls(&args.iter().map(|a| ("read", a.as_str())).collect::<Vec<_>>())
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        std::env::remove_var(crate::tools::workspace::WORKSPACE_ENV);
+    }
+}
+
+fn is_compactor(request: &str) -> bool {
+    request.contains("\"model\":\"test-compactor\"")
+}
+
+fn events_of(ran: &Ran, kind: &str) -> usize {
+    render_events(ran.out_dir.path())
+        .iter()
+        .filter(|e| serde_json::from_str::<serde_json::Value>(e).unwrap()["type"] == kind)
+        .count()
+}
+
+fn assert_carries(request: &str, files: &Files, sent: std::ops::Range<usize>, when: &str) {
+    for i in sent {
+        assert!(request.contains(&files.body(i)), "{when}: the model must be sent all of file {i}");
+    }
+}
+
+fn compactor_reply(strategy: compaction::CompactionStrategy) -> Reply {
+    let text = match strategy {
+        compaction::CompactionStrategy::Narrative => SUMMARY,
+        compaction::CompactionStrategy::StructuredSlot => STRUCTURED_SUMMARY,
+    };
+    reply(Some(text), None, "stop", 500, 30)
+}
+
+/// More turns than either escalation counter allows, each alone over the trigger: #2805.
+#[test]
+#[serial_test::serial]
+fn a_run_of_large_turns_is_sent_every_result_and_is_not_escalated() {
+    const TURNS: usize = 8;
+    for strategy in [compaction::CompactionStrategy::Narrative, compaction::CompactionStrategy::StructuredSlot] {
+        let files = Files::new(TURNS * 4, 2_000);
+        let mut replies = Vec::new();
+        for turn in 0..TURNS {
+            replies.push(reply(None, Some(files.read(turn * 4..turn * 4 + 4)), "tool_calls", 2_500, 50));
+            if turn > 0 {
+                replies.push(compactor_reply(strategy));
+            }
+        }
+        replies.push(reply(Some("done"), None, "stop", 2_500, 5));
+        let mut s = Scenario::new("large_turns", replies);
+        s.cfg = compaction::CompactionConfig { strategy, ..compaction_cfg(None) };
+        let ran = run_scenario(s);
+        let turns: Vec<&String> = ran.requests.iter().filter(|r| !is_compactor(r)).collect();
+        for (turn, request) in turns.iter().skip(1).enumerate() {
+            assert_carries(request, &files, turn * 4..turn * 4 + 4, &format!("{strategy:?}, after turn {turn}"));
+        }
+        assert_eq!(turns.len(), TURNS + 1, "{strategy:?}");
+        let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{strategy:?}: {e}"));
+        assert_eq!(outcome.terminal_reason, TerminalReason::Stop, "{strategy:?}: every turn read something new");
+        assert_eq!(events_of(&ran, "compaction"), TURNS - 1, "{strategy:?}: each later turn compacts the one before");
+        assert_eq!(events_of(&ran, "compaction.skipped"), 0, "{strategy:?}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_large_first_turn_is_sent_whole_and_announces_no_compaction() {
+    let files = Files::new(4, 2_000);
+    let mut s = Scenario::new(
+        "large_first_turn",
+        vec![
+            reply(None, Some(files.read(0..4)), "tool_calls", 5_000, 50),
+            reply(Some("done"), None, "stop", 5_000, 5),
+        ],
+    );
+    s.cfg = compaction_cfg(None);
+    let ran = run_scenario(s);
+    assert_eq!(ran.requests.len(), 2, "no compactor call");
+    assert_carries(&ran.requests[1], &files, 0..4, "after the first turn");
+    for kind in ["compaction.start", "compaction.skipped", "compaction"] {
+        assert_eq!(events_of(&ran, kind), 0, "{kind}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_resume_sends_the_whole_caught_up_turn() {
+    let files = Files::new(8, 2_000);
+    let read = |range| serde_json::from_value::<Vec<ToolCall>>(files.read(range)).unwrap();
+    let turn = |calls: &[ToolCall]| {
+        let mut assistant = Message::assistant("");
+        assistant.content = None;
+        assistant.tool_calls = Some(calls.to_vec());
+        assistant
+    };
+    for earlier_turn in [false, true] {
+        let pending = read(4..8);
+        let mut messages = vec![Message::system("test system"), Message::user("do the task")];
+        if earlier_turn {
+            messages.push(turn(&read(0..4)));
+            messages.extend((0..4).map(|i| Message::tool_result(format!("call_{i}"), "read", files.body(i))));
+        }
+        messages.push(turn(&pending));
+        messages.push(Message::tool_result("call_0", "read", files.body(4)));
+        let mut replies = vec![reply(Some("done"), None, "stop", 100, 5)];
+        if earlier_turn {
+            replies.insert(0, compactor_reply(compaction::CompactionStrategy::Narrative));
+        }
+        let mut s = Scenario::new("resume_large_turn", replies);
+        s.cfg = compaction_cfg(None);
+        s.resume_from = Some(checkpoint::RunCheckpoint {
+            schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+            role_id: "test-role".into(),
+            messages,
+            turns: 1,
+            total_completion_tokens: 20,
+            compactions: 0,
+            pending_hand_back: None,
+            pending_tool_calls: Some(pending[1..].to_vec()),
+            pending_tool_calls_seq_base: 1,
+            pending_head_started: false,
+            written_at_unix_ms: 0,
+        });
+        let ran = run_scenario(s);
+        assert_carries(ran.requests.last().unwrap(), &files, 4..8, "after the resume");
+        let compacted = usize::from(earlier_turn);
+        assert_eq!(ran.requests.len(), 1 + compacted, "earlier turn: {earlier_turn}");
+        assert_eq!(events_of(&ran, "compaction.start"), compacted, "earlier turn: {earlier_turn}");
+        assert_eq!(events_of(&ran, "compaction.skipped"), 0, "earlier turn: {earlier_turn}");
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unanswered_turn_over_the_window_is_trimmed_to_fit_before_it_is_sent() {
+    let files = Files::new(8, 6_000);
+    let mut s = Scenario::new(
+        "turn_over_the_window",
+        vec![
+            reply(None, Some(files.read(0..4)), "tool_calls", 500, 50),
+            reply(None, Some(files.read(4..8)), "tool_calls", 4_000, 50),
+            compactor_reply(compaction::CompactionStrategy::Narrative),
+            reply(Some("done"), None, "stop", 4_000, 5),
+        ],
+    );
+    s.cfg = compaction::CompactionConfig { context_window: Some(6_000), threshold_tokens: 3_000, ..compaction_cfg(None) };
+    let ran = run_scenario(s);
+    assert_eq!(ran.result.as_ref().unwrap().terminal_reason, TerminalReason::Stop);
+    let bounds: Vec<serde_json::Value> = render_events(ran.out_dir.path())
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .filter(|e: &serde_json::Value| e["type"] == "dispatch.pre_send_bound")
+        .collect();
+    assert_eq!(bounds.len(), 2, "both large turns were over the window: {bounds:?}");
+    let last = ran.requests.last().unwrap();
+    for (i, bound) in bounds.iter().enumerate() {
+        assert!(bound["tokens_after"].as_u64().unwrap() <= 6_000, "bound {i} fits: {bound}");
+    }
+    assert_carries(last, &files, 4..5, "after the second turn");
+    assert!(last.contains(crate::tool_result_prune::TOOL_RESULT_TRIM_MARKER_SENTINEL), "the cut names itself");
+    for i in 4..8 {
+        assert!(last.contains(&format!("f{i}:")), "every result is still there, whole or cut: {i}");
+    }
+}
+
+/// Why: #3013.
+#[test]
+#[serial_test::serial]
+fn rereading_a_kept_turn_after_every_compaction_still_escalates() {
+    let files = Files::new(4, 2_000);
+    let mut replies = Vec::new();
+    for turn in 0..12 {
+        replies.push(reply(None, Some(files.read(0..4)), "tool_calls", 2_500, 50));
+        if turn > 0 {
+            replies.push(compactor_reply(compaction::CompactionStrategy::Narrative));
+        }
+    }
+    let mut s = Scenario::new("reread_kept_turn", replies);
+    s.cfg = compaction_cfg(None);
+    let ran = run_scenario(s);
+    assert_eq!(
+        ran.result.as_ref().unwrap().terminal_reason,
+        TerminalReason::EscalationTriggered(EscalationReason::CompactionRereadLoop)
+    );
+}
+
 #[path = "cut_turn_loop_tests.rs"]
 mod cut_turn_loop;

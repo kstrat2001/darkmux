@@ -434,3 +434,15 @@ fn checkpoint_remedy_table() {
         assert_eq!(checkpoint_remedy(degenerate, writing, limit, closed), expected, "{degenerate}/{writing}/{limit:?}/{closed}");
     }
 }
+
+#[test]
+fn answered_tokens_leave_out_the_turn_the_model_has_not_answered() {
+    let result = || Message::tool_result("c", "read", "r".repeat(4_000));
+    let head = || vec![Message::system("s".repeat(400)), Message::user("t".repeat(400))];
+    assert_eq!(answered_tokens(&head()), 200, "no turn yet: everything counts");
+    let mut thread = head();
+    thread.extend([assistant(None, 1), result(), result()]);
+    assert_eq!(answered_tokens(&thread), 200, "the only turn is unanswered");
+    thread.extend([assistant(None, 1), result()]);
+    assert_eq!(answered_tokens(&thread), 200 + 2_000 + 1, "an answered turn counts, call and results");
+}

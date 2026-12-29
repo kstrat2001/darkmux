@@ -425,7 +425,7 @@ impl<'a> AgentLoop<'a> {
     fn compact_after_resume(&mut self) -> Option<LoopOutcome> {
         // Why the estimate, with no reported count and no anchor: #2114, #2792.
         let resume_estimate_tokens = effective_prompt_occupancy(&self.messages, 0, None);
-        if !compaction::needs_compaction(resume_estimate_tokens, self.messages.len(), self.cfg) {
+        if !compaction::compaction_is_due(resume_estimate_tokens, &self.messages, self.cfg) {
             return None;
         }
         let before_count = self.messages.len();
@@ -1267,11 +1267,7 @@ impl<'a> AgentLoop<'a> {
         if stale_count_crossed(&self.state) {
             self.report_stale_prompt_count();
         }
-        if !compaction::needs_compaction(
-            effective_prompt_tokens,
-            self.messages.len(),
-            self.cfg,
-        ) {
+        if !compaction::compaction_is_due(effective_prompt_tokens, &self.messages, self.cfg) {
             // A turn that needed no compaction ends the unproductive episode: #2793.
             self.unproductive_compactions.end_episode();
             return None;
@@ -1432,7 +1428,7 @@ impl<'a> AgentLoop<'a> {
         // Why a compaction that stays above its trigger is unproductive: #2793.
         let trigger = self.cfg.effective_trigger_tokens();
         let consecutive_unproductive_compactions =
-            self.unproductive_compactions.record(tokens_after, trigger);
+            self.unproductive_compactions.record(answered_tokens(&self.messages), trigger);
         // Why no latch: #2805.
         if unproductive_compactions_escalate(consecutive_unproductive_compactions) {
             return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, tokens_after, trigger));
