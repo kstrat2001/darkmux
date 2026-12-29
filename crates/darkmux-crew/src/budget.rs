@@ -519,7 +519,7 @@ impl BudgetEnv for LiveEnv {
         if darkmux_types::interrupt::is_set() {
             return Some("the run was interrupted".to_string());
         }
-        run_stop_reason(caller.session.mission_id(), caller.phase_id)
+        run_stop_reason(caller.session.mission_id(), caller.phase_id).or_else(|| crate::step_stop::of_this_step(run_stop_reason))
     }
     fn reload(&self, endpoint_id: &str, profiles_file: Option<&str>) -> Option<Option<EndpointBudget>> {
         // Quiet: a quarantine warning every 30 s of a wait is noise; the

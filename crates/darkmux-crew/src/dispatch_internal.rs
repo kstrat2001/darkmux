@@ -7919,9 +7919,9 @@ impl DispatchSampler {
 
     /// Checked on every tick, so an abort reaches a dispatch any pause has parked. Why: #3763.
     fn check_run_stop(&self, records: &SamplerRecords) {
-        if let Some(reason) =
-            crate::budget::run_abort_reason(records.session.mission_id(), records.phase_id.as_deref())
-        {
+        use crate::budget::run_abort_reason;
+        let own = run_abort_reason(records.session.mission_id(), records.phase_id.as_deref());
+        if let Some(reason) = own.or_else(|| crate::step_stop::of_this_step(run_abort_reason)) {
             self.local_stop.request(reason);
         }
     }

@@ -342,6 +342,12 @@ pub trait StepKind: Send + Sync {
         false
     }
 
+    /// Whether a step of this kind that finishes just after an abort is recorded as finished: `darkmux mission abort`
+    /// reads that record to delete what the step made. Why: #3743, #3763.
+    fn result_outlives_abort(&self) -> bool {
+        self.runs_after_interrupt()
+    }
+
     /// (#2394) The seat this step claims, with no default so a new kind must say. A scheduling class only: `run` does its
     /// own strict resolution; `input` and `ctx` let a data-dependent kind claim `NoModel` when its dispatch is a no-op (#1426).
     fn seat(

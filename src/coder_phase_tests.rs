@@ -1897,6 +1897,27 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(load_phase_record("m", "p1").unwrap().status, PhaseStatus::Abandoned, "ended once the launch had gone");
     }
 
+    /// The launch had written the mission and not yet its phases. Why: #3763.
+    #[test]
+    #[serial_test::serial]
+    fn an_abort_waits_for_a_launch_that_has_no_phase_on_disk_yet() {
+        use crew::lifecycle::{launch_state, LaunchState};
+        let _g = CrewEnvGuard::new();
+        seed_finalize_mission("m", &[]);
+        let _begun = crew::lifecycle::mission_abort_begin("m").unwrap();
+        let mission = load_mission_record("m").unwrap();
+        let lock = crew::lifecycle::hold_launch_lock("m").unwrap().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(lock);
+            });
+            let stop_wait = std::time::Duration::from_secs(20);
+            let teardown = Teardown { root: None, mission: &mission, conv: None, kind: MissionTerminal::Abort, stop_wait };
+            teardown.run(&[], || assert_eq!(launch_state("m"), LaunchState::Ended, "closed while the launch still wrote it"));
+        });
+    }
+
     /// Why: #3763.
     #[test]
     #[serial_test::serial]

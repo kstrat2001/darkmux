@@ -673,7 +673,7 @@ mod tests {
         let mut envelope = MissionEnvelope::new("m1", MissionOutcomeStatus::Clean, &[]);
         end_run(&mut envelope, |closing| {
             assert_eq!(closing.status, MissionOutcomeStatus::Clean, "nothing had aborted it yet");
-            lifecycle::mission_abort_begin("m1").unwrap().finish(None, None);
+            lifecycle::mission_abort_begin("m1").unwrap().finish();
             close_mission(closing, None);
         });
         assert_eq!((envelope.status, envelope.stop_reason.as_deref()), (MissionOutcomeStatus::Error, Some("darkmux mission abort")));

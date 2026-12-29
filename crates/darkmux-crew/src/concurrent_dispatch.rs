@@ -84,12 +84,13 @@ where
         .name()
         .unwrap_or("darkmux-worker")
         .to_string();
+    let step = crate::step_stop::current();
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
             // (#2642) Counted inside the thread, never at the call site, so a failed spawn cannot leak an increment.
             let _counter_guard = DetachedThreadCounterGuard::new();
-            f()
+            crate::step_stop::inherit(step, f)
         })
         .expect("darkmux: failed to spawn worker thread")
 }

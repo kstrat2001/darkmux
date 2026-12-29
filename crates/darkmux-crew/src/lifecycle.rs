@@ -390,8 +390,6 @@ pub(crate) fn fsync_dir(dir: &std::path::Path) -> Result<()> {
 }
 
 
-/// Only tests have both ids in scope; production goes through `load_phase_by_id`.
-#[cfg(test)]
 pub(crate) fn load_phase(mission_id: &str, phase_id: &str) -> Result<Phase> {
     let path = phase_path(mission_id, phase_id);
     if !path.is_file() {
@@ -679,43 +677,89 @@ pub fn phase_start_for_reconcile(id: &str) -> Result<Phase> {
     phase_start_impl(id, false)
 }
 
+/// A launch and `darkmux mission abort` move the same records from two processes: each move reads and writes one under
+/// this lock, so neither writes over the other's. Why: #3763.
+fn lock_statuses(mission_id: &str) -> Result<darkmux_types::flock::FlockGuard> {
+    check_path_segment("mission id", mission_id)?;
+    darkmux_types::flock::lock_exclusive(&mission_dir(mission_id).join("status.lock"))
+}
+
+fn change_phase(mission_id: &str, phase_id: &str, change: impl FnOnce(&mut Phase) -> Result<()>) -> Result<Phase> {
+    let _lock = lock_statuses(mission_id)?;
+    let mut phase = load_phase(mission_id, phase_id)?;
+    change(&mut phase)?;
+    save_phase(&phase)?;
+    Ok(phase)
+}
+
+fn change_mission(id: &str, change: impl FnOnce(&mut Mission) -> Result<()>) -> Result<Mission> {
+    load_mission(id)?;
+    let _lock = lock_statuses(id)?;
+    let mut mission = load_mission(id)?;
+    change(&mut mission)?;
+    save_mission(&mission)?;
+    Ok(mission)
+}
+
+/// For the launch, which adds a phase's tasks while an abort may end the phase. Why: #3763.
+pub fn edit_phase_task_ids(mission_id: &str, phase_id: &str, edit: impl FnOnce(&mut Vec<String>)) -> Result<Phase> {
+    change_phase(mission_id, phase_id, |phase| {
+        edit(&mut phase.task_ids);
+        Ok(())
+    })
+}
+
 fn phase_start_impl(id: &str, refuse_terminal_mission: bool) -> Result<Phase> {
-    let mut phase = load_phase_by_id(id)?;
+    let phase = change_phase(&load_phase_by_id(id)?.mission_id, id, |phase| start_phase(phase, refuse_terminal_mission))?;
+    emit_phase_transition_record(id, &phase.mission_id, darkmux_flow::FlowAction::PhaseStart);
+    Ok(phase)
+}
+
+fn start_phase(phase: &mut Phase, refuse_terminal_mission: bool) -> Result<()> {
+    let id = &phase.id;
     match phase.status {
-        PhaseStatus::Planned | PhaseStatus::Abandoned => {}
+        PhaseStatus::Planned => {}
+        PhaseStatus::Abandoned => bail!("phase `{id}` is Abandoned (terminal): launch a fresh mission instead"),
         PhaseStatus::Running => bail!("phase `{id}` is already Running"),
         PhaseStatus::Complete => bail!("phase `{id}` is Complete (terminal) — create a new phase instead"),
         PhaseStatus::Unknown => return Err(unknown_status("phase", id)),
     }
     if refuse_terminal_mission {
-        if let Ok(mission) = load_mission_by_id(&phase.mission_id) {
-            match mission.status {
-                MissionStatus::Finalized | MissionStatus::Aborted => bail!(
-                    "mission `{}` is {:?} (terminal) — phase `{id}` can't be restarted; a terminal \
-                     mission's phases are frozen, launch a fresh mission instead (#1507)",
-                    phase.mission_id,
-                    mission.status
-                ),
-                MissionStatus::Active => {}
-                MissionStatus::Unknown => return Err(unknown_status("mission", &phase.mission_id)),
-            }
-        }
+        refuse_under_an_ended_mission(phase)?;
     }
     phase.status = PhaseStatus::Running;
     phase.started_ts = Some(now_unix());
-    phase.abandoned_ts = None; // restart clears the prior abandonment
-    save_phase(&phase)?;
-    emit_phase_transition_record(id, &phase.mission_id, darkmux_flow::FlowAction::PhaseStart);
-    Ok(phase)
+    Ok(())
+}
+
+fn refuse_under_an_ended_mission(phase: &Phase) -> Result<()> {
+    let Ok(mission) = load_mission_by_id(&phase.mission_id) else { return Ok(()) };
+    match mission.status {
+        MissionStatus::Finalized | MissionStatus::Aborted => bail!(
+            "mission `{}` is {:?} (terminal) — phase `{}` can't be started; a terminal \
+             mission's phases are frozen, launch a fresh mission instead (#1507)",
+            phase.mission_id,
+            mission.status,
+            phase.id
+        ),
+        MissionStatus::Active => Ok(()),
+        MissionStatus::Unknown => Err(unknown_status("mission", &phase.mission_id)),
+    }
 }
 
 /// (#1504) Reconciles the phase's steps first: see [`reconcile_phase_steps_terminal`].
 pub fn phase_complete(id: &str) -> Result<Phase> {
-    let mut phase = load_phase_by_id(id)?;
+    let phase = change_phase(&load_phase_by_id(id)?.mission_id, id, complete_phase)?;
+    emit_phase_transition_record(id, &phase.mission_id, darkmux_flow::FlowAction::PhaseComplete);
+    Ok(phase)
+}
+
+fn complete_phase(phase: &mut Phase) -> Result<()> {
+    let id = &phase.id;
     match phase.status {
         PhaseStatus::Running => {}
         PhaseStatus::Planned => bail!("phase `{id}` is Planned — it must be Running before it can complete (#1463)"),
-        PhaseStatus::Abandoned => bail!("phase `{id}` is Abandoned — restart it to Running before completing (#1463)"),
+        PhaseStatus::Abandoned => bail!("phase `{id}` is Abandoned (terminal): it cannot complete (#1463)"),
         PhaseStatus::Complete => bail!("phase `{id}` is already Complete"),
         PhaseStatus::Unknown => return Err(unknown_status("phase", id)),
     }
@@ -723,9 +767,7 @@ pub fn phase_complete(id: &str) -> Result<Phase> {
     reconcile_phase_steps_terminal(&phase.mission_id, id, operator_stop(&phase.mission_id));
     phase.status = PhaseStatus::Complete;
     phase.completed_ts = Some(now_unix());
-    save_phase(&phase)?;
-    emit_phase_transition_record(id, &phase.mission_id, darkmux_flow::FlowAction::PhaseComplete);
-    Ok(phase)
+    Ok(())
 }
 
 /// (#1504) Reconciles the phase's steps first: see [`reconcile_phase_steps_terminal`].
@@ -739,7 +781,13 @@ pub fn phase_abort(id: &str) -> Result<Phase> {
 }
 
 fn phase_abandon_by(id: &str, stop: Option<&'static str>) -> Result<Phase> {
-    let mut phase = load_phase_by_id(id)?;
+    let phase = change_phase(&load_phase_by_id(id)?.mission_id, id, |phase| abandon_phase(phase, stop))?;
+    emit_phase_transition_record(id, &phase.mission_id, darkmux_flow::FlowAction::PhaseAbandon);
+    Ok(phase)
+}
+
+fn abandon_phase(phase: &mut Phase, stop: Option<&'static str>) -> Result<()> {
+    let id = &phase.id;
     match phase.status {
         PhaseStatus::Planned | PhaseStatus::Running => {}
         PhaseStatus::Abandoned => bail!("phase `{id}` is already Abandoned"),
@@ -750,9 +798,7 @@ fn phase_abandon_by(id: &str, stop: Option<&'static str>) -> Result<Phase> {
     reconcile_phase_steps_terminal(&phase.mission_id, id, operator_stop(&phase.mission_id).or(stop));
     phase.status = PhaseStatus::Abandoned;
     phase.abandoned_ts = Some(now_unix());
-    save_phase(&phase)?;
-    emit_phase_transition_record(id, &phase.mission_id, darkmux_flow::FlowAction::PhaseAbandon);
-    Ok(phase)
+    Ok(())
 }
 
 /// (#3035) A transition from a state this build does not know cannot be checked, so no verb moves it.
@@ -771,7 +817,14 @@ pub fn mission_start_with_reasoning_and_payload(
     reasoning: Option<&str>,
     payload: Option<serde_json::Value>,
 ) -> Result<Mission> {
-    let mut mission = load_mission(id)?;
+    let mission = change_mission(id, start_mission)?;
+    let payload = with_config_id(payload, mission.spec.as_ref().map(|s| s.config_id.as_str()));
+    emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionStart, reasoning, payload);
+    Ok(mission)
+}
+
+fn start_mission(mission: &mut Mission) -> Result<()> {
+    let id = &mission.id;
     match mission.status {
         MissionStatus::Active if mission.started_ts.is_some() => {
             bail!("mission `{id}` is already Active and was started at ts={:?}", mission.started_ts)
@@ -784,10 +837,7 @@ pub fn mission_start_with_reasoning_and_payload(
     }
     mission.status = MissionStatus::Active;
     mission.started_ts = Some(now_unix());
-    save_mission(&mission)?;
-    let payload = with_config_id(payload, mission.spec.as_ref().map(|s| s.config_id.as_str()));
-    emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionStart, reasoning, payload);
-    Ok(mission)
+    Ok(())
 }
 
 /// (#3124) Lets a machine without a peer run's `mission.json` decide its kind as the owner does (FLOW 2.2.0).
@@ -829,19 +879,19 @@ pub fn mission_terminal_with_reasoning_and_payload(
         "only Finalized/Aborted are terminals"
     );
     if terminal == MissionStatus::Aborted {
-        return Ok(mission_abort_begin(id)?.finish(reasoning, payload));
+        return Ok(begin_abort(id, reasoning, payload)?.finish());
     }
-    let mission = load_open_mission(id)?;
+    refuse_ended(&load_mission(id)?)?;
     reconcile_mission_phases_terminal(id);
-    let mission = save_ended(mission, terminal)?;
+    let mission = change_mission(id, |mission| end_mission(mission, terminal))?;
     emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionClose, reasoning, payload);
     Ok(mission)
 }
 
-fn load_open_mission(id: &str) -> Result<Mission> {
-    let mission = load_mission(id)?;
+fn refuse_ended(mission: &Mission) -> Result<()> {
+    let id = &mission.id;
     match mission.status {
-        MissionStatus::Active => Ok(mission),
+        MissionStatus::Active => Ok(()),
         MissionStatus::Finalized => bail!("mission `{id}` is already Finalized"),
         MissionStatus::Aborted => bail!("mission `{id}` is already Aborted"),
         MissionStatus::Unknown => Err(unknown_status("mission", id)),
@@ -849,11 +899,11 @@ fn load_open_mission(id: &str) -> Result<Mission> {
 }
 
 /// (#1627) `finalized_ts` is the one terminal timestamp for either status; `status` says how it ended.
-fn save_ended(mut mission: Mission, terminal: MissionStatus) -> Result<Mission> {
+fn end_mission(mission: &mut Mission, terminal: MissionStatus) -> Result<()> {
+    refuse_ended(mission)?;
     mission.status = terminal;
     mission.finalized_ts = Some(now_unix());
-    save_mission(&mission)?;
-    Ok(mission)
+    Ok(())
 }
 
 #[must_use]
@@ -862,14 +912,18 @@ pub struct AbortedMission(Mission);
 /// Written before any phase ends: it is what stops the mission's launch, which reads an abandoned phase alone as an
 /// abort of that phase and goes on to the next one. Why: #3763.
 pub fn mission_abort_begin(id: &str) -> Result<AbortedMission> {
-    Ok(AbortedMission(save_ended(load_open_mission(id)?, MissionStatus::Aborted)?))
+    begin_abort(id, None, None)
+}
+
+fn begin_abort(id: &str, reasoning: Option<&str>, payload: Option<serde_json::Value>) -> Result<AbortedMission> {
+    let mission = change_mission(id, |mission| end_mission(mission, MissionStatus::Aborted))?;
+    emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionAbort, reasoning, payload);
+    Ok(AbortedMission(mission))
 }
 
 impl AbortedMission {
-    pub fn finish(self, reasoning: Option<&str>, payload: Option<serde_json::Value>) -> Mission {
-        let id = &self.0.id;
-        reconcile_mission_phases_terminal(id);
-        emit_mission_transition_record_with_reasoning_and_payload(id, darkmux_flow::FlowAction::MissionAbort, reasoning, payload);
+    pub fn finish(self) -> Mission {
+        reconcile_mission_phases_terminal(&self.0.id);
         self.0
     }
 }
@@ -968,16 +1022,13 @@ mod tests {
 
     #[serial_test::serial]
     #[test]
-    fn phase_start_from_abandoned_clears_abandoned_ts() {
+    fn phase_start_from_abandoned_errors() {
         let _g = CrewGuard::new();
-        let mut s = seed_phase("s4", PhaseStatus::Abandoned);
-        s.abandoned_ts = Some(1_700_000_500);
-        save_phase(&s).unwrap();
-
-        let updated = phase_start("s4").unwrap();
-        assert_eq!(updated.status, PhaseStatus::Running);
-        assert!(updated.started_ts.is_some());
-        assert!(updated.abandoned_ts.is_none(), "restart clears abandoned_ts");
+        seed_phase("s4", PhaseStatus::Abandoned);
+        for start in [phase_start, phase_start_for_reconcile] {
+            assert!(start("s4").unwrap_err().to_string().contains("Abandoned"));
+        }
+        assert_eq!(load_phase_by_id("s4").unwrap().status, PhaseStatus::Abandoned);
     }
 
     // (#1507) One case per arm of the guard's `match mission.status`; every other test covers the unloadable-mission arm.
@@ -987,14 +1038,14 @@ mod tests {
     fn phase_start_refuses_when_mission_finalized() {
         let _g = CrewGuard::new();
         seed_mission("test-mission", MissionStatus::Finalized);
-        seed_phase("s1507-fin", PhaseStatus::Abandoned);
+        seed_phase("s1507-fin", PhaseStatus::Planned);
 
         let err = phase_start("s1507-fin").unwrap_err();
         assert!(err.to_string().contains("Finalized"), "{err}");
         assert!(err.to_string().contains("terminal"), "{err}");
 
         let on_disk = load_phase_by_id("s1507-fin").unwrap();
-        assert_eq!(on_disk.status, PhaseStatus::Abandoned);
+        assert_eq!(on_disk.status, PhaseStatus::Planned);
     }
 
     #[serial_test::serial]
@@ -1002,13 +1053,13 @@ mod tests {
     fn phase_start_refuses_when_mission_aborted() {
         let _g = CrewGuard::new();
         seed_mission("test-mission", MissionStatus::Aborted);
-        seed_phase("s1507-abrt", PhaseStatus::Abandoned);
+        seed_phase("s1507-abrt", PhaseStatus::Planned);
 
         let err = phase_start("s1507-abrt").unwrap_err();
         assert!(err.to_string().contains("Aborted"), "{err}");
 
         let on_disk = load_phase_by_id("s1507-abrt").unwrap();
-        assert_eq!(on_disk.status, PhaseStatus::Abandoned);
+        assert_eq!(on_disk.status, PhaseStatus::Planned);
     }
 
     #[serial_test::serial]
@@ -1016,7 +1067,7 @@ mod tests {
     fn phase_start_succeeds_when_mission_active() {
         let _g = CrewGuard::new();
         seed_mission("test-mission", MissionStatus::Active);
-        seed_phase("s1507-act", PhaseStatus::Abandoned);
+        seed_phase("s1507-act", PhaseStatus::Planned);
 
         let updated = phase_start("s1507-act").unwrap();
         assert_eq!(updated.status, PhaseStatus::Running);
@@ -1146,18 +1197,21 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn an_abort_is_recorded_on_the_mission_before_any_phase_ends_and_every_step_names_it() {
-        let _g = CrewGuard::new();
+        let g = CrewGuard::new();
         seed_mission("test-mission", MissionStatus::Active);
         for (phase, status) in [("p1", PhaseStatus::Running), ("p2", PhaseStatus::Planned)] {
             seed_phase(phase, status);
             seed_step("test-mission", phase, &format!("{phase}-step"), crate::types::NodeStatus::Planned);
         }
         let begun = mission_abort_begin("test-mission").unwrap();
+        let recorded = || records_with_action(&g, "mission.abort").len();
+        assert_eq!(recorded(), 1, "an abort stopped while it waits for the launch has still said so");
         assert_eq!(load_mission("test-mission").unwrap().status, MissionStatus::Aborted);
         assert_eq!(load_phase_by_id("p1").unwrap().status, PhaseStatus::Running, "its phases are still to end");
         assert!(mission_abort_begin("test-mission").is_err(), "an ended mission is not aborted twice");
         phase_abort("p1").unwrap();
-        begun.finish(None, None);
+        begun.finish();
+        assert_eq!(recorded(), 1);
         assert_eq!(load_phase_by_id("p2").unwrap().status, PhaseStatus::Abandoned);
         assert_eq!([stop_of("p1", "p1-step"), stop_of("p2", "p2-step")], [Some("darkmux mission abort".into()), Some("darkmux mission abort".into())]);
         seed_step("test-mission", "p2", "late-step", crate::types::NodeStatus::Running);
@@ -1479,6 +1533,83 @@ mod tests {
     }
 
 
+    /// Runs `launcher` while the abort holds the records, then lets `abort` write them before it lets go.
+    fn against<T: Send>(launcher: impl FnOnce() -> T + Send, abort: impl FnOnce()) -> T {
+        let held = darkmux_types::flock::lock_exclusive(&mission_dir("test-mission").join("status.lock")).unwrap();
+        std::thread::scope(|s| {
+            let launcher = s.spawn(launcher);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            abort();
+            drop(held);
+            launcher.join().unwrap()
+        })
+    }
+
+    /// Why: #3763.
+    #[serial_test::serial]
+    #[test]
+    fn a_phase_abort_that_lands_as_the_launch_moves_the_phase_is_never_lost() {
+        let moves: [(PhaseStatus, fn() -> bool); 4] = [
+            (PhaseStatus::Planned, || phase_start("p-race").is_ok()),
+            (PhaseStatus::Planned, || phase_start_for_reconcile("p-race").is_ok()),
+            (PhaseStatus::Running, || phase_complete("p-race").is_ok()),
+            (PhaseStatus::Running, || phase_abandon("p-race").is_ok()),
+        ];
+        for (n, (before, launcher)) in moves.into_iter().enumerate() {
+            let _g = CrewGuard::new();
+            seed_mission("test-mission", MissionStatus::Active);
+            let phase = seed_phase("p-race", before);
+            let moved = against(launcher, || save_phase(&Phase { status: PhaseStatus::Abandoned, ..phase }).unwrap());
+            assert!(!moved, "move {n} overwrote the abort");
+            assert_eq!(load_phase("test-mission", "p-race").unwrap().status, PhaseStatus::Abandoned, "move {n}");
+        }
+    }
+
+    /// Why: #3741.
+    #[serial_test::serial]
+    #[test]
+    fn a_record_that_names_a_mission_outside_the_store_locks_nothing_there() {
+        let _g = CrewGuard::new();
+        let mut phase = seed_phase("p-out", PhaseStatus::Running);
+        phase.mission_id = "../outside".to_string();
+        save_json(&phase_path("test-mission", "p-out"), &phase).unwrap();
+        assert!(phase_abandon("p-out").unwrap_err().to_string().contains("safe path segment"));
+        assert!(!mission_dir("../outside").exists());
+    }
+
+    /// Why: #3763.
+    #[serial_test::serial]
+    #[test]
+    fn listing_a_phases_tasks_keeps_an_abort_that_lands_with_it() {
+        let _g = CrewGuard::new();
+        let phase = seed_phase("p-race", PhaseStatus::Planned);
+        let list = || edit_phase_task_ids("test-mission", "p-race", |ids| ids.push("t1".into())).unwrap();
+        against(list, || save_phase(&Phase { status: PhaseStatus::Abandoned, ..phase }).unwrap());
+        let now = load_phase("test-mission", "p-race").unwrap();
+        assert_eq!((now.status, now.task_ids), (PhaseStatus::Abandoned, vec!["t1".to_string()]));
+    }
+
+    /// Why: #3763.
+    #[serial_test::serial]
+    #[test]
+    fn a_mission_that_ended_as_another_process_moved_it_stays_ended() {
+        let aborted = || Mission { status: MissionStatus::Aborted, ..load_mission("test-mission").unwrap() };
+        let moves: [fn() -> bool; 3] = [
+            || mission_start_with_reasoning("test-mission", None).is_ok(),
+            || mission_close_with_reasoning("test-mission", None).is_ok(),
+            || mission_abort_begin("test-mission").is_ok(),
+        ];
+        for (n, launcher) in moves.into_iter().enumerate() {
+            let g = CrewGuard::new();
+            seed_mission("test-mission", MissionStatus::Active);
+            assert!(!against(launcher, || save_mission(&aborted()).unwrap()), "move {n} overwrote the abort");
+            assert_eq!(load_mission("test-mission").unwrap().status, MissionStatus::Aborted, "move {n}");
+            for action in ["mission.start", "mission.close", "mission.abort"] {
+                assert!(records_with_action(&g, action).is_empty(), "move {n} recorded {action}");
+            }
+        }
+    }
+
     /// A launch and an abort save the same records at once. Why: #3763.
     #[serial_test::serial]
     #[test]
@@ -1769,8 +1900,8 @@ mod task_step_storage_tests {
         let _g = CrewGuard::new();
         let s = step("st1", "t1");
         save_step("m1", "s1", &s).unwrap();
-        let tmp_path = step_path("m1", "s1", "st1").with_extension("json.tmp");
-        assert!(!tmp_path.exists());
+        let left: Vec<_> = fs::read_dir(steps_dir("m1", "s1")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["st1.json"], "only the step's own file is left");
     }
 
 

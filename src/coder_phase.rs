@@ -268,6 +268,11 @@ impl StepKind for MissionWorktreeStepKind {
         &PORTS
     }
 
+    /// So an abort during the checkout finds, and deletes, what git made. Why: #3743.
+    fn result_outlives_abort(&self) -> bool {
+        true
+    }
+
     /// Runs against `ctx.repo_root`, resolved at launch; not a builtins member, so audited by hand. Why: #2577.
     fn cwd_policy(&self) -> CwdPolicy {
         CwdPolicy::NoAmbientDependency
@@ -880,14 +885,14 @@ impl Teardown<'_> {
     fn run(&self, phases: &[crew::types::Phase], close: impl FnOnce()) {
         let open = |p: &crew::types::Phase| !matches!(p.status, crew::types::PhaseStatus::Complete | crew::types::PhaseStatus::Abandoned);
         let left = self.left_by_a_dead_launch(phases);
-        let waits = self.kind == MissionTerminal::Abort && phases.iter().any(open);
+        let aborts = self.kind == MissionTerminal::Abort;
         let told_to_stop = crew::step_stop::aborted(Some(&self.mission.id), None).is_some();
-        self.wait_for_the_launch(waits && told_to_stop);
+        self.wait_for_the_launch(aborts && told_to_stop);
         for phase in phases.iter().filter(|p| open(p)) {
             self.end_phase(phase);
         }
         close();
-        self.wait_for_the_launch(waits && !told_to_stop);
+        self.wait_for_the_launch(aborts && !told_to_stop && phases.iter().any(open));
         let writing = left.or_else(|| self.still_writing());
         let mut any = false;
         for phase in phases {
@@ -1226,7 +1231,7 @@ impl Ending {
     fn close(self, mission_id: &str, reasoning: Option<&str>) {
         report_close(mission_id, match self {
             Self::Finalize => crew::lifecycle::mission_close_with_reasoning(mission_id, reasoning),
-            Self::Abort(begun) => (*begun).map(|m| m.finish(reasoning, None)),
+            Self::Abort(begun) => (*begun).map(crew::lifecycle::AbortedMission::finish),
         });
     }
 }

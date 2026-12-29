@@ -1,7 +1,10 @@
 use super::*;
 use crate::concurrent_dispatch::spawn_scoped_named;
+use crate::step_kinds::{CwdPolicy, SeatClaim, StepKind, StepOutcome, StepRunCtx};
+use crate::types::{Step, Task};
 use darkmux_types::test_isolation::IsolatedState;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 pub(crate) fn record(path: std::path::PathBuf, status: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -71,24 +74,55 @@ fn a_tight_wait_rereads_the_disk_only_once_its_last_read_is_stale() {
     });
 }
 
+struct Kind {
+    cleanup: bool,
+    keeps: Option<bool>,
+}
+
+impl StepKind for Kind {
+    fn id(&self) -> &'static str {
+        "test.kind"
+    }
+    fn seat(&self, _s: &Step, _t: &Task, _i: &BTreeMap<String, String>, _c: &StepRunCtx) -> SeatClaim {
+        SeatClaim::NoModel
+    }
+    fn run(&self, _s: &Step, _t: &Task, _i: &BTreeMap<String, String>, _c: &StepRunCtx) -> anyhow::Result<StepOutcome> {
+        unreachable!("the test does the work itself")
+    }
+    fn cwd_policy(&self) -> CwdPolicy {
+        CwdPolicy::NoAmbientDependency
+    }
+    fn runs_after_interrupt(&self) -> bool {
+        self.cleanup
+    }
+    fn result_outlives_abort(&self) -> bool {
+        self.keeps.unwrap_or_else(|| self.runs_after_interrupt())
+    }
+}
+
 #[test]
 #[serial_test::serial]
 fn a_step_never_starts_after_the_abort_and_its_work_is_not_used_when_it_ends_after_it() {
     let _state = IsolatedState::new();
     let started = Cell::new(0);
-    let attempt = |cleanup: bool| {
-        run_step(&run(), "p1", cleanup, || {
+    let attempt = |phase: &str, kind: Kind| {
+        run_step(&run(), phase, &kind, || {
             started.set(started.get() + 1);
-            abort_phase(&run(), "p1");
+            abort_phase(&run(), phase);
             Ok("done")
         })
     };
-    let cut = attempt(false).unwrap_err().to_string();
+    let ordinary = || Kind { cleanup: false, keeps: None };
+    let cut = attempt("p1", ordinary()).unwrap_err().to_string();
     assert!(cut.contains("darkmux mission abort --phase") && cut.contains("not used"), "{cut}");
-    let refused = attempt(false).unwrap_err().to_string();
+    let refused = attempt("p1", ordinary()).unwrap_err().to_string();
     assert!(refused.contains("the step did not start"), "{refused}");
     assert_eq!(started.get(), 1);
-    assert_eq!(attempt(true).unwrap(), "done", "a cleanup step runs all the same");
+    assert_eq!(attempt("p1", Kind { cleanup: true, keeps: None }).unwrap(), "done", "a cleanup step runs all the same");
+
+    let keeps = || Kind { cleanup: false, keeps: Some(true) };
+    assert_eq!(attempt("p2", keeps()).unwrap(), "done", "what it made is recorded, so the abort can delete it");
+    assert!(attempt("p2", keeps()).is_err(), "it does not start after the abort either");
 }
 
 #[test]
@@ -128,4 +162,20 @@ fn no_hosted_request_is_sent_for_an_aborted_phase() {
     let refused = |phase| within(&run(), phase, send).unwrap_err().to_string();
     assert!(refused("p1").contains("was not sent"), "{}", refused("p1"));
     assert!(!refused("p2").contains("was not sent"), "another phase's request goes out, and this one finds no server");
+}
+
+/// Why: #3763.
+#[test]
+#[serial_test::serial]
+fn a_budget_wait_in_a_run_of_its_own_ends_with_the_phase_of_the_step_that_made_it() {
+    use crate::budget::{BudgetCaller, BudgetEnv, LiveEnv};
+    let _state = IsolatedState::new();
+    let own = darkmux_types::session_id::SessionId::adhoc(RunId::mission("dispatch-r").unwrap(), "code-reviewer", "n1".to_string());
+    let execution = darkmux_types::execution_id::ExecutionId::mint();
+    let caller = BudgetCaller { session: &own, execution: &execution, role_id: None, model: None, phase_id: None, profiles_file: None };
+    let why = |phase| within(&run(), phase, || LiveEnv.stop_reason(&caller));
+    assert_eq!(why("p1"), None);
+    abort_phase(&run(), "p1");
+    assert_eq!(why("p1").as_deref(), Some("phase `p1` of mission `m-stop` is abandoned"));
+    assert_eq!((why("p2"), LiveEnv.stop_reason(&caller)), (None, None));
 }

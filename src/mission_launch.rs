@@ -335,6 +335,14 @@ pub fn launch(
         origin: Some(spec_origin_for(loaded.source)),
     };
 
+    // How a teardown knows this launch may still be writing in its worktree. Held before the mission can be seen, so an
+    // abort always waits for it. Why: #3743, #3763.
+    let _launch_lock = crew::lifecycle::hold_launch_lock(&mission_id)
+        .unwrap_or_else(|e| {
+            eprintln!("{}", style::warn(&format!("mission launch: could not take the launch lock: {e:#}")));
+            None
+        });
+
     // A failure here has no `real_phase_ids` to reconcile from, so `reconcile_mint_failure` closes it. Why: #1504.
     let source_input = coder_source_input(config, &collected);
     let real_phase_ids = match ensure_mission_and_phases_with_provenance_and_start_payload(
@@ -346,21 +354,8 @@ pub fn launch(
         Some(serde_json::json!({ "graph": prune_report })),
     ) {
             Ok(v) => v,
-            Err(e) => {
-                crew::lifecycle::reconcile_mint_failure(
-                    &mission_id,
-                    &format!("mission launch errored during mint: {e:#}"),
-                );
-                return Err(e);
-            }
+            Err(e) => return Err(mint_failed(&mission_id, e)),
         };
-
-    // How a teardown knows this launch may still be writing in its worktree. Why: #3743.
-    let _launch_lock = crew::lifecycle::hold_launch_lock(&mission_id)
-        .unwrap_or_else(|e| {
-            eprintln!("{}", style::warn(&format!("mission launch: could not take the launch lock: {e:#}")));
-            None
-        });
 
     // Dropped before every `reap_and_exit_on_signal`: `process::exit` runs no destructors. Why: #2877.
     let mission_presence = flow::session_presence::spawn_session_emitter(&SessionId::run(run.clone()), None, None);
@@ -456,7 +451,7 @@ pub fn launch(
             .filter(|t| &t.phase_id == real_phase_id)
             .map(|t| t.id.clone())
             .collect();
-        write_phase_task_ids(&mission_id, real_phase_id, ids);
+        edit_phase_task_ids(&mission_id, real_phase_id, |listed| *listed = ids);
     }
 
     if tasks.is_empty() {
@@ -923,6 +918,14 @@ pub fn launch(
     Ok(exit_code)
 }
 
+/// An abort that lands during the mint refuses the rest of it, and the launch exits as stopped. Why: #3763.
+fn mint_failed(mission_id: &str, e: anyhow::Error) -> anyhow::Error {
+    crew::lifecycle::reconcile_mint_failure(mission_id, &format!("mission launch errored during mint: {e:#}"));
+    crate::launch_guard::note_mission_abort(Some(mission_id));
+    crate::launch_guard::report_reap_and_exit_on_signal(&e);
+    e
+}
+
 /// As saved: an abort that landed after the last step decides the status and the exit code. Why: #3158.
 fn finalize_run(
     envelope: &crew::envelope::MissionEnvelope,
@@ -1229,12 +1232,8 @@ impl<'a> PhaseGrowth<'a> {
 }
 
 /// Warn-and-continue: `task_ids` is a rendering convenience; each Task carries its own `phase_id`. Why: #2300.
-fn write_phase_task_ids(mission_id: &str, phase_id: &str, ids: Vec<String>) {
-    let result = load_phase_for_brief(mission_id, phase_id).and_then(|mut phase| {
-        phase.task_ids = ids;
-        crew::lifecycle::save_phase(&phase)
-    });
-    if let Err(e) = result {
+fn edit_phase_task_ids(mission_id: &str, phase_id: &str, edit: impl FnOnce(&mut Vec<String>)) {
+    if let Err(e) = crew::lifecycle::edit_phase_task_ids(mission_id, phase_id, edit) {
         eprintln!(
             "{}",
             style::dim(&format!("mission launch: phase `{phase_id}` task_ids warning: {e:#}"))
@@ -1244,17 +1243,17 @@ fn write_phase_task_ids(mission_id: &str, phase_id: &str, ids: Vec<String>) {
 
 /// Dedups so a re-entered phase never double-lists a task. Why: #2300.
 fn append_phase_task_ids(mission_id: &str, phase_id: &str, ids: &[String]) {
-    if ids.is_empty() {
-        return;
+    if !ids.is_empty() {
+        edit_phase_task_ids(mission_id, phase_id, |listed| list_each_once(listed, ids));
     }
-    let existing = load_phase_for_brief(mission_id, phase_id).map(|p| p.task_ids).unwrap_or_default();
-    let mut merged = existing;
+}
+
+fn list_each_once(listed: &mut Vec<String>, ids: &[String]) {
     for id in ids {
-        if !merged.iter().any(|e| e == id) {
-            merged.push(id.clone());
+        if !listed.contains(id) {
+            listed.push(id.clone());
         }
     }
-    write_phase_task_ids(mission_id, phase_id, merged);
 }
 
 /// A grow phase with no steps is invisible to the lazy start and close, so it is opened and closed here:
@@ -3122,6 +3121,8 @@ fn finalize_reconciled_mission(
         "abandoned_steps": never_ran,
     });
     crew::envelope::finalize_mission(&envelope);
+    // Those the close cannot reach: their phase had already ended when they were saved. Why: #3158.
+    crew::lifecycle::reconcile_terminal_steps(mission_id);
 }
 
 fn print_run_summary(
@@ -3282,7 +3283,7 @@ mod tests {
         let config: MissionConfig = serde_json::from_str(FREEFORM_CONFIG).unwrap();
         let mission_id = "aborted-unseen";
         ensure_mission_and_phases_with_provenance(mission_id, &config, None, None).unwrap();
-        crew::lifecycle::mission_abort_begin(mission_id).unwrap().finish(None, None);
+        crew::lifecycle::mission_abort_begin(mission_id).unwrap().finish();
         let stop = || {
             let named = darkmux_types::interrupt::stop_reason();
             darkmux_types::interrupt::reset_for_test();
@@ -3296,6 +3297,30 @@ mod tests {
         let clean = crew::envelope::MissionEnvelope::new(mission_id, crew::envelope::MissionOutcomeStatus::Clean, &[]);
         assert_eq!(finalize_run(&clean, None), crew::envelope::MissionOutcomeStatus::Error);
         assert_eq!(stop(), Some("darkmux mission abort"), "so the launch exits 130");
+    }
+
+    #[test]
+    fn a_task_is_listed_on_its_phase_once_however_often_it_is_added() {
+        let mut listed = vec!["a".to_string()];
+        list_each_once(&mut listed, &["b".to_string(), "a".to_string(), "b".to_string()]);
+        assert_eq!(listed, ["a", "b"]);
+    }
+
+    /// The abort ended the phases before the launch had saved their steps. Why: #3158.
+    #[test]
+    #[serial_test::serial]
+    fn a_launch_that_ends_in_error_leaves_no_step_open_under_a_phase_that_had_already_ended() {
+        let _guard = LaunchTestGuard::new();
+        let config: MissionConfig = serde_json::from_str(FREEFORM_CONFIG).unwrap();
+        let mission_id = "aborted-as-written";
+        let real_phase_ids = ensure_mission_and_phases_with_provenance(mission_id, &config, None, None).unwrap();
+        let _ = crew::lifecycle::mission_abort_begin(mission_id).unwrap().finish();
+        let task = task_with_step(&real_phase_ids["p1"], "s1");
+        let mut steps = BTreeMap::from([("s1".to_string(), scripted_step("s1", NodeStatus::Planned))]);
+        crew::lifecycle::save_step(mission_id, &task.phase_id, &steps["s1"]).unwrap();
+        reconcile_and_finalize_on_error(mission_id, &config, &real_phase_ids, std::slice::from_ref(&task), &mut steps, &anyhow!("stopped"));
+        let ended = crew::lifecycle::load_step(mission_id, &task.phase_id, "s1").unwrap();
+        assert_eq!((ended.status, ended.stop_reason.as_deref()), (NodeStatus::Abandoned, Some("darkmux mission abort")));
     }
 
     fn staffed_task(id: &str, role_id: Option<&str>, profile_name: Option<&str>, step_ids: &[&str]) -> crew::types::Task {

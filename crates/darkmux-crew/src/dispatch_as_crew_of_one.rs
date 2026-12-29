@@ -134,19 +134,19 @@ pub(crate) fn dispatch_as_crew_of_one_with(
                 errored: usize::from(errored),
                 ..Default::default()
             });
-            finalize(&mission_id, &phase_id, status, step_result_reason(result.exit_code));
+            finalize(&mission_id, &phase_id, status, step_result_reason(result.exit_code), None);
             Ok(result)
         }
         NodeStatus::Error => {
             // (#1509) `dispatch()` itself failed, the one case `preserve_dispatch_result` does not catch: a hard failure, so
             // `Error` (phase Abandoned), never a success-shaped `Degraded`.
             let reason = step.output.clone().unwrap_or_default();
-            finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()));
+            finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), step.stop_reason.clone());
             Err(step_error(reason, refused))
         }
         other => {
             let reason = format!("dispatch: crew-of-one step ended in unexpected status {other:?}");
-            finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()));
+            finalize(&mission_id, &phase_id, MissionOutcomeStatus::Error, Some(reason.clone()), None);
             bail!(reason);
         }
     }
@@ -171,9 +171,10 @@ fn step_result_reason(exit_code: i32) -> Option<String> {
 
 /// (#1877) Builds via `MissionEnvelope::new`, never `from_outcome`: one step with a binary result has no docket, so
 /// `outcome` stays `None`.
-fn finalize(mission_id: &str, phase_id: &str, status: MissionOutcomeStatus, reason: Option<String>) {
+fn finalize(mission_id: &str, phase_id: &str, status: MissionOutcomeStatus, reason: Option<String>, stop: Option<String>) {
     let mut envelope = MissionEnvelope::new(mission_id, status, &[phase_id]);
     envelope.reason = reason;
+    envelope.stop_reason = stop;
     crate::envelope::finalize_mission(&envelope);
 }
 
@@ -530,6 +531,37 @@ mod tests {
     }
 
     type CallLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+    /// Its reply lands after `darkmux mission abort` recorded an end of its phase.
+    struct AbortedDispatchKind;
+
+    impl crate::step_kinds::StepKind for AbortedDispatchKind {
+        fn id(&self) -> &'static str {
+            STEP_KIND
+        }
+        fn run(&self, _s: &Step, t: &Task, _i: &BTreeMap<String, String>, _c: &crate::step_kinds::StepRunCtx) -> Result<StepOutcome> {
+            lifecycle::phase_abort(&t.phase_id)?;
+            Ok(StepOutcome { output: "too late".to_string(), flow_records: Vec::new(), degraded: None })
+        }
+        fn seat(&self, _s: &Step, _t: &Task, _i: &BTreeMap<String, String>, _c: &crate::step_kinds::StepRunCtx) -> crate::step_kinds::SeatClaim {
+            crate::step_kinds::SeatClaim::NoModel
+        }
+    }
+
+    /// Why: #3158.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_whose_phase_was_aborted_ends_its_run_aborted() {
+        let _g = RunGuard::new();
+        let registry = StepKindRegistry::new();
+        registry.register(Arc::new(AbortedDispatchKind)).unwrap();
+        let opts = test_opts("coder", "hi");
+        let mission_id = opts.session.mission_id().unwrap().to_string();
+        let err = dispatch_as_crew_of_one_with(opts, &registry, &|| Box::new(MockHost::new())).unwrap_err().to_string();
+        assert!(err.contains("darkmux mission abort --phase"), "{err}");
+        let envelope = lifecycle::load_envelope(&mission_id).unwrap().unwrap();
+        assert_eq!((envelope.status, envelope.stop_reason.as_deref()), (MissionOutcomeStatus::Error, Some("darkmux mission abort --phase")));
+    }
 
     /// Stands in for `DispatchInternalStepKind` with no Docker or LM Studio: records each `(message, session_id)` and
     /// echoes a scripted outcome as if `preserve_dispatch_result` were set.

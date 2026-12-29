@@ -88,25 +88,32 @@ pub(crate) fn inherit<T>(scope: Option<Scope>, work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Aborted work never starts, and work that ends after the abort is not used. A `cleanup` step runs either way, as
-/// it does after a signal. Why: #3074, #3763.
+/// Aborted work never starts, and work that ends after the abort is not used, unless the step's kind says otherwise.
+/// Why: #3074, #3763.
 pub(crate) fn run_step<T>(
     run: &RunId,
     phase_id: &str,
-    cleanup: bool,
+    kind: &dyn crate::step_kinds::StepKind,
     work: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let unless_aborted = |context: &str| if cleanup { Ok(()) } else { bail_if_aborted(context) };
+    let unless_aborted = |exempt: bool, context: &str| if exempt { Ok(()) } else { bail_if_aborted(context) };
     within(run, phase_id, || {
-        unless_aborted("the step did not start")?;
+        unless_aborted(kind.runs_after_interrupt(), "the step did not start")?;
         let done = work()?;
-        unless_aborted("the step ended after the abort, so its result is not used")?;
+        unless_aborted(kind.result_outlives_abort(), "the step ended after the abort, so its result is not used")?;
         Ok(done)
     })
 }
 
 fn abort_of_this_step() -> Option<&'static str> {
     SCOPE.with_borrow(|s| s.as_ref().and_then(Scope::abort))
+}
+
+/// What `reason` reads for the step this thread works for: its dispatch may run in a run of its own, which no abort
+/// names. Why: #3763.
+pub(crate) fn of_this_step(reason: impl FnOnce(Option<&str>, Option<&str>) -> Option<String>) -> Option<String> {
+    let step = current()?;
+    reason(step.run.mission_id(), Some(&step.phase_id))
 }
 
 pub fn is_stopped() -> bool {

@@ -4234,6 +4234,12 @@ impl AbortableLaunch {
     }
 
     fn start_with(phases: serde_json::Value, set: impl FnOnce(&mut std::process::Command, &std::path::Path)) -> Self {
+        let launch = Self::launching(phases, set);
+        launch.wait_for("a step to start", |l| !l.ran().is_empty());
+        launch.minted()
+    }
+
+    fn launching(phases: serde_json::Value, set: impl FnOnce(&mut std::process::Command, &std::path::Path)) -> Self {
         let (home, flows, repo) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
         let git = std::process::Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().unwrap();
         assert!(git.success());
@@ -4243,9 +4249,7 @@ impl AbortableLaunch {
             "id": "abort-test", "name": "Abort Test", "schema_version": "2.3", "phases": phases,
         });
         fs::write(configs.join("abort-test.json"), config.to_string()).unwrap();
-        let launch = Self::spawn(home, flows, repo, &["mission", "launch", "abort-test"], set);
-        launch.wait_for("a step to start", |l| !l.ran().is_empty());
-        launch.minted()
+        Self::spawn(home, flows, repo, &["mission", "launch", "abort-test"], set)
     }
 
     fn spawn(
@@ -4533,6 +4537,37 @@ fn a_phase_aborted_before_it_starts_never_runs() {
     assert_eq!(launch.json("envelope.json")["status"], "degraded");
     let revived = launch.handles_of("phase.start").contains(&phase);
     assert!(!revived, "an aborted phase is never started again");
+}
+
+/// So many phases that the abort lands while the launch still writes them. Why: #3763.
+#[test]
+fn an_abort_while_the_mission_is_being_written_waits_for_the_launch_and_leaves_no_step_open() {
+    let ids: Vec<usize> = (0..120).collect();
+    let phase = |i: &usize| serde_json::json!({ "id": format!("p{i}"), "tasks": [shell_task(&format!("t{i}"), &[], "true")] });
+    let launch = AbortableLaunch::launching(ids.iter().map(phase).collect(), |_, _| {});
+    let missions = launch.home.path().join("missions");
+    let minted = || fs::read_dir(&missions).ok()?.flatten().find(|d| d.path().join("mission.json").exists());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let dir = loop {
+        assert!(std::time::Instant::now() < deadline, "no mission was minted");
+        if let Some(dir) = minted() {
+            break dir.path();
+        }
+    };
+    assert!(dir.join("launch.lock").exists(), "an abort can see the launch as soon as it can see the mission");
+    let mut launch = launch.minted();
+    launch.wait_for("the mission file", |l| fs::metadata(one_mission_dir(&l.home).join("mission.json")).unwrap().len() > 0);
+
+    let said = launch.cli(&["mission", "abort", &launch.mission_id.clone()]);
+    assert!(said.contains("waiting up to 30s"), "{said}");
+    assert_eq!(launch.exit_code(), Some(130), "{said}");
+    assert_eq!(launch.json("mission.json")["status"], "aborted");
+    assert_eq!(launch.json("envelope.json")["stop_reason"], "darkmux mission abort");
+    let open: Vec<_> = walk_json(&one_mission_dir(&launch.home).join("phases")).into_iter().filter(|p| p["status"] == "planned" || p["status"] == "running").collect();
+    assert_eq!(open, Vec::<serde_json::Value>::new());
+    let steps = one_mission_dir(&launch.home).join("steps");
+    let steps = if steps.exists() { walk_json(&steps) } else { vec![] };
+    assert!(steps.iter().all(|s| s["status"] != "planned" && s["status"] != "running"), "{said}");
 }
 
 fn spawn_wall_clock_launch(
@@ -15032,6 +15067,46 @@ fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
         assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
         assert!(said.contains(tip.trim()), "it names the commit the branch was at: {said}");
         assert_eq!(f.record("envelope.json"), before, "the mission's recorded outcome changed");
+    }
+}
+
+/// git finished the checkout, and the abort lands before the step that ran it ends. Why: #3743, #3763.
+#[test]
+fn aborting_while_the_worktree_is_being_made_removes_it_and_its_branch() {
+    use darkmux_types::host_git::fixture::git;
+    use std::os::unix::fs::PermissionsExt;
+    for whole_mission in [true, false] {
+        let f = FailingCoder::new();
+        let mut launch = f.launch_under(LASTING_DOCKER);
+        let slow = format!(
+            "#!/bin/sh\nPATH='{}'\ngit \"$@\"\ncode=$?\ncase \" $* \" in *' worktree add '*)\n  : > '{root}/made'\n  \
+             i=0; while [ ! -e '{root}/go-on' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done ;;\nesac\nexit $code\n",
+            std::env::var("PATH").unwrap(),
+            root = f.root.display()
+        );
+        fs::write(f.at("bin/git"), slow).unwrap();
+        fs::set_permissions(f.at("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = launch.spawn().unwrap();
+        wait_for(|| f.at("made").exists());
+
+        let mission = f.mission();
+        let phase = f.record("mission.json")["phase_ids"][0].as_str().unwrap().to_string();
+        let scope: Vec<&str> = if whole_mission { vec![] } else { vec!["--phase", &phase] };
+        let args: Vec<&str> = ["mission", "abort", &mission].into_iter().chain(scope).collect();
+        let abort = f.command(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let (file, ended) = if whole_mission { ("mission.json".to_string(), "aborted") } else { (format!("phases/{phase}.json"), "abandoned") };
+        wait_for(|| f.record(&file)["status"] == ended);
+        fs::write(f.at("go-on"), "").unwrap();
+        let out = abort.wait_with_output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!child.wait().unwrap().success());
+
+        assert!(out.status.success() && !f.at("wt").exists(), "the worktree is still there: {said}");
+        assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
+        assert!(!f.at("listed").exists(), "the coder never started: {said}");
+        assert_eq!(f.record(&format!("phases/{phase}.json"))["status"], "abandoned");
+        let stop = if whole_mission { "darkmux mission abort" } else { "darkmux mission abort --phase" };
+        assert_eq!(f.record("envelope.json")["stop_reason"], stop, "the run reads as aborted");
     }
 }
 

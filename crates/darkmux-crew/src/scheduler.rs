@@ -558,7 +558,7 @@ pub fn run_step_graph(
                 Box::new(move || {
                     // (#1877) Per-step duration around `run_streaming` on this worker, never the wave's clock.
                     let step_t0 = Instant::now();
-                    let result = crate::step_stop::run_step(&job_run, &task_snapshot.phase_id, kind.runs_after_interrupt(), || {
+                    let result = crate::step_stop::run_step(&job_run, &task_snapshot.phase_id, kind.as_ref(), || {
                         // (#2517) `started_ts` from the worker, at the real dispatch instant, never at wave admission.
                         let _ = term_tx.send(crate::step_kinds::WaveSignal::StepDispatching {
                             index: idx,
