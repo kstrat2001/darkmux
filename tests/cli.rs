@@ -4453,6 +4453,48 @@ fn nothing_grows_from_what_an_aborted_phase_completed() {
     assert_eq!((&grown["reason"], &grown["producer_status"]), (&"producer_errored".into(), &"abandoned".into()), "{grown}");
 }
 
+/// The bundled crawl's own `summarize` and `create-mods`, with the coder's dispatch as a shell step. The summary runs
+/// although its phase was aborted, and names the finding. Why: #3763.
+#[test]
+fn aborting_the_summary_of_a_crawl_starts_no_coder() {
+    for aborts in [false, true] {
+        let mut crawl: serde_json::Value = serde_json::from_str(include_str!("../templates/builtin/mission-configs/crawl.json")).unwrap();
+        let mut phases = crawl["phases"].as_array_mut().unwrap().split_off(2);
+        assert_eq!((&phases[0]["id"], &phases[1]["id"]), (&"summarize".into(), &"create-mods".into()));
+        phases[1]["tasks"][0]["enabled"] = true.into();
+        phases[1]["tasks"][0]["grow"]["config"] = serde_json::json!({ "workdir": "{{item.tree_root}}" });
+        phases[1]["tasks"][0]["steps"] = shell_task("coder", &[], "true")["steps"].clone();
+        phases.insert(0, serde_json::json!({ "id": "crawl", "tasks": [shell_task("unit", &[], "until [ -e \"$ABORT_TEST_RAN.go\" ]; do sleep 0.05; done")] }));
+        let mut launch = AbortableLaunch::start(phases.into());
+
+        let outcome = serde_json::json!({
+            "schema_version": "1.0", "kind": "dispatch.unit", "producer": {}, "produced_at": "2026-12-29T00:00:00Z",
+            "body": { "schema_version": "1.0", "unit": "u1", "rule": "unnamed-predicate", "source": "app", "result": "stop",
+                "findings": 1, "findings_rejected": 0, "wall_ms": 1, "prompt_tokens": 1, "completion_tokens": 1, "model": "m",
+                "out_dir": "/o", "finding_refs": [{ "key": "crawl-u1/1", "id": "crawl-u1-1", "file": "a.ts", "line": 1,
+                    "rule": "unnamed-predicate", "tree_root": launch.repo.path() }] },
+        });
+        let mission_id = launch.mission_id.clone();
+        let phase = |id: &str| format!("{mission_id}-{id}");
+        let planted = serde_json::json!({ "id": "u1", "task_id": "u1-task", "kind": "dispatch.unit", "status": "complete",
+            "config": {}, "output": outcome.to_string() });
+        fs::write(one_mission_dir(&launch.home).join(format!("steps/{}/u1.json", phase("crawl"))), planted.to_string()).unwrap();
+        std::thread::scope(|s| {
+            if aborts {
+                s.spawn(|| launch.cli(&["mission", "abort", &mission_id, "--phase", &phase("summarize")]));
+                launch.wait_for("the phase to be abandoned", |l| l.phase_status("summarize") == "abandoned");
+            }
+            fs::write(launch.home.path().join("ran.go"), "").unwrap();
+        });
+        launch.exit_code();
+
+        let (status, _) = launch.step("summarize", "summary-step");
+        assert_eq!(status, "complete", "the summary itself runs: {}", launch.json(&format!("steps/{}/summary-step.json", phase("summarize"))));
+        let expected: &[&str] = if aborts { &["unit"] } else { &["unit", "coder"] };
+        assert_eq!(launch.ran(), expected, "aborted: {aborts}; {}", launch.json("envelope.json"));
+    }
+}
+
 fn call_hanging_endpoint(port: u16) -> impl FnOnce(&mut std::process::Command, &std::path::Path) {
     move |command, home| {
         let profiles = home.join("profiles.json");
