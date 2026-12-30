@@ -249,6 +249,29 @@ fn a_resident_model_is_looked_at_again_once_leased() {
     }
 }
 
+/// Until the dispatch has a lease of its own, what the preflight hands over is all that keeps the model.
+#[test]
+#[serial]
+fn a_sandboxed_dispatch_is_handed_the_lease_its_preflight_took() {
+    let home = TempDir::new().unwrap();
+    let lms = fake_lms(home.path(), &[8192], 0);
+    let profiles = home.path().join("profiles.json");
+    std::fs::write(&profiles, r#"{"profiles":{"p":{"models":[{"id":"m","n_ctx":8192}]}},"default_profile":"p"}"#).unwrap();
+    let _env = Env::set(&[
+        ("DARKMUX_HOME", home.path().to_str()),
+        ("DARKMUX_LMS_BIN", Some(&lms)),
+        ("DARKMUX_MEMORY_PRESSURE_GATE", Some("off")),
+    ]);
+    let mut opts = dispatch_preflight_probe_opts();
+    opts.config_path = Some(profiles.to_str().unwrap().to_string());
+    let role = crate::loader::load_roles().unwrap().into_iter().find(|r| r.id == "pr-reviewer").unwrap();
+    let (model, _, _, hold) = resolve_container_model(&role, &opts, None).unwrap();
+    assert_eq!(model, "darkmux:m");
+    assert_eq!(leased_now(), only("darkmux:m"));
+    drop(hold);
+    assert_eq!(leased_now(), Default::default());
+}
+
 /// Dropped by whichever thread cancels.
 type Held = Arc<Mutex<Option<crate::step_stop::Wanted>>>;
 
