@@ -193,6 +193,13 @@ describe("parseRoute", () => {
     expect(parseRoute()).toEqual({ kind: "dispatch", dispatchId: "abc-123", missionId: "m-1" });
   });
 
+  it("carries the step a mission's drill-in opened, and none for a link without one", () => {
+    // flow-action-guard:allow-start — URL parameters, not actions
+    setHash("#dispatch=abc-123&dispatch.mission=m-1&dispatch.step=verify");
+    // flow-action-guard:allow-end
+    expect(parseRoute()).toEqual({ kind: "dispatch", dispatchId: "abc-123", missionId: "m-1", stepId: "verify" });
+  });
+
   it("a hash carrying both dispatch= and a retired session= is refused, not half-read", () => {
     setHash("#dispatch=canonical&session=legacy");
     const route = parseRoute();

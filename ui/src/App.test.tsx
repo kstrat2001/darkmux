@@ -1058,7 +1058,7 @@ describe("App", () => {
     // this the scoping case below passes vacuously.
     await waitFor(() => expect(document.querySelectorAll(".eventlog__rec")).toHaveLength(2));
     fireEvent.click(document.querySelector('[data-act="step-row"]')!);
-    await waitFor(() => expect(window.location.hash).toBe("#dispatch=crew-dispatch-coder-1788254029192466-0&dispatch.mission=m1"));
+    await waitFor(() => expect(window.location.hash).toBe("#dispatch=crew-dispatch-coder-1788254029192466-0&dispatch.mission=m1&dispatch.step=step-a"));
   });
 
   it("(#2223) a generic-launch step drills into its own step session", async () => {
@@ -1075,7 +1075,7 @@ describe("App", () => {
     await waitFor(() => expect(document.querySelector('[data-act="step-row"]')).not.toBeNull());
     await waitFor(() => expect(document.querySelectorAll(".eventlog__rec")).toHaveLength(2));
     fireEvent.click(document.querySelector('[data-act="step-row"]')!);
-    await waitFor(() => expect(window.location.hash).toBe("#dispatch=m1.step.step-a&dispatch.mission=m1"));
+    await waitFor(() => expect(window.location.hash).toBe("#dispatch=m1.step.step-a&dispatch.mission=m1&dispatch.step=step-a"));
   });
 
   it("(#2223) a step with records but NO dispatch evidence still scopes, never routing to an empty detail view", async () => {

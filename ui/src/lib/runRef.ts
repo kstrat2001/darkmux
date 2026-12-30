@@ -280,6 +280,21 @@ export function sessionRouteRecords<R extends NormRecord>(data: readonly R[], se
   return data.filter((r) => r.session_id !== sessionId || own.has(r));
 }
 
+/** A record's identity across the session and mission fetches: the mission
+ *  one also names the step on a step session's records. */
+function recordIdentity(r: NormRecord): string {
+  const { payload, ...rest } = r;
+  const { step_id: _step, ...own } = (payload ?? {}) as Record<string, unknown>;
+  return JSON.stringify([rest, own]);
+}
+
+/** A session's own fetch joined with its mission's, each record once. */
+export function withMissionRecords(own: NormRecord[] | null, mission: NormRecord[] | null): NormRecord[] | null {
+  if (!own || !mission) return mission ?? own;
+  const seen = new Set(mission.map(recordIdentity));
+  return [...mission, ...own.filter((r) => !seen.has(recordIdentity(r)))];
+}
+
 /** A session route's run: of the route's groups (`routeGroups`), the one
  *  whose current attempt opened most recently as of `asOf`. A link naming
  *  a session only picks, when two missions share the id, the one that ran

@@ -90,7 +90,8 @@ function focusRange(dayRecords: NormRecord[], focus: PlaybackFocus): { tMin: num
 function focusRuns(focus: Exclude<PlaybackFocus, { kind: "day" }>): { runs: readonly RunGroup[]; scoped: NormRecord[] } {
   const ix = runIndex(focus.records);
   if (focus.kind === "dispatch") {
-    const runs = ix.groupsOfSession(focus.sessionId);
+    // The focus's records are the page's own: a step's can span sessions.
+    const runs = ix.groups;
     return { runs, scoped: runs.flatMap((g) => g.records) };
   }
   return { runs: ix.groupsOfMission(focus.missionId).filter(isMissionLifecycle), scoped: focus.records.filter((r) => r.mission_id === focus.missionId) };

@@ -126,6 +126,33 @@ describe("useRouteRecords", () => {
  * `darkmux-flow-src` instead of `GET /flow/<date>` — there is no daemon
  * behind the static demo to serve that endpoint at all.
  */
+describe("useRouteRecords: a step's page", () => {
+  const rec = (action: string, sid: string, x: string, step: string, ts: string) => ({ ts, action, session_id: sid, mission_id: "m1", execution_id: x, payload: { step_id: step } });
+  const task = [
+    rec("dispatch.start", "m1.task.t", "a", "draft", "2026-08-07T00:00:00Z"),
+    rec("dispatch.complete", "m1.task.t", "a", "draft", "2026-08-07T00:00:05Z"),
+    rec("dispatch.start", "m1.task.t", "b", "judge", "2026-08-07T00:00:06Z"),
+  ];
+  const draw = rec("dispatch.start", "adhoc-2", "c", "judge", "2026-08-07T00:00:09Z");
+  const answer = (records: unknown[]) => ({ ok: true, status: 200, json: async () => ({ records, count: records.length }) });
+
+  it("lists that step's records alone, each once, from every session of its mission", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => answer(String(url).startsWith("/flow-mission/") ? [...task, draw] : task)));
+    const route: Route = { kind: "dispatch", dispatchId: "m1.task.t", missionId: "m1", stepId: "judge" };
+    const { result } = renderHook(() => useRouteRecords(route, LIVE), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.records.map((r) => r.execution_id)).toEqual(["b", "c"]));
+  });
+
+  it("with no step, lists the session and never fetches the mission", async () => {
+    const fetchMock = vi.fn(async (_url: string) => answer(task));
+    vi.stubGlobal("fetch", fetchMock);
+    const route: Route = { kind: "dispatch", dispatchId: "m1.task.t", missionId: "m1" };
+    const { result } = renderHook(() => useRouteRecords(route, LIVE), { wrapper: wrapper() });
+    await waitFor(() => expect(result.current.records).toHaveLength(3));
+    expect(fetchMock.mock.calls.some((c) => String(c[0]).startsWith("/flow-mission/"))).toBe(false);
+  });
+});
+
 describe("useRouteRecords — the static-demo flow-src route (#1801)", () => {
   function injectMeta(name: string, content: string) {
     const el = document.createElement("meta");
