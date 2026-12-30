@@ -7,7 +7,7 @@ use std::io::Write;
 const KEY: &str = "made-up-key-1234567890-1234567890-1234567890";
 
 /// The whole request: closing on unread bytes would reset the connection under the reply.
-fn read_request(stream: &mut std::net::TcpStream) -> String {
+pub(super) fn read_request(stream: &mut std::net::TcpStream) -> String {
     let mut got = Vec::new();
     let mut buf = [0u8; 8192];
     while let Ok(n @ 1..) = std::io::Read::read(stream, &mut buf) {
@@ -36,7 +36,7 @@ fn serve(reply: impl Fn(&str) -> String + Send + 'static) -> String {
     format!("http://{addr}/v1/chat/completions")
 }
 
-fn answer(status: u16, body: &str) -> String {
+pub(super) fn answer(status: u16, body: &str) -> String {
     format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 

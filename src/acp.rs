@@ -439,6 +439,52 @@ fn slash_verb(text: &str) -> std::result::Result<crate::acp_panel::MissionVerb, 
     }
 }
 
+/// Unique across processes: an editor loads threads an earlier process saved beside the ones this one mints. Why: #1698.
+fn mint_session_id(ordinal: u64) -> SessionId {
+    let micros = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_micros()).unwrap_or(0);
+    SessionId::new(format!("darkmux-acp-{micros:x}-{:x}-{ordinal}", std::process::id()))
+}
+
+/// `darkmux-acp-<n>`, the form every process once counted from 1, so it may name several saved threads. Why: #1698.
+fn is_repeating_session_id(id: &SessionId) -> bool {
+    id.0.strip_prefix("darkmux-acp-").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A held id keeps its shelf and overrides and takes the new `cwd`. A repeating id open in another project is another
+/// thread: refused, or replaced when that project is gone. Why: #1698.
+fn attach_loaded_session(
+    sessions: &Sessions,
+    request: &LoadSessionRequest,
+) -> std::result::Result<crate::radio_answer::AnswererOverrides, agent_client_protocol::Error> {
+    let mut guard = sessions.lock().expect("darkmux acp: sessions mutex poisoned");
+    let open_in = guard.get(&request.session_id).map(|s| s.cwd.clone());
+    if let Some(open_in) = open_in.filter(|open| is_repeating_session_id(&request.session_id) && *open != request.cwd) {
+        if !is_deleted(&open_in) {
+            return Err(repeating_id_open_elsewhere(&request.session_id, &open_in));
+        }
+        guard.remove(&request.session_id);
+    }
+    let state = guard.entry(request.session_id.clone()).or_default();
+    state.cwd = request.cwd.clone();
+    Ok(state.overrides.clone())
+}
+
+/// Only a directory missing from a parent that is still there: an unmounted drive or a refused look may come back.
+fn is_deleted(dir: &Path) -> bool {
+    let missing = std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing && dir.parent().is_some_and(Path::is_dir)
+}
+
+fn repeating_id_open_elsewhere(id: &SessionId, open_in: &Path) -> agent_client_protocol::Error {
+    let message = format!(
+        "another thread with this id (`{id}`) is open in {}: an earlier darkmux gave both the same id. Close that \
+         thread and open this one again, or start a new thread. If that thread is already closed, restart the \
+         editor's darkmux agent, which frees the id.",
+        open_in.display()
+    );
+    agent_client_protocol::Error::new(i32::from(agent_client_protocol::ErrorCode::InvalidParams), message)
+}
+
 /// `transport` and `idle` are injectable, so wire tests run this same handler chain and observe the latch. Why: #2545.
 async fn serve(
     router_call: RouterCall,
@@ -493,7 +539,7 @@ async fn serve(
             async move |request: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                 idle_for_new.record_session_attached();
                 let ordinal = ordinal_for_new.fetch_add(1, Ordering::Relaxed);
-                let session_id = SessionId::new(format!("darkmux-acp-{ordinal}"));
+                let session_id = mint_session_id(ordinal);
                 let overrides = crate::radio_answer::AnswererOverrides::default();
                 sessions_for_new.lock().expect("darkmux acp: sessions mutex poisoned").insert(
                     session_id.clone(),
@@ -618,32 +664,7 @@ async fn serve(
         .on_receive_request(
             async move |request: LoadSessionRequest, responder, cx: ConnectionTo<Client>| {
                 idle_for_load.record_session_attached();
-                eprintln!(
-                    "[darkmux-acp] session/load: {} cwd={}",
-                    request.session_id,
-                    request.cwd.display()
-                );
-                // A session id this process already holds keeps its shelf and overrides; only `cwd` is refreshed. Why: #1698.
-                let overrides = {
-                    let mut guard =
-                        sessions_for_load.lock().expect("darkmux acp: sessions mutex poisoned");
-                    let state = guard
-                        .entry(request.session_id.clone())
-                        .and_modify(|s| s.cwd = request.cwd.clone())
-                        .or_insert_with(|| SessionState {
-                            cwd: request.cwd.clone(),
-                            shelf: Default::default(),
-                            overrides: Default::default(),
-                        });
-                    state.overrides.clone()
-                };
-
-                // Respond with the pickers, then re-advertise commands, so a resumed thread looks unchanged. Why: #1698.
-                responder.respond(
-                    LoadSessionResponse::new()
-                        .config_options(Some(build_session_config_options(&overrides))),
-                )?;
-                advertise_panel_commands(&cx, request.session_id.clone(), "session/load")
+                handle_load_session_request(&sessions_for_load, &request, responder, &cx)
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -699,6 +720,22 @@ async fn serve(
         .await?;
 
     Ok(())
+}
+
+fn handle_load_session_request(
+    sessions: &Sessions,
+    request: &LoadSessionRequest,
+    responder: agent_client_protocol::Responder<LoadSessionResponse>,
+    cx: &ConnectionTo<Client>,
+) -> std::result::Result<(), agent_client_protocol::Error> {
+    eprintln!("[darkmux-acp] session/load: {} cwd={}", request.session_id, request.cwd.display());
+    let overrides = match attach_loaded_session(sessions, request) {
+        Ok(overrides) => overrides,
+        Err(refused) => return responder.respond_with_error(refused),
+    };
+    // Respond with the pickers, then re-advertise commands, so a resumed thread looks unchanged. Why: #1698.
+    responder.respond(LoadSessionResponse::new().config_options(Some(build_session_config_options(&overrides))))?;
+    advertise_panel_commands(cx, request.session_id.clone(), "session/load")
 }
 
 fn handle_cancel_notification(
@@ -1066,7 +1103,9 @@ async fn answer_no_slash_refusal(
     }
     let text_owned = text.to_string();
     let fleet_call = seat.fleet.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    // Dropped by a cancel, which ends the seat's call and frees the model it holds. Why: #2663, #3923.
+    let wanted = darkmux_crew::step_stop::Wanted::default();
+    let outcome = tokio::task::spawn_blocking(wanted.call(move || {
         // The fleet view dials peers, so it is read here on the blocking
         // thread, and only for a seat that may be handed this machine's state.
         let fleet = (scope == crate::radio_answer::GroundingScope::Full).then(|| fleet_call()).flatten();
@@ -1086,7 +1125,7 @@ async fn answer_no_slash_refusal(
             &mut |m: &str, boundary| (seat.call)(m, &overrides, boundary),
         );
         (answered, launch_refusal)
-    })
+    }))
     .await
     .context("joining the radio answering task")?;
     let (outcome, launch_refusal) = outcome;
@@ -1483,8 +1522,7 @@ async fn run_launch_command(
     cx: &ConnectionTo<Client>,
     sessions: &Sessions,
 ) -> Result<()> {
-    let exe = std::env::current_exe().context("resolving darkmux's own executable path")?;
-    let cmd = launch_command(&exe, config_id, params, cwd);
+    let cmd = own_launch_command(config_id, params, cwd)?;
 
     eprintln!(
         "[darkmux-acp] session/prompt: spawning `mission launch {config_id}` cwd={}",
@@ -1493,40 +1531,55 @@ async fn run_launch_command(
     let _ = cx.send_notification(agent_chunk(session_id, format!("darkmux: launching `{config_id}`…")));
 
     // Registered so `kill_all` reaches it and a cancel stops it with SIGTERM. Why: #2627, #3117.
-    let output = spawn_registered(cmd)
-        .await
-        .with_context(|| format!("spawning `darkmux mission launch {config_id}` subprocess"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let text = if output.status.success() {
-        if stdout.is_empty() {
-            format!("darkmux: `{config_id}` completed.")
-        } else {
-            stdout
-        }
-    } else {
-        let detail = if stderr.is_empty() { &stdout } else { &stderr };
-        format!("darkmux: `{config_id}` failed ({}).\n\n{detail}", output.status)
-    };
-    // Shelved before the notification, so a racing shelf read still sees this exchange. Why: #1698.
-    session_shelf_push(sessions, session_id, crate::radio_answer::shelf_entry(config_id, args, &text));
-    cx.send_notification(agent_chunk(session_id, text))?;
-    Ok(())
+    let ran = spawn_registered(cmd).await;
+    report_launch(session_id, config_id, args, ran, cx, sessions)
 }
 
-fn launch_command(exe: &Path, config_id: &str, params: &[String], cwd: &Path) -> Command {
+fn report_launch(
+    session_id: &SessionId,
+    config_id: &str,
+    args: &str,
+    ran: std::io::Result<std::process::Output>,
+    cx: &ConnectionTo<Client>,
+    sessions: &Sessions,
+) -> Result<()> {
+    let output = ran.with_context(|| format!("spawning `darkmux mission launch {config_id}` subprocess"))?;
+    let text = launch_text(config_id, &output);
+    // Shelved before the notification, so a racing shelf read still sees this exchange. Why: #1698.
+    session_shelf_push(sessions, session_id, crate::radio_answer::shelf_entry(config_id, args, &text));
+    cx.send_notification(agent_chunk(session_id, text)).map_err(Into::into)
+}
+
+fn launch_text(config_id: &str, output: &std::process::Output) -> String {
+    let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    let (stdout, stderr) = (said(&output.stdout), said(&output.stderr));
+    match (output.status.success(), stdout.is_empty(), stderr.is_empty()) {
+        (true, true, _) => format!("darkmux: `{config_id}` completed."),
+        (true, false, _) => stdout,
+        (false, _, true) => format!("darkmux: `{config_id}` failed ({}).\n\n{stdout}", output.status),
+        (false, _, false) => format!("darkmux: `{config_id}` failed ({}).\n\n{stderr}", output.status),
+    }
+}
+
+fn own_launch_command(config_id: &str, params: &[String], cwd: &Path) -> Result<Command> {
+    let exe = std::env::current_exe().context("resolving darkmux's own executable path")?;
+    launch_command(&exe, config_id, params, cwd)
+}
+
+fn launch_command(exe: &Path, config_id: &str, params: &[String], cwd: &Path) -> Result<Command> {
     let mut cmd = Command::new(exe);
     cmd.args(["mission", "launch", config_id]);
     for param in params {
         cmd.args(["--param", param]);
     }
+    darkmux_types::host_git::work_in(cmd.as_std_mut(), cwd)
+        .with_context(|| format!("spawning `darkmux mission launch {config_id}`"))?;
     cmd.current_dir(cwd)
         .stdin(ProcStdio::null())
         .stdout(ProcStdio::piped())
         .stderr(ProcStdio::piped());
     // No `kill_on_drop`: SIGKILL skips the launch's finalize. Why: #3117.
-    cmd
+    Ok(cmd)
 }
 
 fn extract_text(prompt: &[ContentBlock]) -> String {
@@ -3124,6 +3177,189 @@ mod tests {
         );
     }
 
+    /// An agent whose panel command prints the project it runs in, after `initialize`. The caller holds the guard.
+    async fn agent_that_prints_its_project(home: &Path) -> (DuplexStream, BufReader<DuplexStream>) {
+        let dir = home.join("mission-configs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let step = serde_json::json!({"id": "s1", "kind": "procedural.shell", "config": {"command": "pwd -P"}});
+        let config = serde_json::json!({
+            "id": "where", "name": "where", "phases": [{"id": "p1", "tasks": [{"id": "t1", "steps": [step]}]}]
+        });
+        std::fs::write(dir.join("where.json"), config.to_string()).unwrap();
+        let router = |_msg: &str| -> Result<String> { panic!("a slash command never reaches the router") };
+        let (mut writer, mut reader) = spawn_test_agent(router, never_answer);
+        let init = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}
+        });
+        send_json(&mut writer, init).await;
+        recv_json(&mut reader).await;
+        (writer, reader)
+    }
+
+    /// The response to a `session/new` or `session/load`, with the commands update that follows a success drained.
+    async fn open_thread(
+        (writer, reader): &mut (DuplexStream, BufReader<DuplexStream>),
+        load: Option<&str>,
+        cwd: &Path,
+    ) -> serde_json::Value {
+        let mut params = serde_json::json!({"cwd": cwd.to_string_lossy(), "mcpServers": []});
+        if let Some(id) = load {
+            params["sessionId"] = id.into();
+        }
+        let method = if load.is_some() { "session/load" } else { "session/new" };
+        send_json(writer, serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})).await;
+        let response = recv_json(reader).await;
+        if response.get("result").is_some() {
+            recv_json(reader).await;
+        }
+        response
+    }
+
+    async fn project_of((writer, reader): &mut (DuplexStream, BufReader<DuplexStream>), id: &str) -> PathBuf {
+        send_prompt(writer, id, "/mission launch where").await;
+        let output = recv_json(reader).await;
+        assert_end_turn(&recv_json(reader).await);
+        PathBuf::from(chunk_text(&output).trim())
+    }
+
+    fn new_id(response: &serde_json::Value) -> String {
+        response["result"]["sessionId"].as_str().expect("a sessionId").to_string()
+    }
+
+    fn two_projects() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (a, b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        (tmp, a, b)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_thread_saved_by_an_earlier_process_and_a_new_one_each_run_in_their_own_project() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path());
+        let (_tmp, a, b) = two_projects();
+        let mut agent = agent_that_prints_its_project(home.path()).await;
+
+        let loaded = open_thread(&mut agent, Some("darkmux-acp-1"), &a).await;
+        assert!(loaded.get("result").is_some(), "an old id still loads: {loaded}");
+        let new = new_id(&open_thread(&mut agent, None, &b).await);
+
+        assert_eq!(project_of(&mut agent, "darkmux-acp-1").await, a, "the loaded thread keeps its project");
+        assert_eq!(project_of(&mut agent, &new).await, b);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_thread_saved_by_this_version_never_shares_a_later_processs_new_id() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path());
+        let (_tmp, a, b) = two_projects();
+        let mut earlier = agent_that_prints_its_project(home.path()).await;
+        let saved = new_id(&open_thread(&mut earlier, None, &a).await);
+        let second = new_id(&open_thread(&mut earlier, None, &a).await);
+        assert!(second.ends_with(&format!("-{:x}-2", std::process::id())), "two threads of one process: {second}");
+
+        let mut later = agent_that_prints_its_project(home.path()).await;
+        let new = new_id(&open_thread(&mut later, None, &b).await);
+        assert_ne!(saved, new, "the first thread of each process");
+        let tail = format!("-{:x}-1", std::process::id());
+        assert!(new.ends_with(&tail), "the process and its count part ids minted in one microsecond: {new}");
+
+        open_thread(&mut later, Some(&saved), &a).await;
+        assert_eq!(project_of(&mut later, &saved).await, a);
+        assert_eq!(project_of(&mut later, &new).await, b);
+    }
+
+    /// Two threads an earlier version saved under one id: the second waits for the first to close, never takes it over.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_old_id_open_in_one_project_is_refused_in_another_until_it_closes() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path());
+        let (_tmp, a, b) = two_projects();
+        let mut agent = agent_that_prints_its_project(home.path()).await;
+
+        open_thread(&mut agent, Some("darkmux-acp-1"), &a).await;
+        let refused = open_thread(&mut agent, Some("darkmux-acp-1"), &b).await;
+        let message = refused["error"]["message"].as_str().unwrap_or_else(|| panic!("refused: {refused}"));
+        assert!(message.contains(&*a.to_string_lossy()) && message.contains("start a new thread"), "{message}");
+        assert!(message.contains("restart the editor's darkmux agent"), "for an editor that sends no close: {message}");
+        assert_eq!(project_of(&mut agent, "darkmux-acp-1").await, a, "the open thread keeps its project");
+        let again = open_thread(&mut agent, Some("darkmux-acp-1"), &a).await;
+        assert!(again.get("result").is_some(), "the same project reloads: {again}");
+
+        let close = serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "session/close", "params": {"sessionId": "darkmux-acp-1"}
+        });
+        send_json(&mut agent.0, close).await;
+        recv_json(&mut agent.1).await;
+        open_thread(&mut agent, Some("darkmux-acp-1"), &b).await;
+        assert_eq!(project_of(&mut agent, "darkmux-acp-1").await, b, "then it opens in its own project");
+    }
+
+    /// A deleted worktree's thread cannot run, so it holds its id against no one, and leaves nothing to the next.
+    #[test]
+    fn an_old_id_open_in_a_directory_that_is_gone_is_taken_over_clean() {
+        let (_tmp, a, b) = two_projects();
+        let sessions: Sessions = Default::default();
+        let load = |cwd: &Path| attach_loaded_session(&sessions, &LoadSessionRequest::new("darkmux-acp-1", cwd));
+        load(&a).unwrap();
+        let shelved = crate::radio_answer::shelf_entry("where", "", "from project a");
+        session_shelf_push(&sessions, &SessionId::new("darkmux-acp-1"), shelved);
+        load(&b).unwrap_err();
+        std::fs::remove_dir(&a).unwrap();
+        load(&b).expect("nothing else can use the id");
+        let state = sessions.lock().unwrap()[&SessionId::new("darkmux-acp-1")].clone();
+        assert_eq!((state.cwd, state.shelf.entries().count()), (b, 0));
+    }
+
+    /// An unmounted drive or a refused look says nothing about the thread, which goes on when the directory is back.
+    #[test]
+    fn an_old_id_open_in_a_directory_that_cannot_be_seen_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let refused_while = |linked: bool, hide: &dyn Fn(&Path), back: &dyn Fn(&Path)| {
+            let (tmp, a, b) = two_projects();
+            let drive = tmp.path().join("drive");
+            let mut there = drive.join("project");
+            std::fs::create_dir_all(&there).unwrap();
+            if linked {
+                std::os::unix::fs::symlink(&there, a.join("link")).unwrap();
+                there = a.join("link");
+            }
+            let sessions: Sessions = Default::default();
+            let load = |cwd: &Path| attach_loaded_session(&sessions, &LoadSessionRequest::new("darkmux-acp-1", cwd));
+            load(&there).unwrap();
+            hide(&drive);
+            let seen = there.is_dir();
+            let second = load(&b);
+            back(&drive);
+            assert!(!seen, "the directory was still visible");
+            let cwd = sessions.lock().unwrap()[&SessionId::new("darkmux-acp-1")].cwd.clone();
+            (second.is_err(), cwd == there)
+        };
+        let mode = |bits: u32| move |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(bits)).unwrap();
+        let unmount = |p: &Path| std::fs::rename(p, p.with_extension("away")).unwrap();
+        assert_eq!(refused_while(false, &unmount, &|_| ()), (true, true), "its parent is gone too");
+        assert_eq!(refused_while(true, &unmount, &|_| ()), (true, true), "a link whose target is gone");
+        assert_eq!(refused_while(false, &mode(0o000), &mode(0o755)), (true, true), "permission denied");
+    }
+
+    /// A unique id names one thread, so its new directory is a move, not a second thread.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_unique_id_reloaded_from_another_directory_follows_it() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path());
+        let (_tmp, a, b) = two_projects();
+        let mut agent = agent_that_prints_its_project(home.path()).await;
+        let id = new_id(&open_thread(&mut agent, None, &a).await);
+        open_thread(&mut agent, Some(&id), &b).await;
+        assert_eq!(project_of(&mut agent, &id).await, b);
+    }
+
     /// Why: #1777.
     #[tokio::test]
     #[serial_test::serial]
@@ -3182,6 +3418,56 @@ mod tests {
         );
 
         drop(release_tx); // let the detached router closure unblock and exit cleanly
+    }
+
+    /// The seat's call runs on a thread no abort reaches, holding its model until it returns.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_canceled_answer_is_told_to_stop_and_another_threads_answer_is_not() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path());
+        let (events, told) = std::sync::mpsc::channel::<String>();
+        let events = std::sync::Mutex::new(events);
+        let answerer = move |message: &str, _: &crate::radio_answer::AnswererOverrides, _: Option<crate::fleet::Boundary>| {
+            let who = if message.contains("PIN-CANCELED") { "canceled" } else { "wanted" };
+            let say = |what: &str| events.lock().unwrap().send(format!("{who} {what}")).unwrap();
+            say("started");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < until {
+                if darkmux_crew::step_stop::is_stopped() {
+                    say("stopped");
+                    anyhow::bail!("stopped");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            say("finished");
+            Ok("an answer".to_string())
+        };
+        let refuse = |_: &str| -> Result<String> { Ok("no command".to_string()) };
+        let (mut writer, mut reader) = spawn_test_agent(refuse, answerer);
+        let cwd = std::env::temp_dir();
+        let canceled = handshake(&mut writer, &mut reader, &cwd).await;
+        let mut agent = (writer, reader);
+        let wanted = new_id(&open_thread(&mut agent, None, &cwd).await);
+        send_prompt(&mut agent.0, &canceled, "PIN-CANCELED what is loaded").await;
+        send_prompt(&mut agent.0, &wanted, "what is loaded").await;
+
+        let told = Arc::new(std::sync::Mutex::new(told));
+        let next = || {
+            let told = told.clone();
+            async move {
+                let wait = move || told.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+                tokio::task::spawn_blocking(wait).await.unwrap().expect("the seat says what it did")
+            }
+        };
+        let mut started = [next().await, next().await];
+        started.sort();
+        assert_eq!(started, ["canceled started", "wanted started"]);
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": canceled}
+        });
+        send_json(&mut agent.0, cancel).await;
+        assert_eq!([next().await, next().await], ["canceled stopped", "wanted finished"]);
     }
 
     /// Why: #1777. The shell touches a marker on start, so the cancel hits real in-flight work.
@@ -3735,6 +4021,38 @@ mod tests {
         darkmux_types::child_registry::reset_for_test();
     }
 
+    #[test]
+    fn a_launchs_text_is_what_it_said_or_how_it_ended() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let text = |code: i32, stdout: &str, stderr: &str| {
+            let status = std::process::ExitStatus::from_raw(code << 8);
+            launch_text("review", &std::process::Output { status, stdout: stdout.into(), stderr: stderr.into() })
+        };
+        assert_eq!(text(0, " \n", "noise"), "darkmux: `review` completed.");
+        assert_eq!(text(0, "done\n", "noise"), "done");
+        assert_eq!(text(1, "out\n", "why\n"), "darkmux: `review` failed (exit status: 1).\n\nwhy");
+        assert_eq!(text(1, "out\n", ""), "darkmux: `review` failed (exit status: 1).\n\nout");
+    }
+
+    /// The editor names the session's directory. Why: #3457.
+    #[test]
+    #[serial_test::serial]
+    fn a_panel_launch_works_in_the_sessions_repository_not_in_another_one_a_hook_named() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{enter_a_hook_of, repository_at};
+        let dir = tempfile::TempDir::new().unwrap();
+        let (user, session) = (dir.path().join("user"), dir.path().join("session"));
+        repository_at(&user);
+        repository_at(&session);
+        enter_a_hook_of(&user);
+        let index_in = |cwd: &Path| {
+            let cmd = launch_command(Path::new("darkmux"), "review", &[], cwd).unwrap();
+            let set = cmd.as_std().get_envs().find(|(k, _)| *k == "GIT_INDEX_FILE").expect("decided").1;
+            set.map(PathBuf::from)
+        };
+        assert_eq!((index_in(&session), index_in(&user)), (None, Some(user.join(".git/index"))));
+    }
+
     /// Why: #3117. The stand-in prints before its marker, so closed pipes would kill it with SIGPIPE first.
     #[tokio::test]
     #[serial_test::serial]
@@ -3755,7 +4073,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
-        let cmd = launch_command(&exe, "review", &["base=main".to_string()], dir.path());
+        let cmd = launch_command(&exe, "review", &["base=main".to_string()], dir.path()).unwrap();
         let handle = tokio::spawn(spawn_registered(cmd));
         // Cancel only once the child has installed its trap: the first exec
         // of a freshly written script can take seconds on macOS.

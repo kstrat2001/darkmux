@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use crate::lmstudio::{FunctionCall, Message, ToolCall};
+use crate::tools::Tool;
 
 /// Why a cap: #406.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 256_000;
@@ -638,6 +639,7 @@ fn parse_xml_block(
     };
     let params_section = &payload[params_start..params_end];
 
+    let tool = Tool::from_name(&name);
     let mut arguments = serde_json::Map::new();
     let mut p_cursor = 0;
     while let Some(p_open_rel) = params_section[p_cursor..].find(XML_PARAMETER_OPEN) {
@@ -653,7 +655,7 @@ fn parse_xml_block(
         let value_region = &params_section[value_start..region_end];
         let value_end_rel = value_region.rfind(XML_PARAMETER_CLOSE)?;
         let value_text = &value_region[..value_end_rel];
-        let value = parse_xml_parameter_value(value_text);
+        let value = parse_xml_parameter_value(tool, &key, value_text);
         arguments.insert(key, value);
         p_cursor = value_start + value_end_rel + XML_PARAMETER_CLOSE.len();
     }
@@ -670,8 +672,25 @@ fn parse_xml_block(
     })
 }
 
-/// Why the string fallback drops only the wrapping newlines: #3512.
-fn parse_xml_parameter_value(text: &str) -> serde_json::Value {
+/// A declared string keeps the text the model wrote; anything else is read as JSON: #406.
+fn parse_xml_parameter_value(tool: Option<Tool>, key: &str, text: &str) -> serde_json::Value {
+    let read = json_value(text);
+    let (name, declared) = tool.map(|t| t.parameter(key)).unwrap_or_default();
+    if declared["type"] == "string" && !read.as_ref().is_some_and(|v| quotes_only_wrap(&name, &declared, v)) {
+        return xml_text_value(text);
+    }
+    read.unwrap_or_else(|| xml_text_value(text))
+}
+
+/// Whether a string parameter's JSON reading is what was meant: a listed choice, none, or a path.
+fn quotes_only_wrap(name: &str, declared: &serde_json::Value, read: &serde_json::Value) -> bool {
+    match declared["enum"].as_array() {
+        Some(choices) => read.is_null() || choices.contains(read),
+        None => read.is_string() && matches!(name, "path" | "file"),
+    }
+}
+
+fn json_value(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim();
     // Why only JSON-looking values are parsed: #406.
     let first = trimmed.chars().next();
@@ -680,11 +699,11 @@ fn parse_xml_parameter_value(text: &str) -> serde_json::Value {
         Some('{') | Some('[') | Some('"') | Some('-')
             | Some('0'..='9') | Some('t') | Some('f') | Some('n')
     );
-    if looks_jsonish {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            return parsed;
-        }
-    }
+    looks_jsonish.then(|| serde_json::from_str(trimmed).ok()).flatten()
+}
+
+/// Why only the wrapping newlines are dropped: #3512.
+fn xml_text_value(text: &str) -> serde_json::Value {
     serde_json::Value::String(strip_wrapping_newlines(text).to_string())
 }
 
@@ -988,6 +1007,96 @@ mod tests {
         assert_eq!(blocks[0].arguments.get("content").unwrap().as_str().unwrap(), "  x  ");
     }
 
+
+    fn promoted_args(tool: &str, params: &[(&str, &str)]) -> serde_json::Value {
+        let params: String = params.iter().map(|(k, v)| format!("<parameter={k}>{v}</parameter>")).collect();
+        let text = format!("<tool_call><function={tool}>{params}</function></tool_call>");
+        let mut m = msg(Some(&text), None, None);
+        promote_plain_text_tool_calls(&mut m, &allowed(&[tool])).info.expect("promoted");
+        serde_json::from_str(&m.tool_calls.unwrap()[0].function.arguments).unwrap()
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_string_parameter_keeps_the_text_the_model_wrote() {
+        let cases = [
+            ("{\"b\": 1, \"a\": [2]}", "{\"b\": 1, \"a\": [2]}"),
+            ("\n{\n  \"b\": 1\n}\n\n", "{\n  \"b\": 1\n}\n"),
+            ("[1, 2]", "[1, 2]"),
+            ("404", "404"),
+            ("-1.50", "-1.50"),
+            ("true", "true"),
+            ("false", "false"),
+            ("null", "null"),
+            ("\"name\"", "\"name\""),
+            ("  \"name\"  ", "  \"name\"  "),
+            ("  42  ", "  42  "),
+            ("plain", "plain"),
+            ("", ""),
+        ];
+        for (written, kept) in cases {
+            assert_eq!(promoted_args("write", &[("content", written)])["content"], kept, "{written:?}");
+        }
+        assert_eq!(promoted_args("search", &[("pattern", "\"name\"")])["pattern"], "\"name\"");
+        assert_eq!(promoted_args("bash", &[("command", "true")])["command"], "true");
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_non_string_parameter_is_still_read_as_json() {
+        let cases = [
+            ("read", "offset", "60", serde_json::json!(60)),
+            ("read", "offset", "\n 60 \n", serde_json::json!(60)),
+            ("read", "offset", "\"60\"", serde_json::json!("60")),
+            ("read", "offset", " all ", serde_json::json!(" all ")),
+            ("edit", "edits", "\n[{\"old_string\":\"1\",\"replace_all\":true}]\n", serde_json::json!([{"old_string": "1", "replace_all": true}])),
+            ("create_mod", "for", "run-1/2", serde_json::json!("run-1/2")),
+            ("create_mod", "for", "[\"run-1/2\"]", serde_json::json!(["run-1/2"])),
+        ];
+        for (tool, key, written, read) in cases {
+            assert_eq!(promoted_args(tool, &[(key, written)])[key], read, "{tool}.{key} {written:?}");
+        }
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_quotes_around_a_path_or_a_listed_choice_are_dropped() {
+        let cases = [
+            ("read", "path", "\"src/a.rs\"", serde_json::json!("src/a.rs")),
+            ("read", "path", "\n\"src/a.rs\"\n", serde_json::json!("src/a.rs")),
+            ("search", "path", "\"src\"", serde_json::json!("src")),
+            ("create_finding", "file", "\"a.rs\"", serde_json::json!("a.rs")),
+            ("create_finding", "file_path", "\"a.rs\"", serde_json::json!("a.rs")),
+            ("read", "path", "404", serde_json::json!("404")),
+            ("read", "path", "null", serde_json::json!("null")),
+            ("create_finding", "answer", "\"no\"", serde_json::json!("no")),
+            ("create_finding", "answer", "no", serde_json::json!("no")),
+            ("create_finding", "answer", "\"maybe\"", serde_json::json!("\"maybe\"")),
+            ("create_finding", "answer", "null", serde_json::Value::Null),
+            ("create_finding", "evidence", "\"no\"", serde_json::json!("\"no\"")),
+            ("create_mod", "kit", "\"no\"", serde_json::json!("\"no\"")),
+        ];
+        for (tool, key, written, read) in cases {
+            assert_eq!(promoted_args(tool, &[(key, written)])[key], read, "{tool}.{key} {written:?}");
+        }
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_alias_is_read_as_the_parameter_it_stands_for() {
+        let cases = [
+            ("create_finding", "reason", "404", serde_json::json!("404")),
+            ("create_finding", "snippet", "\"x\"", serde_json::json!("\"x\"")),
+            ("create_finding", "line_number", "7", serde_json::json!(7)),
+            ("create_mod", "instructions", "{\"a\": 1}", serde_json::json!("{\"a\": 1}")),
+            ("create_mod", "findings", "[\"run-1/2\"]", serde_json::json!(["run-1/2"])),
+            ("create_mod", "files", "[\"a.rs\"]", serde_json::json!(["a.rs"])),
+            ("create_finding", "no_such_key", "7", serde_json::json!(7)),
+        ];
+        for (tool, key, written, read) in cases {
+            assert_eq!(promoted_args(tool, &[(key, written)])[key], read, "{tool}.{key} {written:?}");
+        }
+    }
 
     #[test]
     fn format_detection_bracket_classified_as_bracket_or_harmony() {

@@ -2371,6 +2371,27 @@ mod tests {
         assert!(w.contains("2 entries") && w.contains("abs") && w.contains("escape"), "{w}");
     }
 
+    /// Why: #3457.
+    #[test]
+    #[serial_test::serial]
+    fn a_host_test_command_leaves_the_callers_repository_alone() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{assert_unchanged, enter_a_hook_of, files_under, repository_at};
+        let base = TempDir::new().unwrap();
+        let _scratch_base_guard = ScratchBaseGuard::set(base.path());
+        let user = base.path().join("user");
+        repository_at(&user);
+        let (_fixture, tree_root) = fixture_tree("wrong\n");
+        let m = a_mod_kit("mod-1", "sess-a/1", &one_line_kit("wrong", "right"), Some("unified-diff"));
+        let before = files_under(&user);
+        enter_a_hook_of(&user);
+
+        let test = "git init -q && git config scratch.key set";
+        let (outcome, reason) = gate_one_mod(&m, test, Some(&tree_root.to_string_lossy()), &Ok(GatePlacement::Host), None);
+        assert!(outcome.is_some_and(|o| o.passed), "{reason:?}");
+        assert_unchanged(&user, &before, "a mod's test");
+    }
+
     /// (#2869) A source nested past the tree-copy depth cap makes the copy fail partway.
     #[test]
     fn a_scratch_copy_that_fails_partway_leaves_nothing_behind() {

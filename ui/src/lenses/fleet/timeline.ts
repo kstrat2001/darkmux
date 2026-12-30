@@ -64,7 +64,8 @@ import type { RosterName, SelfIdentity } from "../../lib/machineIdentity";
 import { clkhm } from "../../lib/format";
 import type { PresenceBeat } from "../../types/generated/PresenceBeat";
 import type { NormRecord } from "../../lib/ingest";
-import { DEFAULT_POLICY, endMs, lifecycleAt, ownRowOf, shownRunState, spanOf, type LifecyclePolicy, type Presence } from "../../lib/lifecycle";
+import { sessionLifecycle } from "../../lib/executions";
+import { DEFAULT_POLICY, endMs, ownRowOf, shownRunState, spanOf, type LifecyclePolicy, type Presence } from "../../lib/lifecycle";
 import type { Run } from "../../types/generated/Run";
 import { currentRun, runIndex, type RunGroup } from "../../lib/runRef";
 import { dispatchHash } from "../../lib/route";
@@ -143,6 +144,8 @@ function labelWidthPx(uids: string[], data: NormRecord[], liveMachines: Map<stri
 const NO_IDS: ReadonlySet<string> = new Set();
 
 interface BarWindow {
+  /** Every record in the window: a session's mission can end elsewhere. */
+  data: readonly NormRecord[];
   tlMin: number;
   pct: (t: number) => number;
   playheadT: number;
@@ -177,7 +180,7 @@ function abandonReasonField(status: RunBadgeStatus, reason: AbandonReason | unde
 function barFor(g: RunGroup, w: BarWindow): TimelineBar | null {
   const first = g.attempts[0];
   if (g.grain === "lifecycle" || !first) return null;
-  const l = lifecycleAt(currentRun(g, w.playheadT), w.playheadT, w.policy, w.presence);
+  const l = sessionLifecycle(w.data, currentRun(g, w.playheadT), w.playheadT, w.policy, w.presence);
   if (l.phase === "not_started") return null;
   const state = shownRunState(l, ownRowOf(w.rows, g.sessionId, g.missionId, g.grain), w.live);
   // A run its row says is still running (a lab run verifying after its
@@ -280,7 +283,7 @@ export function buildActivityTimeline(
   const span = Math.max(1, tlMax - tlMin);
   const pct = (t: number) => ((t - tlMin) / span) * 100;
 
-  const window: BarWindow = { tlMin, pct, playheadT, policy, presence, notReporting, rows, live };
+  const window: BarWindow = { data, tlMin, pct, playheadT, policy, presence, notReporting, rows, live };
   const lanes: TimelineLane[] = uids.map((m) => {
     // (#2125) One bar per RUN, a `(session, mission)` pair (`runRef.ts`),
     // not per bare session id: a review mission's step session id is reused

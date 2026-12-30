@@ -4236,17 +4236,16 @@ impl AbortableLaunch {
         set: impl FnOnce(&mut std::process::Command, &std::path::Path),
     ) -> Self {
         let mut command = darkmux_std_cmd();
-        set(&mut command, home.path());
-        let child = command
+        command
             .env("DARKMUX_HOME", home.path())
             .env("DARKMUX_FLOWS_DIR", flows.path())
             .env("ABORT_TEST_RAN", home.path().join("ran"))
             .args(args)
             .current_dir(repo.path())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawning darkmux {args:?}: {e}"));
+            .stderr(std::process::Stdio::null());
+        set(&mut command, home.path());
+        let child = command.spawn().unwrap_or_else(|e| panic!("spawning darkmux {args:?}: {e}"));
         Self { home, flows, repo, child, mission_id: String::new() }
     }
 
@@ -4368,6 +4367,338 @@ fn aborting_a_mission_stops_its_launch_and_every_record_says_so() {
     assert_eq!(launch.handles_of("mission.abort"), [launch.mission_id.clone()]);
     let row = run_list_row(&launch.home, &launch.flows, &launch.mission_id);
     assert_eq!((&row["status"], &row["abandoned_reason"]), (&"abandoned".into(), &"aborted".into()), "{row}");
+}
+
+/// The operator's side of a terminal that a launch runs in. It is read all along: a program that exits first waits
+/// for its output to be taken.
+struct Terminal {
+    keys: fs::File,
+    shown: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Terminal {
+    /// Makes `command`'s session and controlling terminal one of its own, so a typed Ctrl-C signals it. `by_name`
+    /// opens its stdin as `</dev/tty` does.
+    fn around(command: &mut std::process::Command, by_name: bool) -> Self {
+        use std::os::unix::process::CommandExt;
+        let (ours, theirs) = open_pty();
+        command.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap());
+        // SAFETY: async-signal-safe calls only.
+        unsafe {
+            command.pre_exec(move || {
+                libc::setsid();
+                let mut made = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                if made == 0 && by_name {
+                    made = libc::dup2(libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR), 0);
+                }
+                match made {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (mut screen, seen) = (ours.try_clone().unwrap(), shown.clone());
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = screen.read(&mut buf) {
+                seen.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Self { keys: ours, shown }
+    }
+
+    fn type_in(&mut self, keys: &str) {
+        use std::io::Write;
+        self.keys.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn wait_for(&self, text: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !self.shown.lock().unwrap().contains(text) {
+            assert!(std::time::Instant::now() < deadline, "`{text}` never appeared:\n{}", self.shown.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// A launch whose first step waits at the sign-off prompt, and one phase after it.
+fn launch_at_the_sign_off_prompt() -> (AbortableLaunch, Terminal) {
+    launch_at_the_sign_off_prompt_with(&[])
+}
+
+fn launch_at_the_sign_off_prompt_with(env: &[(&str, &str)]) -> (AbortableLaunch, Terminal) {
+    launch_at_the_sign_off_prompt_on(false, env)
+}
+
+fn launch_at_the_sign_off_prompt_on(by_name: bool, env: &[(&str, &str)]) -> (AbortableLaunch, Terminal) {
+    let mut gated = shell_task("a", &[], "true");
+    gated["steps"][0]["gate"] = "operator".into();
+    let phases = serde_json::json!([
+        { "id": "one", "tasks": [gated, shell_task("b", &["a"], "true")] },
+        { "id": "two", "tasks": [shell_task("c", &[], "true")] },
+    ]);
+    let mut terminal = None;
+    let launch = AbortableLaunch::launching(phases, |command, _| {
+        terminal = Some(Terminal::around(command.envs(env.iter().copied()), by_name));
+    });
+    let terminal = terminal.unwrap();
+    terminal.wait_for("Approve? [y/N]");
+    (launch.minted(), terminal)
+}
+
+/// As the same stop ends a step that is running.
+fn assert_ended_at_the_prompt_by(launch: &mut AbortableLaunch, exit: i32, stop: &str) {
+    assert_eq!(launch.exit_code(), Some(exit), "{stop}");
+    assert!(launch.ran().is_empty(), "nothing was approved: {:?}", launch.ran());
+    let mission = if stop.starts_with("SIG") { "finalized" } else { "aborted" };
+    assert_eq!(launch.json("mission.json")["status"], mission, "{stop}");
+    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
+    assert_eq!(launch.step("one", "a-step"), stopped(stop));
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &stop.into()), "{envelope}");
+    assert_eq!(stops_named(&flow_actions(&launch.flows), "run.error"), [serde_json::json!(stop)]);
+    let row = run_list_row(&launch.home, &launch.flows, &launch.mission_id);
+    assert_eq!((&row["status"], &row["abandoned_reason"]), (&"abandoned".into(), &"aborted".into()), "{row}");
+}
+
+#[test]
+fn one_ctrl_c_at_the_sign_off_prompt_stops_the_mission_and_records_it() {
+    let (mut launch, mut terminal) = launch_at_the_sign_off_prompt();
+    terminal.type_in("\u{3}");
+    assert_ended_at_the_prompt_by(&mut launch, 130, "SIGINT");
+}
+
+#[test]
+fn a_kill_at_the_sign_off_prompt_stops_the_mission_and_records_it() {
+    for (signal, exit, stop) in [(libc::SIGTERM, 143, "SIGTERM"), (libc::SIGHUP, 129, "SIGHUP")] {
+        let (mut launch, _terminal) = launch_at_the_sign_off_prompt();
+        // SAFETY: the launch this test started, still its unreaped child.
+        assert_eq!(unsafe { libc::kill(launch.child.id() as i32, signal) }, 0);
+        assert_ended_at_the_prompt_by(&mut launch, exit, stop);
+    }
+}
+
+#[test]
+fn aborting_a_mission_that_waits_for_sign_off_needs_no_answer() {
+    let (mut launch, _terminal) = launch_at_the_sign_off_prompt();
+    launch.cli(&["mission", "abort", &launch.mission_id.clone()]);
+    assert_ended_at_the_prompt_by(&mut launch, 130, "darkmux mission abort");
+}
+
+#[test]
+fn aborting_the_phase_that_waits_for_sign_off_needs_no_answer() {
+    let (mut launch, _terminal) = launch_at_the_sign_off_prompt();
+    let phase = format!("{}-one", launch.mission_id);
+    launch.cli(&["mission", "abort", &launch.mission_id.clone(), "--phase", &phase]);
+    assert_eq!(launch.exit_code(), Some(0));
+    assert_eq!(launch.ran(), ["c"], "only the phase that was aborted stopped");
+    assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+}
+
+#[test]
+fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
+    let (mut launch, _terminal) = launch_at_the_sign_off_prompt_with(&[("DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS", "5")]);
+    assert_eq!((launch.exit_code(), launch.ran()), (Some(0), vec![]), "a time limit is no signal, and nothing was approved");
+    assert_eq!(launch.json("mission.json")["status"], "finalized");
+    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
+    assert_eq!(launch.step("one", "a-step"), ("error".to_string(), None));
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"degraded".into(), &serde_json::Value::Null), "{envelope}");
+    assert!(envelope["reason"].as_str().unwrap().contains("wall-clock bound of 5s reached"), "{envelope}");
+}
+
+/// The CPU time a process has used, in seconds, from `ps`'s `[[hh:]mm:]ss[.cc]`.
+fn cpu_seconds(pid: u32) -> f64 {
+    let out = std::process::Command::new("ps").args(["-o", "time=", "-p", &pid.to_string()]).output().unwrap();
+    let time = String::from_utf8(out.stdout).unwrap();
+    time.trim().split(':').fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or_else(|_| panic!("{time:?}")))
+}
+
+/// `</dev/tty` is how a git hook gets a terminal. Why: #4037.
+#[test]
+fn the_sign_off_prompt_works_on_dev_tty_and_rests_while_it_waits() {
+    for (keys, exit, ran) in [("y\n", 0, &["a", "b", "c"][..]), ("\u{3}", 130, &[])] {
+        let (mut launch, mut terminal) = launch_at_the_sign_off_prompt_on(true, &[]);
+        let before = cpu_seconds(launch.child.id());
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let used = cpu_seconds(launch.child.id()) - before;
+        assert!(used < 1.0, "waiting used {used}s of CPU in 3s");
+        terminal.type_in(keys);
+        assert_eq!((launch.exit_code(), launch.ran()), (Some(exit), ran.iter().map(|s| s.to_string()).collect()), "{keys:?}");
+    }
+}
+
+#[test]
+fn an_answer_at_the_sign_off_prompt_is_still_read_from_the_terminal() {
+    // `y` then Ctrl-D sends the letter without ending the line.
+    for (keys, ran) in [("y\n", &["a", "b", "c"][..]), ("y\u{4}\n", &["a", "b", "c"]), ("n\n", &["c"]), ("\u{4}", &["c"])] {
+        let (mut launch, mut terminal) = launch_at_the_sign_off_prompt();
+        terminal.type_in(keys);
+        assert_eq!(launch.exit_code(), Some(0), "{keys:?}");
+        assert_eq!(launch.ran(), ran, "{keys:?}");
+    }
+}
+
+/// A repository of the test's own: no hooks, identity or signing of this machine's.
+fn plain_git(dir: &std::path::Path, args: &[&str]) {
+    let out = plain_git_output(dir, args);
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn plain_git_output(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+        .envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com")])
+        .envs([("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com")])
+        .output()
+        .unwrap()
+}
+
+/// The shell lines of a hook that launches the mission `hook`, with the tests' own darkmux dirs.
+fn hook_launch(home: &std::path::Path, flows: &std::path::Path) -> String {
+    let mut launch = darkmux_std_cmd();
+    launch.env("DARKMUX_HOME", home).env("DARKMUX_FLOWS_DIR", flows);
+    let exports: String = launch
+        .get_envs()
+        .filter_map(|(k, v)| Some(format!("export {}='{}'\n", k.to_str()?, v?.to_str()?)))
+        .collect();
+    format!("{exports}exec '{}' mission launch hook </dev/null\n", launch.get_program().to_str().unwrap())
+}
+
+fn write_hook(hook: &std::path::Path, first: &str, launch: &str) {
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(hook, format!("#!/bin/sh\n{first}\n{launch}")).unwrap();
+    fs::set_permissions(hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// Why: #3457.
+#[test]
+fn a_pre_commit_check_sees_the_commit_wherever_its_hook_has_moved_to() {
+    let (home, flows, root) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let root = root.path().canonicalize().unwrap();
+    let [user, other, outside, shared, shared_repo] = ["user", "other", "outside", "shared", "shared-repo"].map(|d| root.join(d));
+    for repo in [&user, &other, &shared_repo] {
+        fs::create_dir_all(repo).unwrap();
+        plain_git(repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a"), "one\n").unwrap();
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "one"]);
+    }
+    fs::create_dir_all(&outside).unwrap();
+    let configs = home.path().join("mission-configs");
+    fs::create_dir_all(&configs).unwrap();
+    let seen = home.path().join("other-sees");
+    let steps = [
+        ("user", &user, "! git diff --cached | grep -q SECRET".to_string()),
+        ("other", &other, format!("echo $(git diff --cached --name-only) > '{}'", seen.display())),
+    ].map(|(id, cwd, command)| serde_json::json!({ "id": id, "kind": "procedural.shell", "config": { "command": command, "cwd": cwd } }));
+    let phases = serde_json::json!([{ "id": "p", "tasks": [{ "id": "t", "steps": steps }] }]);
+    let config = serde_json::json!({ "id": "hook", "name": "Hook", "schema_version": "4.1", "phases": phases });
+    fs::write(configs.join("hook.json"), config.to_string()).unwrap();
+    let launch = hook_launch(home.path(), flows.path());
+    let cd_to_itself = "cd \"$(dirname \"$0\")\"".to_string();
+
+    for (hooks, first) in [
+        (user.join(".git/hooks"), String::new()),
+        (user.join(".git/hooks"), cd_to_itself.clone()),
+        (user.join(".git/hooks"), format!("cd '{}'", outside.display())),
+        (shared, cd_to_itself.clone()),
+        (shared_repo, cd_to_itself),
+    ] {
+        write_hook(&hooks.join("pre-commit"), &first, &launch);
+        plain_git(&user, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        for (content, commit) in [
+            ("SECRET", &["commit", "-qm", "staged"][..]), ("SECRET", &["commit", "-qam", "all"]), ("SECRET", &["commit", "-qm", "named", "a"]),
+            ("fine", &["commit", "-qm", "staged"]), ("fine", &["commit", "-qam", "all"]),
+        ] {
+            let at = format!("{} {first:?} {commit:?} {content}", hooks.display());
+            fs::write(user.join("a"), &at).unwrap();
+            if commit.contains(&"staged") {
+                plain_git(&user, &["add", "a"]);
+            }
+            let out = plain_git_output(&user, commit);
+            assert_eq!(out.status.success(), content == "fine", "{at}: {}", String::from_utf8_lossy(&out.stderr));
+            if out.status.success() {
+                assert_eq!(fs::read_to_string(&seen).unwrap_or_else(|e| panic!("{at}: {e}")), "\n", "{at}");
+                fs::remove_file(&seen).unwrap();
+            }
+            plain_git(&user, &["reset", "-q", "--hard"]);
+        }
+    }
+}
+
+/// Real hooks of an ordinary clone and of a linked worktree. Why: #3457.
+#[test]
+fn a_mission_from_a_pre_commit_hook_sees_what_the_commit_holds_in_the_users_work_tree_only() {
+    let (home, flows, root) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let root = root.path().canonicalize().unwrap();
+    let (user, linked, other) = (root.join("user"), root.join("linked"), root.join("other"));
+    for repo in [&user, &other] {
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        plain_git(repo, &["init", "-q", "-b", "main"]);
+        for file in ["a", "c", "sub/b"] {
+            fs::write(repo.join(file), "one\n").unwrap();
+        }
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "one"]);
+    }
+    plain_git(&user, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    fs::write(other.join("c"), "two\n").unwrap();
+
+    let configs = home.path().join("mission-configs");
+    fs::create_dir_all(&configs).unwrap();
+    let hook = user.join(".git/hooks/pre-commit");
+    write_hook(&hook, "", &hook_launch(home.path(), flows.path()));
+
+    for (mine, another) in [(&user, &linked), (&linked, &user)] {
+        let places = [
+            ("none", None), ("dot", Some(".".into())), ("top", Some(mine.clone())), ("sub", Some(mine.join("sub"))),
+            ("other", Some(other.clone())), ("tree", Some(another.clone())),
+        ];
+        let tasks: Vec<_> = places.iter().map(|(name, cwd)| {
+            let sees = format!(
+                "echo $(git rev-parse --show-toplevel): $(git diff --cached --name-only) - $(git diff --name-only) > '{}'",
+                home.path().join(name).display()
+            );
+            let mut config = serde_json::json!({ "command": sees });
+            if let Some(cwd) = cwd {
+                config["cwd"] = cwd.to_str().unwrap().into();
+            }
+            serde_json::json!({ "id": name, "steps": [{ "id": format!("{name}-step"), "kind": "procedural.shell", "config": config }] })
+        }).collect();
+        let config = serde_json::json!({ "id": "hook", "name": "Hook", "schema_version": "2.3", "phases": [{ "id": "p", "tasks": tasks }] });
+        fs::write(configs.join("hook.json"), config.to_string()).unwrap();
+
+        for (commit, held, left) in [
+            (&["commit", "-qm", "staged"][..], "a", "c sub/b"),
+            (&["commit", "-qm", "named", "sub/b"], "sub/b", "c"),
+            (&["commit", "-qam", "all"], "c", ""),
+        ] {
+            if held == "a" {
+                for file in ["a", "c", "sub/b"] {
+                    fs::write(mine.join(file), format!("{}\n", mine.display())).unwrap();
+                }
+                plain_git(mine, &["add", "a"]);
+            }
+            plain_git(mine, commit);
+            let seen = |name: &str| fs::read_to_string(home.path().join(name)).unwrap().trim_end().trim_end_matches(" -").to_string();
+            let mine_is = format!("{}: {held} - {left}", mine.display()).trim_end_matches(" - ").to_string();
+            for name in ["none", "dot", "top", "sub"] {
+                assert_eq!(seen(name), mine_is, "{name}, {commit:?}");
+                fs::remove_file(home.path().join(name)).unwrap();
+            }
+            assert_eq!(seen("other"), format!("{}: - c", other.display()), "{commit:?}");
+            assert_eq!(seen("tree"), format!("{}:", another.display()), "{commit:?}");
+        }
+    }
 }
 
 #[test]

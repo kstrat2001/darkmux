@@ -192,7 +192,7 @@ fn spawn_and_poll(cmd: Command, timeout: Duration, cap: usize) -> (Bounded, Outp
 /// No drains when nothing was spawned.
 fn spawn_and_watch(mut cmd: Command, timeout: Duration, cap: usize) -> ((Bounded, OutputCut), Option<Drains>) {
     pipe_into_own_group(&mut cmd);
-    let mut child = match cmd.spawn() {
+    let mut child = match in_its_own_repository(&mut cmd).and_then(|()| cmd.spawn()) {
         Ok(c) => c,
         Err(e) => return ((Bounded::SpawnFailed(e), OutputCut::default()), None),
     };
@@ -205,6 +205,15 @@ fn spawn_and_watch(mut cmd: Command, timeout: Duration, cap: usize) -> ((Bounded
     let outcome = poll_child(&mut child, pid, timeout, &drains);
     darkmux_types::child_registry::deregister(pid);
     (outcome, Some(drains))
+}
+
+/// A command without a directory runs where darkmux was started, in the repository a git hook or alias named.
+/// Why: #3457.
+fn in_its_own_repository(cmd: &mut Command) -> std::io::Result<()> {
+    match cmd.get_current_dir().map(std::path::Path::to_owned) {
+        Some(dir) => darkmux_types::host_git::work_in(cmd, &dir),
+        None => Ok(()),
+    }
 }
 
 fn pipe_into_own_group(cmd: &mut Command) {

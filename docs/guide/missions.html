@@ -320,7 +320,7 @@ darkmux mission launch explain-tests</code></pre>
     <ul>
       <li><strong>Phase:</strong> <code>id</code>, <code>description</code> and <code>tasks</code>. Phases run in list order.</li>
       <li><strong>Task:</strong> <code>id</code>, <code>description</code>, an optional <code>display_name</code> (a short label; <code>id</code> is shown without one), <code>depends_on</code> (ids of other tasks, in this phase or an earlier one), an optional <code>role_id</code> (the role it dispatches), and <code>steps</code>.</li>
-      <li><strong>Step:</strong> <code>id</code>, <code>kind</code> and <code>config</code>. A task's steps run in order. Add <code>"gate": "operator"</code> and darkmux waits for your sign-off before running it; put that on any step that changes something you care about.</li>
+      <li><strong>Step:</strong> <code>id</code>, <code>kind</code> and <code>config</code>. A task's steps run in order. Add <code>"gate": "operator"</code> and darkmux waits for your sign-off before running it; put that on any step that changes something you care about. At the prompt, <code>n</code> declines the step, and Ctrl-C stops the mission, as it does while a step runs: the run reads as aborted and the launch exits 130.</li>
     </ul>
     <p>Any phase, task or step may carry <code>"enabled": false</code>, which leaves it out of the run. No launch flag changes it: edit the config. The run records what was left out and why, and <code>mission status</code> prints the count.</p>
     <p>A task may declare <code>grow</code> to run once per item in a list that a task in an earlier phase wrote. <code>from</code> names that earlier task, whose last output must be the path of a JSON file. darkmux takes the array at <code>items</code> in that file and makes one copy of the task per item, filling in each <code>{{item.field}}</code>:</p>
@@ -344,6 +344,7 @@ darkmux mission launch explain-tests</code></pre>
       <li>So read the file when an input can be large, such as a test log or a diff. When you use the variable, write <code>${DARKMUX_STEP_INPUT_GATHER:?}</code>, which fails the step if it is unset instead of reading as empty.</li>
       <li>A step's own output is cut past 1 MiB: darkmux keeps the first 768 KiB and the last 256 KiB of each stream and notes how much it cut. If yours can be larger, write it to a file and print the path.</li>
     </ul>
+    <p>When a git hook or alias starts darkmux, git names the repository and the index of that commit in variables such as <code>GIT_DIR</code> and <code>GIT_INDEX_FILE</code>. A step in the directory darkmux was started in, or with no directory, gets them all. A step with another <code>cwd</code> or task <code>workdir</code> gets them when git finds the same repository and work tree there. So a pre-commit check sees what the commit holds, also when the hook has moved to another directory first. In any other place the step works in the repository it finds there: another repository, another worktree of the same one, or a submodule. If darkmux cannot tell which repository the variables belong to, the step fails and says why.</p>
     <p>A step whose output was cut, or whose command names an unset variable, is recorded as degraded, so the run is not reported as clean.</p>
 
     <h3>Start from a built-in</h3>

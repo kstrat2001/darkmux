@@ -7,11 +7,15 @@ use darkmux_types::interrupt::{self, MISSION_ABORT};
 use darkmux_types::session_id::RunId;
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const PHASE_ABORT: &str = "darkmux mission abort --phase";
 
 const REREAD: Duration = Duration::from_millis(500);
+
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 pub fn aborted(mission_id: Option<&str>, phase_id: Option<&str>) -> Option<&'static str> {
     let mission_id = mission_id?;
@@ -38,7 +42,8 @@ fn status_is(path: &Path, status: &str) -> bool {
 
 /// A failed execution's terminal, naming the recorded abort that ended it when nothing else is named. Why: #3158.
 pub(crate) fn naming_abort(mut record: FlowRecord) -> FlowRecord {
-    let abort = || aborted(record.mission_id.as_deref(), record.phase_id.as_deref()).or_else(abort_of_this_step);
+    let canceled = || is_canceled().then_some("interrupted");
+    let abort = || aborted(record.mission_id.as_deref(), record.phase_id.as_deref()).or_else(abort_of_this_step).or_else(canceled);
     if let Some(Payload::DispatchError(end)) = &record.payload {
         let stop = end.stop_reason.clone().or_else(|| abort().map(str::to_string));
         record.payload = Some(Payload::DispatchError(DispatchEndPayload { stop_reason: stop, ..end.clone() }));
@@ -115,6 +120,72 @@ pub(crate) fn inherit<T>(scope: Option<Scope>, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+thread_local! {
+    static CALL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// A call on a thread its caller cannot stop is wanted until this drops, as an aborted task drops what it holds.
+/// Why: #3923.
+#[derive(Default)]
+pub struct Wanted(Arc<AtomicBool>);
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Wanted {
+    /// Runs `work` as the call this waits for, on whichever thread that is.
+    pub fn call<T>(&self, work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let dropped = self.0.clone();
+        move || {
+            let _leave = LeaveCall(CALL.replace(Some(dropped)));
+            work()
+        }
+    }
+}
+
+struct LeaveCall(Option<Arc<AtomicBool>>);
+
+impl Drop for LeaveCall {
+    fn drop(&mut self) {
+        CALL.set(self.0.take());
+    }
+}
+
+pub(crate) const CANCELED: &str = "interrupted: its caller canceled it";
+
+pub(crate) fn is_canceled() -> bool {
+    CALL.with_borrow(|c| c.as_ref().is_some_and(|dropped| dropped.load(Ordering::SeqCst)))
+}
+
+/// `interrupt::sleep`, which a canceled call also ends.
+pub(crate) fn sleep(span: Duration) {
+    if CALL.with_borrow(Option::is_none) {
+        interrupt::sleep(span);
+        return;
+    }
+    let until = Instant::now() + span;
+    while !is_canceled() && !interrupt::is_set() && Instant::now() < until {
+        std::thread::sleep(CANCEL_POLL);
+    }
+}
+
+/// Ends `child` once its call is canceled; the caller then reaps it as usual.
+pub(crate) fn kill_if_canceled(child: &mut std::process::Child) {
+    if CALL.with_borrow(Option::is_none) {
+        return;
+    }
+    while matches!(child.try_wait(), Ok(None)) {
+        if is_canceled() {
+            let _ = child.kill();
+            return;
+        }
+        std::thread::sleep(CANCEL_POLL);
+    }
+}
+
 /// Aborted work never starts, and work that ends after the abort is not used, unless the step's kind says otherwise.
 /// Why: #3074, #3763.
 pub(crate) fn run_step<T>(
@@ -145,22 +216,24 @@ pub(crate) fn of_this_step(reason: impl FnOnce(Option<&str>, Option<&str>) -> Op
 }
 
 pub fn is_stopped() -> bool {
-    interrupt::is_set() || abort_of_this_step().is_some()
+    interrupt::is_set() || is_canceled() || abort_of_this_step().is_some()
 }
 
 pub(crate) fn is_stopped_lately() -> bool {
-    interrupt::is_set() || SCOPE.with_borrow_mut(|s| s.as_mut().is_some_and(Scope::abort_lately))
+    interrupt::is_set() || is_canceled() || SCOPE.with_borrow_mut(|s| s.as_mut().is_some_and(Scope::abort_lately))
 }
 
 pub fn interrupted_by() -> String {
     match abort_of_this_step().filter(|_| !interrupt::is_set()) {
         Some(stop) => format!("interrupted by `{stop}`"),
+        None if is_canceled() && !interrupt::is_set() => CANCELED.to_string(),
         None => interrupt::interrupted_by().to_string(),
     }
 }
 
 pub(crate) fn bail_if_stopped(context: &str) -> anyhow::Result<()> {
     interrupt::bail_if_set(context)?;
+    anyhow::ensure!(!is_canceled(), "{CANCELED}: {context}");
     bail_if_aborted(context)
 }
 

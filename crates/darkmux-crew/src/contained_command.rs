@@ -868,6 +868,26 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), Some(Path::new("/tmp/s/tree/pkg")));
     }
 
+    /// Why: #3457.
+    #[test]
+    #[serial_test::serial]
+    fn a_host_run_leaves_the_callers_repository_alone() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{assert_unchanged, enter_a_hook_of, files_under, git, repository_at};
+        let dir = tempfile::TempDir::new().unwrap();
+        let (user, tree) = (dir.path().join("user"), dir.path().join("tree"));
+        repository_at(&user);
+        repository_at(&tree);
+        let before = files_under(&user);
+        enter_a_hook_of(&user);
+
+        let r = Run { command: "git config scratch.key set && git rm -q a.txt", tree: &tree, workdir: "", ..a_run(&[], None) };
+        let ran = run(&Placement::Host, &r, Duration::from_secs(30));
+        assert!(matches!(ran, Ok(Bounded::Finished { success: true, .. })), "{ran:?}");
+        assert_unchanged(&user, &before, "a contained command");
+        assert_eq!((git(&tree, &["config", "scratch.key"]), git(&tree, &["ls-files"])), ("set\n".into(), String::new()));
+    }
+
     #[test]
     fn only_a_started_container_reports_the_commands_exit() {
         let finished = |stdout: &str, stderr: &str| Bounded::Finished {

@@ -182,8 +182,7 @@ fn ensure_fetch_refspecs(mirror_path: &Path, source_id: &str) -> Result<()> {
 
 /// Never used for the pull-heads namespace, which must not persist in `remote.origin.fetch` (#2404).
 fn add_fetch_refspecs(mirror_path: &Path, source_id: &str, specs: &[&str]) -> Result<()> {
-    let existing = Command::new("git")
-        .current_dir(mirror_path)
+    let existing = git(Some(mirror_path))
         .args(["config", "--get-all", "remote.origin.fetch"])
         .output()
         .with_context(|| format!("reading fetch refspecs for source '{source_id}'"))?;
@@ -345,8 +344,7 @@ fn fetch_mirror(source: &SourceSpec, mirror_path: &Path) -> Result<()> {
 fn resolve_ref_sha(source: &SourceSpec, mirror_path: &Path, fetch: bool) -> Result<String> {
     let git_ref = source.resolved_ref();
     let rev_parse_ref = || -> Result<std::process::Output> {
-        Command::new("git")
-            .current_dir(mirror_path)
+        git(Some(mirror_path))
             // `--end-of-options`, not `--`: after `--` rev-parse reads a path and breaks every valid ref.
             .args(["rev-parse", "--verify", "--end-of-options", &format!("{git_ref}^{{commit}}")])
             .output()
@@ -425,8 +423,7 @@ impl Checkout<'_> {
         }
         // A prior checkout may be read-only: restore write access before the removal needs it.
         make_tree_writable(self.tree_path)?;
-        let _ = Command::new("git")
-            .current_dir(self.mirror_path)
+        let _ = git(Some(self.mirror_path))
             .args(["worktree", "remove", "--force", "--", &self.tree_path.to_string_lossy()])
             .output();
         if self.tree_path.exists() {
@@ -698,7 +695,7 @@ fn prune_mirror_worktree_lists(mirror_root: &Path) {
     for m in mirrors.flatten() {
         let path = m.path();
         if path.extension().is_some_and(|e| e == "git") && path.is_dir() {
-            let _ = Command::new("git").current_dir(&path).args(["worktree", "prune"]).output();
+            let _ = git(Some(&path)).args(["worktree", "prune"]).output();
         }
     }
 }
@@ -707,8 +704,7 @@ fn prune_mirror_worktree_lists(mirror_root: &Path) {
 /// directory from reporting the HEAD of a repository above it.
 pub fn tree_head(tree: &Path) -> Option<String> {
     let ceiling = tree.parent().unwrap_or(tree);
-    let out = Command::new("git")
-        .current_dir(tree)
+    let out = git(Some(tree))
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
@@ -724,7 +720,7 @@ pub fn tree_head(tree: &Path) -> Option<String> {
 /// unproven answers `false`.
 fn tree_is_reusable(tree_path: &Path, mirror_path: &Path, sha: &str) -> bool {
     let git = |args: &[&str]| -> Option<String> {
-        let out = Command::new("git").current_dir(tree_path).args(args).output().ok()?;
+        let out = git(Some(tree_path)).args(args).output().ok()?;
         if !out.status.success() {
             return None;
         }
@@ -747,43 +743,38 @@ fn tree_is_reusable(tree_path: &Path, mirror_path: &Path, sha: &str) -> bool {
 }
 
 fn mirror_defect(mirror_path: &Path, origin: &str) -> Option<String> {
-    match Command::new("git")
-        .current_dir(mirror_path)
-        .args(["rev-parse", "--is-bare-repository"])
-        .output()
-    {
+    let ask = |args: &[&str]| git(Some(mirror_path)).args(args).output();
+    not_a_bare_repository(ask(&["rev-parse", "--is-bare-repository"]))
+        .or_else(|| wrong_origin(&configured_origin(ask(&["config", "--get", "remote.origin.url"])), origin))
+}
+
+fn not_a_bare_repository(asked: std::io::Result<Output>) -> Option<String> {
+    match asked {
         Ok(out) if out.status.success() => {
             let answer = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if answer != "true" {
-                return Some(format!(
-                    "it is not a bare repository (git rev-parse --is-bare-repository said '{answer}')"
-                ));
-            }
+            (answer != "true").then(|| {
+                format!("it is not a bare repository (git rev-parse --is-bare-repository said '{answer}')")
+            })
         }
-        Ok(out) => {
-            return Some(format!(
-                "git cannot read it as a repository ({})",
-                stderr_of(&out).replace('\n', " ")
-            ))
-        }
-        Err(e) => return Some(format!("git rev-parse could not run against it ({e})")),
+        Ok(out) => Some(format!("git cannot read it as a repository ({})", stderr_of(&out).replace('\n', " "))),
+        Err(e) => Some(format!("git rev-parse could not run against it ({e})")),
     }
+}
 
-    let configured = match Command::new("git")
-        .current_dir(mirror_path)
-        .args(["config", "--get", "remote.origin.url"])
-        .output()
-    {
+/// Empty when none is set.
+fn configured_origin(asked: std::io::Result<Output>) -> String {
+    match asked {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => String::new(),
-    };
-    if !same_origin(&configured, origin) {
-        let shown = if configured.is_empty() { "<unset>" } else { configured.as_str() };
-        return Some(format!(
-            "its remote.origin.url is '{shown}', not this spec's origin '{origin}'"
-        ));
     }
-    None
+}
+
+fn wrong_origin(configured: &str, origin: &str) -> Option<String> {
+    if same_origin(configured, origin) {
+        return None;
+    }
+    let shown = if configured.is_empty() { "<unset>" } else { configured };
+    Some(format!("its remote.origin.url is '{shown}', not this spec's origin '{origin}'"))
 }
 
 /// Exact string first, then canonical paths when both are local (decisive: `/a/repo` is not `/a/repo.git`), then
@@ -900,12 +891,17 @@ fn assert_direct_child(parent: &Path, child: &Path, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_git(cwd: Option<&Path>, args: &[&str], context: &str) -> Result<Output> {
-    let mut cmd = Command::new("git");
+/// Every git call here: the operator's own credential helper and ssh command, never their repository. Why: #3457.
+fn git(cwd: Option<&Path>) -> Command {
+    let mut cmd = darkmux_types::host_git::operator_git();
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd
+    cmd
+}
+
+fn run_git(cwd: Option<&Path>, args: &[&str], context: &str) -> Result<Output> {
+    let out = git(cwd)
         .args(args)
         .output()
         .with_context(|| format!("running `git {}` ({context})", args.join(" ")))?;
@@ -1096,6 +1092,7 @@ mod tests {
             );
         };
         run(&["init", "-q", "-b", "main"]);
+        run(&["config", "maintenance.auto", "false"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "test"]);
         fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
@@ -1135,6 +1132,56 @@ mod tests {
             assert!(victim.path().join("app/precious.txt").exists(), "{linked}: the link target was deleted into");
             assert_eq!(fs::read_dir(victim.path()).unwrap().count(), 1, "{linked}: the link target was written into");
         }
+    }
+
+    /// Why: #3457.
+    #[test]
+    #[serial_test::serial]
+    fn a_run_started_from_a_git_hook_or_alias_leaves_the_users_repository_alone() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{assert_unchanged, env_of_a_hook_in, files_under};
+        let source = init_source_repo();
+        let user = init_source_repo();
+        fs::write(user.path().join("unpushed.txt"), "mine\n").unwrap();
+        let want = tree_head(source.path()).unwrap();
+        let workdir = TempDir::new().unwrap();
+        let spec = spec_for("hooked", workdir.path(), source.path(), "main");
+        let before = files_under(user.path());
+
+        // A receiving repository's hook has the last two.
+        let receiving = [("GIT_NAMESPACE", "team".into()), ("GIT_QUARANTINE_PATH", user.path().join(".git/objects/q"))];
+        for (var, value) in env_of_a_hook_in(user.path()).into_iter().chain(receiving) {
+            // SAFETY: serial, in a process of its own.
+            unsafe { std::env::set_var(var, value) };
+        }
+        // The second clears a tree that is no longer pristine, and fetches.
+        for run in ["clone", "fetch"] {
+            let made = materialize(&spec, RW).unwrap_or_else(|e| panic!("{run}: {e:#}"));
+            assert_eq!(made.sources[0].sha, want, "{run}: resolved in the source, not in the user's repository");
+            assert_eq!(tree_head(&made.sources[0].tree).as_deref(), Some(want.as_str()), "{run}");
+            assert_unchanged(user.path(), &before, run);
+            fs::write(made.sources[0].tree.join("a.txt"), "edited\n").unwrap();
+        }
+        let mirrors: Vec<_> = fs::read_dir(workdir.path().join("mirror")).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(mirrors, ["app.git"], "the mirror was not set aside as another repository's");
+    }
+
+    /// Why: #3457.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_clone_still_signs_in_with_the_operators_own_ssh_command() {
+        darkmux_types::run_in_own_process!();
+        let workdir = TempDir::new().unwrap();
+        let asked = workdir.path().join("asked");
+        // SAFETY: serial, in a process of its own.
+        unsafe { std::env::set_var("GIT_SSH_COMMAND", format!("echo \"$@\" > '{}'; false", asked.display())) };
+        let mut spec = spec_for("ssh", workdir.path(), Path::new("/unused"), "main");
+        spec.sources[0].path = None;
+        spec.sources[0].git = Some("git@host.invalid:me/app.git".to_string());
+        materialize(&spec, RW).expect_err("the ssh command fails");
+        let asked = fs::read_to_string(&asked).expect("git ran the operator's ssh command");
+        assert!(asked.contains("git@host.invalid"), "{asked}");
     }
 
     /// A failed restore panics: a deleted cwd would fail every later test in this binary.
@@ -2056,6 +2103,46 @@ mod tests {
             "nothing may be quarantined when no re-clone can follow: {:?}",
             corrupt_siblings(workdir.path())
         );
+    }
+
+    #[test]
+    fn a_mirror_forgets_a_worktree_whose_directory_is_gone_and_other_directories_are_left_alone() {
+        use darkmux_types::host_git::fixture::{git, repository_at};
+        let root = tempfile::TempDir::new().unwrap();
+        let [mirror, not_a_mirror] = ["app.git", "app"].map(|name| root.path().join(name));
+        let listed = |repo: &Path| git(repo, &["worktree", "list"]).lines().count();
+        for repo in [&mirror, &not_a_mirror] {
+            repository_at(repo);
+            let gone = root.path().join("gone");
+            git(repo, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+            fs::remove_dir_all(gone).unwrap();
+        }
+        assert_eq!((listed(&mirror), listed(&not_a_mirror)), (2, 2));
+        prune_mirror_worktree_lists(root.path());
+        assert_eq!((listed(&mirror), listed(&not_a_mirror)), (1, 2));
+    }
+
+    #[test]
+    fn a_mirror_is_judged_by_what_git_answered() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let said = |code: i32, stdout: &str, stderr: &str| {
+            Ok(Output { status: std::process::ExitStatus::from_raw(code << 8), stdout: stdout.into(), stderr: stderr.into() })
+        };
+        let gone = || Err(std::io::Error::other("no git"));
+        assert_eq!(not_a_bare_repository(said(0, "true\n", "")), None);
+        for (answer, want) in [
+            (said(0, "false\n", ""), "it is not a bare repository (git rev-parse --is-bare-repository said 'false')"),
+            (said(128, "", "fatal: a\nb\n"), "git cannot read it as a repository (fatal: a b)"),
+            (gone(), "git rev-parse could not run against it (no git)"),
+        ] {
+            assert_eq!(not_a_bare_repository(answer).as_deref(), Some(want));
+        }
+        let origins = [said(0, "/a/repo\n", ""), said(1, "", ""), gone()].map(configured_origin);
+        assert_eq!(origins, ["/a/repo", "", ""]);
+        assert_eq!(wrong_origin("https://example.com/r", "https://example.com/r.git"), None);
+        let shown = |configured: &str| wrong_origin(configured, "https://example.com/r").unwrap();
+        assert_eq!(shown(""), "its remote.origin.url is '<unset>', not this spec's origin 'https://example.com/r'");
+        assert_eq!(shown("/other"), "its remote.origin.url is '/other', not this spec's origin 'https://example.com/r'");
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub fn external_bundles(cmd: &str, worktree: Option<&Path>, diff_path: &Path) ->
     let mut c = Command::new(cmd);
     if let Some(wt) = worktree {
         c.args(["--worktree", &wt.display().to_string()]);
+        darkmux_types::host_git::work_in(&mut c, wt).with_context(|| format!("running external bundler `{cmd}`"))?;
     }
     c.args(["--diff", &diff_path.display().to_string()]);
     let output = c
@@ -107,6 +108,28 @@ EOF
         let set = external_bundles(script.to_str().unwrap(), Some(dir.path()), &diff_path).unwrap();
         assert_eq!(set.bundles.len(), 1);
         assert_eq!(set.bundles[0].id, "foo@src/a.ts");
+    }
+
+    /// Why: #3457.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_bundler_reads_the_worktree_it_is_given_not_the_callers_repository() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{enter_a_hook_of, repository_at};
+        let dir = TempDir::new().unwrap();
+        let (user, worktree) = (dir.path().join("user"), dir.path().join("worktree"));
+        repository_at(&user);
+        repository_at(&worktree);
+        let script = write_stub_script(
+            dir.path(),
+            "git-bundler.sh",
+            r#"printf '{"bundles":[{"id":"%s","code":[{"path":"a.txt","start":1,"end":1}],"facts":[],"fact_family":"f"}]}' "$(git -C "$2" rev-parse --absolute-git-dir)"
+"#,
+        );
+        enter_a_hook_of(&user);
+        let set = external_bundles(script.to_str().unwrap(), Some(&worktree), &dir.path().join("d.diff")).unwrap();
+        assert_eq!(set.bundles[0].id, worktree.canonicalize().unwrap().join(".git").to_str().unwrap());
     }
 
     #[cfg(unix)]

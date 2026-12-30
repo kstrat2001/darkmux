@@ -4,12 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// After a commit git may still tidy the repository in the background, which a before-and-after comparison would see.
+pub const NO_MAINTENANCE: [&str; 2] = ["-c", "maintenance.auto=false"];
+
 /// Fixture git, not [`super::HostGit`]: identity rides on the command line; hooks and signing are off.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always"])
         .args(["-c", "init.defaultBranch=main", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+        .args(NO_MAINTENANCE)
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
@@ -18,6 +22,52 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .expect("git runs");
     assert!(out.status.success(), "git {args:?} in {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// What git exports to a hook of a commit made in a linked worktree, naming the repository at `repo`.
+pub fn env_of_a_hook_in(repo: &Path) -> [(&'static str, PathBuf); 2] {
+    [("GIT_DIR", repo.join(".git")), ("GIT_INDEX_FILE", repo.join(".git/index"))]
+}
+
+/// A repository at `dir` on `main`, with one commit.
+pub fn repository_at(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "one"]);
+}
+
+/// As when a hook of `repo` started darkmux. The caller must be a test in a process of its own.
+pub fn enter_a_hook_of(repo: &Path) {
+    for (var, value) in env_of_a_hook_in(repo) {
+        // SAFETY: the caller's process runs nothing else.
+        unsafe { std::env::set_var(var, value) };
+    }
+}
+
+/// Every file under `dir` with its bytes.
+pub fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            found.insert(path, bytes);
+        }
+    }
+    found
+}
+
+/// `before` is [`files_under`] `dir` from before the run.
+#[track_caller]
+pub fn assert_unchanged(dir: &Path, before: &std::collections::BTreeMap<PathBuf, Vec<u8>>, run: &str) {
+    let after = files_under(dir);
+    let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let changed: Vec<_> = paths.into_iter().filter(|path| before.get(*path) != after.get(*path)).collect();
+    assert!(changed.is_empty(), "{run}: the caller's repository changed: {changed:?}");
 }
 
 /// How the run leaves the tracked file `a.txt`.

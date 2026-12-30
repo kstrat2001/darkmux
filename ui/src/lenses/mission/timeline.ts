@@ -179,6 +179,9 @@ export function phaseElapsed(tasks: readonly GraphNode[], metrics: MetricsMap, n
   return first && end ? { ms: Math.max(0, end - first), running: open } : null;
 }
 
+/** Whether nothing waits on `n` any more. */
+const isFinished = (n: GraphNode): boolean => n.finished === true || n.status === "complete";
+
 /** The phase→task grouping half of `renderMissionTimeline` — mission-graph.html.
  * Returns the plain data shape `MissionTimelineView.tsx` maps to DOM;
  * per-step metric shaping (`stepMeterFor`) is folded in here so the view
@@ -186,11 +189,8 @@ export function phaseElapsed(tasks: readonly GraphNode[], metrics: MetricsMap, n
  * phase nodes gets one implicit "tasks" section, matching legacy. */
 export function groupTimeline(nodes: GraphNode[], edges: GraphEdge[], metrics: MetricsMap, now: number, stepPhases: StepPhases = NO_STEP_PHASES): TimelinePhase[] {
   const nodeLabel: Record<string, string> = {};
-  const nodeStatus: Record<string, string> = {};
-  for (const n of nodes) {
-    nodeLabel[n.id] = n.label;
-    nodeStatus[n.id] = n.status;
-  }
+  for (const n of nodes) nodeLabel[n.id] = n.label;
+  const finished = new Set(nodes.filter(isFinished).map((n) => n.id));
 
   // (#2315/#2343) A `depends_on` edge whose source has already read
   // "complete" is a satisfied dependency, not a reason the target is
@@ -208,7 +208,7 @@ export function groupTimeline(nodes: GraphNode[], edges: GraphEdge[], metrics: M
   const waitsOn: Record<string, string[]> = {};
   for (const e of edges) {
     if (e.kind !== "depends_on") continue;
-    if (nodeStatus[e.source] === "complete") continue;
+    if (finished.has(e.source)) continue;
     (waitsOn[e.target] = waitsOn[e.target] || []).push(nodeLabel[e.source] || e.source);
   }
 

@@ -492,7 +492,11 @@ pub fn run_step_graph(
                     .unwrap_or_else(|| synthetic_task(&step_snapshot));
                 let facts = step_inputs(run, &step_snapshot, &task_snapshot, tasks, steps);
                 // (#1684) Stamped after `resolve_gate` returns, which can block for minutes.
-                match crate::gate::resolve_gate(&step_snapshot, &facts, gate.as_deref_mut()) {
+                let needs = needed_phases(&task_snapshot, tasks);
+                let decision = crate::step_stop::within_needing(run, &task_snapshot.phase_id, &needs, || {
+                    crate::gate::resolve_gate(&step_snapshot, &facts, gate.as_deref_mut())
+                });
+                match decision {
                     None | Some(crate::gate::GateDecision::Approved) => approved.push(id),
                     Some(crate::gate::GateDecision::Declined { reason }) => {
                         apply_step_terminal(

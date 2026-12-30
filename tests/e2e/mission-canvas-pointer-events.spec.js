@@ -152,7 +152,7 @@ test('canvas step rows stay hit-testable across the periodic clock-driven rebuil
   // navigation is the concrete behavior an operator experiences.
   const targetRow = page.locator('.mnode .mn-step-row').filter({ hasText: 'Unit 0' });
   await targetRow.click({ timeout: 5000 });
-  await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#dispatch=unit-session-0&dispatch.mission=${MISSION_ID}`);
+  await expect.poll(() => page.evaluate(() => location.hash)).toBe(`#dispatch=unit-session-0&dispatch.mission=${MISSION_ID}&dispatch.step=step-0`);
 
   expect(pageErrors).toEqual([]);
 });

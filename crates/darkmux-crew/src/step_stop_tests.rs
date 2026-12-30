@@ -179,3 +179,42 @@ fn a_budget_wait_in_a_run_of_its_own_ends_with_the_phase_of_the_step_that_made_i
     assert_eq!(why("p1").as_deref(), Some("phase `p1` of mission `m-stop` is abandoned"));
     assert_eq!((why("p2"), LiveEnv.stop_reason(&caller)), (None, None));
 }
+
+/// Another call's cancel, or this one's once it returned, stops nothing here. Why: #3923.
+#[test]
+#[serial_test::serial]
+fn a_dropped_wait_stops_its_own_call_only() {
+    let _state = IsolatedState::new();
+    let (canceled, wanted) = (Wanted::default(), Wanted::default());
+    let read = || {
+        let run = run();
+        let session = crate::test_session("n");
+        let execution = darkmux_types::execution_id::ExecutionId::mint();
+        let caller = crate::budget::BudgetCaller {
+            role_id: None, session: &session, execution: &execution, model: None, phase_id: None, profiles_file: None,
+        };
+        let budget = crate::budget::BudgetEnv::stop_reason(&crate::budget::LiveEnv, &caller);
+        let failed = darkmux_flow::Payload::DispatchError(DispatchEndPayload::new(0));
+        let ended = crate::dispatch::build_dispatch_record(
+            darkmux_flow::Level::Info, "r", &session, &execution, None, None, failed,
+        );
+        let Some(Payload::DispatchError(end)) = ended.payload else { panic!("a terminal") };
+        within(&run, "p1", || (is_stopped(), is_stopped_lately(), bail_if_stopped("x").is_err(), budget.is_some(), end.stop_reason))
+    };
+    let goes_on = (false, false, false, false, None);
+    let (of_canceled, of_wanted) = (canceled.call(read), wanted.call(read));
+    let panics = canceled.call(|| panic!("the call failed"));
+    drop(canceled);
+    assert_eq!(of_canceled(), (true, true, true, true, Some("interrupted".to_string())));
+    assert_eq!(of_wanted(), goes_on);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(panics));
+    assert_eq!(read(), goes_on, "the thread is reused");
+}
+
+#[test]
+fn a_canceled_call_says_so() {
+    let wanted = Wanted::default();
+    let said = wanted.call(interrupted_by);
+    drop(wanted);
+    assert_eq!(said(), CANCELED);
+}

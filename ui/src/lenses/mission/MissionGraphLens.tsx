@@ -60,6 +60,7 @@ import { clkhm, fmtElapsed } from "../../lib/format";
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient, skipToken } from "@tanstack/react-query";
 import { fetchJson, type FetchResult } from "../../lib/fetcher";
+import { stepsWithFailedWork } from "../../lib/executions";
 import { missionRowOf } from "../../lib/lifecycle";
 import { lastKnownChip, runChip } from "../runs/format";
 import type { Run } from "../../types/generated/Run";
@@ -88,6 +89,7 @@ import {
   type StepHeaderField,
   missionSpan,
   shownGraph,
+  withFailedSteps,
 } from "./graph";
 import { initMinimap, isNarrowViewport, persistMinimap, timelineActive } from "./timeline";
 import { byReceiveOrder, byTime, ingest, stepIdOf, type NormRecord } from "../../lib/ingest";
@@ -587,7 +589,7 @@ export function MissionGraphLens({
 
   const graph = useMemo(() => {
     if (!baseGraph || !idx) return null;
-    return foldFlowRecords(baseGraph, ascendingRecords, idx, missionId);
+    return withFailedSteps(foldFlowRecords(baseGraph, ascendingRecords, idx, missionId), stepsWithFailedWork(ascendingRecords, missionId));
   }, [baseGraph, idx, ascendingRecords, missionId]);
 
   const metrics: MetricsMap = useMemo(() => {

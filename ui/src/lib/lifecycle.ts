@@ -63,6 +63,11 @@
  *    panel run's does not); its executions do. Its activity and
  *    its waits are its mission's other runs' too, so it is in flight while
  *    any of them is.
+ * 7. Several executions as one unit: in flight while any is, else its worst
+ *    ending (`lifecycleOfAll`). Under a step's own bookend (`underStep`): a
+ *    `step.error` is an error; a `step.complete` completes what recorded no
+ *    ending; after a `step.start` the step goes on past an execution's own
+ *    result, never past a stop, its mission's end or its session's.
  */
 
 import { ACTION, byTime, isAsOf, isAtOrAfter, isBookendStart, isBookendTerminal, isExecutionAction, endPayloadOf, latestByTime, payloadOf, recordsAsOf, type NormAction, type NormRecord } from "./ingest";
@@ -476,6 +481,85 @@ export const isRunning = (l: Lifecycle): boolean => l.phase === "open" || l.phas
 export function endMs(l: Lifecycle, asOf: number): number | null {
   if (isRunning(l)) return asOf;
   return l.close?.atMs ?? l.lastActivityMs;
+}
+
+/** How bad an ending is, worst last (rule 7). */
+const RANK = { complete: 0, degraded: 1, error: 2, unended: 3, aborted: 4, inFlight: 5 } as const;
+
+function rankOf(l: Lifecycle): number {
+  const s = toRunState(l);
+  if (s.status === "running") return RANK.inFlight;
+  if (s.status === "abandoned") return s.abandonReason === "aborted" ? RANK.aborted : RANK.unended;
+  return s.status === "error" ? RANK.error : s.status === "degraded" ? RANK.degraded : RANK.complete;
+}
+
+/** Several executions' lifecycles as one (rule 7): some failed is degraded, all
+ *  failed is an error. `ls` must not be empty; one is itself. */
+export function lifecycleOfAll(ls: readonly Lifecycle[]): Lifecycle {
+  if (ls.length === 1) return ls[0];
+  const worst = ls.reduce((w, l) => (rankOf(l) > rankOf(w) ? l : w));
+  const partial = rankOf(worst) === RANK.error && ls.some((l) => rankOf(l) < RANK.error);
+  const starts = ls.flatMap((l) => l.startMs ?? []);
+  return {
+    phase: worst.phase,
+    startMs: starts.length ? starts.reduce((a, b) => Math.min(a, b)) : null,
+    lastActivityMs: maxOf(ls.map((l) => l.lastActivityMs)),
+    close: worst.close && {
+      ...worst.close,
+      edge: partial ? { kind: "degraded" } : worst.close.edge,
+      atMs: maxOf(ls.map((l) => l.close?.atMs ?? null)),
+    },
+    waitUntilMs: worst.waitUntilMs,
+  };
+}
+
+/** `l` closed by its step's bookend, on its own terminal's figures. */
+function closedByStep(l: Lifecycle, bookend: NormRecord, edge: CloseEdge): Lifecycle {
+  return { ...l, phase: "closed", waitUntilMs: null, close: { edge, atMs: bookend.tMs, skewed: l.close?.skewed ?? false, record: l.close?.record ?? bookend } };
+}
+
+/** The edges of an execution that ran to its own result. */
+const OWN_ENDINGS: ReadonlySet<CloseEdge["kind"]> = new Set(["complete", "degraded", "error"]);
+
+/** An execution that recorded no ending: a completed step had its result. */
+const leftNoEnding = (l: Lifecycle): boolean => l.phase !== "closed" || l.close?.edge.kind === "session_end";
+
+/** The edge of a step cut short by `stop`, its mission's or its session's end:
+ *  what that says of the stop, never of the step's work. */
+function cutShortEdge(stop: NormRecord): CloseEdge {
+  const edge = closeEdgeOf(stop);
+  return !edge || OWN_ENDINGS.has(edge.kind) ? { kind: "session_end" } : edge;
+}
+
+/** Whether a step whose latest bookend is `start` is going again after `l`
+ *  closed: an execution's result does not end its step, a stop does. */
+const goesOn = (close: Close, start: NormRecord): boolean => OWN_ENDINGS.has(close.edge.kind) || (start.tMs ?? 0) > (close.atMs ?? 0);
+
+/** `l` under its step's error, which says no more than that it failed: its
+ *  execution's own error says how. */
+function underStepError(l: Lifecycle, bookend: NormRecord): Lifecycle {
+  const edge = terminalErrorEdge(bookend);
+  return closedByStep(l, bookend, edge.kind === "error" && l.close?.edge.kind === "error" ? l.close.edge : edge);
+}
+
+/** `l` under its step's start: a closed one the step went on from is in
+ *  flight until its mission or its session ends, or it goes quiet. */
+function underStepStart(l: Lifecycle, bookend: NormRecord, stops: readonly NormRecord[], asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
+  if (l.close && !goesOn(l.close, bookend)) return l;
+  const stop = stops.find((r) => isAtOrAfter(r, bookend.tMs ?? 0));
+  if (stop) return closedByStep(l, stop, cutShortEdge(stop));
+  if (!l.close) return l;
+  const lastActivityMs = maxOf([l.lastActivityMs, bookend.tMs]);
+  return { ...l, lastActivityMs, close: null, phase: held || !isStale(lastActivityMs, asOf, policy) ? "open" : "stale" };
+}
+
+/** A step's executions as one under its own latest bookend (rule 7). `stops`:
+ *  the ends of its mission and its session, time order. */
+export function underStep(ls: readonly Lifecycle[], bookend: NormRecord | undefined, stops: readonly NormRecord[], asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
+  if (bookend?.action === ACTION.StepComplete) return lifecycleOfAll(ls.map((l) => (leftNoEnding(l) ? closedByStep(l, bookend, { kind: "complete" }) : l)));
+  const l = lifecycleOfAll(ls);
+  if (bookend?.action === ACTION.StepError) return underStepError(l, bookend);
+  return bookend?.action === ACTION.StepStart ? underStepStart(l, bookend, stops, asOf, policy, held) : l;
 }
 
 function closedState(edge: CloseEdge): RunState {

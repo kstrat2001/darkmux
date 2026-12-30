@@ -45,7 +45,7 @@ import { useEventLogRecords } from "./hooks/useEventLogRecords";
 import type { MachineSpecsResponse } from "./types/generated/MachineSpecsResponse";
 import type { Route } from "./lib/route";
 import { ACTION, ingest, type NormRecord } from "./lib/ingest";
-import { DEFAULT_POLICY, lifecycleAt, recordedWallMs } from "./lib/lifecycle";
+import { pageWallMs } from "./lib/executions";
 import { sessionRun } from "./lib/runRef";
 import type { FlowRecordsResponse } from "./types/generated/FlowRecordsResponse";
 
@@ -132,10 +132,11 @@ const EMPTY_FLOW_RECORDS: NormRecord[] = [];
  * second-precision, so recomputing "elapsed" from bookend timestamps could
  * disagree with the run detail by up to a second: two clocks describing the
  * same run differently, which is what this exists to stop. `null` while the
- * run has no dispatch terminal. */
-function terminalWallMs(records: NormRecord[], sessionId: string): number | null {
-  const run = sessionRun(records, sessionId, Infinity);
-  return run ? recordedWallMs(lifecycleAt(run, Infinity, DEFAULT_POLICY).close) : null;
+ * run has no dispatch terminal, and on a page of several executions. */
+function terminalWallMs(records: NormRecord[], route: Route): number | null {
+  if (route.kind !== "dispatch") return null;
+  const run = sessionRun(records, route.dispatchId, Infinity);
+  return run && pageWallMs(records, run, route.stepId ?? null);
 }
 
 /** (#2284) What the shell knows about a daemon dispatch route's subject.
@@ -373,7 +374,7 @@ export function App() {
   // where the playhead currently sits, so `t - tMin` is what's meaningful
   // there — the readout only prefers `wall_ms` at rest.
   const isFocusAtRest = !(transport.scrubbed && transport.t < transport.tMax);
-  const dispatchTerminalWallMs = playbackFocus.kind === "dispatch" && isFocusAtRest ? terminalWallMs(playbackFocus.records, playbackFocus.sessionId) : null;
+  const dispatchTerminalWallMs = isFocusAtRest ? terminalWallMs(dispatchFocusRecords, route) : null;
   // Lenses and the log scope to the playhead only once it has MOVED
   // (`transport.scrubbed`): at rest the playhead is the loaded day's end,
   // which can sit before the end of a run that crossed midnight, and the
@@ -430,7 +431,7 @@ export function App() {
       if (stepId) {
         const dispatchId = stepDispatchSessions(missionRecordsRef.current, route.missionId)[stepId];
         if (dispatchId) {
-          location.hash = dispatchHash(dispatchId, route.missionId);
+          location.hash = dispatchHash(dispatchId, route.missionId, stepId);
           return;
         }
       }
@@ -1130,7 +1131,7 @@ function renderRoute(
       // Packet 4: a real fetch to /flow-dispatch/<id> — see SessionReplay's
       // own doc for why the RENDER (not the fetch) is still a not-ported
       // notice.
-      return <SessionReplay sessionId={route.dispatchId} missionId={route.missionId} playhead={playhead} connected={connected} lastContactMs={routeLastContactMs} viewerUid={localUid} />;
+      return <SessionReplay sessionId={route.dispatchId} missionId={route.missionId} stepId={route.stepId} playhead={playhead} connected={connected} lastContactMs={routeLastContactMs} viewerUid={localUid} />;
     case "mission":
       // #1868: the mission-graph lens, folded in-place — see
       // `MissionGraphLens`'s own doc for the data sources and why this

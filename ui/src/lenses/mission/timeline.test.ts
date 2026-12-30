@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { groupTimeline, initMinimap, isNarrowViewport, persistMinimap, taskAggMetrics, timelineActive } from "./timeline";
-import type { GraphEdge, GraphNode, MetricsMap } from "./graph";
+import { withFailedSteps, type GraphEdge, type GraphNode, type MetricsMap, type MissionGraph } from "./graph";
 
 const PHASE: GraphNode = { id: "p1", label: "Investigate", kind: "phase", status: "complete", depth: 0 };
 const TASK_A: GraphNode = {
@@ -120,6 +120,13 @@ describe("groupTimeline", () => {
     const groups = groupTimeline([PHASE, TASK_A, TASK_B], EDGES, {}, 0);
     expect(groups[0].tasks[1].task.id).toBe("b");
     expect(groups[0].tasks[1].waitsOn).toEqual([]);
+  });
+
+  it("drops one the scheduler finished though its work failed; keeps one that failed", () => {
+    const waitsOn = (nodes: GraphNode[]) => groupTimeline(nodes, EDGES, {}, 0)[0].tasks[1].waitsOn;
+    const graph = { nodes: [PHASE, TASK_A, TASK_B], edges: EDGES } as unknown as MissionGraph;
+    for (const status of ["degraded", "error"] as const) expect(waitsOn(withFailedSteps(graph, new Map([[TASK_A.steps![0].id, status]])).nodes)).toEqual([]);
+    expect(waitsOn([PHASE, { ...TASK_A, status: "error" }, TASK_B])).toEqual([TASK_A.label]);
   });
 
   // The inverted case: a genuinely-incomplete dependency must still show,
