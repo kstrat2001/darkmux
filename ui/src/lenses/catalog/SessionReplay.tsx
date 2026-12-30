@@ -14,8 +14,8 @@ import { useSessionLiveness } from "../../hooks/useSessionLiveness";
 import { flowToRenderModel } from "../../lib/flow";
 import { NO_PRESENCE, judgementAt, ownRowOf, shownRunState, type Lifecycle, type Presence } from "../../lib/lifecycle";
 import { useLifecyclePolicy } from "../../hooks/useLifecyclePolicy";
-import { pageLifecycleOf } from "../../lib/executions";
-import { sessionRouteRecords, sessionRun, withMissionRecords, type Grain } from "../../lib/runRef";
+import { pageLifecycleOf, pageRunOf } from "../../lib/executions";
+import { sessionRouteRecords, withMissionRecords, type Grain } from "../../lib/runRef";
 import { CATEGORY, ingest, isBookendStart, recordsAsOf, type NormRecord } from "../../lib/ingest";
 import { useNowMs } from "../../lib/clock";
 import { clkhm } from "../../lib/format";
@@ -783,7 +783,6 @@ export function SessionReplay({
   const all = useMemo(() => (enrichedRaw ? sessionRouteRecords(enrichedRaw, sessionId, missionId) : enrichedRaw), [enrichedRaw, sessionId, missionId]);
   const records = all && playhead !== null ? recordsAsOf(all, playhead) : all;
   const data = records ? flowToRenderModel(records) : [];
-  const hasRecords = !!records && records.length > 0;
   // Gated on PLAYBACK too, not just on the run's own liveness. A recorded
   // session that never emitted a terminal record still reads as `live`, and
   // in a static/playback build there is no wall clock it could sensibly
@@ -825,7 +824,10 @@ export function SessionReplay({
   const notCurrentAsOf = notCurrentAsOfOf(playhead, connected, lastContactMs);
   const wallNow = pageNow(notCurrentAsOf);
   const { asOf: clockNow, presence } = judgementAt(playhead, wallNow, livePresence);
-  const pageRun = hasRecords ? sessionRun(data, sessionId, clockNow) : null;
+  // Judged on every record, not the playhead's cut: only they say whether the
+  // step's session is one that has not started yet.
+  const pageRun = pageRunOf(all ?? [], sessionId, stepId, clockNow);
+  const hasRecords = pageRun !== null;
   // The row whose run IS this session: the pill and the tiles show its
   // status, decided once where the run ended, as the runs board does.
   const ownRow = ownRowOf(runRows, sessionId, ownMissionId, grainOf(pageRun));
@@ -904,7 +906,7 @@ export function SessionReplay({
   // header below would have nothing to read — measured as "the
   // dispatch lens stopped rendering" through the error boundary. Say what
   // is true instead: at this instant the run has not started.
-  if (!hasRecords) {
+  if (!pageRun) {
     return (
       <div data-state="before-start" role="status" aria-label={`Session ${sessionId} not started yet`}>
         <div className="stagehdr">session replay</div>
@@ -932,7 +934,7 @@ export function SessionReplay({
   // "right now", not about the playhead's moment.
   const effectiveConnected = connected || playhead !== null;
   const effectiveLastContactMs = playhead !== null ? null : lastContactMs;
-  const view = runRegions(data, sessionId, clockOverride, effectiveConnected, effectiveLastContactMs, ticking ? liveOverlay : null, presence, policy, viewerUid, notReporting, ownRow, playhead === null, stepId);
+  const view = runRegions(data, pageRun.ref.sessionId, clockOverride, effectiveConnected, effectiveLastContactMs, ticking ? liveOverlay : null, presence, policy, viewerUid, notReporting, ownRow, playhead === null, stepId);
   // `animate: plausiblyRunning`, not `ticking` — `ticking` is now purely the
   // "should the shared clock subscribe" perf gate (see its own doc above)
   // and is unconditionally `false` in playback (`playhead === null` fails

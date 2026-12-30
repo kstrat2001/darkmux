@@ -20,18 +20,31 @@ interface Spec {
   /** No terminal yet. */
   open?: boolean;
   tokens?: number;
+  /** A dispatch in a session that is not the step's own: its bookends name no
+   *  step, only its live records do. */
+  unnamed?: boolean;
+  /** Its live records: none for one that died before its first turn. */
+  live?: boolean;
+  exit?: number;
+  context?: Record<string, unknown>;
 }
 
-function execution({ x, step = "verify", item, sid = SID, from, ok = true, open = false, tokens = 1000 }: Spec): RawRecord[] {
+function execution({ x, step = "verify", item, sid = SID, from, ok = true, open = false, tokens = 1000, unnamed = false, live = true, exit, context }: Spec): RawRecord[] {
   const base = { session_id: sid, mission_id: "m1", execution_id: x, machine_id: "macbook" };
-  const usage = { step_id: step, call_kind: "single_shot", purpose: "work", token_source: "provider", prompt_tokens: tokens - 100, completion_tokens: 100 };
-  const start = { ...base, ts: at(from), action: "dispatch.start", handle: "code-reviewer", model: "darkmux:m", payload: { step_id: step, kind: "dispatch.map", item_index: item } };
+  const named = unnamed ? {} : { step_id: step };
+  const usage = { step_id: step, context, call_kind: "single_shot", purpose: "work", token_source: "provider", prompt_tokens: tokens - 100, completion_tokens: 100 };
+  const start = { ...base, ts: at(from), action: "dispatch.start", handle: "code-reviewer", model: "darkmux:m", payload: { ...named, context, ...(item === undefined ? {} : { kind: "dispatch.map", item_index: item }) } };
   const spent = { ...base, ts: at(from + 4), action: "telemetry.tokens", category: "telemetry", source: "tokens", payload: usage };
   const end = ok
-    ? { ...base, ts: at(from + 5), action: "dispatch.complete", payload: { step_id: step, total_turns: 1, wall_ms: 5000 } }
-    : { ...base, ts: at(from + 5), action: "dispatch.error", payload: { step_id: step, total_turns: 1, wall_ms: 5000, error: "reply was not JSON" } };
-  return (open ? [start] : [start, spent, end]) as unknown as RawRecord[];
+    ? { ...base, ts: at(from + 5), action: "dispatch.complete", payload: { ...named, total_turns: 1, wall_ms: 5000 } }
+    : { ...base, ts: at(from + 5), action: "dispatch.error", payload: { ...named, total_turns: live ? 1 : 0, wall_ms: 5000, exit_code: exit, error: "reply was not JSON" } };
+  return [start, ...(live && !open ? [spent] : []), ...(open ? [] : [end])] as unknown as RawRecord[];
 }
+
+/** One draw of a unit step, as `dispatch.unit` runs it: a session of its own,
+ *  its unit in every record's context. */
+const draw = (n: number, from: number, over: Partial<Spec> = {}): RawRecord[] =>
+  execution({ x: `d${n}`, step: "crawl", sid: n === 1 ? "m1.adhoc.crawler.r-u-1" : `m1.adhoc.crawler.r-u-1-d${n}`, from, unnamed: true, context: { source: "app", unit: "u-1", rule: { id: "r" } }, ...over });
 
 const step = (sec: number, action: string, handle = "verify", payload: Record<string, unknown> = {}): RawRecord =>
   ({ ts: at(sec), action, handle, session_id: SID, mission_id: "m1", payload: { kind: "dispatch.map", ...payload } }) as unknown as RawRecord;
@@ -269,35 +282,144 @@ describe("the run page of steps that share a task's session", () => {
 });
 
 describe("the run page of a step whose draws have sessions of their own", () => {
+  const D1 = "m1.adhoc.crawler.r-u-1";
+
   it("keeps two draws' flags on the same turn number apart", () => {
     const flag = (x: string, sid: string, sec: number) =>
       ({ ts: at(sec), session_id: sid, mission_id: "m1", execution_id: x, handle: "crawler", action: "dispatch.checkpoint", payload: { step_id: "crawl", turn_seq: 2, checkpoint: 1, verdict: "conclude" } }) as unknown as RawRecord;
-    const raw = [...execution({ x: "d1", step: "crawl", sid: "m1.step.crawl", from: 1 }), flag("d1", "m1.step.crawl", 3), ...execution({ x: "d2", step: "crawl", sid: "adhoc-2", from: 10 }), flag("d2", "adhoc-2", 12)];
-    const v = pageAt(raw, "crawl", 60, "m1.step.crawl");
+    const v = pageAt([...draw(1, 1), flag("d1", D1, 3), ...draw(2, 10), flag("d2", `${D1}-d2`, 12)], "crawl", 60, D1);
     expect(v.signalGroups.find((g) => g.kind === "repetition")?.count).toBe(2);
   });
 
   it("covers every draw, each its own row", () => {
-    const raw = [
-      { ...step(0, "step.start", "crawl"), session_id: "m1.step.crawl" },
-      ...execution({ x: "d1", step: "crawl", sid: "m1.step.crawl", from: 1 }),
-      ...execution({ x: "d2", step: "crawl", sid: "adhoc-2", from: 10 }),
-      ...execution({ x: "d3", step: "crawl", sid: "adhoc-3", from: 20, ok: false }),
-    ] as RawRecord[];
-    const v = runRegions(flowToRenderModel(normAll(raw)), "m1.step.crawl", T0 + 60_000, true, null, null, undefined, undefined, null, undefined, null, true, "crawl");
+    const v = pageAt([step(0, "step.start", "crawl"), ...draw(1, 1), ...draw(2, 10), ...draw(3, 20, { ok: false }), step(26, "step.error", "crawl", { cause: "unit u-1 ended `error` on draw 3 of 3" })], "crawl", 60, D1);
     expect(v.work?.heading).toBe("3 executions · 1 failed");
+    expect(v.header.status).toBe("error");
     expect(tile(v, "TURNS")).toBe("3");
+  });
+
+  it("lists a draw that failed before its first turn, which no record ties to the step", () => {
+    const v = pageAt([step(0, "step.start", "crawl"), ...draw(1, 1), ...draw(2, 10, { ok: false, live: false })], "crawl", 16, D1);
+    expect(v.work?.rows.map((r) => r.state.status)).toEqual(["complete", "error"]);
+  });
+
+  it("never takes in another unit's draw, nor one two steps could own", () => {
+    const u2 = { source: "app", unit: "u-2", rule: { id: "r" } };
+    const other = draw(9, 5, { sid: "m1.adhoc.crawler.r-u-2", live: false, context: u2 });
+    expect(pageAt([...draw(1, 1), ...draw(2, 10), ...other], "crawl", 60, D1).work?.rows).toHaveLength(2);
+    const shared = draw(8, 0, { step: "recheck", sid: "m1.adhoc.other" });
+    const lost = draw(7, 40, { sid: "m1.adhoc.lost", ok: false, live: false });
+    expect(pageAt([...shared, ...draw(1, 1), ...draw(2, 10), ...lost], "crawl", 60, D1).work?.rows).toHaveLength(2);
+  });
+
+  it("a unit launched again keeps its sessions: every draw is listed in the order it ran", () => {
+    const again = [...draw(1, 30, { x: "r1" }), ...draw(2, 40, { x: "r2" })];
+    const v = pageAt([step(0, "step.start", "crawl"), ...draw(1, 1), ...draw(2, 10, { ok: false }), step(16, "step.error", "crawl", { cause: "draw 2 failed" }), step(29, "step.start", "crawl"), ...again, step(46, "step.complete", "crawl")], "crawl", 60, D1);
+    expect(v.work?.rows.map((r) => [r.key, r.superseded])).toEqual([[`${D1}:0`, true], [`${D1}-d2:0`, true], [`${D1}:1`, false], [`${D1}-d2:1`, false]]);
+    expect(v.header.status).toBe("complete");
   });
 
   it("a peer's second try after a failure is that execution run again", () => {
     const raw = [
-      { ...step(0, "step.start", "code"), session_id: "m1.step.code" },
+      step(0, "step.start", "code"),
       ...execution({ x: "p1", step: "code", sid: "m1.step.code", from: 1, ok: false }),
-      ...execution({ x: "p2", step: "code", sid: "peer-2", from: 10 }),
-      { ...step(20, "step.complete", "code"), session_id: "m1.step.code" },
-    ] as RawRecord[];
-    const v = runRegions(flowToRenderModel(normAll(raw)), "m1.step.code", T0 + 60_000, true, null, null, undefined, undefined, null, undefined, null, true, "code");
+      ...execution({ x: "p2", step: "code", sid: "peer-2", from: 10, unnamed: true }),
+      step(20, "step.complete", "code"),
+    ];
+    const v = pageAt(raw, "code", 60, "m1.step.code");
     expect(v.header.status).toBe("complete");
     expect(v.work?.heading).toBe("1 execution · 1 run again");
+  });
+});
+
+/** Every way an execution's session records an end that is not its own result. */
+const STOPS: readonly (readonly [string, Record<string, unknown>, string])[] = [
+  ["session.end", {}, "noterminal"],
+  ["budget.stop", { reason: "interrupt" }, "aborted"],
+  ["budget.stop", {}, "noterminal"],
+  ["mission.abort", {}, "aborted"],
+  ["dispatch.error", { stop_reason: "interrupt" }, "aborted"],
+];
+
+describe("an execution that was stopped under a step still open", () => {
+  const stop = (sec: number, action: string, payload: object, x: string): RawRecord =>
+    ({ ts: at(sec), action, session_id: SID, mission_id: "m1", ...(action.startsWith("dispatch.") ? { execution_id: x } : {}), payload }) as unknown as RawRecord;
+
+  it.each(STOPS)("%s %j reads abandoned (%s), for one step and for a map, as its row does", (action, payload, abandonReason) => {
+    const one = pageAt([step(0, "step.start"), ...execution({ x: "a", from: 1, open: true }), stop(9, action, payload, "a")], "verify", 12);
+    expect(one.header).toMatchObject({ status: "abandoned", abandonReason });
+    const map = pageAt([step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...execution({ x: "b", item: 1, from: 7, open: true }), stop(9, action, payload, "b")], "verify", 12);
+    expect(map.header).toMatchObject({ status: "abandoned", abandonReason });
+    expect(map.work?.rows[1].state).toMatchObject({ status: "abandoned", abandonReason });
+  });
+
+  it("a failed item does not end the step, alone or beside one that went well", () => {
+    const bad = execution({ x: "b", item: 1, from: 7, ok: false });
+    expect(pageAt([step(0, "step.start"), ...bad], "verify", 16).header.status).toBe("running");
+    expect(pageAt([step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...bad], "verify", 16).header.status).toBe("running");
+  });
+
+  it("a redundant session.end after a finished item does not end the step", () => {
+    const raw = [step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...execution({ x: "b", item: 1, from: 7 }), stop(14, "session.end", {}, "b")];
+    expect(pageAt(raw, "verify", 16).header.status).toBe("running");
+  });
+
+  it("a step started again after the stop is running again", () => {
+    const killed = [step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...execution({ x: "b", item: 1, from: 7, open: true }), stop(9, "session.end", {}, "b")];
+    // Started again long after the stop: its own start is the newest sign of life.
+    expect(pageAt([...killed, step(9000, "step.start")], "verify", 9002).header.status).toBe("running");
+    const again = [...killed, step(20, "step.start"), ...execution({ x: "c", item: 0, from: 21, open: true })];
+    const v = pageAt(again, "verify", 23);
+    expect(v.header.status).toBe("running");
+    expect(v.work?.rows.map((r) => r.superseded)).toEqual([true, true, false]);
+  });
+});
+
+describe("a step's ending over its execution's", () => {
+  // The shape of a real coder step: the dispatch in its phase's session, its
+  // step's bookends in the task's.
+  const coder = (end: Partial<Spec>, cause: string) => [step(0, "step.start", "build"), ...execution({ x: "k", step: "build", sid: "m1.phase.build", from: 1, unnamed: true, ok: false, ...end }), step(7, "step.error", "build", { cause })];
+
+  const turn = (sec: number) => ({ ts: at(sec), action: "dispatch.turn", session_id: "m1.phase.build", mission_id: "m1", execution_id: "k", payload: { step_id: "build", turn_seq: 1 } }) as unknown as RawRecord;
+  const coderPage = (end: Partial<Spec>, cause: string) => pageAt(coder(end, cause), "build", 60, "m1.phase.build");
+  const howItEnded = (v: ReturnType<typeof page>) => v.metrics.find((m) => m.label === "ACTIVE TIME")?.sub;
+
+  it("keeps how the dispatch itself failed", () => {
+    expect(howItEnded(coderPage({ exit: 1 }, "coder dispatch exited 1"))).toBe("errored (exit 1)");
+    expect(howItEnded(coderPage({ exit: 137 }, "timed out"))).toBe("killed (timeout)");
+  });
+
+  it("is the step's error when the dispatch itself went well, on the dispatch's own figures", () => {
+    const v = coderPage({ ok: true }, "gate failed");
+    expect(v.header.status).toBe("error");
+    expect(howItEnded(v)).toBe("errored");
+    // The dispatch's own five seconds, not the step's seven.
+    expect(tile(v, "ACTIVE TIME")).toBe("0:05");
+  });
+
+  it("is the operator's stop when the step says so, whatever its dispatch exited with", () => {
+    const raw = [...coder({ exit: 1 }, "stopped").slice(0, -1), step(7, "step.error", "build", { cause: "stopped", stop_reason: "operator" })];
+    expect(pageAt(raw, "build", 60, "m1.phase.build").header).toMatchObject({ status: "abandoned", abandonReason: "aborted" });
+  });
+
+  it("keeps what the dispatch's own terminal says: its endpoint, and a clock that ran backwards", () => {
+    const remote = coder({ exit: 1 }, "x").map((r) => (r.action === "dispatch.error" ? ({ ...r, payload: { ...(r.payload as object), endpoint: "api.example" } } as unknown as RawRecord) : r));
+    expect(pageAt(remote, "build", 60, "m1.phase.build").briefLines.map((l) => l.text).join()).toContain("api.example");
+    const skewed = coder({ exit: 1 }, "x").map((r) => (r.action === "dispatch.error" ? ({ ...r, ts: at(0) } as RawRecord) : r));
+    expect(JSON.stringify(pageAt(skewed, "build", 60, "m1.phase.build").signalGroups)).toContain("skew");
+  });
+
+  it("is an error for a dispatch that left no terminal", () => {
+    expect(pageAt([...coder({ open: true }, "lost it"), turn(3)], "build", 60, "m1.phase.build").header.status).toBe("error");
+  });
+
+  it("a completed step is not abandoned by a dispatch that recorded no terminal", () => {
+    const lost = execution({ x: "b", item: 1, from: 7, open: true });
+    const pageOf = (first: Partial<Spec>, end = "step.complete") => pageAt([step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1, ...first }), ...lost, step(20, end, "verify", { later_step_planned: true })], "verify", 24 * 3600).header.status;
+    expect(pageOf({})).toBe("complete");
+    expect(pageOf({ ok: false })).toBe("degraded");
+    const gone = { ts: at(9), action: "session.end", session_id: "m1.phase.build", mission_id: "m1" } as unknown as RawRecord;
+    const solo = [step(0, "step.start", "build"), ...execution({ x: "k", step: "build", sid: "m1.phase.build", from: 1, unnamed: true, open: true }), turn(6), gone, step(12, "step.complete", "build")];
+    expect(pageAt(solo, "build", 60, "m1.phase.build").header.status).toBe("complete");
   });
 });

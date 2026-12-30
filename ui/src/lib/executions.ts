@@ -2,7 +2,7 @@
  *  not the whole of it: a map's items, a step's draws, a task's steps (#1442). */
 import { ACTION, byReceiveOrder, isAsOf, isExecutionAction, latestByTime, payloadOf, stepIdOf, type NormRecord } from "./ingest";
 import { DEFAULT_POLICY, lifecycleAt, lifecycleOfAll, recordedWallMs, underStep, type Attempt, type Lifecycle, type LifecyclePolicy, type Presence } from "./lifecycle";
-import { recordsOfGroup, runIndex, type RunGroup, type RunRecords } from "./runRef";
+import { recordsOfGroup, runIndex, sessionRun, type RunGroup, type RunRecords } from "./runRef";
 
 export interface Execution {
   /** Its attempt, standing alone: a sibling's later start does not end it. */
@@ -36,6 +36,25 @@ function stepOf(a: Attempt): string | null {
   return null;
 }
 
+/** What the draws of one unit share. A draw that failed before its first turn
+ *  names no step: its unit does. */
+function unitOf(a: Attempt): string | null {
+  const c = payloadOf(a.start, ACTION.DispatchStart)?.context;
+  return c?.unit ? JSON.stringify([c.workspace, c.source, c.unit, c.rule, c.rules]) : null;
+}
+
+/** Each unit's step, by its draws that name one; none for a unit several
+ *  steps ran. */
+function stepsOfUnits(attempts: readonly Attempt[]): ReadonlyMap<string, string | null> {
+  const steps = new Map<string, string | null>();
+  for (const a of attempts) {
+    const unit = unitOf(a);
+    const step = stepOf(a);
+    if (unit && step) steps.set(unit, steps.has(unit) && steps.get(unit) !== step ? null : step);
+  }
+  return steps;
+}
+
 function itemOf(a: Attempt): number | null {
   const start = payloadOf(a.start, ACTION.DispatchStart)?.item_index;
   return typeof start === "number" ? start : null;
@@ -51,12 +70,16 @@ function standingAlone(g: RunGroup, index: number): RunRecords {
  *  keeps the order the records arrived in. */
 type Places = ReadonlyMap<NormRecord, number>;
 const placesOf = (records: readonly NormRecord[]): Places => new Map([...records].sort(byReceiveOrder).map((r, i) => [r, i]));
-const placeOf = (places: Places, e: Draft): number => places.get(e.attempt.opening) ?? 0;
+/** Its own first record: a step's start can have opened its attempt. */
+const firstOf = (a: Attempt): NormRecord => a.start ?? a.opening;
+const placeOf = (places: Places, e: Draft): number => places.get(firstOf(e.attempt)) ?? 0;
 
 function draftsOf(groups: readonly RunGroup[], asOf: number, places: Places): Draft[] {
+  const units = stepsOfUnits(groups.flatMap((g) => g.attempts));
+  const stepIdFor = (a: Attempt) => stepOf(a) ?? units.get(unitOf(a) ?? "") ?? null;
   return groups
-    .flatMap((g) => g.attempts.map((attempt, i) => ({ run: standingAlone(g, i), attempt, stepId: stepOf(attempt), item: itemOf(attempt) })))
-    .filter((e) => isExecution(e.attempt) && isAsOf(e.attempt.opening, asOf))
+    .flatMap((g) => g.attempts.map((attempt, i) => ({ run: standingAlone(g, i), attempt, stepId: stepIdFor(attempt), item: itemOf(attempt) })))
+    .filter((e) => isExecution(e.attempt) && isAsOf(firstOf(e.attempt), asOf))
     .sort((a, b) => placeOf(places, a) - placeOf(places, b));
 }
 
@@ -64,9 +87,9 @@ const failed = (a: Attempt): boolean => a.records.some((r) => r.action === ACTIO
 
 /** Whether `later` ran `e`'s item again rather than another one. A step's draws
  *  have a session each and none follows a failed one, so a success is a draw. */
-function runsAgain(e: Draft, later: Draft, endedBetween: (e: Draft, later: Draft) => boolean): boolean {
+function runsAgain(e: Draft, later: Draft, stepRanAgain: (e: Draft, later: Draft) => boolean): boolean {
   if (e.stepId !== later.stepId) return false;
-  if (endedBetween(e, later)) return true;
+  if (stepRanAgain(e, later)) return true;
   if (e.item !== later.item) return false;
   return e.run.group === later.run.group || failed(e.attempt);
 }
@@ -76,9 +99,9 @@ function workOf(window: readonly NormRecord[], groups: readonly RunGroup[], asOf
   const places = placesOf(window);
   const drafts = draftsOf(groups, asOf, places).filter((e) => stepId === null || e.stepId === stepId);
   const stepRecords = window.filter((r) => STEP_BOOKENDS.has(r.action) && isAsOf(r, asOf) && (stepId === null || r.handle === stepId));
-  const ends = stepRecords.filter((r) => r.action !== ACTION.StepStart).map((r) => ({ step: r.handle, at: places.get(r) ?? 0 }));
-  const endedBetween = (e: Draft, later: Draft) => ends.some((x) => x.step === e.stepId && x.at > placeOf(places, e) && x.at < placeOf(places, later));
-  const executions = drafts.map((e, i) => ({ ...e, superseded: drafts.slice(i + 1).some((later) => runsAgain(e, later, endedBetween)) }));
+  const bookends = stepRecords.map((r) => ({ step: r.handle, at: places.get(r) ?? 0 }));
+  const stepRanAgain = (e: Draft, later: Draft) => bookends.some((x) => x.step === e.stepId && x.at > placeOf(places, e) && x.at < placeOf(places, later));
+  const executions = drafts.map((e, i) => ({ ...e, superseded: drafts.slice(i + 1).some((later) => runsAgain(e, later, stepRanAgain)) }));
   return { executions, stepRecords };
 }
 
@@ -107,6 +130,23 @@ export function pageWork(data: readonly NormRecord[], run: RunRecords, stepId: s
   return step ?? sessionWork(run.group, asOf);
 }
 
+/** The run that heads a step's page as of `asOf`: `own`, or, at an instant
+ *  before that session opened, the step's newest execution's. */
+function stepRunOf(work: Work | null, own: RunRecords): RunRecords | null {
+  const opened = work?.executions ?? [];
+  return opened.some((e) => e.run.group === own.group) ? own : (opened.at(-1)?.run ?? null);
+}
+
+/** The run that heads a page as of `asOf`; `null` when nothing the page
+ *  covers has started. */
+export function pageRunOf(data: readonly NormRecord[], sessionId: string, stepId: string | null, asOf: number): RunRecords | null {
+  const own = sessionRun(data, sessionId, asOf);
+  if (!own) return null;
+  const missionId = own.group.missionId;
+  if (stepId !== null && missionId !== null && stepWork(data, missionId, stepId, Infinity)) return stepRunOf(stepWork(data, missionId, stepId, asOf), own);
+  return own.group.records.some((r) => isAsOf(r, asOf)) ? own : null;
+}
+
 /** Where a piece of work stands: each step's executions as one under the
  *  step's own bookend, then the steps as one (`lifecycle.ts` rule 7). */
 export function workLifecycle(work: Work, asOf: number, policy: LifecyclePolicy, presence: Presence): Lifecycle {
@@ -115,7 +155,7 @@ export function workLifecycle(work: Work, asOf: number, policy: LifecyclePolicy,
   return lifecycleOfAll(
     [...new Set(counted.map((e) => e.stepId))].map((step) => {
       const ls = counted.filter((e) => e.stepId === step).map((e) => lifecycleAt(e.run, asOf, policy, presence));
-      return underStep(lifecycleOfAll(ls), latestByTime(work.stepRecords.filter((r) => r.handle === step)), asOf, policy, held);
+      return underStep(ls, latestByTime(work.stepRecords.filter((r) => r.handle === step)), asOf, policy, held);
     }),
   );
 }

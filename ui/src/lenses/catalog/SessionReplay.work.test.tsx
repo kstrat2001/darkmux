@@ -19,13 +19,19 @@ const item = (i: number, ok: boolean, sid = SID) => {
   ];
 };
 
-function show(session: unknown[], mission: unknown[], stepId: string | null) {
+interface At {
+  sid?: string;
+  /** Seconds into the mission; unset at the live edge. */
+  sec?: number;
+}
+
+function show(session: unknown[], mission: unknown[], stepId: string | null, { sid = SID, sec }: At = {}) {
   const answer = (url: string) => (url.startsWith("/flow-mission/") ? { records: mission } : url.startsWith("/flow-dispatch/") ? { records: session } : {});
   const fetchMock = vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(answer(String(url))), { status: 200 })));
   vi.stubGlobal("fetch", fetchMock);
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <SessionReplay sessionId={SID} missionId="m1" stepId={stepId} />
+      <SessionReplay sessionId={sid} missionId="m1" stepId={stepId} playhead={sec === undefined ? null : T0 + sec * 1000} />
     </QueryClientProvider>,
   );
   return fetchMock;
@@ -68,5 +74,74 @@ describe("SessionReplay: a page of several executions", () => {
     show(item(0, true), item(0, true), null);
     await waitFor(() => expect(turns()).toBe("1"));
     expect(rowsOf()).toEqual([]);
+  });
+});
+
+describe("SessionReplay: a step's page at a playhead", () => {
+  const bookend = (sec: number, action: string, handle: string) => ({ ts: at(sec), action, handle, session_id: SID, mission_id: "m1", payload: { kind: "dispatch.unit" } });
+  /** A unit step's draws, five seconds each: only their live records name the step. */
+  const draw = (n: number, from: number) => {
+    const base = { session_id: `m1.adhoc.crawler.r-u-1-d${n}`, mission_id: "m1", execution_id: `d${n}` };
+    const context = { unit: "u-1" };
+    return [
+      { ...base, ts: at(from), action: "dispatch.start", handle: "crawler", payload: { context } },
+      { ...base, ts: at(from + 1), action: "telemetry.tokens", category: "telemetry", source: "tokens", payload: { step_id: "crawl", context, call_kind: "turn", purpose: "work", turn_seq: 1, prompt_tokens: 900, completion_tokens: 100 } },
+      { ...base, ts: at(from + 5), action: "dispatch.complete", payload: { total_turns: 1, wall_ms: 5000 } },
+    ];
+  };
+  const mission = [{ ts: at(0), action: "mission.start", mission_id: "m1", session_id: "m1.run" }, bookend(10, "step.start", "crawl"), ...draw(1, 11), ...draw(2, 20), bookend(26, "step.complete", "crawl")];
+  const LATEST = "m1.adhoc.crawler.r-u-1-d2";
+  const showAt = (sec: number) => show(draw(2, 20), mission, "crawl", { sid: LATEST, sec });
+  const pill = () => document.querySelector(".session-run .wstatus")?.textContent;
+  const head = () => document.querySelector(".session-run__meta")?.textContent;
+
+  it("before its first draw, says it has not started", async () => {
+    const fetchMock = showAt(5);
+    await waitFor(() => expect(fetchMock.mock.calls.some((c) => String(c[0]).startsWith("/flow-mission/"))).toBe(true));
+    await waitFor(() => expect(document.querySelector('[data-state="before-start"]')?.textContent).toContain("has not started yet at this point of the day"));
+    expect(document.querySelector(".session-run")).toBeNull();
+  });
+
+  it("while its first draw runs, shows that draw, though it was opened from the last", async () => {
+    showAt(13);
+    await waitFor(() => expect(head()).toContain("r-u-1-d1"));
+    expect(pill()).toMatch(/running/i);
+    expect(rowsOf()).toEqual([]);
+  });
+
+  it("between two draws, is still running and shows the one that finished", async () => {
+    showAt(18);
+    await waitFor(() => expect(head()).toContain("r-u-1-d1"));
+    expect(pill()).toMatch(/running/i);
+    expect(turns()).toBe("1");
+  });
+
+  it("once the draw it was opened from starts, is headed by it", async () => {
+    showAt(22);
+    await waitFor(() => expect(rowsOf()).toEqual([["execution 1", "complete"], ["execution 2", "running"]]));
+    expect(head()).toContain(LATEST);
+  });
+
+  it("stays headed by the draw it was opened from when a later one starts", async () => {
+    show(draw(1, 11), mission, "crawl", { sid: "m1.adhoc.crawler.r-u-1-d1", sec: 22 });
+    await waitFor(() => expect(rowsOf()).toHaveLength(2));
+    expect(head()).toContain("r-u-1-d1");
+  });
+
+  it("live between two draws, its pulse beats: the step is going, though the draw it was opened from ended", async () => {
+    vi.useFakeTimers({ now: T0 + 18_000, toFake: ["Date"] });
+    try {
+      show(draw(1, 11), mission.filter((r) => Date.parse(r.ts) <= Date.now()), "crawl", { sid: "m1.adhoc.crawler.r-u-1-d1" });
+      await vi.waitFor(() => expect(pill()).toMatch(/running/i));
+      expect(document.querySelector(".session-run .wstatus")?.getAttribute("data-live")).toBe("beating");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("in a session it shares, shows no other step as its own", async () => {
+    const shared = [...item(0, false).map((r) => ({ ...r, payload: { ...r.payload, step_id: "draft", item_index: undefined } })), ...item(2, true)];
+    show(shared, shared, "verify", { sec: 8 });
+    await waitFor(() => expect(document.querySelector('[data-state="before-start"]')).not.toBeNull());
   });
 });

@@ -28,6 +28,32 @@ describe("the timeline bar of a session of several executions", () => {
   });
 });
 
+describe("the timeline bar of a stopped execution under an open step", () => {
+  const rec = (sec: number, action: string, payload: object = {}, x?: string) => ({ ts: at(sec), action, handle: "verify", session_id: "m1.task.t", mission_id: "m1", machine_uid: "u1", execution_id: x, payload }) as unknown as RawRecord;
+  const barOf = (raw: RawRecord[]) => {
+    const now = T0 + 60_000;
+    const bars = buildActivityTimeline(normAll(raw), new Map(), ["u1"], new Set(), now, now, 60).lanes.flatMap((l) => l.bars);
+    expect(bars).toHaveLength(1);
+    return [bars[0].status, bars[0].abandonReason];
+  };
+  const inFlight = item("b", "verify", 1, 10).slice(0, 1);
+
+  it.each([
+    ["session.end", {}, "noterminal"],
+    ["budget.stop", { reason: "interrupt" }, "aborted"],
+    ["mission.abort", {}, "aborted"],
+    ["dispatch.error", { step_id: "verify", stop_reason: "interrupt" }, "aborted"],
+  ])("%s ends it, alone and in a map", (action, payload, why) => {
+    const stop = rec(15, action, payload, action === "dispatch.error" ? "b" : undefined);
+    expect(barOf([rec(0, "step.start"), ...inFlight, stop])).toEqual(["abandoned", why]);
+    expect(barOf([rec(0, "step.start"), ...item("a", "verify", 0, 1), ...inFlight, stop])).toEqual(["abandoned", why]);
+  });
+
+  it("a finished item leaves it going until the step ends", () => {
+    expect(barOf([rec(0, "step.start"), ...item("a", "verify", 0, 1), ...item("b", "verify", 1, 10)])).toEqual(["running", undefined]);
+  });
+});
+
 describe("a session's lifecycle at a playhead", () => {
   const bookend = (sec: number, action: string) => ({ ts: at(sec), action, handle: "verify", session_id: "m1.task.t", mission_id: "m1" }) as unknown as RawRecord;
   const at18 = (raw: RawRecord[]) => {

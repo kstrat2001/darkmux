@@ -64,7 +64,10 @@
  *    its waits are its mission's other runs' too, so it is in flight while
  *    any of them is.
  * 7. Several executions as one unit: in flight while any is, else its worst
- *    ending (`lifecycleOfAll`), under the step's own bookend (`underStep`).
+ *    ending (`lifecycleOfAll`). Under a step's own bookend (`underStep`): a
+ *    `step.error` is an error; a `step.complete` completes what recorded no
+ *    ending; after a `step.start` the step goes on past an execution's own
+ *    result, never past a stop.
  */
 
 import { ACTION, byTime, isAsOf, isAtOrAfter, isBookendStart, isBookendTerminal, isExecutionAction, endPayloadOf, latestByTime, payloadOf, recordsAsOf, type NormAction, type NormRecord } from "./ingest";
@@ -505,21 +508,47 @@ export function lifecycleOfAll(ls: readonly Lifecycle[]): Lifecycle {
       ...worst.close,
       edge: partial ? { kind: "degraded" } : worst.close.edge,
       atMs: maxOf(ls.map((l) => l.close?.atMs ?? null)),
-      skewed: ls.some((l) => l.close?.skewed === true),
     },
     waitUntilMs: worst.waitUntilMs,
   };
 }
 
-/** `l` as its step's latest bookend leaves it (rule 7): a `step.error` decides,
- *  and a step not yet ended is still going until it goes quiet. */
-export function underStep(l: Lifecycle, bookend: NormRecord | undefined, asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
-  if (bookend?.action === ACTION.StepError) {
-    const close = { edge: terminalErrorEdge(bookend), atMs: bookend.tMs, skewed: false, record: l.close?.record ?? bookend };
-    return { ...l, phase: "closed", waitUntilMs: null, close };
-  }
-  if (bookend?.action !== ACTION.StepStart || l.phase !== "closed") return l;
-  return { ...l, close: null, phase: held || !isStale(l.lastActivityMs, asOf, policy) ? "open" : "stale" };
+/** `l` closed by its step's bookend, on its own terminal's figures. */
+function closedByStep(l: Lifecycle, bookend: NormRecord, edge: CloseEdge): Lifecycle {
+  return { ...l, phase: "closed", waitUntilMs: null, close: { edge, atMs: bookend.tMs, skewed: l.close?.skewed ?? false, record: l.close?.record ?? bookend } };
+}
+
+/** The edges of an execution that ran to its own result. */
+const OWN_ENDINGS: ReadonlySet<CloseEdge["kind"]> = new Set(["complete", "degraded", "error"]);
+
+/** An execution that recorded no ending: a completed step had its result. */
+const leftNoEnding = (l: Lifecycle): boolean => l.phase !== "closed" || l.close?.edge.kind === "session_end";
+
+/** Whether a step whose latest bookend is `start` is going again after `l`
+ *  closed: an execution's result does not end its step, a stop does. */
+const goesOn = (close: Close, start: NormRecord): boolean => OWN_ENDINGS.has(close.edge.kind) || (start.tMs ?? 0) > (close.atMs ?? 0);
+
+/** `l` under its step's error, which says no more than that it failed: its
+ *  execution's own error says how. */
+function underStepError(l: Lifecycle, bookend: NormRecord): Lifecycle {
+  const edge = terminalErrorEdge(bookend);
+  return closedByStep(l, bookend, edge.kind === "error" && l.close?.edge.kind === "error" ? l.close.edge : edge);
+}
+
+/** `l` under its step's start: a closed one the step went on from is in
+ *  flight until it goes quiet. */
+function underStepStart(l: Lifecycle, bookend: NormRecord, asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
+  if (!l.close || !goesOn(l.close, bookend)) return l;
+  const lastActivityMs = maxOf([l.lastActivityMs, bookend.tMs]);
+  return { ...l, lastActivityMs, close: null, phase: held || !isStale(lastActivityMs, asOf, policy) ? "open" : "stale" };
+}
+
+/** A step's executions as one under its own latest bookend (rule 7). */
+export function underStep(ls: readonly Lifecycle[], bookend: NormRecord | undefined, asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
+  if (bookend?.action === ACTION.StepComplete) return lifecycleOfAll(ls.map((l) => (leftNoEnding(l) ? closedByStep(l, bookend, { kind: "complete" }) : l)));
+  const l = lifecycleOfAll(ls);
+  if (bookend?.action === ACTION.StepError) return underStepError(l, bookend);
+  return bookend?.action === ACTION.StepStart ? underStepStart(l, bookend, asOf, policy, held) : l;
 }
 
 function closedState(edge: CloseEdge): RunState {
