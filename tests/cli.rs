@@ -4236,17 +4236,16 @@ impl AbortableLaunch {
         set: impl FnOnce(&mut std::process::Command, &std::path::Path),
     ) -> Self {
         let mut command = darkmux_std_cmd();
-        set(&mut command, home.path());
-        let child = command
+        command
             .env("DARKMUX_HOME", home.path())
             .env("DARKMUX_FLOWS_DIR", flows.path())
             .env("ABORT_TEST_RAN", home.path().join("ran"))
             .args(args)
             .current_dir(repo.path())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap_or_else(|e| panic!("spawning darkmux {args:?}: {e}"));
+            .stderr(std::process::Stdio::null());
+        set(&mut command, home.path());
+        let child = command.spawn().unwrap_or_else(|e| panic!("spawning darkmux {args:?}: {e}"));
         Self { home, flows, repo, child, mission_id: String::new() }
     }
 
@@ -4368,6 +4367,130 @@ fn aborting_a_mission_stops_its_launch_and_every_record_says_so() {
     assert_eq!(launch.handles_of("mission.abort"), [launch.mission_id.clone()]);
     let row = run_list_row(&launch.home, &launch.flows, &launch.mission_id);
     assert_eq!((&row["status"], &row["abandoned_reason"]), (&"abandoned".into(), &"aborted".into()), "{row}");
+}
+
+/// The operator's side of a terminal that a launch runs in. It is read all along: a program that exits first waits
+/// for its output to be taken.
+struct Terminal {
+    keys: fs::File,
+    shown: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Terminal {
+    /// Makes `command`'s session and controlling terminal one of its own, so a typed Ctrl-C signals it.
+    fn around(command: &mut std::process::Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        let (ours, theirs) = open_pty();
+        command.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap());
+        // SAFETY: async-signal-safe calls only.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (mut screen, seen) = (ours.try_clone().unwrap(), shown.clone());
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = screen.read(&mut buf) {
+                seen.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+        Self { keys: ours, shown }
+    }
+
+    fn type_in(&mut self, keys: &str) {
+        use std::io::Write;
+        self.keys.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn wait_for(&self, text: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !self.shown.lock().unwrap().contains(text) {
+            assert!(std::time::Instant::now() < deadline, "`{text}` never appeared:\n{}", self.shown.lock().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// A launch whose first step waits at the sign-off prompt, and one phase after it.
+fn launch_at_the_sign_off_prompt() -> (AbortableLaunch, Terminal) {
+    let mut gated = shell_task("a", &[], "true");
+    gated["steps"][0]["gate"] = "operator".into();
+    let phases = serde_json::json!([
+        { "id": "one", "tasks": [gated, shell_task("b", &["a"], "true")] },
+        { "id": "two", "tasks": [shell_task("c", &[], "true")] },
+    ]);
+    let mut terminal = None;
+    let launch = AbortableLaunch::launching(phases, |command, _| terminal = Some(Terminal::around(command)));
+    let terminal = terminal.unwrap();
+    terminal.wait_for("Approve? [y/N]");
+    (launch.minted(), terminal)
+}
+
+/// As the same stop ends a step that is running.
+fn assert_ended_at_the_prompt_by(launch: &mut AbortableLaunch, exit: i32, stop: &str) {
+    assert_eq!(launch.exit_code(), Some(exit), "{stop}");
+    assert!(launch.ran().is_empty(), "nothing was approved: {:?}", launch.ran());
+    let mission = if stop.starts_with("SIG") { "finalized" } else { "aborted" };
+    assert_eq!(launch.json("mission.json")["status"], mission, "{stop}");
+    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
+    assert_eq!(launch.step("one", "a-step"), stopped(stop));
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &stop.into()), "{envelope}");
+    assert_eq!(stops_named(&flow_actions(&launch.flows), "run.error"), [serde_json::json!(stop)]);
+    let row = run_list_row(&launch.home, &launch.flows, &launch.mission_id);
+    assert_eq!((&row["status"], &row["abandoned_reason"]), (&"abandoned".into(), &"aborted".into()), "{row}");
+}
+
+#[test]
+fn one_ctrl_c_at_the_sign_off_prompt_stops_the_mission_and_records_it() {
+    let (mut launch, mut terminal) = launch_at_the_sign_off_prompt();
+    terminal.type_in("\u{3}");
+    assert_ended_at_the_prompt_by(&mut launch, 130, "SIGINT");
+}
+
+#[test]
+fn a_kill_at_the_sign_off_prompt_stops_the_mission_and_records_it() {
+    for (signal, exit, stop) in [(libc::SIGTERM, 143, "SIGTERM"), (libc::SIGHUP, 129, "SIGHUP")] {
+        let (mut launch, _terminal) = launch_at_the_sign_off_prompt();
+        // SAFETY: the launch this test started, still its unreaped child.
+        assert_eq!(unsafe { libc::kill(launch.child.id() as i32, signal) }, 0);
+        assert_ended_at_the_prompt_by(&mut launch, exit, stop);
+    }
+}
+
+#[test]
+fn aborting_a_mission_that_waits_for_sign_off_needs_no_answer() {
+    let (mut launch, _terminal) = launch_at_the_sign_off_prompt();
+    launch.cli(&["mission", "abort", &launch.mission_id.clone()]);
+    assert_ended_at_the_prompt_by(&mut launch, 130, "darkmux mission abort");
+}
+
+#[test]
+fn aborting_the_phase_that_waits_for_sign_off_needs_no_answer() {
+    let (mut launch, _terminal) = launch_at_the_sign_off_prompt();
+    let phase = format!("{}-one", launch.mission_id);
+    launch.cli(&["mission", "abort", &launch.mission_id.clone(), "--phase", &phase]);
+    assert_eq!(launch.exit_code(), Some(0));
+    assert_eq!(launch.ran(), ["c"], "only the phase that was aborted stopped");
+    assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+}
+
+#[test]
+fn an_answer_at_the_sign_off_prompt_is_still_read_from_the_terminal() {
+    // `y` then Ctrl-D sends the letter without ending the line.
+    for (keys, ran) in [("y\n", &["a", "b", "c"][..]), ("y\u{4}\n", &["a", "b", "c"]), ("n\n", &["c"]), ("\u{4}", &["c"])] {
+        let (mut launch, mut terminal) = launch_at_the_sign_off_prompt();
+        terminal.type_in(keys);
+        assert_eq!(launch.exit_code(), Some(0), "{keys:?}");
+        assert_eq!(launch.ran(), ran, "{keys:?}");
+    }
 }
 
 #[test]

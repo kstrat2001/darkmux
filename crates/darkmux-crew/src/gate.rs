@@ -54,10 +54,49 @@ pub fn refusal_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> 
     }
 }
 
-/// The interactive-CLI handler (#1685): a y/N stdin prompt over the step's sorted facts; anything but `y`/`yes` declines.
-/// The caller checks `IsTerminal` itself, so this stays testable through [`tty_prompt_handler_with`].
+/// The interactive-CLI handler (#1685): a y/N stdin prompt over the step's sorted facts; anything but `y`/`yes` declines,
+/// and so does a stop of the run. The caller checks `IsTerminal` itself; tests use [`tty_prompt_handler_with`].
 pub fn tty_prompt_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> GateDecision + 'a {
-    tty_prompt_handler_with(std::io::BufReader::new(std::io::stdin()), std::io::stdout())
+    tty_prompt_handler_with(std::io::BufReader::new(InterruptibleStdin), std::io::stdout())
+}
+
+const INTERRUPT_POLL_MS: libc::c_int = 100;
+
+/// The SIGINT handler uses `SA_RESTART`, so a plain terminal `read` resumes after Ctrl-C; this polls in short
+/// slices and checks for a stop. Its error is not `ErrorKind::Interrupted`, which `read_line` would retry.
+pub struct InterruptibleStdin;
+
+impl std::io::Read for InterruptibleStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if crate::step_stop::is_stopped_lately() {
+                return Err(std::io::Error::other("interrupted"));
+            }
+            let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `fds` is one valid pollfd and the count says so.
+            let ready = unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) };
+            match ready {
+                0 => continue,
+                n if n > 0 => break,
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        // Readable (a complete line, end of input, or a hangup), so this
+        // does not block.
+        std::io::stdin().lock().read(buf)
+    }
+}
+
+/// Whatever was typed: nobody approves a step of a run that was stopped.
+fn declined_by_a_stop(step: &Step) -> Option<GateDecision> {
+    crate::step_stop::is_stopped().then(|| GateDecision::Declined {
+        reason: format!("{}: step `{}` was waiting for sign-off", crate::step_stop::interrupted_by(), step.id),
+    })
 }
 
 /// The injectable core of [`tty_prompt_handler`], so a test drives the prompt without a tty.
@@ -70,6 +109,9 @@ where
     W: std::io::Write + 'a,
 {
     move |step: &Step, facts: &BTreeMap<String, String>| {
+        if let Some(declined) = declined_by_a_stop(step) {
+            return declined;
+        }
         // A fact is model-written output the operator approves as read: the strict escape shows every escape sequence,
         // direction mark and joiner as text.
         let strict = darkmux_types::user_files::escape_text_strict;
@@ -89,6 +131,10 @@ where
             Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
             Err(_) => false,
         };
+        if let Some(declined) = declined_by_a_stop(step) {
+            let _ = writeln!(writer);
+            return declined;
+        }
         if approved {
             GateDecision::Approved
         } else {
@@ -223,6 +269,32 @@ mod tests {
         match handler(&step, &BTreeMap::new()) {
             GateDecision::Declined { reason } => assert!(reason.contains("declined")),
             other => panic!("expected Declined, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_run_is_not_asked_and_an_answer_it_overtook_approves_nothing() {
+        // It raises the process-wide interrupt flag. Why: #3100.
+        darkmux_types::run_in_own_process!();
+        struct SignalThenYes(bool);
+        impl std::io::Read for SignalThenYes {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                darkmux_types::interrupt::simulate_sigint_for_test();
+                let yes = if std::mem::replace(&mut self.0, true) { &b""[..] } else { b"y\n" };
+                buf[..yes.len()].copy_from_slice(yes);
+                Ok(yes.len())
+            }
+        }
+        let step = gated_step(Some(GATE_KIND_OPERATOR));
+        for asks in [true, false] {
+            let mut writer = Vec::new();
+            let decision = tty_prompt_handler_with(std::io::BufReader::new(SignalThenYes(false)), &mut writer)(&step, &BTreeMap::new());
+            assert_eq!(
+                decision,
+                GateDecision::Declined { reason: "interrupted by an operator signal: step `s1` was waiting for sign-off".to_string() }
+            );
+            assert_eq!(!writer.is_empty(), asks, "a second gated step prints no prompt nobody will answer");
         }
     }
 
