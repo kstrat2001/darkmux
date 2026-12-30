@@ -64,7 +64,8 @@ import type { RosterName, SelfIdentity } from "../../lib/machineIdentity";
 import { clkhm } from "../../lib/format";
 import type { PresenceBeat } from "../../types/generated/PresenceBeat";
 import type { NormRecord } from "../../lib/ingest";
-import { DEFAULT_POLICY, endMs, lifecycleAt, ownRowOf, shownRunState, spanOf, type LifecyclePolicy, type Presence } from "../../lib/lifecycle";
+import { sessionLifecycle } from "../../lib/executions";
+import { DEFAULT_POLICY, endMs, ownRowOf, shownRunState, spanOf, type LifecyclePolicy, type Presence } from "../../lib/lifecycle";
 import type { Run } from "../../types/generated/Run";
 import { currentRun, runIndex, type RunGroup } from "../../lib/runRef";
 import { dispatchHash } from "../../lib/route";
@@ -177,7 +178,7 @@ function abandonReasonField(status: RunBadgeStatus, reason: AbandonReason | unde
 function barFor(g: RunGroup, w: BarWindow): TimelineBar | null {
   const first = g.attempts[0];
   if (g.grain === "lifecycle" || !first) return null;
-  const l = lifecycleAt(currentRun(g, w.playheadT), w.playheadT, w.policy, w.presence);
+  const l = sessionLifecycle(currentRun(g, w.playheadT), w.playheadT, w.policy, w.presence);
   if (l.phase === "not_started") return null;
   const state = shownRunState(l, ownRowOf(w.rows, g.sessionId, g.missionId, g.grain), w.live);
   // A run its row says is still running (a lab run verifying after its
