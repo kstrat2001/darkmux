@@ -606,6 +606,8 @@ fn the_container_path_takes_the_dispatch_lease() {
     // run's own holds it.
     assert!(prepare.find("lease_lmstudio_job(").unwrap() < prepare.find("drop(preflight_hold)").unwrap());
     assert!(launch.find("hold_dispatch_models(").unwrap() < launch.find("drop(compactor_hold)").unwrap());
+    let single_shot = body("resolve_dispatch_model_internal");
+    assert!(single_shot.find("hold_dispatch_models(").unwrap() < single_shot.find("drop(hold)").unwrap());
     // A compactor refused for memory fails the dispatch before the spawn.
     let compactor = body("prepare_compactor");
     assert!(compactor.contains("apply_compactor_setup(") && compactor.contains("})?;"), "{compactor}");

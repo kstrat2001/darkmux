@@ -3724,7 +3724,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
 
     // (#1135) Loads the model at the profile's declared `n_ctx`. Residency is skipped for a non-LM Studio base URL,
     // which has nothing to probe.
-    let model_id = resolve_dispatch_model_internal(
+    let (model_id, _lease) = resolve_dispatch_model_internal(
         role,
         opts.profile_name.as_deref(),
         opts.config_path.as_deref(),
@@ -10019,15 +10019,20 @@ struct ResolvedDispatch {
     hold: PreflightHold,
 }
 
+/// (#1487) The wire id with its lease, which the caller keeps until its call ends. Why: #2663.
 fn resolve_dispatch_model_internal(
     role: &crate::types::Role,
     profile_override: Option<&str>,
     config_path: Option<&str>,
     skip_lmstudio_residency: bool,
     allow_utility_model: bool,
-) -> Result<String> {
-    resolve_dispatch_internal(role, profile_override, config_path, skip_lmstudio_residency, allow_utility_model)
-        .map(|r| r.wire_id)
+) -> Result<(String, darkmux_types::residency_lease::LeaseGuard)> {
+    let ResolvedDispatch { wire_id, hold, .. } =
+        resolve_dispatch_internal(role, profile_override, config_path, skip_lmstudio_residency, allow_utility_model)?;
+    let lease = darkmux_types::residency_lease::LeaseGuard::acquire();
+    crate::lms_room::hold_dispatch_models(&lease, (!skip_lmstudio_residency).then_some(wire_id.as_str()), None)?;
+    drop(hold);
+    Ok((wire_id, lease))
 }
 
 fn resolve_dispatch_internal(

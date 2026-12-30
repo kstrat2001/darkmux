@@ -36,6 +36,7 @@ static ACTIVE_LEASES: LazyLock<Mutex<HashMap<u64, LeaseEntry>>> =
 static NEXT_LEASE_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Releases this holder's own contribution to its process's lease on drop. Why: #2651.
+#[derive(Debug)]
 pub struct LeaseGuard {
     pid: u32,
     token: u64,

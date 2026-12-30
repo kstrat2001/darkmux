@@ -21635,3 +21635,6 @@ mod sampler_run_stop {
 
 #[path = "hosted_key_tests.rs"]
 mod hosted_key_tests;
+
+#[path = "single_shot_lease_tests.rs"]
+mod single_shot_lease_tests;
