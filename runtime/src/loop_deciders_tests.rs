@@ -452,3 +452,11 @@ fn a_compacted_thread_is_measured_without_the_turn_the_model_has_not_answered() 
     let calls_chars = 2 * ("read".len() + "{}".len());
     assert_eq!(measured(&thread).1 as usize, 200 + 2_000 + calls_chars / 4, "an answered turn counts, call and results");
 }
+
+/// Why: #474, #3074.
+#[test]
+fn a_compactor_retry_ends_before_the_inactivity_budget_and_never_outwaits_the_client() {
+    for (budget, limit) in [(600, 450), (10, 7), (0, 900), (100_000, 900), (u64::MAX, 900)] {
+        assert_eq!(compactor_retry_limit(budget).as_secs(), limit, "budget {budget}");
+    }
+}

@@ -9405,6 +9405,33 @@ S(("127.0.0.1", port), H).serve_forever()
         );
     }
 
+    /// (#363) An answered compactor call is progress; an announced one is not.
+    #[test]
+    #[serial]
+    fn tailer_finished_compactor_call_resets_inactivity_deadline() {
+        let _isolated = darkmux_types::test_isolation::IsolatedState::new();
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("trajectory.jsonl");
+        let passed = Instant::now() - Duration::from_secs(3600);
+        let shared = Arc::new(Mutex::new(passed));
+        let mut state = TailerState::new(
+            path.clone(),
+            crate::test_session("test-session"), darkmux_types::execution_id::ExecutionId::mint(),
+            "test-role".into(),
+            "test-model".into(),
+            Arc::clone(&shared),
+            600,
+        );
+        let start = "{\"type\":\"compaction.start\",\"generation\":1}\n";
+        std::fs::write(&path, start).unwrap();
+        state.poll_and_emit();
+        assert_eq!(*shared.lock().unwrap(), passed, "a call that has not ended may be hung");
+        let before = Instant::now();
+        std::fs::write(&path, format!("{start}{{\"type\":\"compaction.call\",\"generation\":1,\"usage\":null}}\n")).unwrap();
+        state.poll_and_emit();
+        assert!(*shared.lock().unwrap() >= before + Duration::from_secs(600), "a full budget from the call's end");
+    }
+
     #[test]
     #[serial] // (#1882) reaches emit() -> darkmux_flow::record(); contaminates a #[serial] counting test's DARKMUX_FLOWS_DIR tempdir if run concurrently with it
     fn tailer_tool_completed_event_resets_inactivity_deadline() {

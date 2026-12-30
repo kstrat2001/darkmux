@@ -1176,6 +1176,130 @@ fn a_refused_compaction_is_skipped_not_fatal() {
     assert_golden(s);
 }
 
+/// Why: #1389.
+#[test]
+#[serial_test::serial]
+fn a_compactor_that_always_cuts_its_summary_costs_one_retry_and_the_dispatch_finishes() {
+    let mut s = Scenario::new(
+        "compaction_always_cut",
+        vec![
+            reply(None, Some(read_x()), "tool_calls", 5000, 50),
+            reply(Some(SUMMARY), None, "length", 500, 4096),
+            reply(Some(SUMMARY), None, "length", 500, 4096),
+            reply(None, Some(read_x()), "tool_calls", 300, 50),
+            reply(Some("done"), None, "stop", 300, 5),
+        ],
+    );
+    s.initial = padded_thread();
+    s.cfg = compaction_cfg(None);
+    s.tools = vec![Tool::Read];
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop);
+    assert_eq!(ran.requests.len(), 5, "the installed summary leaves nothing to compact on the next turn");
+    let next = last_texts(&ran.requests[3], 10);
+    let summary = next.iter().find(|text| text.contains("[compacted:1] ")).expect("installed");
+    assert!(summary.contains(SUMMARY) && summary.contains("cut off"), "the model is told: {summary}");
+}
+
+/// Why: #2915, #363.
+#[test]
+#[serial_test::serial]
+fn a_structured_retry_is_announced_like_the_first_call() {
+    let mut s = Scenario::new(
+        "structured_refused",
+        vec![
+            reply(None, Some(read_x()), "tool_calls", 5000, 50),
+            reply(Some("not json"), None, "stop", 500, 30),
+            reply(Some("not json"), None, "stop", 500, 30),
+            reply(Some("done"), None, "stop", 300, 5),
+        ],
+    );
+    s.initial = padded_thread();
+    s.cfg = structured_cfg();
+    s.tools = vec![Tool::Read];
+    let ran = run_scenario(s);
+    let kinds: Vec<String> = render_events(ran.out_dir.path())
+        .iter()
+        .map(|e| serde_json::from_str::<serde_json::Value>(e).unwrap()["type"].as_str().unwrap().to_string())
+        .filter(|kind| kind.starts_with("compaction"))
+        .collect();
+    assert_eq!(kinds, ["compaction.start", "compaction.call", "compaction.start", "compaction.call", "compaction.skipped"]);
+}
+
+/// Why: #363.
+#[test]
+#[serial_test::serial]
+fn a_structured_retry_that_hangs_is_skipped_inside_the_inactivity_budget() {
+    let mut hung = reply(Some("not json"), None, "stop", 500, 30);
+    hung.0 = std::time::Duration::from_secs(4);
+    let mut s = Scenario::new(
+        "structured_retry_hangs",
+        vec![
+            reply(None, Some(read_x()), "tool_calls", 5000, 50),
+            reply(Some("not json"), None, "stop", 500, 30),
+            hung,
+            reply(Some("done"), None, "stop", 300, 5),
+        ],
+    );
+    s.initial = padded_thread();
+    s.cfg = structured_cfg();
+    s.tools = vec![Tool::Read];
+    s.inactivity_secs = Some("3");
+    let ran = run_scenario(s);
+    let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop);
+    let raw = std::fs::read_to_string(darkmux_trajectory::trajectory_path(ran.out_dir.path())).unwrap();
+    let events: Vec<(String, u64)> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["type"].as_str().is_some_and(|t| t.starts_with("compaction")))
+        .map(|e| (e["type"].as_str().unwrap().to_string(), e["ts"].as_u64().unwrap()))
+        .collect();
+    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["compaction.start", "compaction.call", "compaction.start", "compaction.skipped"]);
+    let waited = events[3].1 - events[1].1;
+    assert!((1_500..3_000).contains(&waited), "the retry ends within the budget: {waited} ms");
+}
+
+/// Why: #1389, #363.
+#[test]
+#[serial_test::serial]
+fn a_summary_retry_that_hangs_falls_back_to_the_cut_one_inside_the_inactivity_budget() {
+    let mut hung = reply(Some(SUMMARY), None, "stop", 500, 30);
+    hung.0 = std::time::Duration::from_secs(4);
+    let mut s = Scenario::new(
+        "compaction_retry_hangs",
+        vec![
+            reply(None, Some(read_x()), "tool_calls", 5000, 50),
+            reply(Some(SUMMARY), None, "length", 500, 4096),
+            hung,
+            reply(Some("done"), None, "stop", 300, 5),
+        ],
+    );
+    s.initial = padded_thread();
+    s.cfg = compaction_cfg(None);
+    s.tools = vec![Tool::Read];
+    s.inactivity_secs = Some("3");
+    let ran = run_scenario(s);
+    let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop);
+    let sent = last_texts(&ran.requests[3], 10);
+    assert!(sent.iter().any(|text| text.contains("[compacted:1] ") && text.contains("cut off")), "{sent:?}");
+    let path = darkmux_trajectory::trajectory_path(ran.out_dir.path());
+    let raw = std::fs::read_to_string(path).unwrap();
+    let events: Vec<(String, u64)> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|e| e["type"].as_str().is_some_and(|t| t.starts_with("compaction")))
+        .map(|e| (e["type"].as_str().unwrap().to_string(), e["ts"].as_u64().unwrap()))
+        .collect();
+    let kinds: Vec<&str> = events.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(kinds, ["compaction.start", "compaction.call", "compaction.start", "compaction"]);
+    let silence = events[3].1 - events[1].1;
+    assert!((1_500..3_000).contains(&silence), "the host sees the first call end, then hears again within the budget: {silence} ms");
+}
+
 #[test]
 #[serial_test::serial]
 fn an_oversized_request_is_hard_trimmed_before_it_is_sent() {

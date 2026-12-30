@@ -164,6 +164,13 @@ pub(super) fn warns_of_inactivity(s: &LoopState, elapsed_secs: u64, budget_secs:
 }
 
 
+/// Where the soft warning would fire, ahead of the host's kill; never past the client's own
+/// timeout: #474, #363.
+pub(super) fn compactor_retry_limit(budget_secs: u64) -> std::time::Duration {
+    let secs = inactivity_soft_threshold_secs(budget_secs).min(crate::lmstudio::REQUEST_READ_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
 /// An operator bound that ends the dispatch before the next call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BudgetStop {

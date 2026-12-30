@@ -251,6 +251,11 @@ when the unanswered turn only repeats calls the model already made during this r
 of compactions. Any other compaction restarts the count, so a run whose large
 turns keep making new calls goes on.
 
+A narrative summary that reaches the compactor's token limit is asked for once
+more, shorter. If no whole summary comes back within three quarters of the
+inactivity budget, the longer cut-off one is installed with a line saying its end
+is missing, so the thread still shrinks.
+
 Supporting mechanisms, all shipped:
 
 - **Companion compactor model.** A 4B-class utility model by default, selected

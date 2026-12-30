@@ -366,12 +366,21 @@ impl LmStudioClient {
     }
 
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
+        self.chat_within(req, None)
+    }
+
+    /// `limit` bounds the whole call; `None` leaves only the client's idle timeout: #2836.
+    pub fn chat_within(&self, req: &ChatRequest, limit: Option<Duration>) -> Result<ChatResponse> {
         let url = self.effective_chat_url();
         let body = self.request_body(req)?;
 
         let request = self.apply_auth_header(
             self.agent.post(&url).set("content-type", "application/json"),
         );
+        let request = match limit {
+            Some(limit) => request.timeout(limit),
+            None => request,
+        };
         // (#3112) The key order the standalone build sends, in every build.
         send_capturing_error(request.send_json(crate::key_order::sorted(body)), "chat")
             .and_then(|resp| self.read_chat(resp))

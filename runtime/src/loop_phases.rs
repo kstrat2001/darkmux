@@ -55,6 +55,26 @@ pub(super) struct AgentLoop<'a> {
     pace_expiry_warned: bool,
 }
 
+/// Records each compactor call as it ends, so the host sees the run is alive: #2902, #363.
+struct RecordedCompactorCalls<'a> {
+    trajectory: &'a mut Trajectory,
+    inactivity_budget_secs: u64,
+}
+
+impl compaction::CompactorCalls for RecordedCompactorCalls<'_> {
+    fn replied(&mut self, call: compaction::CompactorCall) {
+        self.trajectory.append_compaction_call(&call);
+    }
+
+    fn retrying(&mut self, generation: u32, model: &str) {
+        self.trajectory.append_compaction_start(generation, Some(model));
+    }
+
+    fn retry_limit(&self) -> Option<std::time::Duration> {
+        Some(compactor_retry_limit(self.inactivity_budget_secs))
+    }
+}
+
 /// What came back from one model call, before any of it is read.
 struct Sent {
     response: crate::lmstudio::ChatResponse,
@@ -1328,24 +1348,22 @@ impl<'a> AgentLoop<'a> {
         let attempted_generation = self.state.compactions.saturating_add(1);
         // Why two strategies: #352, #372. Why the attempt is announced before the call: #2915.
         self.trajectory.append_compaction_start(attempted_generation, self.cfg.compactor_model.as_deref());
-        // Every compactor call that got a reply becomes one `compaction.call` event: #2902.
-        let mut compactor_calls = Vec::new();
         let summary_chars = match self.cfg.strategy {
             compaction::CompactionStrategy::Narrative => compaction::compact(
                 self.compactor_client,
                 &mut self.messages,
                 attempted_generation,
                 self.cfg,
-                &mut compactor_calls,
+                &mut RecordedCompactorCalls {
+                    trajectory: &mut *self.trajectory,
+                    inactivity_budget_secs: self.limits.inactivity_budget_secs,
+                },
             )
             .map(|chars| (chars, false)),
             compaction::CompactionStrategy::StructuredSlot => {
-                self.structured_compaction(attempted_generation, &mut compactor_calls)
+                self.structured_compaction(attempted_generation)
             }
         };
-        for call in &compactor_calls {
-            self.trajectory.append_compaction_call(call);
-        }
         // Why a refused compaction is recorded and skipped, never a dispatch kill: #2792.
         match summary_chars {
             Ok(chars) => {
@@ -1373,7 +1391,6 @@ impl<'a> AgentLoop<'a> {
     fn structured_compaction(
         &mut self,
         attempted_generation: u32,
-        compactor_calls: &mut Vec<compaction::CompactorCall>,
     ) -> Result<(usize, bool)> {
         // Why the compacted system message carries the remaining budget: #439.
         let budget = compaction::BudgetSnapshot {
@@ -1391,7 +1408,10 @@ impl<'a> AgentLoop<'a> {
             attempted_generation,
             self.cfg,
             Some(budget),
-            compactor_calls,
+            &mut RecordedCompactorCalls {
+                trajectory: &mut *self.trajectory,
+                inactivity_budget_secs: self.limits.inactivity_budget_secs,
+            },
         )
         .map(|(parsed, summary_chars)| {
             // Best-effort, never fails the dispatch: #372.

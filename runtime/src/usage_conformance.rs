@@ -23,8 +23,14 @@ struct CallSite {
 const ROSTER: &[CallSite] = &[
     CallSite {
         file: "src/lmstudio.rs",
-        caller: "chat",
+        caller: "chat_within",
         token: "post",
+        duty: Duty::Transport,
+    },
+    CallSite {
+        file: "src/lmstudio.rs",
+        caller: "chat",
+        token: "chat_within",
         duty: Duty::Transport,
     },
     CallSite {
@@ -58,10 +64,10 @@ const ROSTER: &[CallSite] = &[
     // still accounts for every call.
     CallSite {
         file: "src/compaction.rs",
-        caller: "compact",
-        token: "chat",
+        caller: "request_narrative_reply",
+        token: "chat_within",
         duty: Duty::Emits {
-            records_in: ("src/compaction.rs", "compact"),
+            records_in: ("src/compaction.rs", "request_narrative_reply"),
             marker: "CompactorCall::from_response(",
             test: "compaction::tests::narrative_compaction_reports_its_one_compactor_call",
         },
@@ -69,7 +75,7 @@ const ROSTER: &[CallSite] = &[
     CallSite {
         file: "src/compaction.rs",
         caller: "call_and_parse",
-        token: "chat",
+        token: "chat_within",
         duty: Duty::Emits {
             records_in: ("src/compaction.rs", "call_and_parse"),
             marker: "CompactorCall::from_response(",
@@ -82,7 +88,7 @@ const ROSTER: &[CallSite] = &[
         caller: "attempt_compaction",
         token: "compact",
         duty: Duty::Emits {
-            records_in: ("src/loop_phases.rs", "attempt_compaction"),
+            records_in: ("src/loop_phases.rs", "replied"),
             marker: "append_compaction_call(",
             test: "loop_runner::tests::every_compactor_call_lands_as_one_compaction_call_event_and_turns_name_their_model",
         },
@@ -92,7 +98,7 @@ const ROSTER: &[CallSite] = &[
         caller: "structured_compaction",
         token: "structured_compact",
         duty: Duty::Emits {
-            records_in: ("src/loop_phases.rs", "attempt_compaction"),
+            records_in: ("src/loop_phases.rs", "replied"),
             marker: "append_compaction_call(",
             test: "compaction::tests::structured_compaction_reports_its_one_compactor_call",
         },
@@ -105,6 +111,7 @@ const NAMES: &[&str] = &[
     "post",
     "request",
     "chat",
+    "chat_within",
     "chat_streaming",
     "chat_streaming_ticking",
     "compact",
@@ -419,23 +426,20 @@ fn production_source_cuts_test_items_but_keeps_what_follows() {
     assert_eq!(call_sites(&prod, "chat"), vec!["a".to_string(), "b".to_string()]);
 }
 
-/// The drain must stay in `attempt_compaction`, after both strategies' calls: #3136.
+/// Both strategies record each compactor call as it ends: #2902, #3136.
 #[test]
-fn each_loop_compaction_site_drains_its_own_calls() {
+fn each_loop_compaction_site_records_its_own_calls() {
     let body = fn_body("src/loop_phases.rs", "attempt_compaction");
     let sites = body.matches("compaction::compact(").count()
         + body.matches("self.structured_compaction(").count();
     assert_eq!(sites, 2, "one call per strategy at the one site");
-    assert_eq!(
-        body.matches("self.trajectory.append_compaction_call(").count(),
-        1,
-        "one `compaction.call` drain, after both strategies' calls (#2902)"
-    );
-    let drain = body.find("self.trajectory.append_compaction_call(").unwrap();
-    assert!(
-        body.match_indices("compaction::compact(").chain(body.match_indices("self.structured_compaction(")).all(|(at, _)| at < drain),
-        "the drain follows every compactor call it accounts for"
-    );
+    for strategy in ["attempt_compaction", "structured_compaction"] {
+        assert_eq!(
+            fn_body("src/loop_phases.rs", strategy).matches("&mut RecordedCompactorCalls {").count(),
+            1,
+            "`{strategy}` hands its strategy the recorder (#2902)"
+        );
+    }
     for caller in ["compact_thread", "compact_after_resume"] {
         assert_eq!(
             fn_body("src/loop_phases.rs", caller).matches("self.attempt_compaction(").count(),
