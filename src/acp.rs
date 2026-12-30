@@ -459,7 +459,7 @@ fn attach_loaded_session(
     let mut guard = sessions.lock().expect("darkmux acp: sessions mutex poisoned");
     let open_in = guard.get(&request.session_id).map(|s| s.cwd.clone());
     if let Some(open_in) = open_in.filter(|open| is_repeating_session_id(&request.session_id) && *open != request.cwd) {
-        if open_in.is_dir() {
+        if !is_deleted(&open_in) {
             return Err(repeating_id_open_elsewhere(&request.session_id, &open_in));
         }
         guard.remove(&request.session_id);
@@ -467,6 +467,12 @@ fn attach_loaded_session(
     let state = guard.entry(request.session_id.clone()).or_default();
     state.cwd = request.cwd.clone();
     Ok(state.overrides.clone())
+}
+
+/// Only a directory missing from a parent that is still there: an unmounted drive or a refused look may come back.
+fn is_deleted(dir: &Path) -> bool {
+    let missing = std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    missing && dir.parent().is_some_and(Path::is_dir)
 }
 
 fn repeating_id_open_elsewhere(id: &SessionId, open_in: &Path) -> agent_client_protocol::Error {
@@ -3294,6 +3300,37 @@ mod tests {
         load(&b).expect("nothing else can use the id");
         let state = sessions.lock().unwrap()[&SessionId::new("darkmux-acp-1")].clone();
         assert_eq!((state.cwd, state.shelf.entries().count()), (b, 0));
+    }
+
+    /// An unmounted drive or a refused look says nothing about the thread, which goes on when the directory is back.
+    #[test]
+    fn an_old_id_open_in_a_directory_that_cannot_be_seen_keeps_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let refused_while = |linked: bool, hide: &dyn Fn(&Path), back: &dyn Fn(&Path)| {
+            let (tmp, a, b) = two_projects();
+            let drive = tmp.path().join("drive");
+            let mut there = drive.join("project");
+            std::fs::create_dir_all(&there).unwrap();
+            if linked {
+                std::os::unix::fs::symlink(&there, a.join("link")).unwrap();
+                there = a.join("link");
+            }
+            let sessions: Sessions = Default::default();
+            let load = |cwd: &Path| attach_loaded_session(&sessions, &LoadSessionRequest::new("darkmux-acp-1", cwd));
+            load(&there).unwrap();
+            hide(&drive);
+            let seen = there.is_dir();
+            let second = load(&b);
+            back(&drive);
+            assert!(!seen, "the directory was still visible");
+            let cwd = sessions.lock().unwrap()[&SessionId::new("darkmux-acp-1")].cwd.clone();
+            (second.is_err(), cwd == there)
+        };
+        let mode = |bits: u32| move |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(bits)).unwrap();
+        let unmount = |p: &Path| std::fs::rename(p, p.with_extension("away")).unwrap();
+        assert_eq!(refused_while(false, &unmount, &|_| ()), (true, true), "its parent is gone too");
+        assert_eq!(refused_while(true, &unmount, &|_| ()), (true, true), "a link whose target is gone");
+        assert_eq!(refused_while(false, &mode(0o000), &mode(0o755)), (true, true), "permission denied");
     }
 
     /// A unique id names one thread, so its new directory is a move, not a second thread.
