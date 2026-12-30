@@ -1483,8 +1483,7 @@ async fn run_launch_command(
     cx: &ConnectionTo<Client>,
     sessions: &Sessions,
 ) -> Result<()> {
-    let exe = std::env::current_exe().context("resolving darkmux's own executable path")?;
-    let cmd = launch_command(&exe, config_id, params, cwd)?;
+    let cmd = own_launch_command(config_id, params, cwd)?;
 
     eprintln!(
         "[darkmux-acp] session/prompt: spawning `mission launch {config_id}` cwd={}",
@@ -1493,26 +1492,39 @@ async fn run_launch_command(
     let _ = cx.send_notification(agent_chunk(session_id, format!("darkmux: launching `{config_id}`…")));
 
     // Registered so `kill_all` reaches it and a cancel stops it with SIGTERM. Why: #2627, #3117.
-    let output = spawn_registered(cmd)
-        .await
-        .with_context(|| format!("spawning `darkmux mission launch {config_id}` subprocess"))?;
+    let ran = spawn_registered(cmd).await;
+    report_launch(session_id, config_id, args, ran, cx, sessions)
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let text = if output.status.success() {
-        if stdout.is_empty() {
-            format!("darkmux: `{config_id}` completed.")
-        } else {
-            stdout
-        }
-    } else {
-        let detail = if stderr.is_empty() { &stdout } else { &stderr };
-        format!("darkmux: `{config_id}` failed ({}).\n\n{detail}", output.status)
-    };
+fn report_launch(
+    session_id: &SessionId,
+    config_id: &str,
+    args: &str,
+    ran: std::io::Result<std::process::Output>,
+    cx: &ConnectionTo<Client>,
+    sessions: &Sessions,
+) -> Result<()> {
+    let output = ran.with_context(|| format!("spawning `darkmux mission launch {config_id}` subprocess"))?;
+    let text = launch_text(config_id, &output);
     // Shelved before the notification, so a racing shelf read still sees this exchange. Why: #1698.
     session_shelf_push(sessions, session_id, crate::radio_answer::shelf_entry(config_id, args, &text));
-    cx.send_notification(agent_chunk(session_id, text))?;
-    Ok(())
+    cx.send_notification(agent_chunk(session_id, text)).map_err(Into::into)
+}
+
+fn launch_text(config_id: &str, output: &std::process::Output) -> String {
+    let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    let (stdout, stderr) = (said(&output.stdout), said(&output.stderr));
+    match (output.status.success(), stdout.is_empty(), stderr.is_empty()) {
+        (true, true, _) => format!("darkmux: `{config_id}` completed."),
+        (true, false, _) => stdout,
+        (false, _, true) => format!("darkmux: `{config_id}` failed ({}).\n\n{stdout}", output.status),
+        (false, _, false) => format!("darkmux: `{config_id}` failed ({}).\n\n{stderr}", output.status),
+    }
+}
+
+fn own_launch_command(config_id: &str, params: &[String], cwd: &Path) -> Result<Command> {
+    let exe = std::env::current_exe().context("resolving darkmux's own executable path")?;
+    launch_command(&exe, config_id, params, cwd)
 }
 
 fn launch_command(exe: &Path, config_id: &str, params: &[String], cwd: &Path) -> Result<Command> {
@@ -3735,6 +3747,19 @@ mod tests {
         }
 
         darkmux_types::child_registry::reset_for_test();
+    }
+
+    #[test]
+    fn a_launchs_text_is_what_it_said_or_how_it_ended() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let text = |code: i32, stdout: &str, stderr: &str| {
+            let status = std::process::ExitStatus::from_raw(code << 8);
+            launch_text("review", &std::process::Output { status, stdout: stdout.into(), stderr: stderr.into() })
+        };
+        assert_eq!(text(0, " \n", "noise"), "darkmux: `review` completed.");
+        assert_eq!(text(0, "done\n", "noise"), "done");
+        assert_eq!(text(1, "out\n", "why\n"), "darkmux: `review` failed (exit status: 1).\n\nwhy");
+        assert_eq!(text(1, "out\n", ""), "darkmux: `review` failed (exit status: 1).\n\nout");
     }
 
     /// The editor names the session's directory. Why: #3457.
