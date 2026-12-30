@@ -450,8 +450,8 @@ fn is_repeating_session_id(id: &SessionId) -> bool {
     id.0.strip_prefix("darkmux-acp-").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// A held id keeps its shelf and overrides and takes the new `cwd`; a repeating id open in another project is
-/// refused, since it is another thread. Why: #1698.
+/// A held id keeps its shelf and overrides and takes the new `cwd`. A repeating id open in another project is another
+/// thread: refused, or replaced when that project is gone. Why: #1698.
 fn attach_loaded_session(
     sessions: &Sessions,
     request: &LoadSessionRequest,
@@ -459,19 +459,24 @@ fn attach_loaded_session(
     let mut guard = sessions.lock().expect("darkmux acp: sessions mutex poisoned");
     let open_in = guard.get(&request.session_id).map(|s| s.cwd.clone());
     if let Some(open_in) = open_in.filter(|open| is_repeating_session_id(&request.session_id) && *open != request.cwd) {
-        return Err(agent_client_protocol::Error::new(
-            i32::from(agent_client_protocol::ErrorCode::InvalidParams),
-            format!(
-                "another thread with this id (`{}`) is open in {}: an earlier darkmux gave both the same id. \
-                 Close that thread and open this one again, or start a new thread.",
-                request.session_id,
-                open_in.display()
-            ),
-        ));
+        if open_in.is_dir() {
+            return Err(repeating_id_open_elsewhere(&request.session_id, &open_in));
+        }
+        guard.remove(&request.session_id);
     }
     let state = guard.entry(request.session_id.clone()).or_default();
     state.cwd = request.cwd.clone();
     Ok(state.overrides.clone())
+}
+
+fn repeating_id_open_elsewhere(id: &SessionId, open_in: &Path) -> agent_client_protocol::Error {
+    let message = format!(
+        "another thread with this id (`{id}`) is open in {}: an earlier darkmux gave both the same id. Close that \
+         thread and open this one again, or start a new thread. If that thread is already closed, restart the \
+         editor's darkmux agent, which frees the id.",
+        open_in.display()
+    );
+    agent_client_protocol::Error::new(i32::from(agent_client_protocol::ErrorCode::InvalidParams), message)
 }
 
 /// `transport` and `idle` are injectable, so wire tests run this same handler chain and observe the latch. Why: #2545.
@@ -1092,7 +1097,9 @@ async fn answer_no_slash_refusal(
     }
     let text_owned = text.to_string();
     let fleet_call = seat.fleet.clone();
-    let outcome = tokio::task::spawn_blocking(move || {
+    // Dropped by a cancel, which ends the seat's call and frees the model it holds. Why: #2663, #3923.
+    let wanted = darkmux_crew::step_stop::Wanted::default();
+    let outcome = tokio::task::spawn_blocking(wanted.call(move || {
         // The fleet view dials peers, so it is read here on the blocking
         // thread, and only for a seat that may be handed this machine's state.
         let fleet = (scope == crate::radio_answer::GroundingScope::Full).then(|| fleet_call()).flatten();
@@ -1112,7 +1119,7 @@ async fn answer_no_slash_refusal(
             &mut |m: &str, boundary| (seat.call)(m, &overrides, boundary),
         );
         (answered, launch_refusal)
-    })
+    }))
     .await
     .context("joining the radio answering task")?;
     let (outcome, launch_refusal) = outcome;
@@ -3232,7 +3239,8 @@ mod tests {
         let (_tmp, a, b) = two_projects();
         let mut earlier = agent_that_prints_its_project(home.path()).await;
         let saved = new_id(&open_thread(&mut earlier, None, &a).await);
-        assert_ne!(saved, new_id(&open_thread(&mut earlier, None, &a).await), "two threads of one process");
+        let second = new_id(&open_thread(&mut earlier, None, &a).await);
+        assert!(second.ends_with(&format!("-{:x}-2", std::process::id())), "two threads of one process: {second}");
 
         let mut later = agent_that_prints_its_project(home.path()).await;
         let new = new_id(&open_thread(&mut later, None, &b).await);
@@ -3258,6 +3266,7 @@ mod tests {
         let refused = open_thread(&mut agent, Some("darkmux-acp-1"), &b).await;
         let message = refused["error"]["message"].as_str().unwrap_or_else(|| panic!("refused: {refused}"));
         assert!(message.contains(&*a.to_string_lossy()) && message.contains("start a new thread"), "{message}");
+        assert!(message.contains("restart the editor's darkmux agent"), "for an editor that sends no close: {message}");
         assert_eq!(project_of(&mut agent, "darkmux-acp-1").await, a, "the open thread keeps its project");
         let again = open_thread(&mut agent, Some("darkmux-acp-1"), &a).await;
         assert!(again.get("result").is_some(), "the same project reloads: {again}");
@@ -3269,6 +3278,22 @@ mod tests {
         recv_json(&mut agent.1).await;
         open_thread(&mut agent, Some("darkmux-acp-1"), &b).await;
         assert_eq!(project_of(&mut agent, "darkmux-acp-1").await, b, "then it opens in its own project");
+    }
+
+    /// A deleted worktree's thread cannot run, so it holds its id against no one, and leaves nothing to the next.
+    #[test]
+    fn an_old_id_open_in_a_directory_that_is_gone_is_taken_over_clean() {
+        let (_tmp, a, b) = two_projects();
+        let sessions: Sessions = Default::default();
+        let load = |cwd: &Path| attach_loaded_session(&sessions, &LoadSessionRequest::new("darkmux-acp-1", cwd));
+        load(&a).unwrap();
+        let shelved = crate::radio_answer::shelf_entry("where", "", "from project a");
+        session_shelf_push(&sessions, &SessionId::new("darkmux-acp-1"), shelved);
+        load(&b).unwrap_err();
+        std::fs::remove_dir(&a).unwrap();
+        load(&b).expect("nothing else can use the id");
+        let state = sessions.lock().unwrap()[&SessionId::new("darkmux-acp-1")].clone();
+        assert_eq!((state.cwd, state.shelf.entries().count()), (b, 0));
     }
 
     /// A unique id names one thread, so its new directory is a move, not a second thread.
@@ -3342,6 +3367,56 @@ mod tests {
         );
 
         drop(release_tx); // let the detached router closure unblock and exit cleanly
+    }
+
+    /// The seat's call runs on a thread no abort reaches, holding its model until it returns.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_canceled_answer_is_told_to_stop_and_another_threads_answer_is_not() {
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path());
+        let (events, told) = std::sync::mpsc::channel::<String>();
+        let events = std::sync::Mutex::new(events);
+        let answerer = move |message: &str, _: &crate::radio_answer::AnswererOverrides, _: Option<crate::fleet::Boundary>| {
+            let who = if message.contains("PIN-CANCELED") { "canceled" } else { "wanted" };
+            let say = |what: &str| events.lock().unwrap().send(format!("{who} {what}")).unwrap();
+            say("started");
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < until {
+                if darkmux_crew::step_stop::is_stopped() {
+                    say("stopped");
+                    anyhow::bail!("stopped");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            say("finished");
+            Ok("an answer".to_string())
+        };
+        let refuse = |_: &str| -> Result<String> { Ok("no command".to_string()) };
+        let (mut writer, mut reader) = spawn_test_agent(refuse, answerer);
+        let cwd = std::env::temp_dir();
+        let canceled = handshake(&mut writer, &mut reader, &cwd).await;
+        let mut agent = (writer, reader);
+        let wanted = new_id(&open_thread(&mut agent, None, &cwd).await);
+        send_prompt(&mut agent.0, &canceled, "PIN-CANCELED what is loaded").await;
+        send_prompt(&mut agent.0, &wanted, "what is loaded").await;
+
+        let told = Arc::new(std::sync::Mutex::new(told));
+        let next = || {
+            let told = told.clone();
+            async move {
+                let wait = move || told.lock().unwrap().recv_timeout(std::time::Duration::from_secs(10));
+                tokio::task::spawn_blocking(wait).await.unwrap().expect("the seat says what it did")
+            }
+        };
+        let mut started = [next().await, next().await];
+        started.sort();
+        assert_eq!(started, ["canceled started", "wanted started"]);
+        let cancel = serde_json::json!({
+            "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": canceled}
+        });
+        send_json(&mut agent.0, cancel).await;
+        assert_eq!([next().await, next().await], ["canceled stopped", "wanted finished"]);
     }
 
     /// Why: #1777. The shell touches a marker on start, so the cancel hits real in-flight work.
