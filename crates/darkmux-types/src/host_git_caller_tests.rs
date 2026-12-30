@@ -102,7 +102,14 @@ fn a_command_gets_the_hooks_index_in_the_hooks_work_tree_and_nowhere_else() {
         ("user", "other", &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &t.at("user")), ("GIT_INDEX_FILE", &index)]),
     ];
     std::fs::copy(&index, t.at("tools-index")).unwrap();
-    let more_hooks: [(&str, &str, Vars); 7] = [
+    let (rel_dir, rel_tree) = (("GIT_DIR", Path::new(".git")), ("GIT_WORK_TREE", Path::new(".")));
+    let more_hooks: [(&str, &str, Vars); 12] = [
+        // `git --work-tree`: the index's is the only full path.
+        ("user", "user", &[rel_dir, rel_tree, ("GIT_INDEX_FILE", &index)]),
+        ("user", "", &[rel_dir, rel_tree, ("GIT_INDEX_FILE", &index)]),
+        ("user", "other", &[rel_dir, rel_tree, ("GIT_INDEX_FILE", &index)]),
+        ("user", "", &[("GIT_DIR", &git_dir), rel_tree, ("GIT_INDEX_FILE", &index)]),
+        ("linked", "other", &[("GIT_DIR", &linked_dir), rel_tree, ("GIT_INDEX_FILE", &linked_index)]),
         ("user", "user", &[("GIT_DIR", Path::new(".git")), ("GIT_INDEX_FILE", &index), ("GIT_OBJECT_DIRECTORY", Path::new(".git/objects"))]),
         ("user", "user", &[("GIT_DIR", &git_dir), ("GIT_INDEX_FILE", &t.at("tools-index"))]),
         // A hook that has moved, in a clone and in a linked worktree.
@@ -166,6 +173,51 @@ fn a_directory_in_no_repository_is_the_callers_only_in_a_work_tree_the_caller_na
     assert!(git_dir("home/plain").unwrap(), "git's config names the work tree");
     assert!(!git_dir("outside").unwrap());
     assert!(!git_dir("user").unwrap());
+}
+
+/// git hands a hook `GIT_WORK_TREE=.`, which says nothing once the hook has moved. Why: #3457.
+#[test]
+#[serial_test::serial]
+fn a_dotfiles_work_tree_a_moved_hook_misplaces_is_refused_not_dropped() {
+    crate::run_in_own_process!();
+    let t = Tree::new();
+    for dir in ["home/plain", "outside", "hooks"] {
+        std::fs::create_dir_all(t.at(dir)).unwrap();
+    }
+    let (user, index, here) = (t.at("user/.git"), t.at("user/.git/next-index"), Path::new("."));
+    let by_path = [("GIT_DIR", user.as_path()), ("GIT_WORK_TREE", here), ("GIT_INDEX_FILE", &index)];
+    let by_step = [("GIT_DIR", Path::new("../user/.git")), ("GIT_WORK_TREE", here), ("GIT_INDEX_FILE", &index)];
+    let elsewhere = [("GIT_DIR", Path::new("../user/.git")), ("GIT_WORK_TREE", &t.at("home")), ("GIT_INDEX_FILE", &index)];
+    let anothers = [("GIT_DIR", Path::new(".git")), ("GIT_WORK_TREE", &t.at("home")), ("GIT_INDEX_FILE", &index)];
+    for (cwd, vars) in [("hooks", by_path), ("hooks", by_step), ("", by_step), ("", elsewhere), ("other", anothers)] {
+        started_in(&t.at(cwd), &vars);
+        for at in ["home", "home/plain"] {
+            let refused = reaches("GIT_INDEX_FILE", &t.at(at)).unwrap_err().to_string();
+            assert!(refused.contains("cannot tell") && refused.contains("may have moved"), "{at} from {cwd:?}: {refused}");
+        }
+        assert!(!reaches("GIT_INDEX_FILE", &t.at("user/nested")).unwrap(), "a repository of its own");
+    }
+    started_in(&t.at("home"), &by_path);
+    assert!(reaches("GIT_INDEX_FILE", &t.at("home/plain")).unwrap(), "a hook that has not moved");
+}
+
+/// Why: #3457.
+#[test]
+#[serial_test::serial]
+fn a_work_tree_stays_the_callers_choice() {
+    crate::run_in_own_process!();
+    let t = Tree::new();
+    std::fs::create_dir(t.at("deploy")).unwrap();
+    let tree_in_sub = || {
+        let mut cmd = Command::new("true");
+        work_in(&mut cmd, &t.at("user/sub")).unwrap();
+        let tree = cmd.get_envs().find(|(var, _)| *var == "GIT_WORK_TREE").and_then(|(_, value)| value);
+        tree.map(PathBuf::from)
+    };
+    started_in(&t.at("deploy"), &[("GIT_DIR", &t.at("user/.git")), ("GIT_WORK_TREE", &t.at("deploy"))]);
+    assert_eq!(tree_in_sub(), Some(t.at("deploy")));
+    started_in(&t.at("user"), &[("GIT_WORK_TREE", Path::new(".")), ("GIT_INDEX_FILE", &t.at("user/.git/next-index"))]);
+    assert_eq!(tree_in_sub(), Some(t.at("user")));
 }
 
 /// Why: #3457.
