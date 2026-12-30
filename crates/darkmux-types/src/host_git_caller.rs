@@ -90,15 +90,19 @@ impl Inherited {
         let caller = place(&mut Command::new("git"))?;
         let base = caller.as_ref().and_then(|at| at.top.clone()).map_or_else(started_in, Ok)?;
         let git_dir = self.git_dir(caller.as_ref(), &base)?;
-        let theirs = match place(operator_git().current_dir(dir))? {
-            Some(at) => (at.git_dir == git_dir).then_some(at),
-            None => self.work_tree_around(caller, dir)?,
-        };
-        match theirs {
+        match self.place_at(dir, caller, &git_dir)? {
             Some(place) => self.keep(cmd, &place, &base),
             None => forget_inherited_repository(cmd),
         }
         Ok(())
+    }
+
+    /// `None` when `dir` is not in the caller's repository.
+    fn place_at(&self, dir: &Path, caller: Option<Place>, git_dir: &Path) -> Told<Option<Place>> {
+        match place(operator_git().current_dir(dir))? {
+            Some(at) => Ok((at.git_dir == git_dir).then_some(at)),
+            None => self.work_tree_around(caller, dir),
+        }
     }
 
     /// The git dir the variables belong to: the named one, else the one the index file lies in.

@@ -3665,15 +3665,18 @@ mod tests {
     #[serial_test::serial]
     fn a_shell_step_keeps_the_callers_repository_when_it_names_no_directory_and_its_own_when_it_names_one() {
         darkmux_types::run_in_own_process!();
-        let dir = tempfile::tempdir().unwrap();
+        let [dir, elsewhere] = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        darkmux_types::host_git::fixture::repository_at(dir.path());
         let _guard = CwdGuard::enter(dir.path());
+        let callers = dir.path().join(".git").display().to_string();
         // SAFETY: serial, in a process of its own.
-        unsafe { std::env::set_var("GIT_DIR", "/callers/.git") };
+        unsafe { std::env::set_var("GIT_DIR", &callers) };
         let prints = "printf %s \"$GIT_DIR\"";
         for (config, want) in [
-            (json!({"command": prints}), "/callers/.git"),
-            (json!({"command": prints, "cwd": dir.path()}), ""),
-            (json!({"command": prints, "cwd": dir.path(), "env": {"GIT_DIR": "/declared/.git"}}), "/declared/.git"),
+            (json!({"command": prints}), callers.as_str()),
+            (json!({"command": prints, "cwd": dir.path()}), callers.as_str()),
+            (json!({"command": prints, "cwd": elsewhere.path()}), ""),
+            (json!({"command": prints, "cwd": elsewhere.path(), "env": {"GIT_DIR": "/declared/.git"}}), "/declared/.git"),
         ] {
             let s = step("s1", "procedural.shell", config.clone());
             let out = ProceduralShellStepKind.run(&s, &empty_task(), &BTreeMap::new(), &crate::step_kinds::StepRunCtx::for_test()).unwrap();
