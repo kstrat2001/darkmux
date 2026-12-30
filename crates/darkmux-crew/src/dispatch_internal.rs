@@ -2843,7 +2843,7 @@ fn follow_streamed_reply(
                 on(&tail.progress);
             }
         }
-        if exited {
+        if exited || crate::step_stop::is_canceled() {
             return None;
         }
         if silence_limit.is_some_and(|limit| last_byte.is_some_and(|t| t.elapsed() >= limit)) {
@@ -3096,7 +3096,10 @@ fn failed_curl_exit(
         return None;
     }
     if crate::step_stop::is_canceled() {
-        return Some(HostedCallError::Other(anyhow!("{}: the request to {shown} was ended", crate::step_stop::CANCELED)));
+        return Some(HostedCallError::Other(failure(
+            out.status.code().map_or(HostedFailure::Unanswered, curl_failure_kind),
+            format!("{}: the request to {shown} was ended", crate::step_stop::CANCELED),
+        )));
     }
     // (#3296) darkmux ended a silent stream itself: say so. A curl that finished cleanly first keeps its reply.
     if let Some(limit) = silenced {
@@ -4701,6 +4704,8 @@ fn admit_local_single_shot(
     model_id: &str,
     caller: &crate::budget::BudgetCaller<'_>,
 ) -> Result<Option<Mutex<crate::dispatch_budget::DispatchBudget>>> {
+    // The model may have taken minutes to load.
+    crate::step_stop::bail_if_stopped(&format!("the request to `{model_id}` was not sent"))?;
     let Some(t) = target else { return Ok(None) };
     let ep = &t.endpoint;
     let _gate_beat = matches!(crate::budget::EndpointBudget::of(ep), Ok(Some(_))).then(|| {

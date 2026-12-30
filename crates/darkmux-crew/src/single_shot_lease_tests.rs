@@ -61,12 +61,13 @@ struct Setup {
     ps: &'static [u32],
     unwritable: bool,
     timeout_seconds: u32,
+    load_seconds: u32,
 }
 
-const ANSWERED: Setup = Setup { reply: Some((200, OK)), overridden: false, ps: &[8192], unwritable: false, timeout_seconds: 15 };
+const ANSWERED: Setup = Setup { reply: Some((200, OK)), overridden: false, ps: &[8192], unwritable: false, timeout_seconds: 15, load_seconds: 0 };
 
 /// `ps` lists what the script says, `load` and `unload` succeed; every call is logged to `lms.log`.
-fn fake_lms(home: &std::path::Path, ps: &[u32]) -> String {
+fn fake_lms(home: &std::path::Path, ps: &[u32], load_seconds: u32) -> String {
     for (n, ctx) in ps.iter().enumerate() {
         let listed = match ctx {
             0 => "[]".to_string(),
@@ -79,7 +80,8 @@ fn fake_lms(home: &std::path::Path, ps: &[u32]) -> String {
         "#!/bin/sh\ncd '{}'\ncase \"$1\" in\n\
          ps) echo \"ps $(ls residency 2>/dev/null)\" >> lms.log\n\
          set -- ps-*; cat \"$1\"; [ $# -gt 1 ] && rm \"$1\"; exit 0 ;;\n\
-         load|unload) echo \"$1\" >> lms.log ;;\n\
+         load) echo load >> lms.log; sleep {load_seconds} ;;\n\
+         unload) echo unload >> lms.log ;;\n\
          *) exit 1 ;;\nesac\n",
         home.display()
     );
@@ -100,7 +102,7 @@ fn call_through<T: Send + 'static>(
 ) -> Call<T> {
     let home = TempDir::new().unwrap();
     let at = |name: &str| home.path().join(name).to_str().unwrap().to_string();
-    let lms = fake_lms(home.path(), setup.ps);
+    let lms = fake_lms(home.path(), setup.ps, setup.load_seconds);
     if setup.unwritable {
         std::fs::write(at("residency"), "a file where the leases go").unwrap();
     }
@@ -247,16 +249,26 @@ fn a_resident_model_is_looked_at_again_once_leased() {
     }
 }
 
+/// Dropped by whichever thread cancels.
+type Held = Arc<Mutex<Option<crate::step_stop::Wanted>>>;
+
+fn held() -> Held {
+    Arc::new(Mutex::new(Some(Default::default())))
+}
+
+/// `work` as the call `held` waits for.
+fn for_caller<T>(held: &Held, work: impl FnOnce() -> T) -> T {
+    let call = held.lock().unwrap().as_ref().unwrap().call(work);
+    call()
+}
+
 /// Canceled `after` the request arrived; the call is timed from the cancel to its return.
 fn canceled(reply: Option<(u16, &'static str)>, after: Duration) -> (Call<()>, Duration) {
-    let wanted = Arc::new(Mutex::new(Some(crate::step_stop::Wanted::default())));
+    let wanted = held();
     let (canceled_at, at) = std::sync::mpsc::channel();
     let cancel = wanted.clone();
     let call = call_through(
-        move |opts| {
-            let call = wanted.lock().unwrap().as_ref().unwrap().call(move || dispatch_local_single_shot(opts));
-            call()
-        },
+        move |opts| for_caller(&wanted, || dispatch_local_single_shot(opts)),
         Setup { reply, ..ANSWERED },
         move || {
             std::thread::spawn(move || {
@@ -299,4 +311,207 @@ fn an_answer_canceled_before_it_starts_touches_no_model() {
     let error = format!("{:#}", call.result.expect_err("canceled"));
     assert!(error.contains("did not start"), "{error}");
     assert_eq!(call.lms, Vec::<String>::new());
+}
+
+/// The load itself is not cut short; what follows it is.
+#[test]
+#[serial]
+fn an_answer_canceled_while_its_model_loads_records_no_call() {
+    let mut records = vec![];
+    let call = call_through(
+        |opts| {
+            let home = PathBuf::from(opts.config_path.as_ref().unwrap()).parent().unwrap().to_path_buf();
+            let (wanted, session, log) = (held(), opts.session.clone(), home.join("lms.log"));
+            let cancel = wanted.clone();
+            let loading = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(20);
+                let started = || std::fs::read_to_string(&log).is_ok_and(|l| l.lines().any(|l| l == "load"));
+                while !started() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                cancel.lock().unwrap().take();
+            });
+            let result = for_caller(&wanted, || dispatch_local_single_shot(opts));
+            loading.join().unwrap();
+            let flows = home.join("flows");
+            std::fs::create_dir_all(&flows).unwrap();
+            records = drain_flow_records_for_session(&flows, &session);
+            result
+        },
+        Setup { ps: &[0, 0, 8192], load_seconds: 1, ..ANSWERED },
+        || (),
+    );
+    let error = format!("{:#}", call.result.expect_err("canceled"));
+    assert!(call.lms.iter().any(|l| l == "load"), "{:?}", call.lms);
+    let calls: Vec<_> = records.iter().filter(|r| r["action"].as_str().is_some_and(|a| a.starts_with("dispatch."))).collect();
+    assert!(calls.is_empty(), "{error}: {calls:?}");
+    assert!(error.contains("its caller canceled it"), "{error}");
+    assert!(call.left.is_empty(), "{:?}", call.left);
+}
+
+/// Answers `GET /v1/models`; a `POST` streams nothing, or one piece when `first-piece` is there, and then hangs.
+const HANGING_SERVER: &str = r#"
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+a = sys.argv[1:]
+port = int(a[a.index("--port") + 1]); name = a[a.index("--name") + 1]
+home = os.environ["DARKMUX_HOME"]
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"object": "list", "data": [{"id": name}]}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        if os.path.exists(home + "/first-piece"):
+            self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n'); self.wfile.flush()
+        open(home + "/asked", "w").close()
+        time.sleep(20)
+    def log_message(self, *args): pass
+class S(HTTPServer):
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+S(("127.0.0.1", port), H).serve_forever()
+"#;
+
+fn hanging_engine() -> PathBuf {
+    use crate::engine_dispatch::tests::stable_script;
+    let server = stable_script("hanging_server.py", HANGING_SERVER);
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo 'tensorfold-native 1.2.4' ;;\n  \
+         info) printf 'weights: 0.01 GiB (1024 bytes)\\nmemory floor: 0.01 GiB (weights plus a margin)\\n' ;;\n  \
+         serve) shift; exec python3 -u {} serve \"$@\" ;;\nesac\n",
+        server.display()
+    );
+    stable_script("tensorfold-native-hanging", &script)
+}
+
+struct Unmanaged {
+    result: Result<DispatchResult>,
+    records: Vec<serde_json::Value>,
+    /// What the call charged its endpoint's budget.
+    charged: Option<u64>,
+}
+
+/// One dispatch through `dispatch_unmanaged` to `endpoint`.
+fn unmanaged(endpoint: serde_json::Value, wanted: &Held, flows: &std::path::Path) -> Unmanaged {
+    let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
+        "profiles": {"p": {"models": [{"id": "TensorFold/m", "n_ctx": 8192, "endpoint": "e"}]}},
+        "endpoints": {"e": endpoint}
+    }))
+    .unwrap();
+    reg.materialize_endpoints();
+    let target = crate::target::target_for("p".into(), Default::default(), reg.profiles["p"].models[0].clone()).unwrap();
+    let mut opts = dispatch_preflight_probe_opts();
+    opts.session = crate::test_session("canceled-unmanaged");
+    opts.timeout_seconds = 15;
+    let budget = std::rc::Rc::new(crate::budget::tests::FakeEnv::new(vec![]));
+    let result = crate::budget::with_test_env(budget.clone(), || {
+        crate::engine_dispatch::with_test_machine(std::rc::Rc::new(crate::engine_dispatch::tests::RealLeases), || {
+            for_caller(wanted, || dispatch_unmanaged(&opts, &ExecutionId::mint(), "s", &Default::default(), &target, true))
+        })
+    });
+    let charged = budget.record(darkmux_flow::FlowAction::BudgetWarn).and_then(|r| r.payload_json()["spent"].as_u64());
+    Unmanaged { result, records: drain_flow_records_for_session(flows, &opts.session), charged }
+}
+
+fn ends(records: &[serde_json::Value]) -> Vec<(&str, Option<&str>)> {
+    let ends = records.iter().filter(|r| matches!(r["action"].as_str(), Some("dispatch.error" | "dispatch.complete")));
+    ends.map(|r| (r["action"].as_str().unwrap(), r["payload"]["stop_reason"].as_str())).collect()
+}
+
+/// An answer from darkmux's own engine server or a hosted endpoint streams. Why: #2925.
+#[test]
+#[serial]
+fn a_canceled_streamed_answer_ends_its_call_is_charged_and_releases_its_server() {
+    for (at, first_piece) in [("before the first byte", false), ("mid-stream", true)] {
+        let home = TempDir::new().unwrap();
+        let path = |name: &str| home.path().join(name);
+        if first_piece {
+            std::fs::write(path("first-piece"), "").unwrap();
+        }
+        let bin = hanging_engine();
+        let _env = Env::set(&[
+            ("DARKMUX_HOME", home.path().to_str()),
+            ("DARKMUX_FLOWS_DIR", path("flows").to_str()),
+            ("DARKMUX_REDIS_URL", None),
+            ("DARKMUX_TENSORFOLD_BIN", bin.to_str()),
+        ]);
+        let wanted = held();
+        let cancel = wanted.clone();
+        let asked = path("asked");
+        let watch = std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !asked.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            let leased = live_leased_models(0);
+            cancel.lock().unwrap().take();
+            (leased, Instant::now())
+        });
+        let port = darkmux_types::test_ports::fixture_port();
+        let endpoint = serde_json::json!({"managed": "tensorfold", "port": port, "limits": {"tokens_per_dispatch": 1}});
+        let call = unmanaged(endpoint, &wanted, &path("flows"));
+        let returned = Instant::now();
+        let left = LeaseGuard::acquire().all_live_leased_models();
+        let (leased, canceled_at) = watch.join().unwrap();
+        for rec in darkmux_types::engine_record::list_in(&path("run").join("engines")).0 {
+            let _ = darkmux_types::child_registry::kill_pid(rec.pid, darkmux_types::child_registry::SIGKILL);
+        }
+
+        let error = format!("{:#}", call.result.expect_err(at));
+        assert!(error.contains("its caller canceled it"), "{at}: {error}");
+        assert_eq!(leased, ["darkmux:TensorFold/m"], "{at}: the server is leased while it answers");
+        let took = returned.saturating_duration_since(canceled_at);
+        assert!(took < Duration::from_secs(5), "{at}: ended with the cancel, not the timeout: {took:?}");
+        assert!(left.is_empty(), "{at}: {left:?}");
+        assert_eq!(ends(&call.records), [("dispatch.error", Some("interrupted"))], "{at}: {:?}", call.records);
+        assert!(call.charged.is_some_and(|n| n > 1), "{at}: the server had the request: {:?}", call.charged);
+    }
+}
+
+/// Canceled in the wait after a 429: the refused request is free, and the next one is never sent.
+#[test]
+#[serial]
+fn a_call_canceled_before_its_request_goes_out_is_not_charged() {
+    let home = TempDir::new().unwrap();
+    let flows = home.path().join("flows");
+    let _env =
+        Env::set(&[("DARKMUX_HOME", home.path().to_str()), ("DARKMUX_FLOWS_DIR", flows.to_str()), ("DARKMUX_REDIS_URL", None)]);
+    let url = crate::budget::tests::status_http_mock("429 Too Many Requests", "{}");
+    let wanted = held();
+    let cancel = wanted.clone();
+    let canceler = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        cancel.lock().unwrap().take();
+    });
+    let call = unmanaged(serde_json::json!({"url": url, "limits": {"tokens_per_dispatch": 1}}), &wanted, &flows);
+    canceler.join().unwrap();
+    let error = format!("{:#}", call.result.expect_err("canceled"));
+    assert!(error.contains("was not sent"), "{error}");
+    assert_eq!(ends(&call.records), [("dispatch.error", Some("interrupted"))], "{:?}", call.records);
+    assert_eq!(call.charged, None);
+}
+
+/// curl's own exit says whether the request went out; one darkmux killed may have sent it.
+#[test]
+fn a_canceled_call_that_never_connected_is_not_charged() {
+    use std::os::unix::process::ExitStatusExt;
+    let ended = |raw: i32| {
+        let wanted = crate::step_stop::Wanted::default();
+        let status = std::process::ExitStatus::from_raw(raw);
+        let out = std::process::Output { status, stdout: vec![], stderr: vec![] };
+        let call = wanted.call(move || failed_curl_exit("http://h.example/v1", &out, None, false));
+        drop(wanted);
+        match call() {
+            Some(HostedCallError::Other(e)) => (e.to_string().contains("its caller canceled it"), call_may_have_spent(&e)),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(ended(9), (true, true), "killed");
+    assert_eq!(ended(7 << 8), (true, false), "a refused connection");
+    assert_eq!(ended(56 << 8), (true, true), "cut off while receiving");
 }
