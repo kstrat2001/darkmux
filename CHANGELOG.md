@@ -12,6 +12,23 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
+## [5.16.1] - 2026-12-30
+
+Three fixes for lost or misreported work. `darkmux mission abort` now stops the mission, compaction keeps tool results the model has not read, and a lab run no longer edits a project that its source folder links to. Scripts should note that a launch stopped by `mission abort` now exits 130; before, it exited 0.
+
+### Fixed
+
+- **`darkmux mission abort` stops the running mission (#3763, #3158).** Before, the launch did not notice an abort from another process: it ran the remaining steps and phases, then recorded a clean run and exited 0. Now the running step is ended, no further step or model call starts, and cleanup steps still run. The launch exits 130, as after Ctrl-C, and the mission, its phases, steps, envelope and flow records all say it was aborted.
+- **`darkmux mission abort --phase <id>` stops only that phase, and the others go on (#3763).** A review running for the phase stops too, and work that needs one of its steps does not start. A call already sent to a hosted model is waited for, and its reply is not used. A mission with one ordinary phase then ends `degraded` with exit 0; a coder run or a single `darkmux dispatch` ends aborted with exit 1.
+- **Aborting a phase that ended by itself a moment earlier keeps its worktree (#3743).** 5.16.0 deleted it, with any unsaved work.
+- **An abort in the first moments of a launch, or as a phase starts, is no longer lost (#3763).** An abandoned phase is never started again in the same mission.
+- **Two darkmux processes that save the same mission record at once can no longer leave it empty (#4037).**
+- **Compaction no longer summarizes tool results the model has not read (#3013).** When a turn made four or more tool calls and crossed the compaction trigger, a summary replaced the whole turn before the model saw its results. The turn is now kept whole, with both compaction strategies and after a resume. With nothing earlier worth summarizing, the compactor is not called.
+- **A run whose large turns keep making new calls no longer ends as `escalation_compaction_unproductive` (#2805).** One that only repeats earlier calls still does. One turn that is larger than the context window can still end a run.
+- **A lab run whose source folder is a symlink no longer changes the original (#4036).** With `~/.darkmux/sandboxes/<workload-id>` linked to a project, `darkmux lab run` worked in the project itself: it deleted its `.git` and `target`, and the model edited its files. The run and the grader now copy the folder the link points to. A link that leads nowhere, or a folder that cannot be opened, is refused by name.
+
+[5.16.1]: https://github.com/kstrat2001/darkmux/releases/tag/v5.16.1
+
 ## [5.16.0] - 2026-12-28
 
 A reliability release, most of it from a bug sweep. Cleaning up a mission, stopping a dispatch, and removing a client workspace now keep work that exists nowhere else, and name what they kept (aborting a phase that is still open deletes its unsaved work, as before). Secrets no longer show in `config list` or in error records. `coder-phase` takes its task at launch. Scripts should note that an unreadable or empty audit folder, and a mission whose `outcome_from` task did not complete, now exit 1.
