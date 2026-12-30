@@ -197,8 +197,12 @@ fn a_dotfiles_work_tree_a_moved_hook_misplaces_is_refused_not_dropped() {
         }
         assert!(!reaches("GIT_INDEX_FILE", &t.at("user/nested")).unwrap(), "a repository of its own");
     }
-    started_in(&t.at("home"), &by_path);
-    assert!(reaches("GIT_INDEX_FILE", &t.at("home/plain")).unwrap(), "a hook that has not moved");
+    // Above the work tree, where everything lies inside the misplaced one; and not moved, which looks the same.
+    for (cwd, at) in [("", "home"), ("", "home/plain"), ("home", "home/plain")] {
+        started_in(&t.at(cwd), &by_path);
+        reaches("GIT_INDEX_FILE", &t.at(at)).expect_err(cwd);
+    }
+    assert!(reaches("GIT_INDEX_FILE", &t.at("home")).unwrap(), "where darkmux was started");
 }
 
 /// Why: #3457.

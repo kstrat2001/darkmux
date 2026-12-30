@@ -123,11 +123,11 @@ impl Inherited {
     /// git finds no repository from `dir`, so it is the caller's only in a work tree the caller named or configured.
     fn work_tree_around(&self, caller: Option<Place>, git_dir: &Path, dir: &Path) -> Told<Option<Place>> {
         let caller = caller.filter(|at| at.git_dir == git_dir);
-        if self.get("GIT_DIR").is_some() && caller.is_none() {
+        if !self.tree_is_certain() || self.get("GIT_DIR").is_some() && caller.is_none() {
             return Err(MOVED.into());
         }
         let around = |at: &Place| at.top.as_ref().is_some_and(|top| dir.starts_with(top));
-        let Some(caller) = caller.filter(around) else { return self.tree_is_certain().then_some(None).ok_or(MOVED.into()) };
+        let Some(caller) = caller.filter(around) else { return Ok(None) };
         // Unconfigured, git takes the directory it is in for the top.
         let configured = place(operator_git().arg("--git-dir").arg(&caller.git_dir).current_dir(dir))?.is_some_and(|at| at.top == caller.top);
         if configured || self.get("GIT_WORK_TREE").is_some() {
