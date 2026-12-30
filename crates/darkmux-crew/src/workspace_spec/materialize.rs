@@ -2105,6 +2105,23 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_forgets_a_worktree_whose_directory_is_gone_and_other_directories_are_left_alone() {
+        use darkmux_types::host_git::fixture::{git, repository_at};
+        let root = tempfile::TempDir::new().unwrap();
+        let [mirror, not_a_mirror] = ["app.git", "app"].map(|name| root.path().join(name));
+        let listed = |repo: &Path| git(repo, &["worktree", "list"]).lines().count();
+        for repo in [&mirror, &not_a_mirror] {
+            repository_at(repo);
+            let gone = root.path().join("gone");
+            git(repo, &["worktree", "add", "-q", "--detach", gone.to_str().unwrap()]);
+            fs::remove_dir_all(gone).unwrap();
+        }
+        assert_eq!((listed(&mirror), listed(&not_a_mirror)), (2, 2));
+        prune_mirror_worktree_lists(root.path());
+        assert_eq!((listed(&mirror), listed(&not_a_mirror)), (1, 2));
+    }
+
+    #[test]
     fn a_mirror_is_judged_by_what_git_answered() {
         use std::os::unix::process::ExitStatusExt as _;
         let said = |code: i32, stdout: &str, stderr: &str| {
