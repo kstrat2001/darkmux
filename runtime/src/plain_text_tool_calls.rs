@@ -639,7 +639,7 @@ fn parse_xml_block(
     };
     let params_section = &payload[params_start..params_end];
 
-    let schema = Tool::from_name(&name).map(Tool::parameters_schema).unwrap_or_default();
+    let tool = Tool::from_name(&name);
     let mut arguments = serde_json::Map::new();
     let mut p_cursor = 0;
     while let Some(p_open_rel) = params_section[p_cursor..].find(XML_PARAMETER_OPEN) {
@@ -655,7 +655,7 @@ fn parse_xml_block(
         let value_region = &params_section[value_start..region_end];
         let value_end_rel = value_region.rfind(XML_PARAMETER_CLOSE)?;
         let value_text = &value_region[..value_end_rel];
-        let value = parse_xml_parameter_value(&schema["properties"][&key], value_text);
+        let value = parse_xml_parameter_value(tool, &key, value_text);
         arguments.insert(key, value);
         p_cursor = value_start + value_end_rel + XML_PARAMETER_CLOSE.len();
     }
@@ -672,11 +672,25 @@ fn parse_xml_block(
     })
 }
 
-/// `declared` is the parameter's schema, null when the tool declares no such parameter.
-fn parse_xml_parameter_value(declared: &serde_json::Value, text: &str) -> serde_json::Value {
-    if declared["type"] == "string" {
+/// A declared string keeps the text the model wrote; anything else is read as JSON: #406.
+fn parse_xml_parameter_value(tool: Option<Tool>, key: &str, text: &str) -> serde_json::Value {
+    let read = json_value(text);
+    let (name, declared) = tool.map(|t| t.parameter(key)).unwrap_or_default();
+    if declared["type"] == "string" && !read.as_ref().is_some_and(|v| quotes_only_wrap(&name, &declared, v)) {
         return xml_text_value(text);
     }
+    read.unwrap_or_else(|| xml_text_value(text))
+}
+
+/// Whether a string parameter's JSON reading is what was meant: a listed choice, none, or a path.
+fn quotes_only_wrap(name: &str, declared: &serde_json::Value, read: &serde_json::Value) -> bool {
+    match declared["enum"].as_array() {
+        Some(choices) => read.is_null() || choices.contains(read),
+        None => read.is_string() && matches!(name, "path" | "file"),
+    }
+}
+
+fn json_value(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim();
     // Why only JSON-looking values are parsed: #406.
     let first = trimmed.chars().next();
@@ -685,12 +699,7 @@ fn parse_xml_parameter_value(declared: &serde_json::Value, text: &str) -> serde_
         Some('{') | Some('[') | Some('"') | Some('-')
             | Some('0'..='9') | Some('t') | Some('f') | Some('n')
     );
-    if looks_jsonish {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            return parsed;
-        }
-    }
-    xml_text_value(text)
+    looks_jsonish.then(|| serde_json::from_str(trimmed).ok()).flatten()
 }
 
 /// Why only the wrapping newlines are dropped: #3512.
@@ -1049,10 +1058,44 @@ mod tests {
         }
     }
 
-    /// `line_number` is an alias `create_finding` accepts but does not declare.
+    /// Why: #406.
     #[test]
-    fn xml_undeclared_parameter_is_read_as_json_when_it_parses() {
-        assert_eq!(promoted_args("create_finding", &[("line_number", "7")])["line_number"], 7);
+    fn xml_quotes_around_a_path_or_a_listed_choice_are_dropped() {
+        let cases = [
+            ("read", "path", "\"src/a.rs\"", serde_json::json!("src/a.rs")),
+            ("read", "path", "\n\"src/a.rs\"\n", serde_json::json!("src/a.rs")),
+            ("search", "path", "\"src\"", serde_json::json!("src")),
+            ("create_finding", "file", "\"a.rs\"", serde_json::json!("a.rs")),
+            ("create_finding", "file_path", "\"a.rs\"", serde_json::json!("a.rs")),
+            ("read", "path", "404", serde_json::json!("404")),
+            ("read", "path", "null", serde_json::json!("null")),
+            ("create_finding", "answer", "\"no\"", serde_json::json!("no")),
+            ("create_finding", "answer", "no", serde_json::json!("no")),
+            ("create_finding", "answer", "\"maybe\"", serde_json::json!("\"maybe\"")),
+            ("create_finding", "answer", "null", serde_json::Value::Null),
+            ("create_finding", "evidence", "\"no\"", serde_json::json!("\"no\"")),
+            ("create_mod", "kit", "\"no\"", serde_json::json!("\"no\"")),
+        ];
+        for (tool, key, written, read) in cases {
+            assert_eq!(promoted_args(tool, &[(key, written)])[key], read, "{tool}.{key} {written:?}");
+        }
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_alias_is_read_as_the_parameter_it_stands_for() {
+        let cases = [
+            ("create_finding", "reason", "404", serde_json::json!("404")),
+            ("create_finding", "snippet", "\"x\"", serde_json::json!("\"x\"")),
+            ("create_finding", "line_number", "7", serde_json::json!(7)),
+            ("create_mod", "instructions", "{\"a\": 1}", serde_json::json!("{\"a\": 1}")),
+            ("create_mod", "findings", "[\"run-1/2\"]", serde_json::json!(["run-1/2"])),
+            ("create_mod", "files", "[\"a.rs\"]", serde_json::json!(["a.rs"])),
+            ("create_finding", "no_such_key", "7", serde_json::json!(7)),
+        ];
+        for (tool, key, written, read) in cases {
+            assert_eq!(promoted_args(tool, &[(key, written)])[key], read, "{tool}.{key} {written:?}");
+        }
     }
 
     #[test]

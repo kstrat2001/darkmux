@@ -418,6 +418,25 @@ impl Tool {
         }
     }
 
+    /// The parameter `key` fills, by its own name or an alias the tool accepts, and its schema.
+    pub fn parameter(self, key: &str) -> (String, serde_json::Value) {
+        let name = self.field_of(key).unwrap_or(key);
+        (name.to_string(), self.parameters_schema()["properties"][name].take())
+    }
+
+    fn field_of(self, key: &str) -> Option<&'static str> {
+        match self {
+            Tool::Echo => field_filled_by::<EchoArgs>(key),
+            Tool::Bash => field_filled_by::<BashArgs>(key),
+            Tool::Read => field_filled_by::<ReadArgs>(key),
+            Tool::Write => field_filled_by::<WriteArgs>(key),
+            Tool::Edit => field_filled_by::<EditArgs>(key),
+            Tool::Search => field_filled_by::<SearchArgs>(key),
+            Tool::CreateFinding => field_filled_by::<CreateFindingArgs>(key),
+            Tool::CreateMod => field_filled_by::<CreateModArgs>(key),
+        }
+    }
+
     pub fn to_tool_def(self) -> ToolDef {
         ToolDef {
             kind: "function".into(),
@@ -3348,6 +3367,33 @@ const CREATE_MOD_SHAPE: &str = "\n\n  {\"for\": [\"<the key create_finding retur
      \"kit\": \"<the change, as instructions and/or data>\", \
      \"attach\": [\"path/inside/the/workspace\"]}\n\n\
      Only `kit` is required. Nothing was recorded.";
+
+/// The field of `T` that `key` fills with text: given twice, serde names the field it repeats.
+fn field_filled_by<T: serde::de::DeserializeOwned>(key: &str) -> Option<&'static str> {
+    #[derive(Debug)]
+    struct Repeated(Option<&'static str>);
+
+    impl std::fmt::Display for Repeated {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{:?}", self.0)
+        }
+    }
+
+    impl std::error::Error for Repeated {}
+
+    impl serde::de::Error for Repeated {
+        fn custom<M: std::fmt::Display>(_: M) -> Self {
+            Self(None)
+        }
+
+        fn duplicate_field(field: &'static str) -> Self {
+            Self(Some(field))
+        }
+    }
+
+    let twice = [(key, ""), (key, "")].into_iter();
+    T::deserialize(serde::de::value::MapDeserializer::<_, Repeated>::new(twice)).err()?.0
+}
 
 /// Accepts a bare string as a one-element list: #2265.
 fn string_or_list<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
