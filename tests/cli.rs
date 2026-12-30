@@ -4377,16 +4377,21 @@ struct Terminal {
 }
 
 impl Terminal {
-    /// Makes `command`'s session and controlling terminal one of its own, so a typed Ctrl-C signals it.
-    fn around(command: &mut std::process::Command) -> Self {
+    /// Makes `command`'s session and controlling terminal one of its own, so a typed Ctrl-C signals it. `by_name`
+    /// opens its stdin as `</dev/tty` does.
+    fn around(command: &mut std::process::Command, by_name: bool) -> Self {
         use std::os::unix::process::CommandExt;
         let (ours, theirs) = open_pty();
         command.stdin(theirs.try_clone().unwrap()).stdout(theirs.try_clone().unwrap());
         // SAFETY: async-signal-safe calls only.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 libc::setsid();
-                match libc::ioctl(0, libc::TIOCSCTTY as _, 0) {
+                let mut made = libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                if made == 0 && by_name {
+                    made = libc::dup2(libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR), 0);
+                }
+                match made {
                     0 => Ok(()),
                     _ => Err(std::io::Error::last_os_error()),
                 }
@@ -4424,6 +4429,10 @@ fn launch_at_the_sign_off_prompt() -> (AbortableLaunch, Terminal) {
 }
 
 fn launch_at_the_sign_off_prompt_with(env: &[(&str, &str)]) -> (AbortableLaunch, Terminal) {
+    launch_at_the_sign_off_prompt_on(false, env)
+}
+
+fn launch_at_the_sign_off_prompt_on(by_name: bool, env: &[(&str, &str)]) -> (AbortableLaunch, Terminal) {
     let mut gated = shell_task("a", &[], "true");
     gated["steps"][0]["gate"] = "operator".into();
     let phases = serde_json::json!([
@@ -4432,7 +4441,7 @@ fn launch_at_the_sign_off_prompt_with(env: &[(&str, &str)]) -> (AbortableLaunch,
     ]);
     let mut terminal = None;
     let launch = AbortableLaunch::launching(phases, |command, _| {
-        terminal = Some(Terminal::around(command.envs(env.iter().copied())));
+        terminal = Some(Terminal::around(command.envs(env.iter().copied()), by_name));
     });
     let terminal = terminal.unwrap();
     terminal.wait_for("Approve? [y/N]");
@@ -4498,6 +4507,27 @@ fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
     let envelope = launch.json("envelope.json");
     assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"degraded".into(), &serde_json::Value::Null), "{envelope}");
     assert!(envelope["reason"].as_str().unwrap().contains("wall-clock bound of 5s reached"), "{envelope}");
+}
+
+/// The CPU time a process has used, in seconds, from `ps`'s `[[hh:]mm:]ss[.cc]`.
+fn cpu_seconds(pid: u32) -> f64 {
+    let out = std::process::Command::new("ps").args(["-o", "time=", "-p", &pid.to_string()]).output().unwrap();
+    let time = String::from_utf8(out.stdout).unwrap();
+    time.trim().split(':').fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or_else(|_| panic!("{time:?}")))
+}
+
+/// `</dev/tty` is how a git hook gets a terminal. Why: #4037.
+#[test]
+fn the_sign_off_prompt_works_on_dev_tty_and_rests_while_it_waits() {
+    for (keys, exit, ran) in [("y\n", 0, &["a", "b", "c"][..]), ("\u{3}", 130, &[])] {
+        let (mut launch, mut terminal) = launch_at_the_sign_off_prompt_on(true, &[]);
+        let before = cpu_seconds(launch.child.id());
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let used = cpu_seconds(launch.child.id()) - before;
+        assert!(used < 1.0, "waiting used {used}s of CPU in 3s");
+        terminal.type_in(keys);
+        assert_eq!((launch.exit_code(), launch.ran()), (Some(exit), ran.iter().map(|s| s.to_string()).collect()), "{keys:?}");
+    }
 }
 
 #[test]

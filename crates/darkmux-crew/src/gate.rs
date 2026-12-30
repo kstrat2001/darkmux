@@ -63,30 +63,44 @@ pub fn tty_prompt_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) 
 
 const INTERRUPT_POLL_MS: libc::c_int = 100;
 
-/// The SIGINT handler uses `SA_RESTART`, so a plain terminal `read` resumes after Ctrl-C; this polls in short
+/// The SIGINT handler uses `SA_RESTART`, so a plain terminal `read` resumes after Ctrl-C; this waits in short
 /// slices and checks for a stop. Its error is not `ErrorKind::Interrupted`, which `read_line` would retry.
 pub struct InterruptibleStdin;
 
 impl std::io::Read for InterruptibleStdin {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        read_stdin_when(stdin_is_readable_soon, buf)
+        let slice = std::time::Duration::from_millis(INTERRUPT_POLL_MS as u64);
+        match terminal_of_our_own() {
+            Some(terminal) => read_terminal(terminal, buf, || _ = darkmux_types::interrupt::sleep(slice)),
+            None => read_once_readable(buf),
+        }
     }
 }
 
-fn read_stdin_when(mut readable: impl FnMut() -> std::io::Result<bool>, buf: &mut [u8]) -> std::io::Result<usize> {
-    let terminal = terminal_of_our_own();
+fn not_stopped() -> std::io::Result<()> {
+    match crate::step_stop::is_stopped_lately() {
+        true => Err(std::io::Error::other("interrupted")),
+        false => Ok(()),
+    }
+}
+
+/// No `poll`: macOS calls `/dev/tty` readable at once, always. Why: #4037.
+fn read_terminal(mut terminal: std::fs::File, buf: &mut [u8], mut wait: impl FnMut()) -> std::io::Result<usize> {
     loop {
-        if crate::step_stop::is_stopped_lately() {
-            return Err(std::io::Error::other("interrupted"));
-        }
-        if !readable()? {
-            continue;
-        }
-        // Only a terminal takes back what it had to read; a pipe or file that was readable does not block.
-        let Some(mut terminal) = terminal.as_ref() else { return std::io::stdin().lock().read(buf) };
+        not_stopped()?;
         match terminal.read(buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait(),
             read => return read,
+        }
+    }
+}
+
+/// A pipe or file that was readable does not block.
+fn read_once_readable(buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        not_stopped()?;
+        if stdin_is_readable_soon()? {
+            return std::io::stdin().lock().read(buf);
         }
     }
 }
@@ -104,8 +118,8 @@ fn stdin_is_readable_soon() -> std::io::Result<bool> {
     }
 }
 
-/// Stdin's terminal opened again: a Ctrl-C drops the typed line, so a read after `poll` can block, and `O_NONBLOCK`
-/// set on stdin itself would be the shell's too. `None` when stdin is no terminal. Why: #4037.
+/// Stdin's terminal opened again, so `O_NONBLOCK` is not set on the shell's descriptor too. `None` when stdin is no
+/// terminal, or one that could not be opened again: a Ctrl-C right after Enter can then still be lost. Why: #4037.
 fn terminal_of_our_own() -> Option<std::fs::File> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -178,7 +192,7 @@ mod tests {
     use super::*;
     use crate::types::NodeStatus;
 
-    /// What a Ctrl-C leaves after `poll` said readable: a terminal with nothing to read. Why: #4037.
+    /// What a Ctrl-C leaves of a typed line: a terminal with nothing to read. Why: #4037.
     #[test]
     #[serial_test::serial]
     fn a_terminal_that_lost_its_line_is_not_waited_on_and_stays_the_shells() {
@@ -195,15 +209,9 @@ mod tests {
 
         let (sends, read) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut asked, mut answer) = (0, [0; 8]);
-            let types_after_the_loss = || {
-                asked += 1;
-                if asked == 2 {
-                    shell.write_all(b"y\n")?;
-                }
-                Ok(true)
-            };
-            let got = read_stdin_when(types_after_the_loss, &mut answer).unwrap();
+            let mut answer = [0; 8];
+            let types = || shell.write_all(b"y\n").unwrap();
+            let got = read_terminal(terminal_of_our_own().unwrap(), &mut answer, types).unwrap();
             sends.send(answer[..got].to_vec())
         });
         let answer = read.recv_timeout(std::time::Duration::from_secs(10)).expect("the first read did not wait");
