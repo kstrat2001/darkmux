@@ -824,9 +824,9 @@ export function SessionReplay({
   const notCurrentAsOf = notCurrentAsOfOf(playhead, connected, lastContactMs);
   const wallNow = pageNow(notCurrentAsOf);
   const { asOf: clockNow, presence } = judgementAt(playhead, wallNow, livePresence);
-  // Judged on every record, not the playhead's cut: only they say whether the
-  // step's session is one that has not started yet.
-  const pageRun = pageRunOf(all ?? [], sessionId, stepId, clockNow);
+  // Judged on every record, not the playhead's cut; at the live edge they have
+  // all started, whatever clock dated them.
+  const pageRun = pageRunOf(all ?? [], sessionId, stepId, playhead ?? Infinity);
   const hasRecords = pageRun !== null;
   // The row whose run IS this session: the pill and the tiles show its
   // status, decided once where the run ended, as the runs board does.

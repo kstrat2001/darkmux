@@ -145,3 +145,22 @@ describe("SessionReplay: a step's page at a playhead", () => {
     await waitFor(() => expect(document.querySelector('[data-state="before-start"]')).not.toBeNull());
   });
 });
+
+describe("SessionReplay: a live run whose records are dated ahead of this clock", () => {
+  // A peer with a fast clock, or a phone with a slow one.
+  const showAhead = async (secAhead: number, stepId: string | null) => {
+    vi.useFakeTimers({ now: T0 - secAhead * 1000, toFake: ["Date"] });
+    try {
+      const going = item(0, true).slice(0, 2);
+      show(going, going, stepId);
+      await vi.waitFor(() => expect(document.querySelector(".session-run .wstatus, [data-state='before-start']")).not.toBeNull());
+      return document.querySelector(".session-run .wstatus")?.textContent ?? document.body.textContent;
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it.each([[2, null], [2, "verify"], [60, null], [60, "verify"]])("by %i seconds, step %s: is running, not still to start", async (secAhead, stepId) => {
+    expect(await showAhead(secAhead, stepId)).toMatch(/^running/i);
+  });
+});

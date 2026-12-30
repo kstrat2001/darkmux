@@ -271,6 +271,12 @@ describe("usePlaybackTransport", () => {
       expect(result.current.tMin).toBe(Date.parse("2026-08-07T08:00:00.000Z"));
     });
 
+    it("a run whose own start is not in its records spans the records it has, not the day", () => {
+      const { result } = renderHook(() => usePlaybackTransport(MIXED_DAY, { kind: "dispatch", sessionId: "sA", records: sARecords.slice(1) }));
+      expect(result.current.tMin).toBe(Date.parse("2026-08-07T08:15:00.000Z"));
+      expect(result.current.tMax).toBe(Date.parse("2026-08-07T08:30:00.000Z"));
+    });
+
     it("a later-ending dispatch (the bug report's own shape) ends its OWN wall clock, not the day's 20:43", () => {
       const { result } = renderHook(() => usePlaybackTransport(MIXED_DAY, { kind: "dispatch", sessionId: "sB", records: sBRecords }));
       expect(result.current.tMin).toBe(Date.parse("2026-08-07T09:00:00.000Z"));
