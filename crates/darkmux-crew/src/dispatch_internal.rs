@@ -2803,7 +2803,7 @@ pub(crate) fn remote_chat_completion(
                 "darkmux: hosted endpoint rate-limited or unavailable, retry {i}/{} in {delay}s",
                 attempts - 1
             );
-            darkmux_types::interrupt::sleep(std::time::Duration::from_secs(delay));
+            crate::step_stop::sleep(std::time::Duration::from_secs(delay));
         }
         crate::step_stop::bail_if_stopped(&format!(
             "the request to {} was not sent",
@@ -2843,7 +2843,7 @@ fn follow_streamed_reply(
                 on(&tail.progress);
             }
         }
-        if exited {
+        if exited || crate::step_stop::is_canceled() {
             return None;
         }
         if silence_limit.is_some_and(|limit| last_byte.is_some_and(|t| t.elapsed() >= limit)) {
@@ -3026,6 +3026,7 @@ fn remote_chat_attempt(
             progress.as_deref_mut(),
             stream_silence_limit(),
         );
+        crate::step_stop::kill_if_canceled(&mut child);
         let wait_result = child.wait_with_output().map_err(|e| {
             failure(HostedFailure::Unanswered, format!("running curl for hosted dispatch: {e}"))
         });
@@ -3093,6 +3094,12 @@ fn failed_curl_exit(
     }
     if out.status.success() {
         return None;
+    }
+    if crate::step_stop::is_canceled() {
+        return Some(HostedCallError::Other(failure(
+            out.status.code().map_or(HostedFailure::Unanswered, curl_failure_kind),
+            format!("{}: the request to {shown} was ended", crate::step_stop::CANCELED),
+        )));
     }
     // (#3296) darkmux ended a silent stream itself: say so. A curl that finished cleanly first keeps its reply.
     if let Some(limit) = silenced {
@@ -3678,12 +3685,17 @@ fn local_single_shot_system_prompt(
     Ok((system_prompt, provenance))
 }
 
+/// (#2947) Before anything, as in `dispatch`.
+fn refuse_stopped_or_misconfigured(opts: &DispatchOpts) -> Result<()> {
+    crate::step_stop::bail_if_stopped(&format!("the dispatch of role `{}` did not start", opts.role_id))?;
+    Ok(crate::user_files::preflight_with(darkmux_types::config_enum::Scope::Dispatch, opts.config_path.as_deref())?)
+}
+
 /// (#1698) A container-free single-shot dispatch to a local model, resolved through the #1135-safe load path. Refuses
 /// a tool-bearing role; `force_container` and `opts.json` are not honored (bare text always).
 pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> {
     let execution = &ExecutionId::mint();
-    // (#2947) Bad enum config refuses before anything, as in `dispatch`.
-    crate::user_files::preflight_with(darkmux_types::config_enum::Scope::Dispatch, opts.config_path.as_deref())?;
+    refuse_stopped_or_misconfigured(&opts)?;
     darkmux_flow::daemon_probe::nudge_if_daemon_unreachable("dispatch");
     let resolved =
         crate::role_inputs::resolve_role(&opts)?.ok_or_else(|| anyhow!("role not found: {}", opts.role_id))?;
@@ -3724,7 +3736,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
 
     // (#1135) Loads the model at the profile's declared `n_ctx`. Residency is skipped for a non-LM Studio base URL,
     // which has nothing to probe.
-    let model_id = resolve_dispatch_model_internal(
+    let (model_id, _lease) = resolve_dispatch_model_internal(
         role,
         opts.profile_name.as_deref(),
         opts.config_path.as_deref(),
@@ -4692,6 +4704,8 @@ fn admit_local_single_shot(
     model_id: &str,
     caller: &crate::budget::BudgetCaller<'_>,
 ) -> Result<Option<Mutex<crate::dispatch_budget::DispatchBudget>>> {
+    // The model may have taken minutes to load.
+    crate::step_stop::bail_if_stopped(&format!("the request to `{model_id}` was not sent"))?;
     let Some(t) = target else { return Ok(None) };
     let ep = &t.endpoint;
     let _gate_beat = matches!(crate::budget::EndpointBudget::of(ep), Ok(Some(_))).then(|| {
@@ -10021,15 +10035,24 @@ struct ResolvedDispatch {
     hold: PreflightHold,
 }
 
+/// (#1487) The wire id with its lease, which the caller keeps until its call ends. A lease that cannot be written is
+/// said once and the call goes on: one short answer is worth more than the risk. Why: #2663.
 fn resolve_dispatch_model_internal(
     role: &crate::types::Role,
     profile_override: Option<&str>,
     config_path: Option<&str>,
     skip_lmstudio_residency: bool,
     allow_utility_model: bool,
-) -> Result<String> {
-    resolve_dispatch_internal(role, profile_override, config_path, skip_lmstudio_residency, allow_utility_model)
-        .map(|r| r.wire_id)
+) -> Result<(String, darkmux_types::residency_lease::LeaseGuard)> {
+    let ResolvedDispatch { wire_id, hold, .. } =
+        resolve_dispatch_internal(role, profile_override, config_path, skip_lmstudio_residency, allow_utility_model)?;
+    let lease = darkmux_types::residency_lease::LeaseGuard::acquire();
+    let ours = (!skip_lmstudio_residency).then_some(wire_id.as_str());
+    if let Err(e) = crate::lms_room::hold_dispatch_models(&lease, ours, None) {
+        emit_preflight_warning_once(&format!("{e:#}. This answer goes on without it."));
+    }
+    drop(hold);
+    Ok((wire_id, lease))
 }
 
 fn resolve_dispatch_internal(
@@ -10039,20 +10062,46 @@ fn resolve_dispatch_internal(
     skip_lmstudio_residency: bool,
     allow_utility_model: bool,
 ) -> Result<ResolvedDispatch> {
-    let hold = std::cell::RefCell::new(None);
-    let resolved = resolve_dispatch_model_with_hosts(
-        role,
-        profile_override,
-        config_path,
-        skip_lmstudio_residency,
-        allow_utility_model,
-        &|pm| {
-            *hold.borrow_mut() = ensure_model_loaded_at_ctx(pm)?;
-            Ok(())
-        },
-        &|| engine::lmstudio().resident_ids(),
-    )?;
-    Ok(ResolvedDispatch { hold: hold.into_inner(), ..resolved })
+    let hold = std::cell::RefCell::new(None::<(String, darkmux_types::residency_lease::LeaseGuard)>);
+    let unloaded = std::cell::Cell::new(false);
+    let resolve = || {
+        resolve_dispatch_model_with_hosts(
+            role,
+            profile_override,
+            config_path,
+            skip_lmstudio_residency,
+            allow_utility_model,
+            &|pm| {
+                // Released first: its own lease would refuse a reload.
+                hold.take();
+                hold.replace(Some(ensure_model_held(pm)?));
+                Ok(())
+            },
+            // Listed under the lease, so a model unloaded just before it was written shows as gone.
+            &|| {
+                let resident = engine::lmstudio().resident_ids()?;
+                unloaded.set(hold.borrow().as_ref().is_some_and(|(id, _)| !resident.contains(id)));
+                Ok(resident)
+            },
+        )
+    };
+    let mut resolved = resolve();
+    if unloaded.get() {
+        resolved = resolve();
+    }
+    let resolved = resolved?;
+    Ok(ResolvedDispatch { hold: hold.into_inner().map(|(_, lease)| lease), ..resolved })
+}
+
+/// (#2663) Leased as soon as it is resident. A lease that cannot be written is for the dispatch's own to report.
+fn ensure_model_held(pm: &darkmux_types::ProfileModel) -> Result<(String, darkmux_types::residency_lease::LeaseGuard)> {
+    let identifier = darkmux_gestalt::namespaced_identifier(bare_model_key(&pm.id), pm.identifier.as_deref());
+    let lease = ensure_model_loaded_at_ctx(pm)?.unwrap_or_else(|| {
+        let lease = darkmux_types::residency_lease::LeaseGuard::acquire();
+        let _ = crate::lms_room::hold_dispatch_models(&lease, Some(&identifier), None);
+        lease
+    });
+    Ok((identifier, lease))
 }
 
 /// (#2240) The return value is the wire `model` id. The `lms` effects are injected so a test drives both arms of

@@ -591,6 +591,17 @@ fn a_running_dispatch_holds_its_job_model_and_its_compactor() {
 }
 
 #[test]
+#[serial_test::serial]
+fn a_lease_that_cannot_be_written_is_an_error_to_the_dispatch_that_takes_it() {
+    let rig = Rig::new();
+    let home = rig.dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("residency"), "a file where the leases go").unwrap();
+    let err = hold_dispatch_models(&LeaseGuard::acquire(), Some("darkmux:m"), None).unwrap_err();
+    assert!(err.to_string().contains("check that darkmux's home is writable"), "{err:#}");
+}
+
+#[test]
 fn the_container_path_takes_the_dispatch_lease() {
     let src = include_str!("dispatch_internal.rs");
     let body = |f: &str| {
@@ -599,13 +610,16 @@ fn the_container_path_takes_the_dispatch_lease() {
     };
     let prepare = body("prepare_container_run");
     assert!(prepare.find("resolve_container_model(").unwrap() < prepare.find("lease_lmstudio_job(").unwrap());
-    assert!(body("lease_lmstudio_job").contains("hold_dispatch_models("));
+    // Refused when it cannot be written: only a single-shot answer goes on without it.
+    assert!(body("lease_lmstudio_job").contains("hold_dispatch_models(&lease, leased_job.as_deref(), None)?;"));
     let launch = body("launch_container");
     assert!(launch.find("prepare_compactor(").unwrap() < launch.find("hold_dispatch_models(").unwrap());
     // A model a preflight just loaded keeps that load's lease until the
     // run's own holds it.
     assert!(prepare.find("lease_lmstudio_job(").unwrap() < prepare.find("drop(preflight_hold)").unwrap());
     assert!(launch.find("hold_dispatch_models(").unwrap() < launch.find("drop(compactor_hold)").unwrap());
+    let single_shot = body("resolve_dispatch_model_internal");
+    assert!(single_shot.find("hold_dispatch_models(").unwrap() < single_shot.find("drop(hold)").unwrap());
     // A compactor refused for memory fails the dispatch before the spawn.
     let compactor = body("prepare_compactor");
     assert!(compactor.contains("apply_compactor_setup(") && compactor.contains("})?;"), "{compactor}");
