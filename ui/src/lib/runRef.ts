@@ -116,7 +116,7 @@ export function grainOf(records: readonly NormRecord[]): Grain {
 
 const groupKey = (sessionId: string, missionId: string | null): string => `${sessionId}\u0000${missionId ?? ""}`;
 
-function pushTo<K, V>(m: Map<K, V[]>, k: K, v: V): void {
+export function pushTo<K, V>(m: Map<K, V[]>, k: K, v: V): void {
   const list = m.get(k);
   if (list) list.push(v);
   else m.set(k, [v]);
@@ -278,6 +278,21 @@ export function sessionRouteRecords<R extends NormRecord>(data: readonly R[], se
   if (missionId === null || groups[0]?.missionId !== missionId) return data as R[];
   const own = new Set<NormRecord>(groups[0].records);
   return data.filter((r) => r.session_id !== sessionId || own.has(r));
+}
+
+/** A record's identity across the session and mission fetches: the mission
+ *  one also names the step on a step session's records. */
+function recordIdentity(r: NormRecord): string {
+  const { payload, ...rest } = r;
+  const { step_id: _step, ...own } = (payload ?? {}) as Record<string, unknown>;
+  return JSON.stringify([rest, own]);
+}
+
+/** A session's own fetch joined with its mission's, each record once. */
+export function withMissionRecords(own: NormRecord[] | null, mission: NormRecord[] | null): NormRecord[] | null {
+  if (!own || !mission) return mission ?? own;
+  const seen = new Set(mission.map(recordIdentity));
+  return [...mission, ...own.filter((r) => !seen.has(recordIdentity(r)))];
 }
 
 /** A session route's run: of the route's groups (`routeGroups`), the one

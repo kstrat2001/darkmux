@@ -59,17 +59,19 @@ import { runStatusWord, type RunBadgeStatus } from "../../lib/runStatusWord";
 import { DEFAULT_POLICY, NO_PRESENCE, endMs, lifecycleAt, recordedActiveMs, recordedWallMs, shownRunState, type Close, type CloseEdge, type Lifecycle, type LifecyclePolicy, type Presence } from "../../lib/lifecycle";
 import type { Run } from "../../types/generated/Run";
 import { runIndex, sessionRun, type RunGroup, type RunRecords } from "../../lib/runRef";
+import { pageWork, recordsOfWork, workLifecycle, type Work } from "../../lib/executions";
+import { bySource, executionTokens, turnCount } from "./executionFigures";
+import { workRows, workSummary, type ExecutionRow } from "./workRows";
 import { fmtElapsed, clk, clkAt, fmtC } from "../../lib/format";
 import { aggregateHostSamples, roundPct } from "../../lib/hostStats";
 import { aggregateLiveState, aggregateTokenRate, averageGenerationRate, lastHeartbeatMs, liveStateWhileConnected } from "../../lib/tokenRate";
 import type { LiveState, LiveStateReading, PromptProgress } from "../../lib/tokenRate";
 import { mergeLive, type LiveOverlay } from "../../lib/liveChannel";
-import { isSingleShotWorkUsage, sumUsage, usageContribution } from "../../lib/usageRecords";
 
 import { toolOutcome } from "../../lib/recordDetail";
 import type { DispatchStartPayload } from "../../types/generated/DispatchStartPayload";
 import type { WorkspaceChanges } from "../../types/generated/WorkspaceChanges";
-import { ACTION, CATEGORY, SOURCE, byTime, endPayloadOf, payloadOf, isBookendTerminal, isDispatchTerminal, latestByTime, recordsAsOf, type NormRecord, type NormSource } from "../../lib/ingest";
+import { ACTION, CATEGORY, SOURCE, byTime, endPayloadOf, payloadOf, isBookendTerminal, latestByTime, recordsAsOf, type NormRecord } from "../../lib/ingest";
 import { maxOf } from "../../lib/numbers";
 import { sameMachine, sameUid } from "../../lib/machineIdentity";
 import { NOT_REPORTING_STATUS } from "../../lib/machineAvailability";
@@ -156,6 +158,9 @@ export interface SessionRunView {
    * mission/timing/prompt data at all — doesn't happen in practice since
    * `route`+`timing` are always present, kept for completeness). */
   briefLines: BriefEntry[];
+  /** Every execution the page's figures cover, when they are more than one
+   *  (a map step's items, a unit step's draws): `null` for a single one. */
+  work: { heading: string; rows: ExecutionRow[] } | null;
   /** (#1973) Payloads the brief SUMMARIZES and previously threw away — the
    * prompt above all, which `briefLines` renders as `prompt · 1430 chars`
    * while holding the string itself.
@@ -443,22 +448,6 @@ function pushKv(rows: BriefEntry[], label: string, value: string | null | undefi
   }
 }
 
-/** (#2902 step 2a, #3067) An execution's token numbers: the plain sum of its
- *  usage records, ALL of them (the one `sumUsage`, the figure the runs board's
- *  TOKENS cell and the server's `Run.tokens` show), with the utility part
- *  (compaction, radio routing) named beside it as `utility` rather than left
- *  out: a page showing less than its row is two answers for one run. `null`
- *  when nothing was measured (the tile shows "—"). */
-function executionTokens(records: readonly NormRecord[]): { prompt: number; completion: number; total: number; utility: number; split: boolean } | null {
-  const s = sumUsage(records);
-  // No record carried a prompt or completion count: the split was not reported.
-  const split = records.some((r) => {
-    const a = usageContribution(r);
-    return a !== null && (a.prompt > 0 || a.completion > 0);
-  });
-  return s.reported > 0 ? { prompt: s.prompt, completion: s.completion, total: s.total, utility: s.utility, split } : null;
-}
-
 /** The three token figures a tile reads, each `null` when nothing was measured. */
 function tokenFigures(tok: ReturnType<typeof executionTokens>): { tokIn: number | null; tokOut: number | null; tokTotal: number | null; tokUtility: number | null } {
   return { tokIn: tok?.split ? tok.prompt : null, tokOut: tok?.split ? tok.completion : null, tokTotal: tok ? tok.total : null, tokUtility: tok ? tok.utility : null };
@@ -509,17 +498,8 @@ function contextFigures(tel: readonly NormRecord[]): { samples: number; nctx: nu
  *  did real model work — skipping a utility role's sub-execution so its
  *  tokens never fold into a specialist's total.
  *
- *  KNOWN NARROWING, named rather than hidden: this walks by `session_id`,
- *  not by role EXECUTION. a task session is task-scoped, so a
- *  `dispatch.map` fan-out mints ONE session_id shared by every sibling
- *  seat — this reads them as a single execution and sums their records
- *  together, the same simplification `runRegions`'s own single-session path
- *  already makes for a session carrying more than one `dispatch.start`
- *  (only the LATEST is treated as "the" attempt). Separating siblings would
- *  need the `index`/`remote` keys #2690 put on those records; not attempted
- *  here — this fix targets the reported defect (a run session with zero
- *  telemetry finding real numbers on its inner sessions), not per-seat
- *  breakdown. */
+ *  It walks by `session_id`, not by execution: a map step's items share one
+ *  session, and their records sum the same either way. */
 function rollUpMissionModelWork(siblings: readonly RunGroup[]): MissionModelRollup {
   const acc: MissionModelRollup = { hasEvidence: false, turns: null, tokIn: null, tokOut: null, tokTotal: null, tokUtility: null, ctxPeak: 0, ctxNow: 0, nctx: 0, loadLines: [] };
   for (const g of siblings) {
@@ -539,28 +519,6 @@ function executionFigures(own: readonly NormRecord[]): (ModelFigures & { loads: 
   const turns = turnCount(own);
   const fig = { turns, ...tokenFigures(tok), ctxPeak: cx.ctxPeak, ctxNow: cx.ctxNow, nctx: cx.nctx, loads };
   return loads.length > 0 || turns != null || tok != null || cx.samples > 0 ? fig : null;
-}
-
-/** THE turn count of a set of records, for every dispatch path: the SUM of the
- *  `total_turns` of the executions' terminal records (one type,
- *  `DispatchEndPayload`, for `dispatch.complete` and `dispatch.error`; every
- *  producer states it). It sums over the same records `executionTokens` sums
- *  usage over, so an execution retried within the set, or several sharing one
- *  session, count once each in both figures. With no terminal that states it
- *  (a run still in progress, or an archive from before every producer did) it
- *  falls back to the turns so far: the `runtime` telemetry record, which
- *  `flowToRenderModel` derives from the `dispatch.turn` records. `null` when
- *  neither exists. */
-function turnCount(records: readonly NormRecord[]): number | null {
-  const stated = records.filter((r) => isDispatchTerminal(r.action)).flatMap((r) => endPayloadOf(r)?.total_turns ?? []);
-  if (stated.length > 0) return stated.reduce((a, b) => a + b, 0);
-  const runtime = bySource(records, SOURCE.Runtime).slice(-1)[0];
-  const sofar = Number((runtime?.fields as Record<string, unknown> | undefined)?.turns);
-  if (runtime && Number.isFinite(sofar)) return sofar;
-  // (5.0 R3) A single-shot run has no turn records: until its terminal states
-  // the count, each work call made so far is one turn.
-  const calls = records.filter(isSingleShotWorkUsage).length;
-  return calls > 0 ? calls : null;
 }
 
 const addOpt = (a: number | null, b: number | null): number | null => (b == null ? a : (a ?? 0) + b);
@@ -600,10 +558,41 @@ function flowSchemaAtLeast(version: string | null, min: string): boolean {
   return true;
 }
 
+/** What the token scope reads: `runs`, or one set per execution (a turn number
+ *  is only unique within one), the live samples on a session's latest. */
+function rateSetsOf(ctx: RunContext, runs: readonly RunGroup[], live: LiveOverlay | null): NormRecord[][] {
+  const sampled = (records: readonly NormRecord[], sessionId: string) => mergeLive(records as NormRecord[], live?.bySession.get(sessionId));
+  if (!ctx.work) return runs.map((g) => sampled(g.records, g.sessionId));
+  const latest = new Map(ctx.work.executions.map((e) => [e.run.group, e]));
+  return ctx.work.executions.map((e) => (latest.get(e.run.group) === e ? sampled(e.attempt.records, e.run.ref.sessionId) : [...e.attempt.records]));
+}
+
+/** The runs of the page's mission, for a session with no telemetry of its
+ *  own; none for a page of several executions, which shows theirs alone. */
+function missionRunsOf(ctx: RunContext, data: NormRecord[]): readonly RunGroup[] {
+  const missionId = ctx.work ? null : ctx.run?.group.missionId;
+  return missionId ? runIndex(data).groupsOfMission(missionId) : [];
+}
+
+/** The page's turns: each execution's own count, summed. */
+function turnsOf(ctx: RunContext, records: readonly NormRecord[]): number | null {
+  return ctx.work ? ctx.rows.reduce<number | null>((a, r) => addOpt(a, r.turns), null) : turnCount(records);
+}
+
+const headerRole = (ctx: RunContext) => workSummary(ctx.rows).role ?? roleOf(ctx.d ?? ctx.firstSessRec);
+
+const signalStart = (ctx: RunContext): number | null => (ctx.work ? ctx.startTs : (ctx.d?.tMs ?? null));
+
+const workView = (rows: ExecutionRow[]): SessionRunView["work"] => (rows.length > 1 ? { heading: workSummary(rows).heading, rows } : null);
+
 /** Where the page's run stands as of `nowMs`: every lifecycle fact
  *  `runRegions` reads, from `lifecycle.ts` and nowhere else. */
 interface RunContext {
   run: RunRecords | null;
+  /** The executions the page covers when the run's latest attempt alone is
+   *  not the whole of it (`lib/executions.ts`). */
+  work: Work | null;
+  rows: ExecutionRow[];
   l: Lifecycle | null;
   /** The attempt's `dispatch.start`: the brief's payload. */
   d: NormRecord | null;
@@ -630,9 +619,19 @@ interface RunContext {
   state: RunState;
 }
 
-function runContext(data: NormRecord[], sid: string, nowMs: number, policy: LifecyclePolicy, presence: Presence, row: Run | null, live: boolean): RunContext {
+function runContext(data: NormRecord[], sid: string, stepId: string | null, nowMs: number, policy: LifecyclePolicy, presence: Presence, row: Run | null, live: boolean): RunContext {
   const run = sessionRun(data, sid, nowMs);
-  return run ? contextOf(run, lifecycleAt(run, nowMs, policy, presence), nowMs, row, live) : noRunContext(nowMs);
+  if (!run) return noRunContext(nowMs);
+  const work = pageWork(data, run, stepId, nowMs);
+  if (!work) return contextOf(run, lifecycleAt(run, nowMs, policy, presence), nowMs, row, live);
+  const members = recordsOfWork(work);
+  return {
+    ...contextOf(run, workLifecycle(work, nowMs, policy, presence), nowMs, row, live),
+    work,
+    rows: workRows(work, nowMs, policy, presence),
+    d: work.executions.filter((e) => !e.superseded).at(-1)?.attempt.start ?? null,
+    inAttempt: (r) => members.has(r),
+  };
 }
 
 /** A session with no records in the window: nothing opened, nothing to
@@ -640,6 +639,8 @@ function runContext(data: NormRecord[], sid: string, nowMs: number, policy: Life
 function noRunContext(nowMs: number): RunContext {
   return {
     run: null,
+    work: null,
+    rows: [],
     l: null,
     d: null,
     firstSessRec: null,
@@ -665,6 +666,8 @@ function contextOf(run: RunRecords, l: Lifecycle, nowMs: number, row: Run | null
   const done = state.status !== "running";
   return {
     run,
+    work: null,
+    rows: [],
     l,
     d: run.attempt ? run.attempt.start : null,
     firstSessRec,
@@ -699,9 +702,13 @@ interface AttemptTelemetry {
   comps: NormRecord[];
 }
 
-const bySource = (recs: readonly NormRecord[], source: NormSource): NormRecord[] => recs.filter((r) => r.source === source);
-
 const isLoad = (r: NormRecord): boolean => (r.fields as Record<string, unknown> | undefined)?.event === "load";
+
+/** Every execution records each resident model as it starts; a page of several
+ *  lists a model once. */
+function firstPerModel(loads: NormRecord[]): NormRecord[] {
+  return [...new Map([...loads].reverse().map((r) => [loadFields(r).model, r])).values()].reverse();
+}
 
 function attemptTelemetry(visible: readonly NormRecord[], ctx: RunContext): AttemptTelemetry {
   const tel = visible.filter((r) => ctx.inAttempt(r) && r.category === CATEGORY.Telemetry);
@@ -712,7 +719,7 @@ function attemptTelemetry(visible: readonly NormRecord[], ctx: RunContext): Atte
     lms,
     procs: hostSamplesOf(visible, ctx),
     dets: bySource(tel, SOURCE.Detector),
-    loads,
+    loads: ctx.work ? firstPerModel(loads) : loads,
     distinct: [...new Set(loads.map((r) => (r.fields as Record<string, unknown>).model as string))],
     comps: bySource(tel, SOURCE.Compaction),
   };
@@ -754,16 +761,43 @@ function hostSamplesOf(visible: readonly NormRecord[], ctx: RunContext): NormRec
  * minus its start. (U3-7/U5-2) `fmtElapsed` says hours past an hour.
  * (#2860) How it ended rides the tile's `sub` line, never the figure, which
  * is contracted to one short `nowrap` value. */
-function wallClock(ctx: RunContext, nowMs: number): { runWallMs: number; activeElapsed: string; wallBase: string; wallSub: string | undefined } {
-  const recorded = recordedWallMs(ctx.l?.close ?? null);
+function wallClock(ctx: RunContext, nowMs: number): WallClock {
+  if (ctx.work) return workClock(ctx, nowMs);
+  const close = ctx.l?.close ?? null;
+  const recorded = recordedWallMs(close);
   const runWallMs = recorded ?? (ctx.endTs !== null ? ctx.endTs - ctx.startTs : NaN);
   const wallElapsed = ctx.done ? fmtElapsed(runWallMs) : fmtElapsed(nowMs - ctx.startTs);
-  const activeMs = recordedActiveMs(ctx.l?.close ?? null);
+  const activeMs = recordedActiveMs(close);
   return {
     runWallMs,
+    workMs: runWallMs,
     activeElapsed: ctx.done && activeMs !== null ? fmtElapsed(activeMs) : wallElapsed,
     wallBase: ctx.done ? wallElapsed : `${wallElapsed} so far`,
-    wallSub: errorOutcome(ctx.state, ctx.l?.close?.edge),
+    wallSub: errorOutcome(ctx.state, close?.edge),
+  };
+}
+
+interface WallClock {
+  /** First start to last end: the brief's timing line. */
+  runWallMs: number;
+  /** The time its executions ran, which a rate divides by. */
+  workMs: number;
+  activeElapsed: string;
+  wallBase: string;
+  wallSub: string | undefined;
+}
+
+/** The same over the executions of a piece of work: the span is the whole piece of work,
+ *  the active time each execution's own, summed. */
+function workClock(ctx: RunContext, nowMs: number): WallClock {
+  const runWallMs = ctx.rows.length === 1 ? ctx.rows[0].wallMs : (ctx.endTs ?? nowMs) - ctx.startTs;
+  const sum = (of: (r: ExecutionRow) => number) => ctx.rows.reduce((a, r) => a + of(r), 0);
+  return {
+    runWallMs,
+    workMs: sum((r) => r.wallMs),
+    activeElapsed: fmtElapsed(sum((r) => r.activeMs)),
+    wallBase: ctx.done ? fmtElapsed(runWallMs) : `${fmtElapsed(runWallMs)} so far`,
+    wallSub: workSummary(ctx.rows).failed ?? errorOutcome(ctx.state, ctx.l?.close?.edge),
   };
 }
 
@@ -839,9 +873,15 @@ function workspaceChangesLabel(w: WorkspaceChanges | undefined): string | null {
   return `${files} · ${lines}`;
 }
 
-/** The `changes` row of the run whose terminal record is `close`. */
-function changesOf(close: NormRecord | null | undefined): string | null {
-  return workspaceChangesLabel(endPayloadOf(close)?.workspace_changes);
+/** The `changes` row of the run whose terminal record is `close`; none when
+ *  the page covers several executions, since one's changes are not theirs. */
+function changesOf(ctx: RunContext): string | null {
+  return ctx.rows.length > 1 ? null : workspaceChangesLabel(endPayloadOf(ctx.c)?.workspace_changes);
+}
+
+/** Why the step failed, in its own words, when it did. */
+function stepCauseOf(ctx: RunContext): string | undefined {
+  return payloadOf(latestByTime(ctx.work?.stepRecords ?? []), ACTION.StepError)?.cause;
 }
 
 const EXCLUDED_MARKERS: Record<string, string> = {
@@ -877,8 +917,10 @@ function briefRowsOf(sp: DispatchStartPayload, model: string | null, d: NormReco
 /** (#1973) The prompt, as a disclosure holding the text itself (never only
  *  its length), whose summary reads `prompt · <n> chars`. A record that
  *  reports a length but carries no text says so in the brief instead,
- *  rather than offering an expander onto nothing. */
-function promptOf(sp: DispatchStartPayload): { promptLines: BriefEntry[]; disclosures: Disclosure[] } {
+ *  rather than offering an expander onto nothing. A page of several
+ *  executions offers none: one's prompt is not theirs. */
+function promptOf(ctx: RunContext, sp: DispatchStartPayload): { promptLines: BriefEntry[]; disclosures: Disclosure[] } {
+  if (ctx.rows.length > 1) return { promptLines: [], disclosures: [] };
   if (sp.prompt) {
     const chars = sp.prompt_chars ?? sp.prompt.length;
     const truncated = sp.prompt_chars != null && sp.prompt.length < sp.prompt_chars;
@@ -1209,6 +1251,8 @@ interface SignalInputs {
   loads: NormRecord[];
   distinct: string[];
   d: NormRecord | null;
+  /** When the page's run began: what a signal's offset counts from. */
+  startMs: number | null;
   dets: NormRecord[];
   /** `dispatch.checkpoint` is NOT a detector telemetry record (`category=
    *  work`, no `source`), so it never reaches `dets`: read straight off the
@@ -1223,7 +1267,7 @@ interface SignalInputs {
  *  an hour in. Signals now carry their severity and their offset into the
  *  run, grouped by kind. */
 function runSignals(inp: SignalInputs): { signalGroups: SignalGroup[]; signalsLabel: string; repetitionOff: boolean; repetitionRecorded: boolean } {
-  const facts = runPolicyFacts(inp.d);
+  const facts = { ...runPolicyFacts(inp.d), runStartMs: inp.startMs };
   const finds: Signal[] = [
     ...(inp.skewedClose ? [SKEW_SIGNAL] : []),
     ...modelSwapSignals(inp.lms, inp.loads, inp.distinct),
@@ -1335,7 +1379,6 @@ function swapDetail(specialistModels: string[], unloaded: string[], loadedMidRun
 
 /** What the run's `dispatch.start` says about its detectors. */
 interface RunPolicyFacts {
-  runStartMs: number | null;
   /** (#2887 F2) The run-level policy the dispatch ran under
    *  (`payload.bounds.detection_degeneracy_policy.value`, the value the host
    *  stamps for the container): the one "what was this run configured to
@@ -1355,7 +1398,6 @@ function runPolicyFacts(d: NormRecord | null): RunPolicyFacts {
   const block = (sf?.bounds as Record<string, unknown> | undefined)?.detection_degeneracy_policy as Record<string, unknown> | undefined;
   const runDegeneracyPolicy = typeof block?.value === "string" ? block.value : null;
   return {
-    runStartMs: d ? d.tMs : null,
     runDegeneracyPolicy,
     repetitionOff: runDegeneracyPolicy === "off",
     repetitionRecorded: flowSchemaAtLeast(typeof sf?.flow_schema === "string" ? sf.flow_schema : null, "1.56.0"),
@@ -1411,8 +1453,8 @@ type FlagPart = Omit<TurnFlag, "turnSeq" | "gateAbortCount" | "sawGate"> & { tur
 /** (#2887 N3) `turn_seq` alone is not a safe key: a dispatch session id is
  *  TASK-scoped, so sibling seats fanned out in one task share it and can
  *  each be on their own "turn 2". `handle` (the role) and `payload.step_id`
- *  attribute a record even then. */
-const seatKeyFor = (r: NormRecord, f: Record<string, unknown>): string => `${r.handle ?? ""}::${typeof f.step_id === "string" ? f.step_id : ""}`;
+ *  attribute a record even then, and the session tells a step's draws apart. */
+const seatKeyFor = (r: NormRecord, f: Record<string, unknown>): string => `${r.session_id ?? ""}::${r.handle ?? ""}::${typeof f.step_id === "string" ? f.step_id : ""}`;
 
 const ratioOf = (f: Record<string, unknown>): string | null => (typeof f.tail_ratio === "number" ? f.tail_ratio.toFixed(3) : null);
 const policyOf = (f: Record<string, unknown>): string | null => (typeof f.policy === "string" ? f.policy : null);
@@ -1470,7 +1512,7 @@ function mergeFlag(acc: TurnFlag, p: FlagPart): void {
  *  never ran, so its caller asks nothing then: a stray repetition-shaped
  *  record must not manufacture a finding for a detector that was not
  *  measuring. */
-function repetitionSignals(flags: TurnFlag[], facts: RunPolicyFacts): Signal[] {
+function repetitionSignals(flags: TurnFlag[], facts: RunPolicyFacts & { runStartMs: number | null }): Signal[] {
   return flags.map((acc) => ({
     kind: "repetition",
     severity: "warn" as const,
@@ -1684,6 +1726,8 @@ export function runRegions(
   row: Run | null = null,
   /** Whether `nowOverride` is the live edge (no parked playhead). */
   liveEdge = false,
+  /** The step a mission's drill-in opened: the page covers its executions. */
+  stepId: string | null = null,
 ): SessionRunView {
   const tMax = computeTMax(data);
   const nowMs = nowOverride != null ? Math.max(nowOverride, tMax) : tMax;
@@ -1692,12 +1736,12 @@ export function runRegions(
   // (`lib/lifecycle.ts`) every surface reads: its attempt as of `nowMs`
   // (the latest start, #1988's skewed close honored and flagged), its close
   // edge, and whether it is still in flight.
-  const ctx = runContext(data, sid, nowMs, policy, presence, row, liveEdge);
+  const ctx = runContext(data, sid, stepId, nowMs, policy, presence, row, liveEdge);
   const { run, l, d, firstSessRec, startTs, inAttempt, endTs, c, done, skewedClose, state } = ctx;
   const visible = recordsAsOf(data, nowMs);
   const { tel, lms, procs, dets, loads, distinct, comps } = attemptTelemetry(visible, ctx);
   const attemptRecs = visible.filter(inAttempt);
-  const turnsValue = turnCount(attemptRecs);
+  const turnsValue = turnsOf(ctx, attemptRecs);
 
   const { samples: ctxSamples, nctx, ctxPeak, ctxNow } = contextFigures(tel);
 
@@ -1707,9 +1751,9 @@ export function runRegions(
   // keying only on heartbeats would make a busy run look dead.
   const lastBeatMs = latestByTime(attemptRecs)?.tMs ?? null;
 
-  const { runWallMs, activeElapsed, wallBase, wallSub } = wallClock(ctx, nowMs);
+  const { runWallMs, workMs, activeElapsed, wallBase, wallSub } = wallClock(ctx, nowMs);
 
-  const role = roleOf(d ?? firstSessRec);
+  const role = headerRole(ctx);
   const on = ranOn(d, firstSessRec);
   const pill = pillOf(state, notReporting);
 
@@ -1728,8 +1772,9 @@ export function runRegions(
   // CLOCK stamps stay record-derived: they are timestamps, not a duration.
   const briefTiming = `${clk(startTs)}${done ? ` → ${clkAt(endTs)} (${fmtElapsed(runWallMs)})` : ` · ${pill.open}`}`;
   const ep = remoteEp;
-  const briefRows = briefRowsOf(sp, model, d, briefRoute(d, ep, firstSessRec, viewerUid), briefTiming, changesOf(c));
-  const { promptLines, disclosures } = promptOf(sp);
+  const briefRows = briefRowsOf(sp, model, d, briefRoute(d, ep, firstSessRec, viewerUid), briefTiming, changesOf(ctx));
+  pushKv(briefRows, "cause", stepCauseOf(ctx));
+  const { promptLines, disclosures } = promptOf(ctx, sp);
 
   // No "run" heading inside the block: the region's own `<h2>` directly above
   // already reads `RUN · <ROLE> (<session> on <machine>)`, so a second bare
@@ -1748,10 +1793,9 @@ export function runRegions(
   // mission-wide rollup on `d != null` would never fire for the one case it
   // exists to fix, so this checks for actual numbers instead.
   const ownHasTelemetryEvidence = hasTelemetryEvidence({ loads, turnsValue, tokIn, tokOut, tokTotal, ctxSamples, comps });
-  const missionIdForRollup = run?.group.missionId ?? null;
-  const missionRuns = missionIdForRollup ? runIndex(data).groupsOfMission(missionIdForRollup) : [];
+  const missionRuns = missionRunsOf(ctx, data);
   const rollup =
-    !ownHasTelemetryEvidence && missionIdForRollup ? rollUpMissionModelWork(missionRuns.filter((g) => g !== run?.group)) : null;
+    !ownHasTelemetryEvidence && missionRuns.length > 0 ? rollUpMissionModelWork(missionRuns.filter((g) => g !== run?.group)) : null;
   const eff = effectiveFigures({ turns: turnsValue, tokIn, tokOut, tokTotal, tokUtility, ctxPeak, ctxNow, nctx }, ownHasTelemetryEvidence, rollup);
   const { turns: effTurnsValue, tokIn: effTokIn, tokOut: effTokOut, tokTotal: effTokTotal, tokUtility: effTokUtility } = eff;
   const ctxTileFigures = ctxTile(eff, done);
@@ -1790,7 +1834,7 @@ export function runRegions(
   // on the same mission runs `rollUpMissionModelWork` walked.
   const ownRuns = run ? [run.group] : [];
   const tokRateRuns = ownHasTelemetryEvidence || missionRuns.length === 0 ? ownRuns : missionRuns;
-  const tokRateRecordSets = tokRateRuns.map((g) => mergeLive(g.records as NormRecord[], live?.bySession.get(g.sessionId)));
+  const tokRateRecordSets = rateSetsOf(ctx, tokRateRuns, live);
   const { tokRateLiveState, tokRateStalled, tokRateNoSignal, liveTokRate } = scopeReadings(tokRateRecordSets, nowMs, { policy, presence, connected, lastContactMs });
 
   const hostAgg = hostAggregate(procs);
@@ -1835,7 +1879,7 @@ export function runRegions(
   // (#2877, #2890) A finished run's average generation rate: the MODEL
   // hero scope's center once the run is done. A run still in progress shows
   // the live scope instead (`liveTokScope`).
-  const finishedTokRate = done && effHasModelWork ? finishedRate(tokRateRecordSets, effTokOut, runWallMs) : null;
+  const finishedTokRate = done && effHasModelWork ? finishedRate(tokRateRecordSets, effTokOut, workMs) : null;
   // (U3-6) The mission graph's per-step badge shows the STEP SPAN (setup, the
   // model's work, the gate) while this tile is the dispatch's own `wall_ms`,
   // the execution alone; the flow record carries no step span, so this tile
@@ -1902,6 +1946,7 @@ export function runRegions(
     loads,
     distinct,
     d,
+    startMs: signalStart(ctx),
     dets,
     checkpoints: visible.filter((r) => inAttempt(r) && r.action === ACTION.DispatchCheckpoint),
   });
@@ -1926,6 +1971,7 @@ export function runRegions(
       machineName: on.name,
     },
     briefLines,
+    work: workView(ctx.rows),
     disclosures,
     metrics,
     metricScope,

@@ -1058,7 +1058,7 @@ describe("App", () => {
     // this the scoping case below passes vacuously.
     await waitFor(() => expect(document.querySelectorAll(".eventlog__rec")).toHaveLength(2));
     fireEvent.click(document.querySelector('[data-act="step-row"]')!);
-    await waitFor(() => expect(window.location.hash).toBe("#dispatch=crew-dispatch-coder-1788254029192466-0&dispatch.mission=m1"));
+    await waitFor(() => expect(window.location.hash).toBe("#dispatch=crew-dispatch-coder-1788254029192466-0&dispatch.mission=m1&dispatch.step=step-a"));
   });
 
   it("(#2223) a generic-launch step drills into its own step session", async () => {
@@ -1075,7 +1075,28 @@ describe("App", () => {
     await waitFor(() => expect(document.querySelector('[data-act="step-row"]')).not.toBeNull());
     await waitFor(() => expect(document.querySelectorAll(".eventlog__rec")).toHaveLength(2));
     fireEvent.click(document.querySelector('[data-act="step-row"]')!);
-    await waitFor(() => expect(window.location.hash).toBe("#dispatch=m1.step.step-a&dispatch.mission=m1"));
+    await waitFor(() => expect(window.location.hash).toBe("#dispatch=m1.step.step-a&dispatch.mission=m1&dispatch.step=step-a"));
+  });
+
+  it("a link naming a step opens that step's page, not the whole session it shares", async () => {
+    const at = (sec: number) => `2026-08-19T00:00:${String(sec).padStart(2, "0")}Z`;
+    const execution = (step: string, from: number, end: string) =>
+      [["dispatch.start", from], [end, from + 5]].map(([action, sec]) => ({ ts: at(sec as number), action, handle: "coder", mission_id: "m1", session_id: "m1.task.t", execution_id: step, payload: { step_id: step } }));
+    const recs = [...execution("draft", 1, "dispatch.error"), ...execution("judge", 10, "dispatch.complete")];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        const path = String(url);
+        if (path.startsWith("/flow-mission/") || path.startsWith("/flow-dispatch/")) return Promise.resolve(new Response(JSON.stringify({ records: recs, count: recs.length, truncated: false, generated_at_ms: 1 }), { status: 200 }));
+        if (path.startsWith("/flow/")) return Promise.resolve(new Response(flowDay([]), { status: 200 }));
+        return Promise.resolve(new Response("not found", { status: 404 }));
+      }),
+    );
+    window.location.hash = "#dispatch=m1.task.t&dispatch.mission=m1&dispatch.step=draft";
+    renderApp();
+    await waitFor(() => expect(document.querySelector(".session-run .wstatus")).not.toBeNull());
+    expect(document.querySelector(".session-run .wstatus")!.textContent).toMatch(/^error$/i);
+    expect(document.querySelectorAll(".execrow")).toHaveLength(0);
   });
 
   it("(#2223) a step with records but NO dispatch evidence still scopes, never routing to an empty detail view", async () => {

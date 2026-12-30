@@ -41,11 +41,16 @@ import type { StepRow } from "../../types/generated/StepRow";
 // is the server's `StepRow`, renamed here because this lens has a `StepRow`
 // component of its own. (#3195) Its `status` may also read `waiting`: the
 // lens shows a step the server marks `waiting` (see {@link shownGraph}), or
-// whose `step.queue.wait` it folded, as waiting rather than running.
+// whose `step.queue.wait` it folded, as waiting rather than running. It may
+// read `degraded` too (see {@link withFailedSteps}).
 
 export type { GraphEdge };
-export type GraphStep = Omit<StepRow, "status"> & { status: StepRow["status"] | "waiting" };
-export type GraphNode = Omit<WireGraphNode, "steps"> & { steps?: GraphStep[] };
+export type GraphStep = Omit<StepRow, "status"> & { status: StepRow["status"] | "waiting" | "degraded" };
+export type GraphNode = Omit<WireGraphNode, "steps"> & {
+  steps?: GraphStep[];
+  /** The scheduler finished it, whatever `status` says of its failed work. */
+  finished?: true;
+};
 export type MissionGraph = Omit<WireMissionGraph, "nodes"> & { nodes: GraphNode[] };
 
 /** (#3195) The server's snapshot as the lens shows it: a step it marks
@@ -58,6 +63,37 @@ export function shownGraph(g: WireMissionGraph): MissionGraph {
 
 function shownStep(s: StepRow): GraphStep {
   return s.waiting && s.status === "running" ? { ...s, status: "waiting" } : s;
+}
+
+/** A step's or a task's status when the scheduler finished it over failed work. */
+type FailedWork = "degraded" | "error";
+
+/** The graph with the steps that finished over failed work marked
+ *  (`lib/executions.ts`'s `stepsWithFailedWork`). The server's step status has
+ *  no word for one; its run page does, and so does this. A finished task or
+ *  phase over one is marked as the server rolls up its own failures. */
+export function withFailedSteps(g: MissionGraph, failed: ReadonlyMap<string, FailedWork>): MissionGraph {
+  if (failed.size === 0) return g;
+  const tasks = g.nodes.map((n) => markedTask(n, failed));
+  return { ...g, nodes: tasks.map((n) => (n.kind === "phase" ? markedPhase(n, tasks.filter((t) => t.parentId === n.id)) : n)) };
+}
+
+function markedTask(n: GraphNode, failed: ReadonlyMap<string, FailedWork>): GraphNode {
+  const markOf = (s: GraphStep) => (s.status === "complete" ? failed.get(s.id) : undefined);
+  const marks = (n.steps ?? []).flatMap((s) => markOf(s) ?? []);
+  if (marks.length === 0) return n;
+  const steps = n.steps?.map((s) => ({ ...s, status: markOf(s) ?? s.status }));
+  if (n.status !== "complete") return { ...n, steps };
+  return { ...n, steps, finished: true, status: marks.includes("error") ? "error" : "degraded" };
+}
+
+function markedPhase(phase: GraphNode, tasks: readonly GraphNode[]): GraphNode {
+  const count = (status: string) => tasks.filter((t) => t.status === status).length;
+  const [degraded, errored] = [count("degraded"), count("error")];
+  if (phase.status !== "complete" || degraded + errored === 0) return phase;
+  if (errored === tasks.length) return { ...phase, status: "error" };
+  const counts = ([[tasks.length - degraded - errored, "complete"], [degraded, "degraded"], [errored, "errored"]] as const).filter(([n]) => n > 0);
+  return { ...phase, status: "degraded", ...(counts.length > 1 ? { statusNote: counts.map(([n, word]) => `${n} ${word}`).join(" · ") } : {}) };
 }
 
 export const COL_W = 260;

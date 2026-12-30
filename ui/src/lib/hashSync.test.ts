@@ -165,6 +165,13 @@ describe("canonicalHash / parseRoute round-trip", () => {
     expect(roundTrip(route)).toEqual(route);
   });
 
+  it("a dispatch naming its mission's step round-trips with it", () => {
+    const route: Route = { kind: "dispatch", dispatchId: "abc-123", missionId: "m-1", stepId: "verify" };
+    // flow-action-guard:allow — URL parameters, not actions
+    expect(canonicalHash(route)).toBe("dispatch=abc-123&dispatch.mission=m-1&dispatch.step=verify");
+    expect(roundTrip(route)).toEqual(route);
+  });
+
   it("mission (no step) round-trips to a bare mission= hash — the pre-#2189 shape, unchanged", () => {
     const route: Route = { kind: "mission", missionId: "my-mission", stepId: null };
     expect(canonicalHash(route)).toBe("mission=my-mission");

@@ -172,8 +172,11 @@ export type Route =
    *
    * `missionId` (`dispatch.mission=<id>`, see {@link dispatchHash}) names
    * which mission's run the link means when several missions share the
-   * session id (#2125); `null` reads the run that opened last. */
-  | { kind: "dispatch"; dispatchId: string; missionId: string | null }
+   * session id (#2125); `null` reads the run that opened last.
+   *
+   * `stepId` (`dispatch.step=<id>`) is the step a mission's drill-in opened:
+   * the page covers every execution of it. Absent for a link to a session. */
+  | { kind: "dispatch"; dispatchId: string; missionId: string | null; stepId?: string }
   /** `#mission=<id>` — the mission-graph lens (#1868). A FULL NAVIGATION in
    * the LEGACY viewer (`location.href = "/mission/<id>/graph"`, a separate
    * document with its own vendored React Flow bundle); this port instead
@@ -389,6 +392,15 @@ function parseRunsRoute(get: (name: string) => string, search: URLSearchParams, 
   return { kind: "runs", runsKind, lab: lab === null ? null : lab.trim(), machine, ...(beyondPin ? { filters } : {}) };
 }
 
+/** The `dispatch=<session>` route, `null` when the link names none. */
+function parseDispatchRoute(get: (name: string) => string): Route | null {
+  const dispatchId = get("dispatch");
+  if (!dispatchId) return null;
+  const stepId = get("dispatch.step"); // flow-action-guard:allow — a URL parameter, not an action
+  // flow-action-guard:allow — a URL parameter, not an action
+  return { kind: "dispatch", dispatchId, missionId: get("dispatch.mission") || null, ...(stepId ? { stepId } : {}) };
+}
+
 /** What a console deep link carried that was not honored, as short phrases:
  * a `panel=` that is not a panel, `opt.*` params the panel's table does not
  * accept, and any `panel`/`opt.*` key repeated within one source (`search` or
@@ -497,11 +509,8 @@ export function parseRoute(): Route {
     return { kind: "mission", missionId: mission, stepId: step ? step : null };
   }
 
-  const dispatch = get("dispatch");
-  if (dispatch) {
-    // flow-action-guard:allow — a URL parameter, not an action
-    return { kind: "dispatch", dispatchId: dispatch, missionId: get("dispatch.mission") || null };
-  }
+  const dispatch = parseDispatchRoute(get);
+  if (dispatch) return dispatch;
 
   const raw = (location.hash || "").replace(/^#/, "");
   if (lens) {
@@ -577,10 +586,12 @@ export function parseRoute(): Route {
  *  run it is when it has one, since a session id alone names the run that
  *  opened last of every mission sharing it (#2125). The one way a link to a
  *  run is written. */
-export function dispatchHash(sessionId: string, missionId: string | null): string {
+export function dispatchHash(sessionId: string, missionId: string | null, stepId?: string): string {
   const p = new URLSearchParams();
   p.set("dispatch", sessionId);
   // flow-action-guard:allow — a URL parameter, not an action
   if (missionId) p.set("dispatch.mission", missionId);
+  // flow-action-guard:allow — a URL parameter, not an action
+  if (stepId) p.set("dispatch.step", stepId);
   return p.toString();
 }

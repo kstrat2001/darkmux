@@ -106,7 +106,7 @@ export function canonicalHash(route: Route): string | null {
       return p.toString();
     }
     case "dispatch": {
-      return dispatchHash(route.dispatchId, route.missionId);
+      return dispatchHash(route.dispatchId, route.missionId, route.stepId);
     }
     case "mission": {
       // (#2189, step drill-in) `mission=<id>` is still written DIRECTLY by

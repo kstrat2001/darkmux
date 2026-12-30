@@ -8,7 +8,8 @@ import { getSource } from "../lib/source";
 import { useDay } from "./useDay";
 import type { FlowWindowResult } from "./useFlowWindow";
 import { ingest, type NormRecord } from "../lib/ingest";
-import { sessionRouteRecords } from "../lib/runRef";
+import { stepLogRecords } from "../lib/executions";
+import { sessionRouteRecords, withMissionRecords } from "../lib/runRef";
 import type { FlowRecordsResponse } from "../types/generated/FlowRecordsResponse";
 
 /**
@@ -77,12 +78,48 @@ function recordsOf(result: { ok: true; data: unknown } | { ok: false } | undefin
   return shapeRecords(ingest(result.data));
 }
 
+/** What a dispatch route means: the session, the mission whose run of it the
+ *  page heads (`sessionRun` with the same mission), and the step it covers. */
+interface DispatchSubject {
+  sessionId: string;
+  missionId: string | null;
+  stepId: string | null;
+}
+
+function dispatchSubject(route: Route): DispatchSubject | null {
+  return route.kind === "dispatch" ? { sessionId: route.dispatchId, missionId: route.missionId, stepId: route.stepId ?? null } : null;
+}
+
+/** The mission a step's page reads whole: its executions can sit in several
+ *  sessions. */
+const stepMissionOf = (s: DispatchSubject | null): string | null => (s?.stepId ? s.missionId : null);
+
+function isOfSubject(r: NormRecord, s: DispatchSubject): boolean {
+  const missionId = stepMissionOf(s);
+  return r.session_id === s.sessionId || (missionId !== null && r.mission_id === missionId);
+}
+
+/** A dispatch route's log: its step's records, else its session's own. */
+function dispatchLog(records: NormRecord[], s: DispatchSubject): NormRecord[] {
+  const step = s.missionId && s.stepId ? stepLogRecords(records, s.missionId, s.stepId) : null;
+  return step ?? sessionRouteRecords(records, s.sessionId, s.missionId).filter((r) => !r.session_id || r.session_id === s.sessionId);
+}
+
+/** A mission's records, on the cache slot the step's page fills. */
+function useStepMissionRecords(missionId: string | null, shouldPoll: boolean): NormRecord[] | null {
+  const query = useQuery({
+    queryKey: queryKeys.flowMission(missionId ?? ""),
+    queryFn: () => fetchJson<FlowRecordsResponse>(`/flow-mission/${encodeURIComponent(missionId ?? "")}`),
+    enabled: missionId !== null && getSource().kind === "daemon",
+    refetchInterval: shouldPoll ? PRESENCE_POLL_MS : false,
+  });
+  return missionId === null ? null : recordsOf(query.data);
+}
+
 export function useRouteRecords(route: Route, flowWindow: FlowWindowResult): RouteRecords {
   const date = route.kind === "playback" ? route.date : null;
-  const sessionId = route.kind === "dispatch" ? route.dispatchId : null;
-  // A link naming the run's mission lists that run alone, the one the
-  // page's header reads (`sessionRun` with the same mission).
-  const missionId = route.kind === "dispatch" ? route.missionId : null;
+  const subject = dispatchSubject(route);
+  const sessionId = subject?.sessionId ?? null;
   // (#1801) `date` is `null` on a playback route ONLY when a static build
   // forced it (`route.ts`'s own doc) — so reading the source's flow file directly
   // here, rather than re-deriving it from `date === null`, is the "one
@@ -145,6 +182,8 @@ export function useRouteRecords(route: Route, flowWindow: FlowWindowResult): Rou
     refetchInterval: shouldPoll ? PRESENCE_POLL_MS : false,
   });
 
+  const missionRecords = useStepMissionRecords(stepMissionOf(subject), shouldPoll);
+
   if (flowSrc !== null) {
     // `fetchStaticFlowRecords` already collapses a network failure, a 404,
     // or an empty file to `[]` (matching legacy's own silent catch — see
@@ -155,7 +194,7 @@ export function useRouteRecords(route: Route, flowWindow: FlowWindowResult): Rou
     // module doc explains why that matters).
     const all = day.records ?? [];
     return {
-      records: sessionId !== null ? sessionRouteRecords(all.filter((r) => r.session_id === sessionId), sessionId, missionId) : all,
+      records: subject ? dispatchLog(all.filter((r) => isOfSubject(r, subject)), subject) : all,
       loading: day.loading,
       historical: true,
       error: null,
@@ -171,11 +210,11 @@ export function useRouteRecords(route: Route, flowWindow: FlowWindowResult): Rou
     return { records: day.records ?? [], loading: day.loading, historical: true, error: day.error };
   }
 
-  if (sessionId !== null) {
-    const recs = recordsOf(sessionQuery.data);
+  if (subject) {
+    const recs = withMissionRecords(recordsOf(sessionQuery.data), missionRecords);
     const err = sessionQuery.data && !sessionQuery.data.ok ? sessionQuery.data : null;
     return {
-      records: sessionRouteRecords(recs ?? [], sessionId, missionId),
+      records: dispatchLog(recs ?? [], subject),
       loading: sessionQuery.data === undefined,
       // A running session is not a historical slice, and saying so is what
       // lets the log keep its live affordances (the window label, the

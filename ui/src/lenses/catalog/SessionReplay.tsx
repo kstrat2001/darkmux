@@ -12,9 +12,10 @@ import { fetchJson, type FetchResult } from "../../lib/fetcher";
 import { queryKeys, PRESENCE_POLL_MS } from "../../lib/queryKeys";
 import { useSessionLiveness } from "../../hooks/useSessionLiveness";
 import { flowToRenderModel } from "../../lib/flow";
-import { NO_PRESENCE, judgementAt, lifecycleAt, ownRowOf, shownRunState, type Lifecycle, type Presence } from "../../lib/lifecycle";
+import { NO_PRESENCE, judgementAt, ownRowOf, shownRunState, type Lifecycle, type Presence } from "../../lib/lifecycle";
 import { useLifecyclePolicy } from "../../hooks/useLifecyclePolicy";
-import { sessionRouteRecords, sessionRun, type Grain } from "../../lib/runRef";
+import { pageLifecycleOf, pageRunOf } from "../../lib/executions";
+import { sessionRouteRecords, withMissionRecords, type Grain } from "../../lib/runRef";
 import { CATEGORY, ingest, isBookendStart, recordsAsOf, type NormRecord } from "../../lib/ingest";
 import { useNowMs } from "../../lib/clock";
 import { clkhm } from "../../lib/format";
@@ -34,6 +35,7 @@ import type { Run } from "../../types/generated/Run";
 import type { RunRelay } from "../../types/generated/RunRelay";
 import { useRunRow, useRunRows } from "../../hooks/useRunRow";
 import { CLEAN_DETECTORS, runRegions } from "../session/sessionRun";
+import { WorkList } from "../session/WorkList";
 import { NOT_REPORTING_STATUS, NOT_REPORTING_TITLE } from "../../lib/machineAvailability";
 import type { BriefEntry, SessionRunView } from "../session/sessionRun";
 import type { FlowRecordsResponse } from "../../types/generated/FlowRecordsResponse";
@@ -522,6 +524,12 @@ function grainOf(run: { group: { grain: Grain } } | null): Grain | null {
   return run?.group.grain ?? null;
 }
 
+/** A mission's records out of a loaded day; `null` when it holds none. */
+function missionRecordsIn(day: NormRecord[] | null, missionId: string | null): NormRecord[] | null {
+  const recs = missionId === null ? [] : (day ?? []).filter((r) => r.mission_id === missionId);
+  return recs.length ? recs : null;
+}
+
 /** Running as the page shows it (`shownRunState`): at the live edge a row the
  * daemon lists decides, and presence seeing the session go does not outrank
  * it (a lab run verifies after its dispatch session ends); only a silent
@@ -582,6 +590,7 @@ function useRowCatchUp(live: boolean, l: Lifecycle | null, row: Run | null): voi
 export function SessionReplay({
   sessionId,
   missionId = null,
+  stepId = null,
   playhead = null,
   connected = true,
   lastContactMs = null,
@@ -592,6 +601,9 @@ export function SessionReplay({
    *  names one (`#dispatch=<sid>&dispatch.mission=<id>`): the session's
    *  other missions' records are left out, so every region reads that run. */
   missionId?: string | null;
+  /** The step a mission's drill-in opened (`dispatch.step=<id>`): the page
+   *  covers every execution of it, whichever session it ran in. */
+  stepId?: string | null;
   playhead?: number | null;
   /** (#2886 pass 3, "STALL while disconnected") Whether the page has a
    *  working connection to the daemon — derived by `App.tsx` from the
@@ -715,10 +727,13 @@ export function SessionReplay({
     () => (ownRaw ? ownRaw.some((r) => r.session_id === sessionId && r.category === CATEGORY.Telemetry) : false),
     [ownRaw, sessionId],
   );
+  // A step's executions can sit in sessions this one's fetch does not hold (a
+  // unit step's extra draws), so a step's page reads the mission's records.
+  const wantsMission = !ownHasTelemetry || stepId !== null;
   const missionQuery = useQuery({
     queryKey: queryKeys.flowMission(ownMissionId ?? ""),
     queryFn: () => fetchJson<FlowRecordsResponse>(`/flow-mission/${encodeURIComponent(ownMissionId ?? "")}`),
-    enabled: flowSrc === null && ownMissionId != null && !ownHasTelemetry,
+    enabled: flowSrc === null && ownMissionId != null && wantsMission,
     refetchInterval: shouldPoll ? PRESENCE_POLL_MS : false,
   });
   // `/flow-mission/<id>` holds every record carrying this mission's id,
@@ -731,23 +746,19 @@ export function SessionReplay({
   // (below, `staticMissionSlice`) rather than this query, which never runs
   // there (`enabled: flowSrc === null`).
   const missionRaw = useMemo(() => (missionQuery.data?.ok ? ingest(missionQuery.data.data.records) : null), [missionQuery.data]);
-  const staticMissionSlice = useMemo(() => {
-    if (flowSrc === null || day.ingested === null || ownHasTelemetry || ownMissionId == null) return null;
-    const recs = day.ingested.filter((r) => r.mission_id === ownMissionId);
-    return recs.length ? recs : null;
-  }, [flowSrc, day.ingested, ownHasTelemetry, ownMissionId]);
+  const staticMissionSlice = useMemo(
+    () => (wantsMission ? missionRecordsIn(day.ingested, ownMissionId) : null),
+    [day.ingested, wantsMission, ownMissionId],
+  );
   // A union of the two, each record once. Neither side covers the other: the
   // session fetch carries host samples the daemon attaches by time window
   // (no mission_id), and the two queries refresh separately, so the run's
   // terminal record can reach the session fetch before the mission fetch has
   // it. Both are served from the same JSONL by the same daemon, so a record
-  // present in both serializes identically.
+  // present in both serializes identically but for the step the mission
+  // fetch names on a step session's records (`withMissionRecords`).
   const missionSlice = missionRaw ?? staticMissionSlice;
-  const enrichedRaw = useMemo(() => {
-    if (!missionSlice || !ownRaw) return missionSlice ?? ownRaw;
-    const seen = new Set(missionSlice.map((r) => JSON.stringify(r)));
-    return [...missionSlice, ...ownRaw.filter((r) => !seen.has(JSON.stringify(r)))];
-  }, [missionSlice, ownRaw]);
+  const enrichedRaw = useMemo(() => withMissionRecords(ownRaw, missionSlice), [missionSlice, ownRaw]);
 
   // (#1972) HOISTED ABOVE EVERY EARLY RETURN, deliberately. React counts
   // hooks per render, so calling `useNowMs` after the loading/error/empty
@@ -772,7 +783,6 @@ export function SessionReplay({
   const all = useMemo(() => (enrichedRaw ? sessionRouteRecords(enrichedRaw, sessionId, missionId) : enrichedRaw), [enrichedRaw, sessionId, missionId]);
   const records = all && playhead !== null ? recordsAsOf(all, playhead) : all;
   const data = records ? flowToRenderModel(records) : [];
-  const hasRecords = !!records && records.length > 0;
   // Gated on PLAYBACK too, not just on the run's own liveness. A recorded
   // session that never emitted a terminal record still reads as `live`, and
   // in a static/playback build there is no wall clock it could sensibly
@@ -814,7 +824,10 @@ export function SessionReplay({
   const notCurrentAsOf = notCurrentAsOfOf(playhead, connected, lastContactMs);
   const wallNow = pageNow(notCurrentAsOf);
   const { asOf: clockNow, presence } = judgementAt(playhead, wallNow, livePresence);
-  const pageRun = hasRecords ? sessionRun(data, sessionId, clockNow) : null;
+  // Judged on every record, not the playhead's cut; at the live edge they have
+  // all started, whatever clock dated them.
+  const pageRun = pageRunOf(all ?? [], sessionId, stepId, playhead ?? Infinity);
+  const hasRecords = pageRun !== null;
   // The row whose run IS this session: the pill and the tiles show its
   // status, decided once where the run ended, as the runs board does.
   const ownRow = ownRowOf(runRows, sessionId, ownMissionId, grainOf(pageRun));
@@ -822,7 +835,7 @@ export function SessionReplay({
   // evidence and no terminal record can arrive: it is not plausibly running,
   // so nothing ticks or pulses, and the pill says unknown.
   const { notReporting, stopped } = useRunSilence(hasRecords, runRow, endedByPresence);
-  const pageLifecycle = pageRun && lifecycleAt(pageRun, clockNow, policy, presence);
+  const pageLifecycle = pageRun && pageLifecycleOf(data, pageRun, stepId, clockNow, policy, presence);
   const atLiveEdge = playhead === null;
   const plausiblyRunning = plausiblyRunningOf(pageLifecycle, ownRow, atLiveEdge, hasRecords && notReporting, stopped);
   useRowCatchUp(atLiveEdge, pageLifecycle, ownRow);
@@ -893,7 +906,7 @@ export function SessionReplay({
   // header below would have nothing to read — measured as "the
   // dispatch lens stopped rendering" through the error boundary. Say what
   // is true instead: at this instant the run has not started.
-  if (!hasRecords) {
+  if (!pageRun) {
     return (
       <div data-state="before-start" role="status" aria-label={`Session ${sessionId} not started yet`}>
         <div className="stagehdr">session replay</div>
@@ -921,7 +934,7 @@ export function SessionReplay({
   // "right now", not about the playhead's moment.
   const effectiveConnected = connected || playhead !== null;
   const effectiveLastContactMs = playhead !== null ? null : lastContactMs;
-  const view = runRegions(data, sessionId, clockOverride, effectiveConnected, effectiveLastContactMs, ticking ? liveOverlay : null, presence, policy, viewerUid, notReporting, ownRow, playhead === null);
+  const view = runRegions(data, pageRun.ref.sessionId, clockOverride, effectiveConnected, effectiveLastContactMs, ticking ? liveOverlay : null, presence, policy, viewerUid, notReporting, ownRow, playhead === null, stepId);
   // `animate: plausiblyRunning`, not `ticking` — `ticking` is now purely the
   // "should the shared clock subscribe" perf gate (see its own doc above)
   // and is unconditionally `false` in playback (`playhead === null` fails
@@ -1132,6 +1145,8 @@ export function SessionReplay({
           </div>
         </section>
       )}
+
+      <WorkList work={view.work} />
 
       {view.metricScope.system.length > 0 && (
         <section className="runsec" data-head="system">

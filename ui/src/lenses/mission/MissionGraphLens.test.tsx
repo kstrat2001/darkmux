@@ -342,6 +342,35 @@ describe("MissionGraphLens", () => {
     expect(document.querySelector(".tlphase .wstatus")?.textContent).toBe("aborted");
   });
 
+  it("a map step that finished with a failed item reads degraded, as its own page does, on both renderers", async () => {
+    const rec = (sec: number, action: string, x: string, payload: object = {}) => ({ ts: `2026-08-19T00:00:0${sec}Z`, action, mission_id: "m1", session_id: "m1.task.a", ...(x === "a-step" ? { handle: x } : { execution_id: x, handle: "coder" }), payload: { step_id: "a-step", ...payload } });
+    mockFetch({
+      flowMissionRecords: [
+        rec(0, "step.start", "a-step"),
+        rec(1, "dispatch.start", "x0", { item_index: 0 }),
+        rec(2, "dispatch.error", "x0"),
+        rec(3, "dispatch.start", "x1", { item_index: 1 }),
+        rec(4, "dispatch.complete", "x1"),
+        rec(5, "step.complete", "a-step"),
+      ],
+    });
+    renderLens();
+    await waitFor(() => expect(document.querySelector(".steprow")).toHaveAttribute("data-status-kind", "degraded"));
+    for (const sel of [".phasegroup", ".mnode.k-task", ".phasegroup .wstatus"]) expect(document.querySelector(sel), sel).toHaveAttribute("data-status-kind", "degraded");
+    fireEvent.click(screen.getByTitle("switch renderer"));
+    await waitFor(() => expect(document.querySelector(".tlphase")).not.toBeNull());
+    for (const sel of [".tlphase", ".tltask"]) expect(document.querySelector(sel), sel).toHaveAttribute("data-status-kind", "degraded");
+  });
+
+  it("a step whose only dispatch failed reads error though the scheduler completed it, as its own page does", async () => {
+    const rec = (sec: number, action: string, over: object) => ({ ts: `2026-08-19T00:00:0${sec}Z`, action, mission_id: "m1", session_id: "m1.task.a", ...over });
+    const x = { execution_id: "x0", handle: "coder", payload: { step_id: "a-step" } };
+    mockFetch({ flowMissionRecords: [rec(0, "step.start", { handle: "a-step" }), rec(1, "dispatch.start", x), rec(2, "dispatch.error", x), rec(3, "step.complete", { handle: "a-step" })] });
+    renderLens();
+    await waitFor(() => expect(document.querySelector(".steprow")).toHaveAttribute("data-status-kind", "error"));
+    expect(document.querySelector(".mnode.k-task")).toHaveAttribute("data-status-kind", "error");
+  });
+
   it("the view-mode toggle switches between the canvas and the mobile timeline", async () => {
     mockFetch();
     renderLens();

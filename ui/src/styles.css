@@ -2257,6 +2257,56 @@ body {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
+/* One row per execution of a page that covers several: name and status on one
+   line, its figures under them on a phone and beside them on a desktop. */
+.execrow {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 12px;
+  align-items: center;
+  padding: 6px 0;
+}
+.execrow + .execrow {
+  border-top: 1px solid var(--border);
+}
+.execrow__name {
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+.execrow__tag {
+  margin-left: 8px;
+}
+.execrow__figs,
+.execrow__error {
+  grid-column: 1 / -1;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.execrow__error {
+  color: var(--error);
+}
+.execrow--superseded .execrow__name,
+.execrow--superseded .execrow__error {
+  color: var(--dim);
+}
+.execs--folded {
+  padding: 0 12px 6px;
+  border-top: 1px solid var(--border);
+  color: var(--dim);
+  font-size: calc(11px * var(--fs-scale));
+}
+@media (min-width: 720px) {
+  .execrow {
+    grid-template-columns: minmax(0, 1fr) auto 90px;
+  }
+  .execrow__figs {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .execrow__status {
+    justify-self: end;
+  }
+}
 /* (#2863) A clean run: the shared outcome chip, then one cell per detector.
    The check is drawn here so the page's text stays the detectors' names. */
 .sigclean {
@@ -7162,6 +7212,12 @@ body {
 .missionlens .mnode.s-complete .mn-kind {
   color: var(--status-color);
 }
+.missionlens .mnode.s-degraded {
+  border-color: var(--status-color);
+}
+.missionlens .mnode.s-degraded .mn-kind {
+  color: var(--status-color);
+}
 .missionlens .mnode.s-error {
   border-color: var(--status-color);
 }
@@ -7394,6 +7450,9 @@ body {
   animation: var(--beat);
 }
 .missionlens .steprow.s-complete .sring {
+  border-color: var(--status-color);
+}
+.missionlens .steprow.s-degraded .sring {
   border-color: var(--status-color);
 }
 .missionlens .steprow.s-error .sring {
@@ -7750,8 +7809,17 @@ body {
 .missionlens .tltask.s-complete .tlt-dot {
   background: var(--status-color);
 }
+.missionlens .tltask.s-degraded {
+  border-color: var(--status-color);
+}
+.missionlens .tltask.s-degraded .tlt-dot {
+  background: var(--status-color);
+}
 .missionlens .tltask.s-error {
   border-color: var(--status-color);
+}
+.missionlens .tltask.s-error .tlt-dot {
+  background: var(--status-color);
 }
 .missionlens .tltask.s-abandoned {
   border-color: var(--status-color);
