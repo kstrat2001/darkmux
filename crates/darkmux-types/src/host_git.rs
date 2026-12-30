@@ -72,14 +72,18 @@ pub fn operator_git() -> Command {
     cmd
 }
 
-/// For a command that works somewhere else than where darkmux was started: a git hook's or alias's [`REPOSITORY_ENV`]
-/// does not reach it. One the caller set or removed itself stays as it is. Why: #3457.
+/// A git hook's or alias's [`REPOSITORY_ENV`] does not reach `cmd`; one `cmd` sets or removes itself stays as it is.
+/// For a command given a directory that may be the hook's own, use [`work_in`]. Why: #3457.
 pub fn forget_inherited_repository(cmd: &mut Command) {
     let own: Vec<OsString> = cmd.get_envs().map(|(name, _)| name.to_owned()).collect();
     for var in REPOSITORY_ENV.iter().filter(|var| own.iter().all(|name| name != *var)) {
         cmd.env_remove(var);
     }
 }
+
+#[path = "host_git_caller.rs"]
+mod caller;
+pub use caller::work_in;
 
 /// Where a [`HostGit`] runs, and what git may discover there.
 #[derive(Debug, Clone, PartialEq, Eq)]

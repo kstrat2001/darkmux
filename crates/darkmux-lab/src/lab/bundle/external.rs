@@ -16,9 +16,9 @@ pub fn is_plugin_decline(err: &anyhow::Error) -> bool {
 /// `worktree` is `None` for a source with no local checkout. Why: #1236.
 pub fn external_bundles(cmd: &str, worktree: Option<&Path>, diff_path: &Path) -> Result<BundleSet> {
     let mut c = Command::new(cmd);
-    darkmux_types::host_git::forget_inherited_repository(&mut c);
     if let Some(wt) = worktree {
         c.args(["--worktree", &wt.display().to_string()]);
+        darkmux_types::host_git::work_in(&mut c, wt).with_context(|| format!("running external bundler `{cmd}`"))?;
     }
     c.args(["--diff", &diff_path.display().to_string()]);
     let output = c

@@ -177,6 +177,7 @@ fn is_git_spawn(code: &str, lits: &[Lit], consts: &[String], near_dash_c: bool) 
 /// `n`, each from `operator_git`), reason.
 const ALLOWED: &[(&str, Option<usize>, &str)] = &[
     ("crates/darkmux-types/src/host_git.rs", None, "the helper itself"),
+    ("crates/darkmux-types/src/host_git_caller.rs", None, "the helper itself: it asks which repository started darkmux"),
     (
         "crates/darkmux-types/src/host_git_fixture.rs",
         None,

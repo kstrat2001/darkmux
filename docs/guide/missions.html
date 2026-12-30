@@ -344,7 +344,7 @@ darkmux mission launch explain-tests</code></pre>
       <li>So read the file when an input can be large, such as a test log or a diff. When you use the variable, write <code>${DARKMUX_STEP_INPUT_GATHER:?}</code>, which fails the step if it is unset instead of reading as empty.</li>
       <li>A step's own output is cut past 1 MiB: darkmux keeps the first 768 KiB and the last 256 KiB of each stream and notes how much it cut. If yours can be larger, write it to a file and print the path.</li>
     </ul>
-    <p>A step that names a <code>cwd</code>, or whose task has a <code>workdir</code>, works in the git repository it finds there, also when a git hook or alias started darkmux: its command does not get the hook's <code>GIT_DIR</code>, <code>GIT_INDEX_FILE</code> and the like. A step with no directory runs in yours and keeps them.</p>
+    <p>When a git hook or alias starts darkmux, git names the repository and the index of that commit in variables such as <code>GIT_DIR</code> and <code>GIT_INDEX_FILE</code>. A step gets them when it runs in that same work tree: with no directory, or with a <code>cwd</code> or task <code>workdir</code> that is its top or a folder in it. So a pre-commit check sees what the commit holds. A step in any other place does not get them and works in the repository it finds there: another repository, another worktree of the same one, or a submodule. If darkmux cannot tell which it is, the step fails and says why.</p>
     <p>A step whose output was cut, or whose command names an unset variable, is recorded as degraded, so the run is not reported as clean.</p>
 
     <h3>Start from a built-in</h3>

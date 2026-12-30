@@ -4541,6 +4541,98 @@ fn an_answer_at_the_sign_off_prompt_is_still_read_from_the_terminal() {
     }
 }
 
+/// A repository of the test's own: no hooks, identity or signing of this machine's.
+fn plain_git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")])
+        .envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com")])
+        .envs([("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Real hooks of an ordinary clone and of a linked worktree. Why: #3457.
+#[test]
+fn a_mission_from_a_pre_commit_hook_sees_what_the_commit_holds_in_the_users_work_tree_only() {
+    let (home, flows, root) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let root = root.path().canonicalize().unwrap();
+    let (user, linked, other) = (root.join("user"), root.join("linked"), root.join("other"));
+    for repo in [&user, &other] {
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        plain_git(repo, &["init", "-q", "-b", "main"]);
+        for file in ["a", "c", "sub/b"] {
+            fs::write(repo.join(file), "one\n").unwrap();
+        }
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "one"]);
+    }
+    plain_git(&user, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+    fs::write(other.join("c"), "two\n").unwrap();
+
+    let configs = home.path().join("mission-configs");
+    fs::create_dir_all(&configs).unwrap();
+    let hook = user.join(".git/hooks/pre-commit");
+    let mut launch = darkmux_std_cmd();
+    launch.env("DARKMUX_HOME", home.path()).env("DARKMUX_FLOWS_DIR", flows.path());
+    let exports: String = launch
+        .get_envs()
+        .filter_map(|(k, v)| Some(format!("export {}='{}'\n", k.to_str()?, v?.to_str()?)))
+        .collect();
+    let launch = format!("#!/bin/sh\n{exports}exec '{}' mission launch hook </dev/null\n", launch.get_program().to_str().unwrap());
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, launch).unwrap();
+    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    for (mine, another) in [(&user, &linked), (&linked, &user)] {
+        let places = [
+            ("none", None), ("dot", Some(".".into())), ("top", Some(mine.clone())), ("sub", Some(mine.join("sub"))),
+            ("other", Some(other.clone())), ("tree", Some(another.clone())),
+        ];
+        let tasks: Vec<_> = places.iter().map(|(name, cwd)| {
+            let sees = format!(
+                "echo $(git rev-parse --show-toplevel): $(git diff --cached --name-only) - $(git diff --name-only) > '{}'",
+                home.path().join(name).display()
+            );
+            let mut config = serde_json::json!({ "command": sees });
+            if let Some(cwd) = cwd {
+                config["cwd"] = cwd.to_str().unwrap().into();
+            }
+            serde_json::json!({ "id": name, "steps": [{ "id": format!("{name}-step"), "kind": "procedural.shell", "config": config }] })
+        }).collect();
+        let config = serde_json::json!({ "id": "hook", "name": "Hook", "schema_version": "2.3", "phases": [{ "id": "p", "tasks": tasks }] });
+        fs::write(configs.join("hook.json"), config.to_string()).unwrap();
+
+        for (commit, held, left) in [
+            (&["commit", "-qm", "staged"][..], "a", "c sub/b"),
+            (&["commit", "-qm", "named", "sub/b"], "sub/b", "c"),
+            (&["commit", "-qam", "all"], "c", ""),
+        ] {
+            if held == "a" {
+                for file in ["a", "c", "sub/b"] {
+                    fs::write(mine.join(file), format!("{}\n", mine.display())).unwrap();
+                }
+                plain_git(mine, &["add", "a"]);
+            }
+            plain_git(mine, commit);
+            let seen = |name: &str| fs::read_to_string(home.path().join(name)).unwrap().trim_end().trim_end_matches(" -").to_string();
+            let mine_is = format!("{}: {held} - {left}", mine.display()).trim_end_matches(" - ").to_string();
+            for name in ["none", "dot", "top", "sub"] {
+                assert_eq!(seen(name), mine_is, "{name}, {commit:?}");
+                fs::remove_file(home.path().join(name)).unwrap();
+            }
+            assert_eq!(seen("other"), format!("{}: - c", other.display()), "{commit:?}");
+            assert_eq!(seen("tree"), format!("{}:", another.display()), "{commit:?}");
+        }
+    }
+}
+
 #[test]
 fn aborting_one_phase_stops_only_that_phase() {
     let mut launch = AbortableLaunch::start(serde_json::json!([
