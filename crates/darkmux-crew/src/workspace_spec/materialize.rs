@@ -1092,6 +1092,7 @@ mod tests {
             );
         };
         run(&["init", "-q", "-b", "main"]);
+        run(&["config", "maintenance.auto", "false"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "test"]);
         fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
@@ -1138,7 +1139,7 @@ mod tests {
     #[serial_test::serial]
     fn a_run_started_from_a_git_hook_or_alias_leaves_the_users_repository_alone() {
         darkmux_types::run_in_own_process!();
-        use darkmux_types::host_git::fixture::{env_of_a_hook_in, files_under};
+        use darkmux_types::host_git::fixture::{assert_unchanged, env_of_a_hook_in, files_under};
         let source = init_source_repo();
         let user = init_source_repo();
         fs::write(user.path().join("unpushed.txt"), "mine\n").unwrap();
@@ -1158,7 +1159,7 @@ mod tests {
             let made = materialize(&spec, RW).unwrap_or_else(|e| panic!("{run}: {e:#}"));
             assert_eq!(made.sources[0].sha, want, "{run}: resolved in the source, not in the user's repository");
             assert_eq!(tree_head(&made.sources[0].tree).as_deref(), Some(want.as_str()), "{run}");
-            assert!(files_under(user.path()) == before, "{run}: the user's repository changed");
+            assert_unchanged(user.path(), &before, run);
             fs::write(made.sources[0].tree.join("a.txt"), "edited\n").unwrap();
         }
         let mirrors: Vec<_> = fs::read_dir(workdir.path().join("mirror")).unwrap().flatten().map(|e| e.file_name()).collect();

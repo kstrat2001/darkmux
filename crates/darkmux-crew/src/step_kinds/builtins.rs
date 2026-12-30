@@ -3636,7 +3636,7 @@ mod tests {
     #[serial_test::serial]
     fn a_shell_step_in_a_directory_it_names_leaves_the_callers_repository_alone() {
         darkmux_types::run_in_own_process!();
-        use darkmux_types::host_git::fixture::{enter_a_hook_of, files_under, git, repository_at};
+        use darkmux_types::host_git::fixture::{assert_unchanged, enter_a_hook_of, files_under, git, repository_at};
         let dir = tempfile::tempdir().unwrap();
         let (user, other) = (dir.path().join("user"), dir.path().join("other"));
         repository_at(&user);
@@ -3655,7 +3655,7 @@ mod tests {
             let s = step("s1", "procedural.shell", config);
             ProceduralShellStepKind.run(&s, &task, &BTreeMap::new(), &crate::step_kinds::StepRunCtx::for_test()).unwrap();
         }
-        assert!(files_under(&user) == before, "the caller's repository changed");
+        assert_unchanged(&user, &before, "a shell step");
         assert_eq!(git(&other, &["log", "--format=%s"]), "step\nstep\none\n");
         assert_eq!(git(&other, &["ls-files"]), "a.txt\nnew.txt\n");
     }

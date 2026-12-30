@@ -2376,7 +2376,7 @@ mod tests {
     #[serial_test::serial]
     fn a_host_test_command_leaves_the_callers_repository_alone() {
         darkmux_types::run_in_own_process!();
-        use darkmux_types::host_git::fixture::{enter_a_hook_of, files_under, repository_at};
+        use darkmux_types::host_git::fixture::{assert_unchanged, enter_a_hook_of, files_under, repository_at};
         let base = TempDir::new().unwrap();
         let _scratch_base_guard = ScratchBaseGuard::set(base.path());
         let user = base.path().join("user");
@@ -2389,7 +2389,7 @@ mod tests {
         let test = "git init -q && git config scratch.key set";
         let (outcome, reason) = gate_one_mod(&m, test, Some(&tree_root.to_string_lossy()), &Ok(GatePlacement::Host), None);
         assert!(outcome.is_some_and(|o| o.passed), "{reason:?}");
-        assert!(files_under(&user) == before, "the caller's repository changed");
+        assert_unchanged(&user, &before, "a mod's test");
     }
 
     /// (#2869) A source nested past the tree-copy depth cap makes the copy fail partway.

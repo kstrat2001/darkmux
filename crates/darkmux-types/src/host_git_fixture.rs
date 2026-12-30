@@ -4,12 +4,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// After a commit git may still tidy the repository in the background, which a before-and-after comparison would see.
+pub const NO_MAINTENANCE: [&str; 2] = ["-c", "maintenance.auto=false"];
+
 /// Fixture git, not [`super::HostGit`]: identity rides on the command line; hooks and signing are off.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always"])
         .args(["-c", "init.defaultBranch=main", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+        .args(NO_MAINTENANCE)
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
@@ -55,6 +59,15 @@ pub fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         }
     }
     found
+}
+
+/// `before` is [`files_under`] `dir` from before the run.
+#[track_caller]
+pub fn assert_unchanged(dir: &Path, before: &std::collections::BTreeMap<PathBuf, Vec<u8>>, run: &str) {
+    let after = files_under(dir);
+    let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let changed: Vec<_> = paths.into_iter().filter(|path| before.get(*path) != after.get(*path)).collect();
+    assert!(changed.is_empty(), "{run}: the caller's repository changed: {changed:?}");
 }
 
 /// How the run leaves the tracked file `a.txt`.
