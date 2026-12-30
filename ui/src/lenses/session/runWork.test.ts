@@ -359,9 +359,14 @@ describe("an execution that was stopped under a step still open", () => {
     expect(pageAt([step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...bad], "verify", 16).header.status).toBe("running");
   });
 
-  it("a redundant session.end after a finished item does not end the step", () => {
-    const raw = [step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...execution({ x: "b", item: 1, from: 7 }), stop(14, "session.end", {}, "b")];
-    expect(pageAt(raw, "verify", 16).header.status).toBe("running");
+  it.each(STOPS)("%s %j in the second its step started stops it too (%s)", (action, payload, abandonReason) => {
+    const raw = [step(1, "step.start"), ...execution({ x: "a", from: 1, open: true }), stop(1, action, payload, "a")];
+    expect(pageAt(raw, "verify", 3).header).toMatchObject({ status: "abandoned", abandonReason });
+  });
+
+  it("one held by a long budget wait is still in flight", () => {
+    const wait = stop(2, "budget.wait", { wait_ms: 7_200_000 }, "a");
+    expect(pageAt([step(0, "step.start"), ...execution({ x: "a", from: 1, open: true }), wait], "verify", 3600).header.status).toBe("running");
   });
 
   it("a step started again after the stop is running again", () => {
@@ -372,6 +377,60 @@ describe("an execution that was stopped under a step still open", () => {
     const v = pageAt(again, "verify", 23);
     expect(v.header.status).toBe("running");
     expect(v.work?.rows.map((r) => r.superseded)).toEqual([true, true, false]);
+  });
+});
+
+describe("a step that never recorded its own ending", () => {
+  const two = [step(0, "step.start"), ...execution({ x: "a", item: 0, from: 1 }), ...execution({ x: "b", item: 1, from: 7 })];
+  const ofMission = (sec: number, action: string, payload: object = {}) => ({ ts: at(sec), action, handle: "m1", session_id: "m1.run", mission_id: "m1", payload }) as unknown as RawRecord;
+  const gone = (sec: number, sid = SID) => ({ ts: at(sec), action: "session.end", session_id: sid }) as unknown as RawRecord;
+  const noterminal = { status: "abandoned", abandonReason: "noterminal" };
+  const aborted = { status: "abandoned", abandonReason: "aborted" };
+
+  it.each([
+    ["mission.close", {}, noterminal],
+    ["run.complete", {}, noterminal],
+    ["run.error", { exit_code: 1 }, noterminal],
+    ["run.error", { stop_reason: "interrupt" }, aborted],
+    ["mission.abort", {}, aborted],
+  ])("ends with its mission's %s %j, on the step's page and the session's", (action, payload, state) => {
+    const going = [ofMission(0, "mission.start"), ...two];
+    expect(pageAt(going, "verify", 16).header.status).toBe("running");
+    const raw = [...going, ofMission(14, action, payload)];
+    expect(pageAt(raw, "verify", 16).header).toMatchObject(state);
+    expect(pageAt(raw, null, 16).header).toMatchObject(state);
+  });
+
+  it("keeps the first word its mission said on how it ended", () => {
+    expect(pageAt([...two, ofMission(14, "mission.abort"), ofMission(15, "run.error", { exit_code: 1 })], "verify", 16).header).toMatchObject(aborted);
+  });
+
+  it("ends with its mission though an item recorded no ending", () => {
+    const lost = execution({ x: "c", item: 2, from: 13, open: true });
+    expect(pageAt([...two, ...lost, ofMission(14, "mission.abort")], "verify", 16).header).toMatchObject(aborted);
+  });
+
+  it("keeps the ending it did record, whatever its mission did after", () => {
+    expect(pageAt([...two, step(13, "step.complete"), ofMission(14, "mission.abort")], "verify", 16).header.status).toBe("complete");
+    expect(pageAt([...two, step(13, "step.error"), ofMission(14, "mission.abort")], "verify", 16).header.status).toBe("error");
+  });
+
+  it("ends with its session, once that is the last word of the item it ran last", () => {
+    expect(pageAt(two, "verify", 16).header.status).toBe("running");
+    expect(pageAt([...two, gone(14)], "verify", 16).header).toMatchObject(noterminal);
+  });
+
+  it("is judged by whichever came first, its session's end or its mission's", () => {
+    expect(pageAt([...two, gone(14), ofMission(15, "mission.abort")], "verify", 16).header).toMatchObject(noterminal);
+  });
+
+  it("is not ended by the session of a draw that another followed", () => {
+    const raw = [step(0, "step.start", "crawl"), ...draw(1, 1), ...draw(2, 10), gone(16, "m1.adhoc.crawler.r-u-1")];
+    expect(pageAt(raw, "crawl", 18, "m1.adhoc.crawler.r-u-1-d2").header.status).toBe("running");
+  });
+
+  it("goes on in a mission launched again", () => {
+    expect(pageAt([...two, ofMission(14, "mission.abort"), ofMission(20, "mission.start"), step(21, "step.start")], "verify", 22).header.status).toBe("running");
   });
 });
 

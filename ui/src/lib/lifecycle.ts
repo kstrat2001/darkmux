@@ -67,7 +67,7 @@
  *    ending (`lifecycleOfAll`). Under a step's own bookend (`underStep`): a
  *    `step.error` is an error; a `step.complete` completes what recorded no
  *    ending; after a `step.start` the step goes on past an execution's own
- *    result, never past a stop.
+ *    result, never past a stop, its mission's end or its session's.
  */
 
 import { ACTION, byTime, isAsOf, isAtOrAfter, isBookendStart, isBookendTerminal, isExecutionAction, endPayloadOf, latestByTime, payloadOf, recordsAsOf, type NormAction, type NormRecord } from "./ingest";
@@ -524,6 +524,13 @@ const OWN_ENDINGS: ReadonlySet<CloseEdge["kind"]> = new Set(["complete", "degrad
 /** An execution that recorded no ending: a completed step had its result. */
 const leftNoEnding = (l: Lifecycle): boolean => l.phase !== "closed" || l.close?.edge.kind === "session_end";
 
+/** The edge of a step cut short by `stop`, its mission's or its session's end:
+ *  what that says of the stop, never of the step's work. */
+function cutShortEdge(stop: NormRecord): CloseEdge {
+  const edge = closeEdgeOf(stop);
+  return !edge || OWN_ENDINGS.has(edge.kind) ? { kind: "session_end" } : edge;
+}
+
 /** Whether a step whose latest bookend is `start` is going again after `l`
  *  closed: an execution's result does not end its step, a stop does. */
 const goesOn = (close: Close, start: NormRecord): boolean => OWN_ENDINGS.has(close.edge.kind) || (start.tMs ?? 0) > (close.atMs ?? 0);
@@ -536,19 +543,23 @@ function underStepError(l: Lifecycle, bookend: NormRecord): Lifecycle {
 }
 
 /** `l` under its step's start: a closed one the step went on from is in
- *  flight until it goes quiet. */
-function underStepStart(l: Lifecycle, bookend: NormRecord, asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
-  if (!l.close || !goesOn(l.close, bookend)) return l;
+ *  flight until its mission or its session ends, or it goes quiet. */
+function underStepStart(l: Lifecycle, bookend: NormRecord, stops: readonly NormRecord[], asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
+  if (l.close && !goesOn(l.close, bookend)) return l;
+  const stop = stops.find((r) => isAtOrAfter(r, bookend.tMs ?? 0));
+  if (stop) return closedByStep(l, stop, cutShortEdge(stop));
+  if (!l.close) return l;
   const lastActivityMs = maxOf([l.lastActivityMs, bookend.tMs]);
   return { ...l, lastActivityMs, close: null, phase: held || !isStale(lastActivityMs, asOf, policy) ? "open" : "stale" };
 }
 
-/** A step's executions as one under its own latest bookend (rule 7). */
-export function underStep(ls: readonly Lifecycle[], bookend: NormRecord | undefined, asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
+/** A step's executions as one under its own latest bookend (rule 7). `stops`:
+ *  the ends of its mission and its session, time order. */
+export function underStep(ls: readonly Lifecycle[], bookend: NormRecord | undefined, stops: readonly NormRecord[], asOf: number, policy: LifecyclePolicy, held: boolean): Lifecycle {
   if (bookend?.action === ACTION.StepComplete) return lifecycleOfAll(ls.map((l) => (leftNoEnding(l) ? closedByStep(l, bookend, { kind: "complete" }) : l)));
   const l = lifecycleOfAll(ls);
   if (bookend?.action === ACTION.StepError) return underStepError(l, bookend);
-  return bookend?.action === ACTION.StepStart ? underStepStart(l, bookend, asOf, policy, held) : l;
+  return bookend?.action === ACTION.StepStart ? underStepStart(l, bookend, stops, asOf, policy, held) : l;
 }
 
 function closedState(edge: CloseEdge): RunState {

@@ -362,6 +362,15 @@ describe("MissionGraphLens", () => {
     for (const sel of [".tlphase", ".tltask"]) expect(document.querySelector(sel), sel).toHaveAttribute("data-status-kind", "degraded");
   });
 
+  it("a step whose only dispatch failed reads error though the scheduler completed it, as its own page does", async () => {
+    const rec = (sec: number, action: string, over: object) => ({ ts: `2026-08-19T00:00:0${sec}Z`, action, mission_id: "m1", session_id: "m1.task.a", ...over });
+    const x = { execution_id: "x0", handle: "coder", payload: { step_id: "a-step" } };
+    mockFetch({ flowMissionRecords: [rec(0, "step.start", { handle: "a-step" }), rec(1, "dispatch.start", x), rec(2, "dispatch.error", x), rec(3, "step.complete", { handle: "a-step" })] });
+    renderLens();
+    await waitFor(() => expect(document.querySelector(".steprow")).toHaveAttribute("data-status-kind", "error"));
+    expect(document.querySelector(".mnode.k-task")).toHaveAttribute("data-status-kind", "error");
+  });
+
   it("the view-mode toggle switches between the canvas and the mobile timeline", async () => {
     mockFetch();
     renderLens();

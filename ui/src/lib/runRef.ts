@@ -116,7 +116,7 @@ export function grainOf(records: readonly NormRecord[]): Grain {
 
 const groupKey = (sessionId: string, missionId: string | null): string => `${sessionId}\u0000${missionId ?? ""}`;
 
-function pushTo<K, V>(m: Map<K, V[]>, k: K, v: V): void {
+export function pushTo<K, V>(m: Map<K, V[]>, k: K, v: V): void {
   const list = m.get(k);
   if (list) list.push(v);
   else m.set(k, [v]);

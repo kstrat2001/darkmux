@@ -1,8 +1,8 @@
 /** The role executions a run page covers when its session's latest attempt is
  *  not the whole of it: a map's items, a step's draws, a task's steps (#1442). */
-import { ACTION, byReceiveOrder, isAsOf, isExecutionAction, latestByTime, payloadOf, stepIdOf, type NormRecord } from "./ingest";
+import { ACTION, byReceiveOrder, byTime, isAsOf, isExecutionAction, latestByTime, payloadOf, recordsAsOf, stepIdOf, type NormRecord } from "./ingest";
 import { DEFAULT_POLICY, NO_PRESENCE, lifecycleAt, lifecycleOfAll, recordedWallMs, toRunState, underStep, type Attempt, type Lifecycle, type LifecyclePolicy, type Presence } from "./lifecycle";
-import { recordsOfGroup, runIndex, sessionRun, type RunGroup, type RunRecords } from "./runRef";
+import { pushTo, recordsOfGroup, runIndex, sessionRun, type RunGroup, type RunRecords } from "./runRef";
 
 export interface Execution {
   /** Its attempt, standing alone: a sibling's later start does not end it. */
@@ -16,15 +16,27 @@ export interface Execution {
 }
 
 /** The executions a page covers as of an instant, in the order they opened,
- *  and each step's own bookend records. */
+ *  each step's own bookend records, and its mission's ends. */
 export interface Work {
   readonly executions: readonly Execution[];
   readonly stepRecords: readonly NormRecord[];
+  readonly missionEnds: readonly NormRecord[];
 }
 
 type Draft = Omit<Execution, "superseded">;
 
 const STEP_BOOKENDS: ReadonlySet<unknown> = new Set([ACTION.StepStart, ACTION.StepComplete, ACTION.StepError]);
+
+const MISSION_ENDS: ReadonlySet<unknown> = new Set([ACTION.RunComplete, ACTION.RunError, ACTION.MissionClose, ACTION.MissionAbort]);
+
+function groupBy<K, V>(xs: readonly V[], keyOf: (x: V) => K): Map<K, V[]> {
+  const groups = new Map<K, V[]>();
+  for (const x of xs) pushTo(groups, keyOf(x), x);
+  return groups;
+}
+
+/** The step a bookend belongs to. */
+const handleOf = (r: NormRecord): string | null => r.handle ?? null;
 
 const isExecution = (a: Attempt): boolean => a.executionId !== null || a.start?.action === ACTION.DispatchStart;
 
@@ -87,38 +99,49 @@ const failed = (a: Attempt): boolean => a.records.some((r) => r.action === ACTIO
 
 /** Whether `later` ran `e`'s item again rather than another one. A step's draws
  *  have a session each and none follows a failed one, so a success is a draw. */
-function runsAgain(e: Draft, later: Draft, stepRanAgain: (e: Draft, later: Draft) => boolean): boolean {
-  if (e.stepId !== later.stepId) return false;
-  if (stepRanAgain(e, later)) return true;
+function runsAgain(e: Draft, later: Draft, stepRanAgain: boolean): boolean {
+  if (stepRanAgain) return true;
   if (e.item !== later.item) return false;
   return e.run.group === later.run.group || failed(e.attempt);
 }
 
-/** `window`: the records the groups were cut from, in window order. */
-function workOf(window: readonly NormRecord[], groups: readonly RunGroup[], asOf: number, stepId: string | null): Work {
+/** The executions of ONE step a later one of it ran again. `bookends`: the
+ *  places of the step's own. */
+function supersededOf(own: readonly Draft[], bookends: readonly number[], places: Places): Draft[] {
+  const between = (e: Draft, later: Draft) => bookends.some((at) => at > placeOf(places, e) && at < placeOf(places, later));
+  return own.filter((e, i) => own.slice(i + 1).some((later) => runsAgain(e, later, between(e, later))));
+}
+
+/** `window`: the records the groups were cut from, in window order.
+ *  `mission`: the records of their mission. */
+function workOf(window: readonly NormRecord[], groups: readonly RunGroup[], mission: readonly NormRecord[], asOf: number, stepId: string | null): Work {
   const places = placesOf(window);
   const drafts = draftsOf(groups, asOf, places).filter((e) => stepId === null || e.stepId === stepId);
   const stepRecords = window.filter((r) => STEP_BOOKENDS.has(r.action) && isAsOf(r, asOf) && (stepId === null || r.handle === stepId));
-  const bookends = stepRecords.map((r) => ({ step: r.handle, at: places.get(r) ?? 0 }));
-  const stepRanAgain = (e: Draft, later: Draft) => bookends.some((x) => x.step === e.stepId && x.at > placeOf(places, e) && x.at < placeOf(places, later));
-  const executions = drafts.map((e, i) => ({ ...e, superseded: drafts.slice(i + 1).some((later) => runsAgain(e, later, stepRanAgain)) }));
-  return { executions, stepRecords };
+  const bookends = groupBy(stepRecords, handleOf);
+  const superseded = new Set([...groupBy(drafts, (e) => e.stepId)].flatMap(([step, own]) => supersededOf(own, (bookends.get(step) ?? []).map((r) => places.get(r) ?? 0), places)));
+  const missionEnds = mission.filter((r) => MISSION_ENDS.has(r.action) && isAsOf(r, asOf));
+  return { executions: drafts.map((e) => ({ ...e, superseded: superseded.has(e) })), stepRecords, missionEnds };
 }
+
+/** Every record of a mission in `data`. */
+const recordsOfMission = (data: readonly NormRecord[], missionId: string): NormRecord[] => runIndex(data).groupsOfMission(missionId).flatMap((g) => g.records);
 
 /** The work of one session's run: `null` when it is one execution (however
  *  many times it was run), which its latest attempt already is. */
-function sessionWork(group: RunGroup, asOf: number): Work | null {
+function sessionWork(data: readonly NormRecord[], group: RunGroup, asOf: number): Work | null {
   if (group.attempts.length < 2) return null;
-  const work = workOf(group.records, [group], asOf, null);
+  const mission = group.missionId === null ? [] : recordsOfMission(data, group.missionId);
+  const work = workOf(group.records, [group], mission, asOf, null);
   return work.executions.filter((e) => !e.superseded).length > 1 ? work : null;
 }
 
 /** The work of a mission, or of one of its steps, across every session it
  *  dispatched in. */
 function missionWork(data: readonly NormRecord[], missionId: string, stepId: string | null, asOf: number): Work {
-  const groups = runIndex(data).groupsOfMission(missionId);
-  const own = new Set(groups.flatMap((g) => g.records));
-  return workOf(data.filter((r) => own.has(r)), groups, asOf, stepId);
+  const own = new Set(recordsOfMission(data, missionId));
+  const window = data.filter((r) => own.has(r));
+  return workOf(window, runIndex(data).groupsOfMission(missionId), window, asOf, stepId);
 }
 
 /** The work of one step: `null` when no execution names it. */
@@ -132,7 +155,7 @@ function stepWork(data: readonly NormRecord[], missionId: string, stepId: string
 export function pageWork(data: readonly NormRecord[], run: RunRecords, stepId: string | null, asOf: number): Work | null {
   const missionId = run.group.missionId;
   const step = stepId !== null && missionId !== null ? stepWork(data, missionId, stepId, asOf) : null;
-  return step ?? sessionWork(run.group, asOf);
+  return step ?? sessionWork(data, run.group, asOf);
 }
 
 /** The run that heads a step's page as of `asOf`: `own`, or, at an instant
@@ -152,17 +175,29 @@ export function pageRunOf(data: readonly NormRecord[], sessionId: string, stepId
   return own.group.records.some((r) => isAsOf(r, asOf)) ? own : null;
 }
 
-/** Where a piece of work stands: each step's executions as one under the
- *  step's own bookend, then the steps as one (`lifecycle.ts` rule 7). */
+/** The end of the step's session: the last word there of the execution the
+ *  step ran last, whose own ending came before it. */
+function sessionEndOf(own: readonly Execution[], asOf: number): NormRecord[] {
+  const last = recordsAsOf(own.at(-1)?.attempt.records ?? [], asOf).at(-1);
+  return last?.action === ACTION.SessionEnd ? [last] : [];
+}
+
+/** Where each step of a piece of work stands: its executions as one under its
+ *  own bookend (`lifecycle.ts` rule 7). */
+function stepLifecycles(work: Work, asOf: number, policy: LifecyclePolicy, presence: Presence): Map<string | null, Lifecycle> {
+  const bookends = groupBy(work.stepRecords, handleOf);
+  const steps = groupBy(work.executions.filter((e) => !e.superseded), (e) => e.stepId);
+  const standing = (step: string | null, own: readonly Execution[]) => {
+    const ls = own.map((e) => lifecycleAt(e.run, asOf, policy, presence));
+    const stops = [...work.missionEnds, ...sessionEndOf(own, asOf)].sort(byTime);
+    return underStep(ls, latestByTime(bookends.get(step) ?? []), stops, asOf, policy, own.some((e) => presence.has(e.run.ref.sessionId)));
+  };
+  return new Map([...steps].map(([step, own]) => [step, standing(step, own)]));
+}
+
+/** Where a piece of work stands: its steps as one. */
 export function workLifecycle(work: Work, asOf: number, policy: LifecyclePolicy, presence: Presence): Lifecycle {
-  const counted = work.executions.filter((e) => !e.superseded);
-  const held = counted.some((e) => presence.has(e.run.ref.sessionId));
-  return lifecycleOfAll(
-    [...new Set(counted.map((e) => e.stepId))].map((step) => {
-      const ls = counted.filter((e) => e.stepId === step).map((e) => lifecycleAt(e.run, asOf, policy, presence));
-      return underStep(ls, latestByTime(work.stepRecords.filter((r) => r.handle === step)), asOf, policy, held);
-    }),
-  );
+  return lifecycleOfAll([...stepLifecycles(work, asOf, policy, presence).values()]);
 }
 
 /** The lifecycle of what a run page shows: its work's, else its run's current
@@ -172,24 +207,23 @@ export function pageLifecycleOf(data: readonly NormRecord[], run: RunRecords, st
   return work ? workLifecycle(work, asOf, policy, presence) : lifecycleAt(run, asOf, policy, presence);
 }
 
-/** The steps of a mission that finished with some of their work failed, as
- *  their own pages read them. */
-export function degradedSteps(data: readonly NormRecord[], missionId: string): ReadonlySet<string> {
-  const failedIn = new Set(data.flatMap((r) => (r.action === ACTION.DispatchError ? (stepIdOf(r) ?? []) : [])));
-  // The cheap answer for most missions: only a failed execution degrades a step.
-  if (failedIn.size === 0) return failedIn;
-  const { executions, stepRecords } = missionWork(data, missionId, null, Infinity);
-  const statusOf = (step: string) => {
-    const own = executions.filter((e) => e.stepId === step);
-    return own.length ? toRunState(workLifecycle({ executions: own, stepRecords }, Infinity, DEFAULT_POLICY, NO_PRESENCE)).status : null;
-  };
-  return new Set([...failedIn].filter((step) => statusOf(step) === "degraded"));
+/** The steps of a mission with failed work in them, and how each one's own
+ *  page reads: some of it is degraded, all of it an error. */
+export function stepsWithFailedWork(data: readonly NormRecord[], missionId: string): ReadonlyMap<string, "degraded" | "error"> {
+  const marks = new Map<string, "degraded" | "error">();
+  // The cheap answer for most missions: only a failed execution fails a step.
+  if (!data.some((r) => r.action === ACTION.DispatchError)) return marks;
+  for (const [step, l] of stepLifecycles(missionWork(data, missionId, null, Infinity), Infinity, DEFAULT_POLICY, NO_PRESENCE)) {
+    const { status } = toRunState(l);
+    if (step !== null && (status === "degraded" || status === "error")) marks.set(step, status);
+  }
+  return marks;
 }
 
 /** A session's lifecycle as its own page, opened with no step named, states
  *  it: what its timeline bar reads. */
-export function sessionLifecycle(run: RunRecords, asOf: number, policy: LifecyclePolicy, presence: Presence): Lifecycle {
-  return pageLifecycleOf([], run, null, asOf, policy, presence);
+export function sessionLifecycle(data: readonly NormRecord[], run: RunRecords, asOf: number, policy: LifecyclePolicy, presence: Presence): Lifecycle {
+  return pageLifecycleOf(data, run, null, asOf, policy, presence);
 }
 
 /** Every record of the work's executions and steps. */
