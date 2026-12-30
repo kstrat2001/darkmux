@@ -1664,6 +1664,32 @@ y = 2
         assert_eq!(fs::read_to_string(ws.path().join("a.py")).unwrap(), "x = 1\ny = 2\n", "the file must be untouched");
     }
 
+    /// Why: #406.
+    #[test]
+    fn a_call_recovered_from_xml_writes_and_searches_the_text_the_model_wrote() {
+        let recovered = |xml: &str, tool: &str| {
+            let mut m = crate::lmstudio::Message::assistant(xml);
+            crate::plain_text_tool_calls::promote_plain_text_tool_calls(&mut m, &[tool.to_string()].into());
+            m.tool_calls.expect("recovered")[0].function.arguments.clone()
+        };
+        let ws = fresh_workspace();
+        fs::write(ws.path().join("other.txt"), "the name without quotes").unwrap();
+        let raw = recovered(
+            "<tool_call><function=write><parameter=path>package.json</parameter>\
+             <parameter=content>\n{\n  \"name\": \"demo\"\n}\n</parameter></function></tool_call>",
+            "write",
+        );
+        execute_write(&raw, ws.path()).expect("the write is accepted");
+        assert_eq!(fs::read_to_string(ws.path().join("package.json")).unwrap(), "{\n  \"name\": \"demo\"\n}");
+        let raw = recovered(
+            "<tool_call><function=search><parameter=pattern>\"name\"</parameter>\
+             <parameter=path>.</parameter><parameter=max_results>5</parameter></function></tool_call>",
+            "search",
+        );
+        let found = execute_search(&raw, ws.path()).unwrap();
+        assert!(found.contains("package.json") && !found.contains("other.txt"), "{found}");
+    }
+
     #[test]
     fn write_accepts_content_whose_lines_merely_start_with_a_number() {
         let ws = fresh_workspace();

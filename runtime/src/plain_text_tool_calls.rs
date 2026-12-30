@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use crate::lmstudio::{FunctionCall, Message, ToolCall};
+use crate::tools::Tool;
 
 /// Why a cap: #406.
 pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 256_000;
@@ -638,6 +639,7 @@ fn parse_xml_block(
     };
     let params_section = &payload[params_start..params_end];
 
+    let schema = Tool::from_name(&name).map(Tool::parameters_schema).unwrap_or_default();
     let mut arguments = serde_json::Map::new();
     let mut p_cursor = 0;
     while let Some(p_open_rel) = params_section[p_cursor..].find(XML_PARAMETER_OPEN) {
@@ -653,7 +655,7 @@ fn parse_xml_block(
         let value_region = &params_section[value_start..region_end];
         let value_end_rel = value_region.rfind(XML_PARAMETER_CLOSE)?;
         let value_text = &value_region[..value_end_rel];
-        let value = parse_xml_parameter_value(value_text);
+        let value = parse_xml_parameter_value(&schema["properties"][&key], value_text);
         arguments.insert(key, value);
         p_cursor = value_start + value_end_rel + XML_PARAMETER_CLOSE.len();
     }
@@ -670,8 +672,11 @@ fn parse_xml_block(
     })
 }
 
-/// Why the string fallback drops only the wrapping newlines: #3512.
-fn parse_xml_parameter_value(text: &str) -> serde_json::Value {
+/// `declared` is the parameter's schema, null when the tool declares no such parameter.
+fn parse_xml_parameter_value(declared: &serde_json::Value, text: &str) -> serde_json::Value {
+    if declared["type"] == "string" {
+        return xml_text_value(text);
+    }
     let trimmed = text.trim();
     // Why only JSON-looking values are parsed: #406.
     let first = trimmed.chars().next();
@@ -685,6 +690,11 @@ fn parse_xml_parameter_value(text: &str) -> serde_json::Value {
             return parsed;
         }
     }
+    xml_text_value(text)
+}
+
+/// Why only the wrapping newlines are dropped: #3512.
+fn xml_text_value(text: &str) -> serde_json::Value {
     serde_json::Value::String(strip_wrapping_newlines(text).to_string())
 }
 
@@ -988,6 +998,62 @@ mod tests {
         assert_eq!(blocks[0].arguments.get("content").unwrap().as_str().unwrap(), "  x  ");
     }
 
+
+    fn promoted_args(tool: &str, params: &[(&str, &str)]) -> serde_json::Value {
+        let params: String = params.iter().map(|(k, v)| format!("<parameter={k}>{v}</parameter>")).collect();
+        let text = format!("<tool_call><function={tool}>{params}</function></tool_call>");
+        let mut m = msg(Some(&text), None, None);
+        promote_plain_text_tool_calls(&mut m, &allowed(&[tool])).info.expect("promoted");
+        serde_json::from_str(&m.tool_calls.unwrap()[0].function.arguments).unwrap()
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_string_parameter_keeps_the_text_the_model_wrote() {
+        let cases = [
+            ("{\"b\": 1, \"a\": [2]}", "{\"b\": 1, \"a\": [2]}"),
+            ("\n{\n  \"b\": 1\n}\n\n", "{\n  \"b\": 1\n}\n"),
+            ("[1, 2]", "[1, 2]"),
+            ("404", "404"),
+            ("-1.50", "-1.50"),
+            ("true", "true"),
+            ("false", "false"),
+            ("null", "null"),
+            ("\"name\"", "\"name\""),
+            ("  \"name\"  ", "  \"name\"  "),
+            ("  42  ", "  42  "),
+            ("plain", "plain"),
+            ("", ""),
+        ];
+        for (written, kept) in cases {
+            assert_eq!(promoted_args("write", &[("content", written)])["content"], kept, "{written:?}");
+        }
+        assert_eq!(promoted_args("search", &[("pattern", "\"name\"")])["pattern"], "\"name\"");
+        assert_eq!(promoted_args("bash", &[("command", "true")])["command"], "true");
+    }
+
+    /// Why: #406.
+    #[test]
+    fn xml_non_string_parameter_is_still_read_as_json() {
+        let cases = [
+            ("read", "offset", "60", serde_json::json!(60)),
+            ("read", "offset", "\n 60 \n", serde_json::json!(60)),
+            ("read", "offset", "\"60\"", serde_json::json!("60")),
+            ("read", "offset", " all ", serde_json::json!(" all ")),
+            ("edit", "edits", "\n[{\"old_string\":\"1\",\"replace_all\":true}]\n", serde_json::json!([{"old_string": "1", "replace_all": true}])),
+            ("create_mod", "for", "run-1/2", serde_json::json!("run-1/2")),
+            ("create_mod", "for", "[\"run-1/2\"]", serde_json::json!(["run-1/2"])),
+        ];
+        for (tool, key, written, read) in cases {
+            assert_eq!(promoted_args(tool, &[(key, written)])[key], read, "{tool}.{key} {written:?}");
+        }
+    }
+
+    /// `line_number` is an alias `create_finding` accepts but does not declare.
+    #[test]
+    fn xml_undeclared_parameter_is_read_as_json_when_it_parses() {
+        assert_eq!(promoted_args("create_finding", &[("line_number", "7")])["line_number"], 7);
+    }
 
     #[test]
     fn format_detection_bracket_classified_as_bracket_or_harmony() {
