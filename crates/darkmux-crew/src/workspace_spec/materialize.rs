@@ -743,41 +743,38 @@ fn tree_is_reusable(tree_path: &Path, mirror_path: &Path, sha: &str) -> bool {
 }
 
 fn mirror_defect(mirror_path: &Path, origin: &str) -> Option<String> {
-    match git(Some(mirror_path))
-        .args(["rev-parse", "--is-bare-repository"])
-        .output()
-    {
+    let ask = |args: &[&str]| git(Some(mirror_path)).args(args).output();
+    not_a_bare_repository(ask(&["rev-parse", "--is-bare-repository"]))
+        .or_else(|| wrong_origin(&configured_origin(ask(&["config", "--get", "remote.origin.url"])), origin))
+}
+
+fn not_a_bare_repository(asked: std::io::Result<Output>) -> Option<String> {
+    match asked {
         Ok(out) if out.status.success() => {
             let answer = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if answer != "true" {
-                return Some(format!(
-                    "it is not a bare repository (git rev-parse --is-bare-repository said '{answer}')"
-                ));
-            }
+            (answer != "true").then(|| {
+                format!("it is not a bare repository (git rev-parse --is-bare-repository said '{answer}')")
+            })
         }
-        Ok(out) => {
-            return Some(format!(
-                "git cannot read it as a repository ({})",
-                stderr_of(&out).replace('\n', " ")
-            ))
-        }
-        Err(e) => return Some(format!("git rev-parse could not run against it ({e})")),
+        Ok(out) => Some(format!("git cannot read it as a repository ({})", stderr_of(&out).replace('\n', " "))),
+        Err(e) => Some(format!("git rev-parse could not run against it ({e})")),
     }
+}
 
-    let configured = match git(Some(mirror_path))
-        .args(["config", "--get", "remote.origin.url"])
-        .output()
-    {
+/// Empty when none is set.
+fn configured_origin(asked: std::io::Result<Output>) -> String {
+    match asked {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => String::new(),
-    };
-    if !same_origin(&configured, origin) {
-        let shown = if configured.is_empty() { "<unset>" } else { configured.as_str() };
-        return Some(format!(
-            "its remote.origin.url is '{shown}', not this spec's origin '{origin}'"
-        ));
     }
-    None
+}
+
+fn wrong_origin(configured: &str, origin: &str) -> Option<String> {
+    if same_origin(configured, origin) {
+        return None;
+    }
+    let shown = if configured.is_empty() { "<unset>" } else { configured };
+    Some(format!("its remote.origin.url is '{shown}', not this spec's origin '{origin}'"))
 }
 
 /// Exact string first, then canonical paths when both are local (decisive: `/a/repo` is not `/a/repo.git`), then
@@ -1181,7 +1178,7 @@ mod tests {
         let mut spec = spec_for("ssh", workdir.path(), Path::new("/unused"), "main");
         spec.sources[0].path = None;
         spec.sources[0].git = Some("git@host.invalid:me/app.git".to_string());
-        materialize(&spec, RW).err().expect("the ssh command fails");
+        materialize(&spec, RW).expect_err("the ssh command fails");
         let asked = fs::read_to_string(&asked).expect("git ran the operator's ssh command");
         assert!(asked.contains("git@host.invalid"), "{asked}");
     }
@@ -2105,6 +2102,29 @@ mod tests {
             "nothing may be quarantined when no re-clone can follow: {:?}",
             corrupt_siblings(workdir.path())
         );
+    }
+
+    #[test]
+    fn a_mirror_is_judged_by_what_git_answered() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let said = |code: i32, stdout: &str, stderr: &str| {
+            Ok(Output { status: std::process::ExitStatus::from_raw(code << 8), stdout: stdout.into(), stderr: stderr.into() })
+        };
+        let gone = || Err(std::io::Error::other("no git"));
+        assert_eq!(not_a_bare_repository(said(0, "true\n", "")), None);
+        for (answer, want) in [
+            (said(0, "false\n", ""), "it is not a bare repository (git rev-parse --is-bare-repository said 'false')"),
+            (said(128, "", "fatal: a\nb\n"), "git cannot read it as a repository (fatal: a b)"),
+            (gone(), "git rev-parse could not run against it (no git)"),
+        ] {
+            assert_eq!(not_a_bare_repository(answer).as_deref(), Some(want));
+        }
+        let origins = [said(0, "/a/repo\n", ""), said(1, "", ""), gone()].map(configured_origin);
+        assert_eq!(origins, ["/a/repo", "", ""]);
+        assert_eq!(wrong_origin("https://example.com/r", "https://example.com/r.git"), None);
+        let shown = |configured: &str| wrong_origin(configured, "https://example.com/r").unwrap();
+        assert_eq!(shown(""), "its remote.origin.url is '<unset>', not this spec's origin 'https://example.com/r'");
+        assert_eq!(shown("/other"), "its remote.origin.url is '/other', not this spec's origin 'https://example.com/r'");
     }
 
     #[test]

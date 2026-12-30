@@ -83,7 +83,8 @@ fn a_command_gets_the_hooks_index_in_the_hooks_work_tree_and_nowhere_else() {
     let (index, linked_index) = (t.at("user/.git/next-index"), t.at("user/.git/worktrees/linked/next-index"));
     let (git_dir, linked_dir) = (t.at("user/.git"), t.at("user/.git/worktrees/linked"));
     let relative = [("GIT_INDEX_FILE", Path::new(".git/next-index"))];
-    let hooks: [(&str, &str, &[(&str, &Path)]); 8] = [
+    type Vars<'a> = &'a [(&'a str, &'a Path)];
+    let hooks: [(&str, &str, Vars); 8] = [
         ("user", "user", &relative),
         ("user", "user/sub", &relative),
         ("user", "link", &relative),
