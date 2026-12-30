@@ -41,10 +41,11 @@ import type { StepRow } from "../../types/generated/StepRow";
 // is the server's `StepRow`, renamed here because this lens has a `StepRow`
 // component of its own. (#3195) Its `status` may also read `waiting`: the
 // lens shows a step the server marks `waiting` (see {@link shownGraph}), or
-// whose `step.queue.wait` it folded, as waiting rather than running.
+// whose `step.queue.wait` it folded, as waiting rather than running. It may
+// read `degraded` too (see {@link withDegradedSteps}).
 
 export type { GraphEdge };
-export type GraphStep = Omit<StepRow, "status"> & { status: StepRow["status"] | "waiting" };
+export type GraphStep = Omit<StepRow, "status"> & { status: StepRow["status"] | "waiting" | "degraded" };
 export type GraphNode = Omit<WireGraphNode, "steps"> & { steps?: GraphStep[] };
 export type MissionGraph = Omit<WireMissionGraph, "nodes"> & { nodes: GraphNode[] };
 
@@ -58,6 +59,29 @@ export function shownGraph(g: WireMissionGraph): MissionGraph {
 
 function shownStep(s: StepRow): GraphStep {
   return s.waiting && s.status === "running" ? { ...s, status: "waiting" } : s;
+}
+
+/** The graph with `degraded` steps (`lib/executions.ts`'s `degradedSteps`)
+ *  marked. The server's step status has no word for one that finished with
+ *  some of its work failed; its run page says degraded, and so does this. A
+ *  finished task or phase over one is degraded with it. */
+export function withDegradedSteps(g: MissionGraph, degraded: ReadonlySet<string>): MissionGraph {
+  if (degraded.size === 0) return g;
+  const tasks = g.nodes.map((n) => degradedTask(n, degraded));
+  return { ...g, nodes: tasks.map((n) => (n.kind === "phase" ? degradedPhase(n, tasks.filter((t) => t.parentId === n.id)) : n)) };
+}
+
+function degradedTask(n: GraphNode, degraded: ReadonlySet<string>): GraphNode {
+  const isDegraded = (s: GraphStep) => s.status === "complete" && degraded.has(s.id);
+  if (!n.steps?.some(isDegraded)) return n;
+  return { ...n, status: n.status === "complete" ? "degraded" : n.status, steps: n.steps.map((s) => (isDegraded(s) ? { ...s, status: "degraded" } : s)) };
+}
+
+function degradedPhase(phase: GraphNode, tasks: readonly GraphNode[]): GraphNode {
+  const count = tasks.filter((t) => t.status === "degraded").length;
+  if (phase.status !== "complete" || count === 0) return phase;
+  const clean = tasks.length - count;
+  return { ...phase, status: "degraded", ...(clean > 0 ? { statusNote: `${clean} complete · ${count} degraded` } : {}) };
 }
 
 export const COL_W = 260;

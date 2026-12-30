@@ -7212,6 +7212,12 @@ body {
 .missionlens .mnode.s-complete .mn-kind {
   color: var(--status-color);
 }
+.missionlens .mnode.s-degraded {
+  border-color: var(--status-color);
+}
+.missionlens .mnode.s-degraded .mn-kind {
+  color: var(--status-color);
+}
 .missionlens .mnode.s-error {
   border-color: var(--status-color);
 }
@@ -7444,6 +7450,9 @@ body {
   animation: var(--beat);
 }
 .missionlens .steprow.s-complete .sring {
+  border-color: var(--status-color);
+}
+.missionlens .steprow.s-degraded .sring {
   border-color: var(--status-color);
 }
 .missionlens .steprow.s-error .sring {
@@ -7798,6 +7807,12 @@ body {
   border-color: var(--status-color);
 }
 .missionlens .tltask.s-complete .tlt-dot {
+  background: var(--status-color);
+}
+.missionlens .tltask.s-degraded {
+  border-color: var(--status-color);
+}
+.missionlens .tltask.s-degraded .tlt-dot {
   background: var(--status-color);
 }
 .missionlens .tltask.s-error {

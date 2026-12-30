@@ -179,6 +179,9 @@ export function phaseElapsed(tasks: readonly GraphNode[], metrics: MetricsMap, n
   return first && end ? { ms: Math.max(0, end - first), running: open } : null;
 }
 
+/** The statuses a dependency has when nothing waits on it any more. */
+const SATISFIED: ReadonlySet<string | undefined> = new Set(["complete", "degraded"]);
+
 /** The phase→task grouping half of `renderMissionTimeline` — mission-graph.html.
  * Returns the plain data shape `MissionTimelineView.tsx` maps to DOM;
  * per-step metric shaping (`stepMeterFor`) is folded in here so the view
@@ -208,7 +211,7 @@ export function groupTimeline(nodes: GraphNode[], edges: GraphEdge[], metrics: M
   const waitsOn: Record<string, string[]> = {};
   for (const e of edges) {
     if (e.kind !== "depends_on") continue;
-    if (nodeStatus[e.source] === "complete") continue;
+    if (SATISFIED.has(nodeStatus[e.source])) continue;
     (waitsOn[e.target] = waitsOn[e.target] || []).push(nodeLabel[e.source] || e.source);
   }
 

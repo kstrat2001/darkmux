@@ -37,6 +37,7 @@ import {
   stepSeat,
   recordsByStep,
   tsToMs,
+  withDegradedSteps,
   type GraphNode,
   type MetricsMap,
   type MissionGraph,
@@ -1191,5 +1192,43 @@ describe("buildStepHeaderFields reads the newest record first", () => {
     const rule = (rs: NormRecord[]) => buildStepHeaderFields(step, {}, 0, rs).find((f) => f.key === "rule")?.value;
     expect(rule(recs)).toBe("NEW");
     expect(rule([recs[1]])).toBe("BAD");
+  });
+});
+
+describe("withDegradedSteps", () => {
+  const ok: GraphNode = { ...TASK_A, id: "ok", steps: [{ id: "ok-step", label: "Shell", kind: "procedural.shell", status: "complete" }] };
+  const graphOf = (...nodes: GraphNode[]): MissionGraph => ({ mission_id: "m", mission_status: "finalized", nodes, edges: [] }) as unknown as MissionGraph;
+  const statuses = (g: MissionGraph) => g.nodes.map((n) => [n.id, n.status, ...(n.steps ?? []).map((s) => s.status)]);
+
+  it("marks the step, its task and its phase, and counts the phase's tasks", () => {
+    const g = withDegradedSteps(graphOf(PHASE, TASK_A, ok), new Set(["a-step"]));
+    expect(statuses(g)).toEqual([["p1", "degraded"], ["a", "degraded", "degraded"], ["ok", "complete", "complete"]]);
+    expect(g.nodes[0].statusNote).toBe("1 complete · 1 degraded");
+  });
+
+  it("gives a phase of one uniform outcome no count, and keeps the counts the server gave", () => {
+    expect(withDegradedSteps(graphOf(PHASE, TASK_A), new Set(["a-step"])).nodes[0].statusNote).toBeUndefined();
+    const mixed: GraphNode = { ...PHASE, status: "degraded", statusNote: "1 complete · 1 errored" };
+    expect(withDegradedSteps(graphOf(mixed, TASK_A), new Set(["a-step"])).nodes[0]).toBe(mixed);
+  });
+
+  it("never overrides a status other than complete, and changes nothing with no degraded step", () => {
+    const failed: GraphNode = { ...TASK_A, status: "error", steps: [{ ...TASK_A.steps![0], status: "error" }] };
+    expect(statuses(withDegradedSteps(graphOf({ ...PHASE, status: "running" }, failed), new Set(["a-step"])))).toEqual([["p1", "running"], ["a", "error", "error"]]);
+    const g = graphOf(PHASE, TASK_A);
+    expect(withDegradedSteps(g, new Set())).toBe(g);
+  });
+
+  it("leaves a task still running a later step, and another phase, as they are", () => {
+    const going: GraphNode = { ...TASK_A, status: "running", steps: [TASK_A.steps![0], { id: "a-2", label: "Shell", kind: "procedural.shell", status: "running" }] };
+    const p2: GraphNode = { ...PHASE, id: "p2" };
+    const other: GraphNode = { ...ok, parentId: "p2" };
+    expect(statuses(withDegradedSteps(graphOf({ ...PHASE, status: "running" }, going, p2, other), new Set(["a-step"])))).toEqual([
+      ["p1", "running"],
+      ["a", "running", "degraded", "running"],
+      ["p2", "complete"],
+      ["ok", "complete", "complete"],
+    ]);
+    expect(statuses(withDegradedSteps(graphOf(PHASE, TASK_A, p2, other), new Set(["a-step"])))[2]).toEqual(["p2", "complete"]);
   });
 });

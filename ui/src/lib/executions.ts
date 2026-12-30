@@ -1,7 +1,7 @@
 /** The role executions a run page covers when its session's latest attempt is
  *  not the whole of it: a map's items, a step's draws, a task's steps (#1442). */
 import { ACTION, byReceiveOrder, isAsOf, isExecutionAction, latestByTime, payloadOf, stepIdOf, type NormRecord } from "./ingest";
-import { DEFAULT_POLICY, lifecycleAt, lifecycleOfAll, recordedWallMs, underStep, type Attempt, type Lifecycle, type LifecyclePolicy, type Presence } from "./lifecycle";
+import { DEFAULT_POLICY, NO_PRESENCE, lifecycleAt, lifecycleOfAll, recordedWallMs, toRunState, underStep, type Attempt, type Lifecycle, type LifecyclePolicy, type Presence } from "./lifecycle";
 import { recordsOfGroup, runIndex, sessionRun, type RunGroup, type RunRecords } from "./runRef";
 
 export interface Execution {
@@ -113,12 +113,17 @@ function sessionWork(group: RunGroup, asOf: number): Work | null {
   return work.executions.filter((e) => !e.superseded).length > 1 ? work : null;
 }
 
-/** The work of one step of a mission, across every session it dispatched in:
- *  `null` when no execution names the step. */
-function stepWork(data: readonly NormRecord[], missionId: string, stepId: string, asOf: number): Work | null {
+/** The work of a mission, or of one of its steps, across every session it
+ *  dispatched in. */
+function missionWork(data: readonly NormRecord[], missionId: string, stepId: string | null, asOf: number): Work {
   const groups = runIndex(data).groupsOfMission(missionId);
   const own = new Set(groups.flatMap((g) => g.records));
-  const work = workOf(data.filter((r) => own.has(r)), groups, asOf, stepId);
+  return workOf(data.filter((r) => own.has(r)), groups, asOf, stepId);
+}
+
+/** The work of one step: `null` when no execution names it. */
+function stepWork(data: readonly NormRecord[], missionId: string, stepId: string, asOf: number): Work | null {
+  const work = missionWork(data, missionId, stepId, asOf);
   return work.executions.length > 0 ? work : null;
 }
 
@@ -165,6 +170,20 @@ export function workLifecycle(work: Work, asOf: number, policy: LifecyclePolicy,
 export function pageLifecycleOf(data: readonly NormRecord[], run: RunRecords, stepId: string | null, asOf: number, policy: LifecyclePolicy, presence: Presence): Lifecycle {
   const work = pageWork(data, run, stepId, asOf);
   return work ? workLifecycle(work, asOf, policy, presence) : lifecycleAt(run, asOf, policy, presence);
+}
+
+/** The steps of a mission that finished with some of their work failed, as
+ *  their own pages read them. */
+export function degradedSteps(data: readonly NormRecord[], missionId: string): ReadonlySet<string> {
+  const failedIn = new Set(data.flatMap((r) => (r.action === ACTION.DispatchError ? (stepIdOf(r) ?? []) : [])));
+  // The cheap answer for most missions: only a failed execution degrades a step.
+  if (failedIn.size === 0) return failedIn;
+  const { executions, stepRecords } = missionWork(data, missionId, null, Infinity);
+  const statusOf = (step: string) => {
+    const own = executions.filter((e) => e.stepId === step);
+    return own.length ? toRunState(workLifecycle({ executions: own, stepRecords }, Infinity, DEFAULT_POLICY, NO_PRESENCE)).status : null;
+  };
+  return new Set([...failedIn].filter((step) => statusOf(step) === "degraded"));
 }
 
 /** A session's lifecycle as its own page, opened with no step named, states

@@ -122,6 +122,11 @@ describe("groupTimeline", () => {
     expect(groups[0].tasks[1].waitsOn).toEqual([]);
   });
 
+  it("drops one that finished degraded too: nothing waits on it any more", () => {
+    const groups = groupTimeline([PHASE, { ...TASK_A, status: "degraded" }, TASK_B], EDGES, {}, 0);
+    expect(groups[0].tasks[1].waitsOn).toEqual([]);
+  });
+
   // The inverted case: a genuinely-incomplete dependency must still show,
   // so the fix is a real filter and not "always empty".
   it("keeps a dependency in waitsOn while its source task is still running or planned", () => {

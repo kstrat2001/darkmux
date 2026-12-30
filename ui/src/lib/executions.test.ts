@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { pageWallMs, sessionLifecycle, stepLogRecords } from "./executions";
+import { degradedSteps, pageWallMs, sessionLifecycle, stepLogRecords } from "./executions";
 import { DEFAULT_POLICY, NO_PRESENCE, toRunState } from "./lifecycle";
 import { sessionRun } from "./runRef";
 import { buildActivityTimeline } from "../lenses/fleet/timeline";
@@ -101,5 +101,27 @@ describe("a step page's event log", () => {
 
   it("is null for a step no execution names", () => {
     expect(stepLogRecords(data, "m1", "nope")).toBeNull();
+  });
+});
+
+describe("the steps a mission's graph shows degraded", () => {
+  const bookend = (sec: number, action: string, step: string) => ({ ts: at(sec), action, handle: step, session_id: "m1.task.t", mission_id: "m1" }) as unknown as RawRecord;
+  const map = (step: string, oks: boolean[], end: string | null) => [
+    bookend(0, "step.start", step),
+    ...oks.flatMap((ok, i) => item(`${step}${i}`, step, i, 1 + i * 6, ok)),
+    ...(end ? [bookend(30, end, step)] : []),
+  ];
+  const degraded = (raw: RawRecord[]) => [...degradedSteps(normAll(raw), "m1")];
+
+  it("are the ones that completed though some of their work failed, as their own page reads them", () => {
+    expect(degraded(map("some", [true, false, true], "step.complete"))).toEqual(["some"]);
+    expect(degraded(map("none", [true, true], "step.complete"))).toEqual([]);
+    expect(degraded(map("all", [false, false], "step.error"))).toEqual([]);
+    expect(degraded(map("going", [true, false], null))).toEqual([]);
+  });
+
+  it("leave out one whose failed item recovered, and another mission's", () => {
+    expect(degraded([...map("again", [false], null), ...item("x", "again", 0, 12), bookend(30, "step.complete", "again")])).toEqual([]);
+    expect(degraded(map("some", [true, false], "step.complete").map((r) => ({ ...r, mission_id: "m2" }) as RawRecord))).toEqual([]);
   });
 });
