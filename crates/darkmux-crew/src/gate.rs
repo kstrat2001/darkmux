@@ -85,7 +85,7 @@ fn not_stopped() -> std::io::Result<()> {
 }
 
 /// No `poll`: macOS calls `/dev/tty` readable at once, always. Why: #4037.
-fn read_terminal(mut terminal: std::fs::File, buf: &mut [u8], mut wait: impl FnMut()) -> std::io::Result<usize> {
+fn read_terminal(mut terminal: impl std::io::Read, buf: &mut [u8], mut wait: impl FnMut()) -> std::io::Result<usize> {
     loop {
         not_stopped()?;
         match terminal.read(buf) {
@@ -97,10 +97,17 @@ fn read_terminal(mut terminal: std::fs::File, buf: &mut [u8], mut wait: impl FnM
 
 /// A pipe or file that was readable does not block.
 fn read_once_readable(buf: &mut [u8]) -> std::io::Result<usize> {
+    read_when(stdin_is_readable_soon, || std::io::stdin().lock().read(buf))
+}
+
+fn read_when(
+    mut readable: impl FnMut() -> std::io::Result<bool>,
+    read: impl FnOnce() -> std::io::Result<usize>,
+) -> std::io::Result<usize> {
     loop {
         not_stopped()?;
-        if stdin_is_readable_soon()? {
-            return std::io::stdin().lock().read(buf);
+        if readable()? {
+            return read();
         }
     }
 }
@@ -108,11 +115,15 @@ fn read_once_readable(buf: &mut [u8]) -> std::io::Result<usize> {
 fn stdin_is_readable_soon() -> std::io::Result<bool> {
     let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
     // SAFETY: `fds` is one valid pollfd and the count says so.
-    let ready = unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) };
+    poll_answer(unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) }, std::io::Error::last_os_error)
+}
+
+/// A signal ends a `poll` early, which is no failure of stdin.
+fn poll_answer(ready: libc::c_int, error: impl FnOnce() -> std::io::Error) -> std::io::Result<bool> {
     if ready >= 0 {
         return Ok(ready > 0);
     }
-    match std::io::Error::last_os_error() {
+    match error() {
         e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
         e => Err(e),
     }
@@ -218,6 +229,41 @@ mod tests {
         assert_eq!(answer, b"y\n");
         // SAFETY: reads a flag of this process's stdin.
         assert_eq!(unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+    }
+
+    #[test]
+    fn a_poll_says_readable_or_not_and_a_signal_is_not_an_error() {
+        use std::io::{Error, ErrorKind};
+        let none = || -> Error { panic!("a poll that worked has no error") };
+        assert_eq!((poll_answer(1, none).unwrap(), poll_answer(0, none).unwrap()), (true, false));
+        assert!(!poll_answer(-1, || ErrorKind::Interrupted.into()).unwrap());
+        assert_eq!(poll_answer(-1, || ErrorKind::PermissionDenied.into()).unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_pipe_is_read_once_it_is_readable_and_not_after_a_failed_look() {
+        let mut looks = [Ok(false), Ok(false), Ok(true)].into_iter();
+        assert_eq!(read_when(|| looks.next().unwrap(), || Ok(7)).unwrap(), 7);
+        assert_eq!(looks.count(), 0);
+        let failed = read_when(|| Err(std::io::ErrorKind::PermissionDenied.into()), || panic!("read anyway"));
+        assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_terminal_with_nothing_is_waited_on_and_any_other_answer_ends_the_read() {
+        struct Answers(Vec<std::io::Result<usize>>);
+        impl std::io::Read for Answers {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.remove(0)
+            }
+        }
+        let nothing = || Err(std::io::ErrorKind::WouldBlock.into());
+        let failed = || Err(std::io::ErrorKind::PermissionDenied.into());
+        for (answers, want) in [(vec![nothing(), nothing(), Ok(2)], Some(2)), (vec![nothing(), nothing(), failed()], None)] {
+            let mut waits = 0;
+            let read = read_terminal(Answers(answers), &mut [0; 8], || waits += 1);
+            assert_eq!((read.ok(), waits), (want, 2));
+        }
     }
 
     fn gated_step(gate: Option<&str>) -> Step {
