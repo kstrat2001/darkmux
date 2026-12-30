@@ -3,6 +3,7 @@
 
 use crate::types::Step;
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
 /// The only gate kind this binary recognizes; a step's `gate` is compared against it.
 pub const GATE_KIND_OPERATOR: &str = "operator";
@@ -68,28 +69,55 @@ pub struct InterruptibleStdin;
 
 impl std::io::Read for InterruptibleStdin {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            if crate::step_stop::is_stopped_lately() {
-                return Err(std::io::Error::other("interrupted"));
-            }
-            let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-            // SAFETY: `fds` is one valid pollfd and the count says so.
-            let ready = unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) };
-            match ready {
-                0 => continue,
-                n if n > 0 => break,
-                _ => {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        // Readable (a complete line, end of input, or a hangup), so this
-        // does not block.
-        std::io::stdin().lock().read(buf)
+        read_stdin_when(stdin_is_readable_soon, buf)
     }
+}
+
+fn read_stdin_when(mut readable: impl FnMut() -> std::io::Result<bool>, buf: &mut [u8]) -> std::io::Result<usize> {
+    let terminal = terminal_of_our_own();
+    loop {
+        if crate::step_stop::is_stopped_lately() {
+            return Err(std::io::Error::other("interrupted"));
+        }
+        if !readable()? {
+            continue;
+        }
+        // Only a terminal takes back what it had to read; a pipe or file that was readable does not block.
+        let Some(mut terminal) = terminal.as_ref() else { return std::io::stdin().lock().read(buf) };
+        match terminal.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            read => return read,
+        }
+    }
+}
+
+fn stdin_is_readable_soon() -> std::io::Result<bool> {
+    let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    // SAFETY: `fds` is one valid pollfd and the count says so.
+    let ready = unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) };
+    if ready >= 0 {
+        return Ok(ready > 0);
+    }
+    match std::io::Error::last_os_error() {
+        e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+        e => Err(e),
+    }
+}
+
+/// Stdin's terminal opened again: a Ctrl-C drops the typed line, so a read after `poll` can block, and `O_NONBLOCK`
+/// set on stdin itself would be the shell's too. `None` when stdin is no terminal. Why: #4037.
+fn terminal_of_our_own() -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut name = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `name` is writable for the length given; `ttyname_r` ends it with a NUL when it returns 0.
+    let failed = unsafe { libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr().cast(), name.len()) } != 0;
+    let path = std::ffi::CStr::from_bytes_until_nul(&name).ok().filter(|_| !failed)?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(path.to_bytes()))
+        .ok()
 }
 
 /// Whatever was typed: nobody approves a step of a run that was stopped.
@@ -149,6 +177,40 @@ where
 mod tests {
     use super::*;
     use crate::types::NodeStatus;
+
+    /// What a Ctrl-C leaves after `poll` said readable: a terminal with nothing to read. Why: #4037.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_that_lost_its_line_is_not_waited_on_and_stays_the_shells() {
+        darkmux_types::run_in_own_process!();
+        use std::io::Write as _;
+        let (mut shell, mut terminal) = (0, 0);
+        // SAFETY: `openpty` and `dup2` write descriptors only this process holds.
+        let made = unsafe {
+            libc::openpty(&mut shell, &mut terminal, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!((made, unsafe { libc::dup2(terminal, libc::STDIN_FILENO) }), (0, libc::STDIN_FILENO));
+        // SAFETY: `openpty` made it, and nothing else owns it.
+        let mut shell: std::fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(shell) };
+
+        let (sends, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut asked, mut answer) = (0, [0; 8]);
+            let types_after_the_loss = || {
+                asked += 1;
+                if asked == 2 {
+                    shell.write_all(b"y\n")?;
+                }
+                Ok(true)
+            };
+            let got = read_stdin_when(types_after_the_loss, &mut answer).unwrap();
+            sends.send(answer[..got].to_vec())
+        });
+        let answer = read.recv_timeout(std::time::Duration::from_secs(10)).expect("the first read did not wait");
+        assert_eq!(answer, b"y\n");
+        // SAFETY: reads a flag of this process's stdin.
+        assert_eq!(unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+    }
 
     fn gated_step(gate: Option<&str>) -> Step {
         Step {

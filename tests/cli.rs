@@ -4420,6 +4420,10 @@ impl Terminal {
 
 /// A launch whose first step waits at the sign-off prompt, and one phase after it.
 fn launch_at_the_sign_off_prompt() -> (AbortableLaunch, Terminal) {
+    launch_at_the_sign_off_prompt_with(&[])
+}
+
+fn launch_at_the_sign_off_prompt_with(env: &[(&str, &str)]) -> (AbortableLaunch, Terminal) {
     let mut gated = shell_task("a", &[], "true");
     gated["steps"][0]["gate"] = "operator".into();
     let phases = serde_json::json!([
@@ -4427,7 +4431,9 @@ fn launch_at_the_sign_off_prompt() -> (AbortableLaunch, Terminal) {
         { "id": "two", "tasks": [shell_task("c", &[], "true")] },
     ]);
     let mut terminal = None;
-    let launch = AbortableLaunch::launching(phases, |command, _| terminal = Some(Terminal::around(command)));
+    let launch = AbortableLaunch::launching(phases, |command, _| {
+        terminal = Some(Terminal::around(command.envs(env.iter().copied())));
+    });
     let terminal = terminal.unwrap();
     terminal.wait_for("Approve? [y/N]");
     (launch.minted(), terminal)
@@ -4480,6 +4486,18 @@ fn aborting_the_phase_that_waits_for_sign_off_needs_no_answer() {
     assert_eq!(launch.exit_code(), Some(0));
     assert_eq!(launch.ran(), ["c"], "only the phase that was aborted stopped");
     assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+}
+
+#[test]
+fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
+    let (mut launch, _terminal) = launch_at_the_sign_off_prompt_with(&[("DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS", "5")]);
+    assert_eq!((launch.exit_code(), launch.ran()), (Some(0), vec![]), "a time limit is no signal, and nothing was approved");
+    assert_eq!(launch.json("mission.json")["status"], "finalized");
+    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
+    assert_eq!(launch.step("one", "a-step"), ("error".to_string(), None));
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"degraded".into(), &serde_json::Value::Null), "{envelope}");
+    assert!(envelope["reason"].as_str().unwrap().contains("wall-clock bound of 5s reached"), "{envelope}");
 }
 
 #[test]
