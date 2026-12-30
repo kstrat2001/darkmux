@@ -351,3 +351,11 @@ fn dir_is_where_each_mode_runs() {
         assert_eq!(host.command(&["status"]).get_current_dir(), Some(Path::new(want)));
     }
 }
+
+/// Temporary: proves that the leak check can fail on Linux. Never merge.
+#[test]
+fn planted_leak() {
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".darkmux");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("planted-leak.json"), "x").unwrap();
+}
