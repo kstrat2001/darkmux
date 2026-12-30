@@ -90,9 +90,8 @@ fn a_command_gets_the_hooks_index_in_the_hooks_work_tree_and_nowhere_else() {
     let (index, linked_index) = (t.at("user/.git/next-index"), t.at("user/.git/worktrees/linked/next-index"));
     let (git_dir, linked_dir) = (t.at("user/.git"), t.at("user/.git/worktrees/linked"));
     let relative = [("GIT_INDEX_FILE", Path::new(".git/next-index"))];
-    std::fs::copy(&index, t.at("tools-index")).unwrap();
     type Vars<'a> = &'a [(&'a str, &'a Path)];
-    let hooks: [(&str, &str, Vars); 15] = [
+    let hooks: [(&str, &str, Vars); 8] = [
         ("user", "user", &relative),
         ("user", "user/sub", &relative),
         ("user", "link", &relative),
@@ -101,6 +100,9 @@ fn a_command_gets_the_hooks_index_in_the_hooks_work_tree_and_nowhere_else() {
         ("user", "", &[("GIT_DIR", Path::new("user/.git")), ("GIT_WORK_TREE", Path::new("user")), ("GIT_INDEX_FILE", &index)]),
         ("linked", "linked", &[("GIT_DIR", &linked_dir), ("GIT_INDEX_FILE", &linked_index)]),
         ("user", "other", &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &t.at("user")), ("GIT_INDEX_FILE", &index)]),
+    ];
+    std::fs::copy(&index, t.at("tools-index")).unwrap();
+    let more_hooks: [(&str, &str, Vars); 7] = [
         ("user", "user", &[("GIT_DIR", Path::new(".git")), ("GIT_INDEX_FILE", &index), ("GIT_OBJECT_DIRECTORY", Path::new(".git/objects"))]),
         ("user", "user", &[("GIT_DIR", &git_dir), ("GIT_INDEX_FILE", &t.at("tools-index"))]),
         // A hook that has moved, in a clone and in a linked worktree.
@@ -110,7 +112,7 @@ fn a_command_gets_the_hooks_index_in_the_hooks_work_tree_and_nowhere_else() {
         ("linked", "", &[("GIT_DIR", &linked_dir), ("GIT_INDEX_FILE", &linked_index)]),
         ("linked", "other", &[("GIT_DIR", &linked_dir), ("GIT_INDEX_FILE", &linked_index)]),
     ];
-    for (hooks_top, cwd, vars) in hooks {
+    for (hooks_top, cwd, vars) in hooks.into_iter().chain(more_hooks) {
         started_in(&t.at(cwd), vars);
         for at in [hooks_top.to_string(), format!("{hooks_top}/sub")] {
             assert_eq!(seen_from(&t.at(&at)), t.hooks_index(hooks_top), "at {at}, started in {cwd} with {vars:?}");

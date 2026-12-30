@@ -69,12 +69,15 @@ pub struct InterruptibleStdin;
 
 impl std::io::Read for InterruptibleStdin {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let slice = std::time::Duration::from_millis(INTERRUPT_POLL_MS as u64);
         match terminal_of_our_own() {
-            Some(terminal) => read_terminal(terminal, buf, || _ = darkmux_types::interrupt::sleep(slice)),
+            Some(terminal) => read_terminal(terminal, buf, rest),
             None => read_once_readable(buf),
         }
     }
+}
+
+fn rest() {
+    darkmux_types::interrupt::sleep(std::time::Duration::from_millis(INTERRUPT_POLL_MS as u64));
 }
 
 fn not_stopped() -> std::io::Result<()> {
