@@ -22,7 +22,9 @@ shows up in a later nightly sweep's report, if you read it.
 
 The leak check runs on Linux, though its name still says `(macos-latest)`: the
 ruleset on `main` requires it by that name. The nightly run is the one on macOS,
-so a leak only a macOS-only test makes shows up there, up to a day after merge.
+so a leak only a macOS-only test makes shows up there, in the first nightly whose
+macOS job gets a runner and finishes. A night's job can be dropped, so that can
+take days: read that job's result, not the date.
 
 **What the nightly mutation sweep guarantees (#3710).** The workspace holds over
 30,000 mutants and a night has room for about 3,000, so a night tests:
