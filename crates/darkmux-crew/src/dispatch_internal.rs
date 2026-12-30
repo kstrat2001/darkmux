@@ -4443,7 +4443,7 @@ fn inactivity_marker(inactivity_secs: u64, source: InactivityBudgetSource, dispo
     format!(
         "{INACTIVITY_TIMEOUT_MARKER} — no proof-of-work signal in {inactivity_secs}s — \
          {disposition}. The inactivity timer resets on each successful tool call (read / bash / \
-         edit / write) and on each compaction event. Genuine thinking-mode hangs and total \
+         edit / write), each answered compactor call and each compaction. Genuine thinking-mode hangs and total \
          stalls trigger this; productive dispatches making any tool calls stay alive. \
          Pathological tool patterns are caught by their dedicated detectors (cycle / cascade / \
          cadence-drift) so the deadline can trust activity. \
@@ -8896,6 +8896,8 @@ impl TailerState {
     /// (#2902) Exactly one usage record, attributed to the compactor (contract 8); not counted by the fold, and not
     /// settled into the dispatch cap.
     fn on_compaction_call(&mut self, c: &darkmux_trajectory::CompactionCall) {
+        // (#363) An answered call is proof of work, so a retry of it gets a whole budget.
+        self.reset_deadline(Duration::ZERO);
         let mut payload = compaction_call_tokens_payload(
             c,
             self.compactor_model.as_deref(),

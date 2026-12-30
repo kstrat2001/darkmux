@@ -2,6 +2,7 @@
 //! Why middle-replace, not a sliding window: #3894. Why CLI args, not env vars: #368.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
@@ -63,6 +64,28 @@ impl CompactorCall {
             reported_model: response.served_model().map(str::to_string),
             usage: response.usage.clone(),
         }
+    }
+}
+
+/// Told of each compactor call as it happens: the host watches for the record: #2902, #363.
+pub trait CompactorCalls {
+    fn replied(&mut self, call: CompactorCall);
+    /// The first call is announced before the compaction starts: #2915.
+    fn retrying(&mut self, generation: u32, model: &str);
+    /// How long a retry may take before what is already in hand is used.
+    fn retry_limit(&self) -> Option<Duration>;
+}
+
+#[cfg(test)]
+impl CompactorCalls for Vec<CompactorCall> {
+    fn replied(&mut self, call: CompactorCall) {
+        self.push(call);
+    }
+
+    fn retrying(&mut self, _generation: u32, _model: &str) {}
+
+    fn retry_limit(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -421,11 +444,12 @@ impl NarrativeReply {
 fn request_narrative_reply(
     client: &LmStudioClient,
     request: &ChatRequest,
+    limit: Option<Duration>,
     generation: u32,
-    calls: &mut Vec<CompactorCall>,
+    calls: &mut impl CompactorCalls,
 ) -> Result<NarrativeReply> {
-    let response = client.chat(request)?;
-    calls.push(CompactorCall::from_response(generation, request, &response));
+    let response = client.chat_within(request, limit)?;
+    calls.replied(CompactorCall::from_response(generation, request, &response));
     let choice = response.choices.into_iter().next();
     let (raw, finish_reason) = choice
         .and_then(|c| Some((c.message.content?, c.finish_reason)))
@@ -439,9 +463,9 @@ fn request_narrative_summary(
     mut request: ChatRequest,
     excerpt: &str,
     generation: u32,
-    calls: &mut Vec<CompactorCall>,
+    calls: &mut impl CompactorCalls,
 ) -> Result<String> {
-    let cut_first = match request_narrative_reply(client, &request, generation, calls)? {
+    let cut_first = match request_narrative_reply(client, &request, None, generation, calls)? {
         NarrativeReply::Whole(summary) => return Ok(summary),
         NarrativeReply::Cut(summary) => {
             eprintln!(
@@ -460,13 +484,19 @@ fn request_narrative_summary(
             None
         }
     };
-    let retry = request_narrative_reply(client, &request, generation, calls);
+    calls.retrying(generation, &request.model);
+    let limit = calls.retry_limit();
+    let retry = request_narrative_reply(client, &request, limit, generation, calls);
+    if let Err(e) = &retry {
+        eprintln!("darkmux-runtime: compaction #{generation} attempt 2 failed: {e}");
+    }
     settle_narrative_retry(retry, cut_first, generation)
 }
 
 fn settle_narrative_retry(retry: Result<NarrativeReply>, cut_first: Option<String>, generation: u32) -> Result<String> {
     let cut = match (retry, cut_first) {
         (Ok(NarrativeReply::Whole(summary)), _) => return Ok(summary),
+        (Ok(NarrativeReply::Cut(second)), Some(first)) if first.len() > second.len() => first,
         (Ok(NarrativeReply::Cut(summary)), _) | (_, Some(summary)) => summary,
         (Err(e), None) => return Err(e),
         (Ok(NarrativeReply::Degenerate { .. }), None) => {
@@ -490,7 +520,7 @@ pub fn compact(
     messages: &mut Vec<Message>,
     generation: u32,
     cfg: &CompactionConfig,
-    calls: &mut Vec<CompactorCall>,
+    calls: &mut impl CompactorCalls,
 ) -> Result<usize> {
     // Defense in depth behind `needs_compaction`: #2571.
     let compactor_model = cfg.compactor_model.clone().ok_or_else(|| {
@@ -587,7 +617,7 @@ pub fn structured_compact(
     generation: u32,
     cfg: &CompactionConfig,
     budget: Option<BudgetSnapshot>,
-    calls: &mut Vec<CompactorCall>,
+    calls: &mut impl CompactorCalls,
 ) -> Result<(StructuredCompactionOutput, usize)> {
     // Defense in depth behind `needs_compaction`: #2571.
     let compactor_model = cfg.compactor_model.clone().ok_or_else(|| {
@@ -659,6 +689,7 @@ pub fn structured_compact(
                 "darkmux-runtime: tier-2 compaction #{generation} attempt 1 failed: {e1} — retrying once"
             );
             // Retries on any failure, including a deterministic truncation: #905.
+            calls.retrying(generation, &request.model);
             call_and_parse(client, &request, generation, calls).map_err(|e2| {
                 anyhow!("tier-2 compaction failed twice (attempt 1: {e1}; attempt 2: {e2})")
             })?
@@ -851,10 +882,10 @@ fn call_and_parse(
     client: &LmStudioClient,
     request: &ChatRequest,
     generation: u32,
-    calls: &mut Vec<CompactorCall>,
+    calls: &mut impl CompactorCalls,
 ) -> Result<StructuredCompactionOutput> {
     let response = client.chat(request)?;
-    calls.push(CompactorCall::from_response(generation, request, &response));
+    calls.replied(CompactorCall::from_response(generation, request, &response));
     let message = response
         .choices
         .into_iter()
@@ -4343,6 +4374,7 @@ mod tests {
         let whole_thread = dummy_messages_long_enough_to_compact().len();
         for (case, replies) in [
             ("cut twice", vec![("length", first.as_str()), ("length", CUT_REPLY)]),
+            ("cut twice, the first longer", vec![("length", CUT_REPLY), ("length", first.as_str())]),
             ("the retry fails", vec![("length", CUT_REPLY)]),
             ("the retry is degenerate", vec![("length", CUT_REPLY), ("stop", "ok")]),
             ("a degenerate first reply", vec![("stop", "ok"), ("length", CUT_REPLY)]),
@@ -4363,6 +4395,26 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("degenerate summary"));
         assert_eq!(messages.len(), dummy_messages_long_enough_to_compact().len(), "nothing is installed");
         assert_eq!(sent.len(), 2);
+    }
+
+    /// Why: #2902.
+    #[test]
+    #[serial_test::serial]
+    fn a_reply_with_null_content_still_reports_its_usage() {
+        let server = GuardedMockServer::start();
+        let mut body = chat_response_with_json_content("");
+        body["choices"][0]["message"]["content"] = serde_json::Value::Null;
+        server.mock(|when, then| {
+            when.method(POST).path("/v1/chat/completions");
+            then.status(200).json_body(body);
+        });
+        let client = LmStudioClient::with_base_url(format!("{}/v1", server.base_url()));
+        let mut messages = dummy_messages_long_enough_to_compact();
+        let mut calls = Vec::new();
+        let refused = compact(&client, &mut messages, 1, &CompactionConfig::never_compact_with_model(), &mut calls);
+        assert!(refused.unwrap_err().to_string().contains("returned no content"));
+        let totals: Vec<_> = calls.iter().map(|c| c.usage.as_ref().and_then(|u| u.total)).collect();
+        assert_eq!(totals, [Some(580)]);
     }
 
     /// Why: #2808.
