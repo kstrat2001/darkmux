@@ -75,7 +75,7 @@ const ROSTER: &[CallSite] = &[
     CallSite {
         file: "src/compaction.rs",
         caller: "call_and_parse",
-        token: "chat",
+        token: "chat_within",
         duty: Duty::Emits {
             records_in: ("src/compaction.rs", "call_and_parse"),
             marker: "CompactorCall::from_response(",

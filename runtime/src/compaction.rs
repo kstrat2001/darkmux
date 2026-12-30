@@ -681,7 +681,7 @@ pub fn structured_compact(
     );
 
     // Why keep a retry the repair layers mostly make redundant: #401, #354.
-    let parse_result_1 = call_and_parse(client, &request, generation, calls);
+    let parse_result_1 = call_and_parse(client, &request, None, generation, calls);
     let parsed = match parse_result_1 {
         Ok(out) => out,
         Err(e1) => {
@@ -690,7 +690,8 @@ pub fn structured_compact(
             );
             // Retries on any failure, including a deterministic truncation: #905.
             calls.retrying(generation, &request.model);
-            call_and_parse(client, &request, generation, calls).map_err(|e2| {
+            let limit = calls.retry_limit();
+            call_and_parse(client, &request, limit, generation, calls).map_err(|e2| {
                 anyhow!("tier-2 compaction failed twice (attempt 1: {e1}; attempt 2: {e2})")
             })?
         }
@@ -881,10 +882,11 @@ pub fn structured_compactor_system_prompt_with_custom(custom_instructions: Optio
 fn call_and_parse(
     client: &LmStudioClient,
     request: &ChatRequest,
+    limit: Option<Duration>,
     generation: u32,
     calls: &mut impl CompactorCalls,
 ) -> Result<StructuredCompactionOutput> {
-    let response = client.chat(request)?;
+    let response = client.chat_within(request, limit)?;
     calls.replied(CompactorCall::from_response(generation, request, &response));
     let message = response
         .choices
