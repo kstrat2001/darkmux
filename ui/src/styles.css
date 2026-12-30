@@ -7818,6 +7818,9 @@ body {
 .missionlens .tltask.s-error {
   border-color: var(--status-color);
 }
+.missionlens .tltask.s-error .tlt-dot {
+  background: var(--status-color);
+}
 .missionlens .tltask.s-abandoned {
   border-color: var(--status-color);
 }
