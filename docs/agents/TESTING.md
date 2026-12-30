@@ -20,6 +20,12 @@ anything risky (test isolation, state paths, new test infrastructure). Without
 the label, a leak is caught on main after merge, and a test that cannot fail
 shows up in a later nightly sweep's report, if you read it.
 
+The leak check runs on Linux, though its name still says `(macos-latest)`: the
+ruleset on `main` requires it by that name. The nightly run is the one on macOS,
+so a leak only a macOS-only test makes shows up there, in the first nightly whose
+macOS job gets a runner and finishes. A night's job can be dropped, so that can
+take days: read that job's result, not the date.
+
 **What the nightly mutation sweep guarantees (#3710).** The workspace holds over
 30,000 mutants and a night has room for about 3,000, so a night tests:
 
@@ -150,7 +156,7 @@ is the evidence. Read that run, not the skip, when you need the test output.
 In `ci.yml` the `what changed` job makes that decision on Linux, along with the
 paths filters (#4004). A "(macos-latest)" job with nothing to do then runs on
 Linux and reports green under its usual name; its evidence is in the `what
-changed` summary. If that job fails or gives no answer, every Mac job runs.
+changed` summary. If that job fails or gives no answer, every one of them runs.
 
 **A job GitHub never started is re-run for you.** GitHub drops a hosted job it
 finds no runner for after about 15 minutes; the run then ends red though no

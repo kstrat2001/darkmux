@@ -3,6 +3,7 @@
 
 use crate::types::Step;
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
 /// The only gate kind this binary recognizes; a step's `gate` is compared against it.
 pub const GATE_KIND_OPERATOR: &str = "operator";
@@ -54,10 +55,90 @@ pub fn refusal_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> 
     }
 }
 
-/// The interactive-CLI handler (#1685): a y/N stdin prompt over the step's sorted facts; anything but `y`/`yes` declines.
-/// The caller checks `IsTerminal` itself, so this stays testable through [`tty_prompt_handler_with`].
+/// The interactive-CLI handler (#1685): a y/N stdin prompt over the step's sorted facts; anything but `y`/`yes` declines,
+/// and so does a stop of the run. The caller checks `IsTerminal` itself; tests use [`tty_prompt_handler_with`].
 pub fn tty_prompt_handler<'a>() -> impl FnMut(&Step, &BTreeMap<String, String>) -> GateDecision + 'a {
-    tty_prompt_handler_with(std::io::BufReader::new(std::io::stdin()), std::io::stdout())
+    tty_prompt_handler_with(std::io::BufReader::new(InterruptibleStdin), std::io::stdout())
+}
+
+const INTERRUPT_POLL_MS: libc::c_int = 100;
+
+/// The SIGINT handler uses `SA_RESTART`, so a plain terminal `read` resumes after Ctrl-C; this waits in short
+/// slices and checks for a stop. Its error is not `ErrorKind::Interrupted`, which `read_line` would retry.
+pub struct InterruptibleStdin;
+
+impl std::io::Read for InterruptibleStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let slice = std::time::Duration::from_millis(INTERRUPT_POLL_MS as u64);
+        match terminal_of_our_own() {
+            Some(terminal) => read_terminal(terminal, buf, || _ = darkmux_types::interrupt::sleep(slice)),
+            None => read_once_readable(buf),
+        }
+    }
+}
+
+fn not_stopped() -> std::io::Result<()> {
+    match crate::step_stop::is_stopped_lately() {
+        true => Err(std::io::Error::other("interrupted")),
+        false => Ok(()),
+    }
+}
+
+/// No `poll`: macOS calls `/dev/tty` readable at once, always. Why: #4037.
+fn read_terminal(mut terminal: std::fs::File, buf: &mut [u8], mut wait: impl FnMut()) -> std::io::Result<usize> {
+    loop {
+        not_stopped()?;
+        match terminal.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => wait(),
+            read => return read,
+        }
+    }
+}
+
+/// A pipe or file that was readable does not block.
+fn read_once_readable(buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        not_stopped()?;
+        if stdin_is_readable_soon()? {
+            return std::io::stdin().lock().read(buf);
+        }
+    }
+}
+
+fn stdin_is_readable_soon() -> std::io::Result<bool> {
+    let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    // SAFETY: `fds` is one valid pollfd and the count says so.
+    let ready = unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) };
+    if ready >= 0 {
+        return Ok(ready > 0);
+    }
+    match std::io::Error::last_os_error() {
+        e if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
+        e => Err(e),
+    }
+}
+
+/// Stdin's terminal opened again, so `O_NONBLOCK` is not set on the shell's descriptor too. `None` when stdin is no
+/// terminal, or one that could not be opened again: a Ctrl-C right after Enter can then still be lost. Why: #4037.
+fn terminal_of_our_own() -> Option<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut name = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: `name` is writable for the length given; `ttyname_r` ends it with a NUL when it returns 0.
+    let failed = unsafe { libc::ttyname_r(libc::STDIN_FILENO, name.as_mut_ptr().cast(), name.len()) } != 0;
+    let path = std::ffi::CStr::from_bytes_until_nul(&name).ok().filter(|_| !failed)?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(std::ffi::OsStr::from_bytes(path.to_bytes()))
+        .ok()
+}
+
+/// Whatever was typed: nobody approves a step of a run that was stopped.
+fn declined_by_a_stop(step: &Step) -> Option<GateDecision> {
+    crate::step_stop::is_stopped().then(|| GateDecision::Declined {
+        reason: format!("{}: step `{}` was waiting for sign-off", crate::step_stop::interrupted_by(), step.id),
+    })
 }
 
 /// The injectable core of [`tty_prompt_handler`], so a test drives the prompt without a tty.
@@ -70,6 +151,9 @@ where
     W: std::io::Write + 'a,
 {
     move |step: &Step, facts: &BTreeMap<String, String>| {
+        if let Some(declined) = declined_by_a_stop(step) {
+            return declined;
+        }
         // A fact is model-written output the operator approves as read: the strict escape shows every escape sequence,
         // direction mark and joiner as text.
         let strict = darkmux_types::user_files::escape_text_strict;
@@ -89,6 +173,10 @@ where
             Ok(_) => matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
             Err(_) => false,
         };
+        if let Some(declined) = declined_by_a_stop(step) {
+            let _ = writeln!(writer);
+            return declined;
+        }
         if approved {
             GateDecision::Approved
         } else {
@@ -103,6 +191,34 @@ where
 mod tests {
     use super::*;
     use crate::types::NodeStatus;
+
+    /// What a Ctrl-C leaves of a typed line: a terminal with nothing to read. Why: #4037.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_that_lost_its_line_is_not_waited_on_and_stays_the_shells() {
+        darkmux_types::run_in_own_process!();
+        use std::io::Write as _;
+        let (mut shell, mut terminal) = (0, 0);
+        // SAFETY: `openpty` and `dup2` write descriptors only this process holds.
+        let made = unsafe {
+            libc::openpty(&mut shell, &mut terminal, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!((made, unsafe { libc::dup2(terminal, libc::STDIN_FILENO) }), (0, libc::STDIN_FILENO));
+        // SAFETY: `openpty` made it, and nothing else owns it.
+        let mut shell: std::fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(shell) };
+
+        let (sends, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut answer = [0; 8];
+            let types = || shell.write_all(b"y\n").unwrap();
+            let got = read_terminal(terminal_of_our_own().unwrap(), &mut answer, types).unwrap();
+            sends.send(answer[..got].to_vec())
+        });
+        let answer = read.recv_timeout(std::time::Duration::from_secs(10)).expect("the first read did not wait");
+        assert_eq!(answer, b"y\n");
+        // SAFETY: reads a flag of this process's stdin.
+        assert_eq!(unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL) } & libc::O_NONBLOCK, 0);
+    }
 
     fn gated_step(gate: Option<&str>) -> Step {
         Step {
@@ -223,6 +339,32 @@ mod tests {
         match handler(&step, &BTreeMap::new()) {
             GateDecision::Declined { reason } => assert!(reason.contains("declined")),
             other => panic!("expected Declined, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_stopped_run_is_not_asked_and_an_answer_it_overtook_approves_nothing() {
+        // It raises the process-wide interrupt flag. Why: #3100.
+        darkmux_types::run_in_own_process!();
+        struct SignalThenYes(bool);
+        impl std::io::Read for SignalThenYes {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                darkmux_types::interrupt::simulate_sigint_for_test();
+                let yes = if std::mem::replace(&mut self.0, true) { &b""[..] } else { b"y\n" };
+                buf[..yes.len()].copy_from_slice(yes);
+                Ok(yes.len())
+            }
+        }
+        let step = gated_step(Some(GATE_KIND_OPERATOR));
+        for asks in [true, false] {
+            let mut writer = Vec::new();
+            let decision = tty_prompt_handler_with(std::io::BufReader::new(SignalThenYes(false)), &mut writer)(&step, &BTreeMap::new());
+            assert_eq!(
+                decision,
+                GateDecision::Declined { reason: "interrupted by an operator signal: step `s1` was waiting for sign-off".to_string() }
+            );
+            assert_eq!(!writer.is_empty(), asks, "a second gated step prints no prompt nobody will answer");
         }
     }
 

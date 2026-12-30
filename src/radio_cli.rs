@@ -241,41 +241,9 @@ fn confirm_launch<R: std::io::BufRead, W: std::io::Write>(
     }
 }
 
-const INTERRUPT_POLL_MS: libc::c_int = 100;
-
-/// The SIGINT handler uses `SA_RESTART`, so a plain terminal `read` resumes after Ctrl-C; this polls in short
-/// slices and checks the flag. Its error is not `ErrorKind::Interrupted`, which `read_line` would retry.
-struct InterruptibleStdin;
-
-impl std::io::Read for InterruptibleStdin {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        loop {
-            if darkmux_types::interrupt::is_set() {
-                return Err(std::io::Error::other("interrupted"));
-            }
-            let mut fds = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
-            // SAFETY: `fds` is one valid pollfd and the count says so.
-            let ready = unsafe { libc::poll(&mut fds, 1, INTERRUPT_POLL_MS) };
-            match ready {
-                0 => continue,
-                n if n > 0 => break,
-                _ => {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        // Readable (a complete line, end of input, or a hangup), so this
-        // does not block.
-        std::io::stdin().lock().read(buf)
-    }
-}
-
 fn confirm_on_terminal(command_line: &str, synthesized: &[&str]) -> Consent {
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    confirm_launch(std::io::BufReader::new(InterruptibleStdin), std::io::stdout(), interactive, command_line, synthesized)
+    confirm_launch(std::io::BufReader::new(crate::crew::gate::InterruptibleStdin), std::io::stdout(), interactive, command_line, synthesized)
 }
 
 fn exit_for_unapproved(consent: Consent) -> Option<i32> {

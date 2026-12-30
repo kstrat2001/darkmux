@@ -1523,7 +1523,7 @@ async fn run_launch_command(
     sessions: &Sessions,
 ) -> Result<()> {
     let exe = std::env::current_exe().context("resolving darkmux's own executable path")?;
-    let cmd = launch_command(&exe, config_id, params, cwd);
+    let cmd = launch_command(&exe, config_id, params, cwd)?;
 
     eprintln!(
         "[darkmux-acp] session/prompt: spawning `mission launch {config_id}` cwd={}",
@@ -1554,18 +1554,20 @@ async fn run_launch_command(
     Ok(())
 }
 
-fn launch_command(exe: &Path, config_id: &str, params: &[String], cwd: &Path) -> Command {
+fn launch_command(exe: &Path, config_id: &str, params: &[String], cwd: &Path) -> Result<Command> {
     let mut cmd = Command::new(exe);
     cmd.args(["mission", "launch", config_id]);
     for param in params {
         cmd.args(["--param", param]);
     }
+    darkmux_types::host_git::work_in(cmd.as_std_mut(), cwd)
+        .with_context(|| format!("spawning `darkmux mission launch {config_id}`"))?;
     cmd.current_dir(cwd)
         .stdin(ProcStdio::null())
         .stdout(ProcStdio::piped())
         .stderr(ProcStdio::piped());
     // No `kill_on_drop`: SIGKILL skips the launch's finalize. Why: #3117.
-    cmd
+    Ok(cmd)
 }
 
 fn extract_text(prompt: &[ContentBlock]) -> String {
@@ -4007,6 +4009,25 @@ mod tests {
         darkmux_types::child_registry::reset_for_test();
     }
 
+    /// The editor names the session's directory. Why: #3457.
+    #[test]
+    #[serial_test::serial]
+    fn a_panel_launch_works_in_the_sessions_repository_not_in_another_one_a_hook_named() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{enter_a_hook_of, repository_at};
+        let dir = tempfile::TempDir::new().unwrap();
+        let (user, session) = (dir.path().join("user"), dir.path().join("session"));
+        repository_at(&user);
+        repository_at(&session);
+        enter_a_hook_of(&user);
+        let index_in = |cwd: &Path| {
+            let cmd = launch_command(Path::new("darkmux"), "review", &[], cwd).unwrap();
+            let set = cmd.as_std().get_envs().find(|(k, _)| *k == "GIT_INDEX_FILE").expect("decided").1;
+            set.map(PathBuf::from)
+        };
+        assert_eq!((index_in(&session), index_in(&user)), (None, Some(user.join(".git/index"))));
+    }
+
     /// Why: #3117. The stand-in prints before its marker, so closed pipes would kill it with SIGPIPE first.
     #[tokio::test]
     #[serial_test::serial]
@@ -4027,7 +4048,7 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
-        let cmd = launch_command(&exe, "review", &["base=main".to_string()], dir.path());
+        let cmd = launch_command(&exe, "review", &["base=main".to_string()], dir.path()).unwrap();
         let handle = tokio::spawn(spawn_registered(cmd));
         // Cancel only once the child has installed its trap: the first exec
         // of a freshly written script can take seconds on macOS.

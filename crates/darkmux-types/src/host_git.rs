@@ -31,24 +31,59 @@ pub const IGNORE_SUBMODULES: &str = "--ignore-submodules=dirty";
 /// [`IGNORE_SUBMODULES`].
 const DIFF_FAMILY: [&str; 7] = ["diff", "diff-index", "diff-files", "diff-tree", "log", "show", "format-patch"];
 
-/// Inherited variables removed from every call. `GIT_CONFIG_GLOBAL` is kept: it is the operator's own
-/// config.
-pub const CLEARED_ENV: [&str; 14] = [
+/// The inherited variables that say which repository git works in and how it reads it, as a git hook or alias exports
+/// them; each beats the working directory. `git rev-parse --local-env-vars` lists git's own.
+pub const REPOSITORY_ENV: [&str; 16] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_QUARANTINE_PATH",
+    "GIT_INTERNAL_SUPER_PREFIX",
+];
+
+/// The inherited variables a [`HostGit`] call removes besides [`REPOSITORY_ENV`]: they add config or name a program.
+/// `GIT_CONFIG_GLOBAL` is kept: it is the operator's own config.
+const PROGRAM_ENV: [&str; 7] = [
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
-    "GIT_CONFIG",
     "GIT_EXTERNAL_DIFF",
     "GIT_SSH_COMMAND",
     "GIT_SSH",
     "GIT_ASKPASS",
     "GIT_EXEC_PATH",
 ];
+
+/// `git` for a clone or fetch, which needs the operator's credential helpers, ssh command and askpass. It carries none
+/// of [`HostGit`]'s hardening, so `tests/host_git_conformance.rs` names each caller. Why: #3457.
+pub fn operator_git() -> Command {
+    let mut cmd = Command::new("git");
+    forget_inherited_repository(&mut cmd);
+    cmd
+}
+
+/// A git hook's or alias's [`REPOSITORY_ENV`] does not reach `cmd`; one `cmd` sets or removes itself stays as it is.
+/// For a command given a directory that may be the hook's own, use [`work_in`]. Why: #3457.
+pub fn forget_inherited_repository(cmd: &mut Command) {
+    let own: Vec<OsString> = cmd.get_envs().map(|(name, _)| name.to_owned()).collect();
+    for var in REPOSITORY_ENV.iter().filter(|var| own.iter().all(|name| name != *var)) {
+        cmd.env_remove(var);
+    }
+}
+
+#[path = "host_git_caller.rs"]
+mod caller;
+pub use caller::work_in;
 
 /// Where a [`HostGit`] runs, and what git may discover there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,12 +170,12 @@ impl HostGit {
     /// `git` with the env, the hardening `-c` settings and the mode's
     /// location, before any subcommand.
     fn base(&self) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = operator_git();
         cmd.env("GIT_CONFIG_NOSYSTEM", "1");
         // (#3460 review) A `refs/replace/<oid>` planted in a repository would
         // change what every object read returns.
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
-        for var in CLEARED_ENV {
+        for var in PROGRAM_ENV {
             cmd.env_remove(var);
         }
         for setting in HARDENING_CONFIG {
