@@ -1150,7 +1150,9 @@ mod tests {
         let spec = spec_for("hooked", workdir.path(), source.path(), "main");
         let before = files_under(user.path());
 
-        for (var, value) in env_of_a_hook_in(user.path()) {
+        // A receiving repository's hook has the last two.
+        let receiving = [("GIT_NAMESPACE", "team".into()), ("GIT_QUARANTINE_PATH", user.path().join(".git/objects/q"))];
+        for (var, value) in env_of_a_hook_in(user.path()).into_iter().chain(receiving) {
             // SAFETY: serial, in a process of its own.
             unsafe { std::env::set_var(var, value) };
         }

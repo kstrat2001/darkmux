@@ -1521,6 +1521,7 @@ fn launch_command(exe: &Path, config_id: &str, params: &[String], cwd: &Path) ->
     for param in params {
         cmd.args(["--param", param]);
     }
+    darkmux_types::host_git::forget_inherited_repository(cmd.as_std_mut());
     cmd.current_dir(cwd)
         .stdin(ProcStdio::null())
         .stdout(ProcStdio::piped())
@@ -3733,6 +3734,14 @@ mod tests {
         }
 
         darkmux_types::child_registry::reset_for_test();
+    }
+
+    /// The editor names the session's directory. Why: #3457.
+    #[test]
+    fn a_panel_launch_works_in_the_sessions_repository_not_in_the_one_acp_was_started_from() {
+        let cmd = launch_command(Path::new("darkmux"), "review", &[], Path::new("/session"));
+        let forgets = |var: &str| cmd.as_std().get_envs().any(|(k, v)| k == var && v.is_none());
+        assert!(darkmux_types::host_git::REPOSITORY_ENV.iter().all(|var| forgets(var)), "{cmd:?}");
     }
 
     /// Why: #3117. The stand-in prints before its marker, so closed pipes would kill it with SIGPIPE first.

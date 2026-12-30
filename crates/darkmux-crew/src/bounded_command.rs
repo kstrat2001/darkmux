@@ -192,6 +192,7 @@ fn spawn_and_poll(cmd: Command, timeout: Duration, cap: usize) -> (Bounded, Outp
 /// No drains when nothing was spawned.
 fn spawn_and_watch(mut cmd: Command, timeout: Duration, cap: usize) -> ((Bounded, OutputCut), Option<Drains>) {
     pipe_into_own_group(&mut cmd);
+    forget_the_callers_repository(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return ((Bounded::SpawnFailed(e), OutputCut::default()), None),
@@ -205,6 +206,14 @@ fn spawn_and_watch(mut cmd: Command, timeout: Duration, cap: usize) -> ((Bounded
     let outcome = poll_child(&mut child, pid, timeout, &drains);
     darkmux_types::child_registry::deregister(pid);
     (outcome, Some(drains))
+}
+
+/// A command given a directory works in the repository there; one without works where darkmux was started, in the
+/// repository a git hook or alias named. Why: #3457.
+fn forget_the_callers_repository(cmd: &mut Command) {
+    if cmd.get_current_dir().is_some() {
+        darkmux_types::host_git::forget_inherited_repository(cmd);
+    }
 }
 
 fn pipe_into_own_group(cmd: &mut Command) {

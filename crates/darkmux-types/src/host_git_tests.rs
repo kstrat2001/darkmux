@@ -29,7 +29,7 @@ const EXPECTED_CONFIG: [&str; 10] = [
     "status.submoduleSummary=false",
     "submodule.recurse=false",
 ];
-const EXPECTED_CLEARED: [&str; 14] = [
+const EXPECTED_CLEARED: [&str; 22] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -37,6 +37,14 @@ const EXPECTED_CLEARED: [&str; 14] = [
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_CONFIG",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_QUARANTINE_PATH",
+    "GIT_INTERNAL_SUPER_PREFIX",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_EXTERNAL_DIFF",
@@ -51,10 +59,30 @@ const EXPECTED_CLEARED: [&str; 14] = [
 fn operator_git_forgets_the_inherited_repository_and_keeps_how_the_operator_signs_in() {
     let cmd = operator_git();
     let removed: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v)).collect();
-    let mut repository = EXPECTED_CLEARED[..7].to_vec();
+    let mut repository = EXPECTED_CLEARED[..15].to_vec();
+    repository.push("GIT_NO_REPLACE_OBJECTS");
     repository.sort();
     assert_eq!(removed, repository.into_iter().map(|k| (k, None)).collect::<Vec<_>>());
     assert_eq!((cmd.get_program(), cmd.get_args().count()), (OsStr::new("git"), 0));
+}
+
+/// `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` carry the operator's own `-c` settings, sign-in included. Why: #3457.
+#[test]
+fn every_variable_git_calls_local_to_a_repository_is_forgotten_or_kept_on_purpose() {
+    let out = Command::new("git").args(["rev-parse", "--local-env-vars"]).output().unwrap();
+    let listed = String::from_utf8(out.stdout).unwrap();
+    assert!(listed.lines().any(|var| var == "GIT_DIR"), "{listed}");
+    let kept: Vec<_> = listed.lines().filter(|var| !REPOSITORY_ENV.contains(var)).collect();
+    assert_eq!(kept, ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"], "add the others to REPOSITORY_ENV");
+}
+
+#[test]
+fn a_repository_variable_the_caller_set_itself_is_kept() {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_DIR", "/declared/.git");
+    forget_inherited_repository(&mut cmd);
+    assert_eq!(env_of(&cmd, "GIT_DIR"), Some(Some("/declared/.git".into())));
+    assert_eq!(env_of(&cmd, "GIT_INDEX_FILE"), Some(None));
 }
 
 /// Every hardening `-c` pair before the subcommand.

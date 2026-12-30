@@ -25,6 +25,23 @@ pub fn env_of_a_hook_in(repo: &Path) -> [(&'static str, PathBuf); 2] {
     [("GIT_DIR", repo.join(".git")), ("GIT_INDEX_FILE", repo.join(".git/index"))]
 }
 
+/// A repository at `dir` on `main`, with one commit.
+pub fn repository_at(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "one"]);
+}
+
+/// As when a hook of `repo` started darkmux. The caller must be a test in a process of its own.
+pub fn enter_a_hook_of(repo: &Path) {
+    for (var, value) in env_of_a_hook_in(repo) {
+        // SAFETY: the caller's process runs nothing else.
+        unsafe { std::env::set_var(var, value) };
+    }
+}
+
 /// Every file under `dir` with its bytes.
 pub fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
     let mut found = std::collections::BTreeMap::new();
