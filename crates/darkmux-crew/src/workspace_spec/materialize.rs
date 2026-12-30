@@ -1181,7 +1181,7 @@ mod tests {
         let mut spec = spec_for("ssh", workdir.path(), Path::new("/unused"), "main");
         spec.sources[0].path = None;
         spec.sources[0].git = Some("git@host.invalid:me/app.git".to_string());
-        materialize(&spec, RW).err().expect("the ssh command fails");
+        materialize(&spec, RW).expect_err("the ssh command fails");
         let asked = fs::read_to_string(&asked).expect("git ran the operator's ssh command");
         assert!(asked.contains("git@host.invalid"), "{asked}");
     }

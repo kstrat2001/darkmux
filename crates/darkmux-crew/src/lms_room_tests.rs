@@ -1394,7 +1394,7 @@ fn pressure_turning_critical_during_a_preflight_load_unloads_it_and_refuses() {
         gate.calls.lock().unwrap().push(format!("load {id}"));
         Ok(())
     };
-    let err = load_reserved(&gate, "util", "darkmux:util", 16_384, &slow).err().expect("refused");
+    let err = load_reserved(&gate, "util", "darkmux:util", 16_384, &slow).expect_err("refused");
     assert_eq!(refusal_code(&err), Some("memory_in_use"), "{err:#}");
     assert!(format!("{err:#}").contains("`critical` memory pressure") && format!("{err:#}").contains("unloaded"), "{err:#}");
     assert_eq!(gate.calls(), ["load darkmux:util", "unload darkmux:util"], "the load it made is cut");
@@ -1493,7 +1493,7 @@ fn a_load_cut_for_pressure_is_left_loaded_when_a_dispatch_took_it_up() {
         gate.calls.lock().unwrap().push(format!("load {id}"));
         Ok(())
     };
-    let err = load_reserved(&gate, "util", "darkmux:util", 16_384, &taken_up).err().expect("refused");
+    let err = load_reserved(&gate, "util", "darkmux:util", 16_384, &taken_up).expect_err("refused");
     assert_eq!(refusal_code(&err), Some("memory_in_use"), "{err:#}");
     assert!(format!("{err:#}").contains("left `darkmux:util` loaded"), "{err:#}");
     assert_eq!(gate.calls(), ["load darkmux:util"], "never unloaded under the dispatch that holds it");
