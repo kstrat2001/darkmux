@@ -265,6 +265,12 @@ describe("usePlaybackTransport", () => {
       expect(result.current.tMax).toBe(Date.parse("2026-08-07T20:43:00.000Z"));
     });
 
+    it("a step's page opens at its first dispatch, not at the step's own start in the task's session", () => {
+      const start = norm({ ts: "2026-08-07T07:59:30.000Z", action: "step.start", handle: "crawl", session_id: "m1.task.t", mission_id: "m1" });
+      const { result } = renderHook(() => usePlaybackTransport(MIXED_DAY, { kind: "dispatch", sessionId: "sA", records: [start, ...sARecords] }));
+      expect(result.current.tMin).toBe(Date.parse("2026-08-07T08:00:00.000Z"));
+    });
+
     it("a later-ending dispatch (the bug report's own shape) ends its OWN wall clock, not the day's 20:43", () => {
       const { result } = renderHook(() => usePlaybackTransport(MIXED_DAY, { kind: "dispatch", sessionId: "sB", records: sBRecords }));
       expect(result.current.tMin).toBe(Date.parse("2026-08-07T09:00:00.000Z"));
