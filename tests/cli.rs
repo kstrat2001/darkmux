@@ -4543,7 +4543,12 @@ fn an_answer_at_the_sign_off_prompt_is_still_read_from_the_terminal() {
 
 /// A repository of the test's own: no hooks, identity or signing of this machine's.
 fn plain_git(dir: &std::path::Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = plain_git_output(dir, args);
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn plain_git_output(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
         .current_dir(dir)
         .args(args)
         .env_remove("GIT_CONFIG_COUNT")
@@ -4554,8 +4559,80 @@ fn plain_git(dir: &std::path::Path, args: &[&str]) {
         .envs([("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.com")])
         .envs([("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.com")])
         .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        .unwrap()
+}
+
+/// The shell lines of a hook that launches the mission `hook`, with the tests' own darkmux dirs.
+fn hook_launch(home: &std::path::Path, flows: &std::path::Path) -> String {
+    let mut launch = darkmux_std_cmd();
+    launch.env("DARKMUX_HOME", home).env("DARKMUX_FLOWS_DIR", flows);
+    let exports: String = launch
+        .get_envs()
+        .filter_map(|(k, v)| Some(format!("export {}='{}'\n", k.to_str()?, v?.to_str()?)))
+        .collect();
+    format!("{exports}exec '{}' mission launch hook </dev/null\n", launch.get_program().to_str().unwrap())
+}
+
+fn write_hook(hook: &std::path::Path, first: &str, launch: &str) {
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(hook, format!("#!/bin/sh\n{first}\n{launch}")).unwrap();
+    fs::set_permissions(hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// Why: #3457.
+#[test]
+fn a_pre_commit_check_sees_the_commit_wherever_its_hook_has_moved_to() {
+    let (home, flows, root) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let root = root.path().canonicalize().unwrap();
+    let [user, other, outside, shared, shared_repo] = ["user", "other", "outside", "shared", "shared-repo"].map(|d| root.join(d));
+    for repo in [&user, &other, &shared_repo] {
+        fs::create_dir_all(repo).unwrap();
+        plain_git(repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("a"), "one\n").unwrap();
+        plain_git(repo, &["add", "."]);
+        plain_git(repo, &["commit", "-qm", "one"]);
+    }
+    fs::create_dir_all(&outside).unwrap();
+    let configs = home.path().join("mission-configs");
+    fs::create_dir_all(&configs).unwrap();
+    let seen = home.path().join("other-sees");
+    let steps = [
+        ("user", &user, "! git diff --cached | grep -q SECRET".to_string()),
+        ("other", &other, format!("echo $(git diff --cached --name-only) > '{}'", seen.display())),
+    ].map(|(id, cwd, command)| serde_json::json!({ "id": id, "kind": "procedural.shell", "config": { "command": command, "cwd": cwd } }));
+    let phases = serde_json::json!([{ "id": "p", "tasks": [{ "id": "t", "steps": steps }] }]);
+    let config = serde_json::json!({ "id": "hook", "name": "Hook", "schema_version": "4.1", "phases": phases });
+    fs::write(configs.join("hook.json"), config.to_string()).unwrap();
+    let launch = hook_launch(home.path(), flows.path());
+    let cd_to_itself = "cd \"$(dirname \"$0\")\"".to_string();
+
+    for (hooks, first) in [
+        (user.join(".git/hooks"), String::new()),
+        (user.join(".git/hooks"), cd_to_itself.clone()),
+        (user.join(".git/hooks"), format!("cd '{}'", outside.display())),
+        (shared, cd_to_itself.clone()),
+        (shared_repo, cd_to_itself),
+    ] {
+        write_hook(&hooks.join("pre-commit"), &first, &launch);
+        plain_git(&user, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        for (content, commit) in [
+            ("SECRET", &["commit", "-qm", "staged"][..]), ("SECRET", &["commit", "-qam", "all"]), ("SECRET", &["commit", "-qm", "named", "a"]),
+            ("fine", &["commit", "-qm", "staged"]), ("fine", &["commit", "-qam", "all"]),
+        ] {
+            let at = format!("{} {first:?} {commit:?} {content}", hooks.display());
+            fs::write(user.join("a"), &at).unwrap();
+            if commit.contains(&"staged") {
+                plain_git(&user, &["add", "a"]);
+            }
+            let out = plain_git_output(&user, commit);
+            assert_eq!(out.status.success(), content == "fine", "{at}: {}", String::from_utf8_lossy(&out.stderr));
+            if out.status.success() {
+                assert_eq!(fs::read_to_string(&seen).unwrap_or_else(|e| panic!("{at}: {e}")), "\n", "{at}");
+                fs::remove_file(&seen).unwrap();
+            }
+            plain_git(&user, &["reset", "-q", "--hard"]);
+        }
+    }
 }
 
 /// Real hooks of an ordinary clone and of a linked worktree. Why: #3457.
@@ -4579,16 +4656,7 @@ fn a_mission_from_a_pre_commit_hook_sees_what_the_commit_holds_in_the_users_work
     let configs = home.path().join("mission-configs");
     fs::create_dir_all(&configs).unwrap();
     let hook = user.join(".git/hooks/pre-commit");
-    let mut launch = darkmux_std_cmd();
-    launch.env("DARKMUX_HOME", home.path()).env("DARKMUX_FLOWS_DIR", flows.path());
-    let exports: String = launch
-        .get_envs()
-        .filter_map(|(k, v)| Some(format!("export {}='{}'\n", k.to_str()?, v?.to_str()?)))
-        .collect();
-    let launch = format!("#!/bin/sh\n{exports}exec '{}' mission launch hook </dev/null\n", launch.get_program().to_str().unwrap());
-    fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(&hook, launch).unwrap();
-    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_hook(&hook, "", &hook_launch(home.path(), flows.path()));
 
     for (mine, another) in [(&user, &linked), (&linked, &user)] {
         let places = [
