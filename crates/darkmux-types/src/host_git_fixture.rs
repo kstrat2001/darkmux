@@ -20,6 +20,26 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// What git exports to a hook of a commit made in a linked worktree, naming the repository at `repo`.
+pub fn env_of_a_hook_in(repo: &Path) -> [(&'static str, PathBuf); 2] {
+    [("GIT_DIR", repo.join(".git")), ("GIT_INDEX_FILE", repo.join(".git/index"))]
+}
+
+/// Every file under `dir` with its bytes.
+pub fn files_under(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            found.insert(path, bytes);
+        }
+    }
+    found
+}
+
 /// How the run leaves the tracked file `a.txt`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TreeChange {

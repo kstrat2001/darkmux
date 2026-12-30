@@ -197,7 +197,7 @@ pub fn git_network(
     timeout: Duration,
 ) -> Result<NetOutput, String> {
     use std::io::Read;
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = darkmux_types::host_git::operator_git();
     cmd.args([
         "-c",
         "protocol.allow=never",
@@ -2064,6 +2064,27 @@ mod tests {
         let dest = tmp.path().join("project");
         let git_dir = tmp.path().join("project.git");
         clone_at(&url, Some(&first), &dest, &git_dir, ALLOW_FILE).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("page.txt")).unwrap(), "first");
+    }
+
+    /// Why: #3457.
+    #[test]
+    #[serial_test::serial]
+    fn a_clone_by_a_daemon_started_from_a_git_hook_leaves_the_users_repository_alone() {
+        darkmux_types::run_in_own_process!();
+        use darkmux_types::host_git::fixture::{env_of_a_hook_in, files_under};
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, user) = (tmp.path().join("template"), tmp.path().join("user"));
+        let first = two_commit_repo(&src);
+        two_commit_repo(&user);
+        let before = files_under(&user);
+        let hook = env_of_a_hook_in(&user);
+        let hook: Vec<(&str, Option<&std::ffi::OsStr>)> = hook.iter().map(|(k, v)| (*k, Some(v.as_os_str()))).collect();
+        let url = format!("file://{}", src.display());
+        let dest = tmp.path().join("project");
+        let cloned = with_env(&hook, || clone_at(&url, Some(&first), &dest, &tmp.path().join("project.git"), ALLOW_FILE));
+        assert!(files_under(&user) == before, "the user's repository changed: {cloned:?}");
+        cloned.unwrap();
         assert_eq!(std::fs::read_to_string(dest.join("page.txt")).unwrap(), "first");
     }
 

@@ -1,5 +1,6 @@
 //! Every production `git` spawn goes through `darkmux_types::host_git::HostGit`: a lint over every
-//! `src/` tree outside test code, with a reasoned [`ALLOWED`] list that only shrinks. Why: #3457.
+//! `src/` tree outside test code, with a reasoned [`ALLOWED`] list that only shrinks. An allowed file outside the
+//! helper's own starts each one from `host_git::operator_git`, never `Command::new("git")`. Why: #3457.
 
 use std::path::{Path, PathBuf};
 
@@ -149,9 +150,16 @@ fn git_consts(src: &str) -> Vec<String> {
         .collect()
 }
 
+/// The unhardened builder, counted as a spawn wherever it is named, an import under another name included.
+const OPERATOR_GIT: &str = "operator_git";
+
+fn names_operator_git(code: &str) -> bool {
+    code.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == OPERATOR_GIT)
+}
+
 /// Whether one comment-cut line spawns git; `near_dash_c`: a `"-c"` within the statement's last 4 lines.
 fn is_git_spawn(code: &str, lits: &[Lit], consts: &[String], near_dash_c: bool) -> bool {
-    if lits.iter().any(|l| names_git(&l.text) && !is_key_or_comparison(code, l)) {
+    if names_operator_git(code) || lits.iter().any(|l| names_git(&l.text) && !is_key_or_comparison(code, l)) {
         return true;
     }
     let mut rest = code;
@@ -165,7 +173,8 @@ fn is_git_spawn(code: &str, lits: &[Lit], consts: &[String], near_dash_c: bool) 
     near_dash_c && lits.iter().any(|l| shell_runs_git(&l.text))
 }
 
-/// Files that may spawn git directly: path, allowed count (`None`: any; `Some(n)`: exactly `n`), reason.
+/// Files that may spawn git outside `HostGit`: path, allowed count (`None`: any, however built; `Some(n)`: exactly
+/// `n`, each from `operator_git`), reason.
 const ALLOWED: &[(&str, Option<usize>, &str)] = &[
     ("crates/darkmux-types/src/host_git.rs", None, "the helper itself"),
     (
@@ -175,20 +184,31 @@ const ALLOWED: &[(&str, Option<usize>, &str)] = &[
     ),
     (
         "crates/darkmux-crew/src/workspace_spec/materialize.rs",
-        None,
-        "bare mirrors and their detached snapshot worktrees, outside every dispatch's read-write mount; \
+        Some(1),
+        "`git`, the one builder: bare mirrors and their detached snapshot worktrees, outside every \
+         dispatch's read-write mount; \
          clone and fetch need the operator's own credential helper and ssh command, which HostGit's \
          flags override",
     ),
     (
         "crates/darkmux-serve/src/client_workspace.rs",
         Some(1),
-        "`git_bounded_with`: a paired app's clone and fetch, which need the operator's own credential helper \
+        "`git_network`: a paired app's clone and fetch, which need the operator's own credential helper \
          and ssh command (HostGit clears both). It takes those from the GLOBAL config only, turns hooks \
          and fsmonitor off, and a fetch first refuses a checkout whose own config sets a network \
          setting no override can switch off",
     ),
 ];
+
+/// What is wrong with the spawns at `hits` in a file [`ALLOWED`] lists with `count`.
+fn allowance_broken(src: &str, hits: &[usize], count: Option<usize>) -> Option<String> {
+    let count = count?;
+    if hits.len() != count {
+        return Some(format!("{} spawns, ALLOWED says {count}", hits.len()));
+    }
+    let bare = hits.iter().find(|n| !names_operator_git(src.lines().nth(**n - 1).unwrap_or_default()))?;
+    Some(format!("line {bare} keeps an inherited GIT_DIR; start it from `host_git::{OPERATOR_GIT}`"))
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").canonicalize().unwrap()
@@ -432,9 +452,8 @@ fn every_production_git_spawn_goes_through_host_git() {
     let mut allowed_seen = Vec::new();
     for (rel, hits) in spawns_by_file(&sources) {
         if let Some((_, count, _)) = ALLOWED.iter().find(|(p, _, _)| *p == rel) {
-            if count.is_some_and(|n| n != hits.len()) {
-                offenders.push(format!("{rel}: {} spawns, ALLOWED says {count:?}", hits.len()));
-            }
+            let src = sources.iter().find(|(p, _)| *p == rel).map_or("", |(_, s)| s.as_str());
+            offenders.extend(allowance_broken(src, &hits, *count).map(|why| format!("{rel}: {why}")));
             allowed_seen.push(rel);
             continue;
         }
@@ -444,7 +463,7 @@ fn every_production_git_spawn_goes_through_host_git() {
     }
     assert!(
         offenders.is_empty(),
-        "production code spawns git directly; build it with `darkmux_types::host_git::HostGit` \
+        "production code spawns git outside the helper; build it with `darkmux_types::host_git::HostGit` \
          (trusted for an operator-owned checkout, run_written with a held --git-dir for a tree a \
          run wrote), or add the file to ALLOWED with its reason:\n  {}",
         offenders.join("\n  ")
@@ -488,6 +507,18 @@ fn json_key() { let v = obj.get("git"); }
     assert_eq!(production_spawns(src, &consts), vec![2, 9, 15, 16, 17, 18, 19, 23, 25]);
 }
 
+/// Why: #3457.
+#[test]
+fn an_allowed_file_spawns_git_only_through_operator_git() {
+    let check = |src: &str, count| allowance_broken(src, &production_spawns(src, &[]), count);
+    let cleared = "fn f() { darkmux_types::host_git::operator_git().status(); }";
+    let bare = "fn f() { Command::new(\"git\").status(); }";
+    assert_eq!(check(cleared, Some(1)), None);
+    assert!(check(bare, Some(1)).unwrap().contains("inherited GIT_DIR"));
+    assert!(check(&format!("{cleared}\n{bare}"), Some(1)).unwrap().contains("2 spawns"));
+    assert_eq!(check(bare, None), None, "the helper itself");
+}
+
 /// A constant naming git in one file makes `Command::new` of it a spawn in
 /// another, wherever the path to it is spelled.
 #[test]
@@ -519,6 +550,8 @@ fn each_spawn_shape_is_seen_and_each_mention_is_not() {
         ("sh -c \"exec git\"", "fn f() { Command::new(\"sh\").args([\"-c\", \"exec git status\"]).status(); }"),
         ("sh -lc \"env git\"", "fn f() { Command::new(\"sh\").args([\"-lc\", \"cd x && env -i GIT_DIR=y git log\"]); }"),
         ("a multi-line shell script", "fn f() {\n    Command::new(\"sh\").arg(\"-c\").arg(\"set -e\n    git status\");\n}"),
+        ("the unhardened builder", "fn f() { host_git::operator_git().status(); }"),
+        ("the unhardened builder under another name", "use darkmux_types::host_git::operator_git as g;"),
         ("a spawn after a URL on the line", "fn f() { run(\"https://example.com\", \"git\"); }"),
         ("a spawn after a raw string ending in a backslash", "fn f() { let sep = r\"\\\"; Command::new(\"env\").arg(\"git\"); }"),
     ];
@@ -532,6 +565,7 @@ fn each_spawn_shape_is_seen_and_each_mention_is_not() {
         ("a message", "fn f() { let m = \"git worktree add failed\"; eprintln!(\"{m}\"); }"),
         ("a comment", "fn f() {} // Command::new(\"git\")"),
         ("a char literal quote", "fn f() { let q = '\"'; Command::new(\"gitk\"); let r = '\"'; }"),
+        ("a longer name", "fn f() { my_operator_git_dir(); }"),
         ("another program", "fn f() { Command::new(\"gitleaks\").status(); }"),
     ];
     for (shape, src) in mentions {

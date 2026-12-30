@@ -36,15 +36,26 @@ const EXPECTED_CLEARED: [&str; 14] = [
     "GIT_COMMON_DIR",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
-    "GIT_CONFIG",
     "GIT_EXTERNAL_DIFF",
     "GIT_SSH_COMMAND",
     "GIT_SSH",
     "GIT_ASKPASS",
     "GIT_EXEC_PATH",
 ];
+
+/// Why: #3457.
+#[test]
+fn operator_git_forgets_the_inherited_repository_and_keeps_how_the_operator_signs_in() {
+    let cmd = operator_git();
+    let removed: Vec<_> = cmd.get_envs().map(|(k, v)| (k.to_str().unwrap(), v)).collect();
+    let mut repository = EXPECTED_CLEARED[..7].to_vec();
+    repository.sort();
+    assert_eq!(removed, repository.into_iter().map(|k| (k, None)).collect::<Vec<_>>());
+    assert_eq!((cmd.get_program(), cmd.get_args().count()), (OsStr::new("git"), 0));
+}
 
 /// Every hardening `-c` pair before the subcommand.
 fn assert_hardened(args: &[String], subcommand: &str) {
