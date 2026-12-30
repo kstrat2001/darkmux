@@ -54,22 +54,38 @@ pub fn work_in(cmd: &mut Command, dir: &Path) -> Result<()> {
 fn callers_place_at(dir: &Path) -> Result<Option<Place>> {
     // A missing directory is the spawn's own error.
     let Ok(dir) = dir.canonicalize() else { return Ok(None) };
-    let Some(caller) = place(Command::new("git"))? else {
-        return match std::env::var_os("GIT_DIR") {
-            Some(named) if Path::new(&named).is_relative() => Err(cannot_tell(&dir, "GIT_DIR names no repository from where darkmux was started")),
-            _ => Ok(None),
-        };
-    };
+    let Some(caller) = place(Command::new("git"))? else { return in_no_repository(&dir) };
+    let names_its_tree = std::env::var_os("GIT_WORK_TREE").is_some();
     let mut at_dir = operator_git();
     at_dir.current_dir(&dir);
-    let names_its_tree = std::env::var_os("GIT_WORK_TREE").is_some();
     match place(at_dir)? {
-        Some(at) if at.git_dir != caller.git_dir => Ok(None),
-        Some(at) if names_its_tree => Ok(Some(caller).filter(|c| c.top == at.top)),
-        Some(at) => Ok(Some(at)),
-        None if !caller.top.as_ref().is_some_and(|top| dir.starts_with(top)) => Ok(None),
-        None if names_its_tree => Ok(Some(caller)),
-        None => Err(cannot_tell(&dir, "it is in the work tree git reports there, but git finds no repository from it")),
+        Some(at) => Ok(shared(caller, at, names_its_tree)),
+        None => without_a_repository(caller, &dir, names_its_tree),
+    }
+}
+
+/// The caller's variables name no repository.
+fn in_no_repository(dir: &Path) -> Result<Option<Place>> {
+    match std::env::var_os("GIT_DIR") {
+        Some(named) if Path::new(&named).is_relative() => {
+            Err(cannot_tell(dir, "GIT_DIR names no repository from where darkmux was started"))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn shared(caller: Place, at: Place, names_its_tree: bool) -> Option<Place> {
+    let same_tree = !names_its_tree || caller.top == at.top;
+    (caller.git_dir == at.git_dir && same_tree).then_some(at)
+}
+
+/// git finds no repository from `dir` on its own.
+fn without_a_repository(caller: Place, dir: &Path, names_its_tree: bool) -> Result<Option<Place>> {
+    let inside = caller.top.as_ref().is_some_and(|top| dir.starts_with(top));
+    match (inside, names_its_tree) {
+        (false, _) => Ok(None),
+        (true, true) => Ok(Some(caller)),
+        (true, false) => Err(cannot_tell(dir, "it is in the work tree git reports there, but git finds no repository from it")),
     }
 }
 
