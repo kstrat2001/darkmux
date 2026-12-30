@@ -427,6 +427,25 @@ fn parse_libtest_summary_finds_a_summary_line_in_stderr_too() {
     );
 }
 
+/// Runs in the sweep's own job too, so a runner the redirect fails on goes red there. Why: #2717.
+#[test]
+fn a_childs_write_is_counted_whether_it_follows_the_pinned_root_or_home() {
+    for (written, script) in [
+        ("under_root", "mkdir -p \"$DARKMUX_HOME/flows\" && echo x > \"$DARKMUX_HOME/flows/a.jsonl\""),
+        ("under_home", "[ \"$HOME\" != \"$REAL_HOME\" ] && mkdir -p ~/.darkmux && echo x > ~/.darkmux/fleet.json"),
+    ] {
+        let sentinel = StateLeakSentinel::new();
+        let mut child = std::process::Command::new("sh");
+        // Never into the real home, even with the redirect broken.
+        child.args(["-c", script]).env("REAL_HOME", std::env::var_os("HOME").unwrap_or_default());
+        sentinel.apply(&mut child);
+        assert!(child.status().expect("sh runs").success(), "{written}");
+        let census = sentinel.census();
+        let found = (census.under_root.len(), census.under_home.len());
+        assert_eq!(found, if written == "under_root" { (1, 0) } else { (0, 1) }, "{written}");
+    }
+}
+
 /// Gated because it re-runs the suite. The `_ONLY` variable narrows it to one unit; `_JOBS` sets how many run at once.
 #[test]
 fn no_test_unit_writes_into_a_sentinel_state_tree() {
