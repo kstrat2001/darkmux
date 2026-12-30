@@ -1176,6 +1176,32 @@ fn a_refused_compaction_is_skipped_not_fatal() {
     assert_golden(s);
 }
 
+/// Why: #1389.
+#[test]
+#[serial_test::serial]
+fn a_compactor_that_always_cuts_its_summary_costs_one_retry_and_the_dispatch_finishes() {
+    let mut s = Scenario::new(
+        "compaction_always_cut",
+        vec![
+            reply(None, Some(read_x()), "tool_calls", 5000, 50),
+            reply(Some(SUMMARY), None, "length", 500, 4096),
+            reply(Some(SUMMARY), None, "length", 500, 4096),
+            reply(None, Some(read_x()), "tool_calls", 300, 50),
+            reply(Some("done"), None, "stop", 300, 5),
+        ],
+    );
+    s.initial = padded_thread();
+    s.cfg = compaction_cfg(None);
+    s.tools = vec![Tool::Read];
+    let ran = run_scenario(s);
+    let outcome = ran.result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outcome.terminal_reason, TerminalReason::Stop);
+    assert_eq!(ran.requests.len(), 5, "the installed summary leaves nothing to compact on the next turn");
+    let next = last_texts(&ran.requests[3], 10);
+    let summary = next.iter().find(|text| text.contains("[compacted:1] ")).expect("installed");
+    assert!(summary.contains(SUMMARY) && summary.contains("cut off"), "the model is told: {summary}");
+}
+
 #[test]
 #[serial_test::serial]
 fn an_oversized_request_is_hard_trimmed_before_it_is_sent() {

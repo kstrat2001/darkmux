@@ -397,6 +397,93 @@ fn require_compactable_middle(messages: &[Message]) -> Result<Range<usize>> {
     })
 }
 
+enum NarrativeReply {
+    Whole(String),
+    /// Ended by a token limit, not by the compactor.
+    Cut(String),
+    Degenerate { chars: usize },
+}
+
+impl NarrativeReply {
+    fn read(finish_reason: &str, raw: &str) -> Self {
+        // Why sanitize before the floor check: #1389.
+        let cleaned = sanitize_compactor_summary(raw);
+        if is_degenerate_summary(&cleaned) {
+            Self::Degenerate { chars: cleaned.trim().chars().count() }
+        } else if finish_reason == "length" {
+            Self::Cut(cleaned)
+        } else {
+            Self::Whole(cleaned)
+        }
+    }
+}
+
+fn request_narrative_reply(
+    client: &LmStudioClient,
+    request: &ChatRequest,
+    generation: u32,
+    calls: &mut Vec<CompactorCall>,
+) -> Result<NarrativeReply> {
+    let response = client.chat(request)?;
+    calls.push(CompactorCall::from_response(generation, request, &response));
+    let choice = response.choices.into_iter().next();
+    let (raw, finish_reason) = choice
+        .and_then(|c| Some((c.message.content?, c.finish_reason)))
+        .ok_or_else(|| anyhow!("compactor model returned no content"))?;
+    Ok(NarrativeReply::read(&finish_reason, &raw))
+}
+
+/// Why one retry, then an error; a cut summary is kept over none, and says so: #1389, #2800.
+fn request_narrative_summary(
+    client: &LmStudioClient,
+    mut request: ChatRequest,
+    excerpt: &str,
+    generation: u32,
+    calls: &mut Vec<CompactorCall>,
+) -> Result<String> {
+    let cut_first = match request_narrative_reply(client, &request, generation, calls)? {
+        NarrativeReply::Whole(summary) => return Ok(summary),
+        NarrativeReply::Cut(summary) => {
+            eprintln!(
+                "darkmux-runtime: compaction #{generation} attempt 1 was cut off at its token \
+                 limit after {} chars — retrying once for a shorter summary (#1389)",
+                summary.len()
+            );
+            request.messages[1] = Message::user(narrative_retry_message(excerpt));
+            Some(summary)
+        }
+        NarrativeReply::Degenerate { chars } => {
+            eprintln!(
+                "darkmux-runtime: compaction #{generation} attempt 1 produced a \
+                 degenerate summary ({chars} chars < {MIN_SUMMARY_CHARS}-char floor) — retrying once (#1389)"
+            );
+            None
+        }
+    };
+    let retry = request_narrative_reply(client, &request, generation, calls);
+    settle_narrative_retry(retry, cut_first, generation)
+}
+
+fn settle_narrative_retry(retry: Result<NarrativeReply>, cut_first: Option<String>, generation: u32) -> Result<String> {
+    let cut = match (retry, cut_first) {
+        (Ok(NarrativeReply::Whole(summary)), _) => return Ok(summary),
+        (Ok(NarrativeReply::Cut(summary)), _) | (_, Some(summary)) => summary,
+        (Err(e), None) => return Err(e),
+        (Ok(NarrativeReply::Degenerate { .. }), None) => {
+            return Err(anyhow!(
+                "compaction #{generation} produced a degenerate summary below the \
+                 {MIN_SUMMARY_CHARS}-char floor after 2 attempt(s); not installing it \
+                 as rebuilt context — escalating instead (#1389)"
+            ))
+        }
+    };
+    eprintln!(
+        "darkmux-runtime: compaction #{generation} — no whole summary after 2 attempts; using one \
+         that was cut off at its token limit, marked as cut off (#1389)"
+    );
+    Ok(format!("{cut}\n\n{CUT_SUMMARY_NOTE}"))
+}
+
 /// Returns the inserted summary's char count: #885.
 pub fn compact(
     client: &LmStudioClient,
@@ -421,7 +508,7 @@ pub fn compact(
 
     let compactor_system = Message::system(NARRATIVE_COMPACTOR_SYSTEM_PROMPT);
     // Why measure the framing: #2808.
-    let framing_chars = NARRATIVE_COMPACTOR_SYSTEM_PROMPT.len() + narrative_user_message("").len();
+    let framing_chars = NARRATIVE_COMPACTOR_SYSTEM_PROMPT.len() + narrative_retry_message("").len();
 
     // Sized to the compactor's window: #2808.
     let fit = fit_excerpt_to_compactor(&mut middle_messages, cfg, framing_chars);
@@ -465,38 +552,7 @@ pub fn compact(
         middle.start
     );
 
-    // Why one retry, then an error: #1389.
-    const MAX_NARRATIVE_ATTEMPTS: u32 = 2;
-    let mut attempt: u32 = 0;
-    let summary = loop {
-        attempt += 1;
-        let response = client.chat(&request)?;
-        calls.push(CompactorCall::from_response(generation, &request, &response));
-        let raw = response
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or_else(|| anyhow!("compactor model returned no content"))?;
-        // Why sanitize before the floor check: #1389.
-        let cleaned = sanitize_compactor_summary(&raw);
-        if is_degenerate_summary(&cleaned) {
-            if attempt < MAX_NARRATIVE_ATTEMPTS {
-                eprintln!(
-                    "darkmux-runtime: compaction #{generation} attempt {attempt} produced a \
-                     degenerate summary ({} chars < {MIN_SUMMARY_CHARS}-char floor) — retrying once (#1389)",
-                    cleaned.trim().chars().count()
-                );
-                continue;
-            }
-            return Err(anyhow!(
-                "compaction #{generation} produced a degenerate summary below the \
-                 {MIN_SUMMARY_CHARS}-char floor after {attempt} attempt(s); not installing it \
-                 as rebuilt context — escalating instead (#1389)"
-            ));
-        }
-        break cleaned;
-    };
+    let summary = request_narrative_summary(client, request, &middle_rendered, generation, calls)?;
 
     eprintln!(
         "darkmux-runtime: compaction #{generation} — summary {} chars",
@@ -1261,6 +1317,16 @@ const NARRATIVE_COMPACTOR_SYSTEM_PROMPT: &str =
 fn narrative_user_message(excerpt: &str) -> String {
     format!("Summarize the following conversation excerpt:\n\n---\n{excerpt}\n---\n\nSummary:")
 }
+
+/// Differs only after the excerpt, so the engine's prompt cache still covers it: #1389.
+fn narrative_retry_message(excerpt: &str) -> String {
+    let first = narrative_user_message(excerpt);
+    let asked = first.strip_suffix("Summary:").unwrap_or(&first);
+    format!("{asked}Keep the summary under 1500 words: a longer one is cut off.\n\nSummary:")
+}
+
+/// Model-facing, after a summary the compactor never finished: #1389.
+const CUT_SUMMARY_NOTE: &str = "[This summary was cut off at the length limit: its end is missing.]";
 
 fn largest_tool_call_argument(messages: &[Message]) -> Option<(usize, usize, usize)> {
     let mut best: Option<(usize, usize, usize)> = None;
@@ -4221,6 +4287,100 @@ mod tests {
             original_len,
             "messages NOT mutated when the summary is rejected (rollback)"
         );
+    }
+
+    /// Compacts once against `replies` of `(finish reason, summary)`; past the last one the
+    /// compactor answers 500. Returns the result, the thread and each user message sent.
+    fn compact_against(replies: &[(&str, &str)]) -> (Result<usize>, Vec<Message>, Vec<String>) {
+        let script = replies
+            .iter()
+            .map(|(finish, summary)| {
+                let mut body = chat_response_with_json_content(summary);
+                body["choices"][0]["finish_reason"] = serde_json::json!(finish);
+                (std::time::Duration::ZERO, "application/json", body.to_string())
+            })
+            .collect();
+        let (url, requests) = crate::test_support::json_server_sequenced(script);
+        let mut messages = dummy_messages_long_enough_to_compact();
+        let cfg = CompactionConfig::never_compact_with_model();
+        let mut calls = Vec::new();
+        let result = compact(&LmStudioClient::with_base_url(url), &mut messages, 1, &cfg, &mut calls);
+        assert_eq!(calls.len(), replies.len(), "every replied call is reported");
+        let requests = requests.lock().unwrap().clone();
+        let user_message = |body: &String| {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["messages"][0]["content"], NARRATIVE_COMPACTOR_SYSTEM_PROMPT);
+            body["messages"][1]["content"].as_str().unwrap().to_string()
+        };
+        (result, messages, requests.iter().map(user_message).collect())
+    }
+
+    const CUT_REPLY: &str = "Decided to keep the parser. Read three files and edited the tokenizer, then ran \
+         the whole test suite twice, which passed both times once the off-by-one was fixed. The changelog \
+         entry is written. What is in progress now is the";
+    const WHOLE_REPLY: &str = "Kept the parser and fixed the tokenizer's off-by-one. Three files were read, one \
+         was edited, and the whole test suite passed twice. The changelog entry is written. In progress: the \
+         integration target still has to run before the review.";
+
+    /// Why: #1389.
+    #[test]
+    fn a_summary_cut_at_the_token_cap_is_asked_for_again_shorter() {
+        let (result, messages, sent) = compact_against(&[("length", CUT_REPLY), ("stop", WHOLE_REPLY)]);
+        result.expect("the whole summary installs");
+        assert_eq!(messages[PRESERVE_HEAD].content.as_deref(), Some(format!("[compacted:1] {WHOLE_REPLY}").as_str()));
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].contains("1500 words"), "the first request keeps its frozen text");
+        assert!(sent[1].ends_with("---\n\nKeep the summary under 1500 words: a longer one is cut off.\n\nSummary:"), "{}", sent[1]);
+        let excerpt_end = sent[0].rfind("Summary:").unwrap();
+        assert_eq!(sent[0][..excerpt_end], sent[1][..excerpt_end], "the same excerpt is sent again");
+    }
+
+    /// Why: #1389.
+    #[test]
+    fn a_summary_still_cut_after_the_retry_is_installed_and_says_so() {
+        let noted = format!("[compacted:1] {CUT_REPLY}\n\n[This summary was cut off at the length limit: its end is missing.]");
+        let first = "z".repeat(MIN_SUMMARY_CHARS);
+        let whole_thread = dummy_messages_long_enough_to_compact().len();
+        for (case, replies) in [
+            ("cut twice", vec![("length", first.as_str()), ("length", CUT_REPLY)]),
+            ("the retry fails", vec![("length", CUT_REPLY)]),
+            ("the retry is degenerate", vec![("length", CUT_REPLY), ("stop", "ok")]),
+            ("a degenerate first reply", vec![("stop", "ok"), ("length", CUT_REPLY)]),
+        ] {
+            let (result, messages, sent) = compact_against(&replies);
+            let chars = result.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(messages[PRESERVE_HEAD].content.as_deref(), Some(noted.as_str()), "{case}");
+            assert_eq!(chars, noted.len(), "{case}");
+            assert!(messages.len() < whole_thread, "{case}");
+            assert_eq!(sent.len(), 2, "{case}: one retry, never more");
+        }
+    }
+
+    /// Why: #1389.
+    #[test]
+    fn a_reply_cut_before_it_says_enough_is_refused_as_degenerate() {
+        let (result, messages, sent) = compact_against(&[("length", "Decided"), ("length", "Decided")]);
+        assert!(result.unwrap_err().to_string().contains("degenerate summary"));
+        assert_eq!(messages.len(), dummy_messages_long_enough_to_compact().len(), "nothing is installed");
+        assert_eq!(sent.len(), 2);
+    }
+
+    /// Why: #2808.
+    #[test]
+    fn the_retry_of_a_cut_summary_still_fits_the_compactors_window() {
+        let cfg = CompactionConfig { compactor_context_window: Some(8_000), ..CompactionConfig::never_compact_with_model() };
+        let cut = |summary: &str| {
+            let mut body = chat_response_with_json_content(summary);
+            body["choices"][0]["finish_reason"] = serde_json::json!("length");
+            (std::time::Duration::ZERO, "application/json", body.to_string())
+        };
+        let (url, requests) = crate::test_support::json_server_sequenced(vec![cut(CUT_REPLY), cut(CUT_REPLY)]);
+        let mut messages = messages_with_a_heavy_tool_middle(20_000);
+        compact(&LmStudioClient::with_base_url(url), &mut messages, 1, &cfg, &mut Vec::new()).expect("installs");
+        let requests = requests.lock().unwrap();
+        let retry: serde_json::Value = serde_json::from_str(&requests[1]).unwrap();
+        let sent: usize = retry["messages"].as_array().unwrap().iter().map(|m| m["content"].as_str().unwrap().len()).sum();
+        assert!(sent <= excerpt_budget_chars(8_000, 0), "{sent} characters");
     }
 
     #[test]

@@ -58,10 +58,10 @@ const ROSTER: &[CallSite] = &[
     // still accounts for every call.
     CallSite {
         file: "src/compaction.rs",
-        caller: "compact",
+        caller: "request_narrative_reply",
         token: "chat",
         duty: Duty::Emits {
-            records_in: ("src/compaction.rs", "compact"),
+            records_in: ("src/compaction.rs", "request_narrative_reply"),
             marker: "CompactorCall::from_response(",
             test: "compaction::tests::narrative_compaction_reports_its_one_compactor_call",
         },
