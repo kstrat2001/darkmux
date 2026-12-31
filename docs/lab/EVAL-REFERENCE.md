@@ -242,7 +242,7 @@ stay as they were graded; run the eval again for results that carry the criteria
 
 The grader reads the eval's folder itself, so do not edit it while a run goes on. When the files the model was
 given changed in the meantime, the run is recorded as not graded, with the reason, and `lab submit` refuses it.
-The kept run can still be graded, from a checkout at its commit:
+The kept run can still be graded from a checkout at its commit, as the next section shows.
 
 ## Grading a kept run again
 

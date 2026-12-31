@@ -943,7 +943,7 @@ fn a_run_whose_fixture_changed_meanwhile_is_not_graded_against_it() {
     let (run_dir, f) = kept_run(tmp.path(), Some(&kept_spec()), |_| {});
     let started = crate::lab::sandbox_hash::hash_fixture_dir(&f).unwrap();
     let loaded = crate::workloads::load::load("w", Some(&tmp.path().join("home"))).unwrap();
-    let mut grade = || {
+    let grade = || {
         let sandbox = run_dir.join("sandbox");
         apply(&run_dir, &f, &sandbox, &DispatchEnd::Completed, None, &loaded, Ok(None), None, Some(&started)).unwrap().unwrap()
     };
