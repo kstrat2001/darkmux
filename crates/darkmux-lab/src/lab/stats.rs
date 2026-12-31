@@ -96,6 +96,9 @@ pub struct RunChecks {
 #[derive(Debug, Clone, Default, Serialize, schemars::JsonSchema)]
 pub struct RunStats {
     pub schema_version: &'static str,
+    /// Each distinct role its dispatches recorded, for `lab submit` alone. Why: #3775.
+    #[serde(skip)]
+    pub roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
     pub run: String,
     pub model: Option<String>,
     pub result: Option<String>,
@@ -458,6 +461,7 @@ pub(crate) struct FlowFacts {
     records_for_session: usize,
     bounds: BTreeMap<String, darkmux_flow::payload::Knob>,
     workspace_changes: Option<darkmux_flow::payload::WorkspaceChanges>,
+    roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
     scan: FlowScan,
 }
 
@@ -526,10 +530,16 @@ fn payload_this_read_wants(action: Option<&darkmux_flow::FlowAction>, r: &serde_
 fn note_session_record(facts: &mut FlowFacts, action: Option<&darkmux_flow::FlowAction>, r: &serde_json::Value) {
     if action == Some(&darkmux_flow::FlowAction::DispatchStart) {
         merge_bounds(&mut facts.bounds, r);
+        note_role(&mut facts.roles, r);
     }
     if let Some(w) = terminal_workspace_changes(action, r) {
         facts.workspace_changes = Some(w);
     }
+}
+
+fn note_role(into: &mut Vec<darkmux_flow::payload::DispatchRoleInputs>, record: &serde_json::Value) {
+    let role = record.pointer("/payload/role").cloned().and_then(|r| serde_json::from_value(r).ok());
+    into.extend(role.filter(|r| !into.contains(r)));
 }
 
 /// (#3236) A block this build cannot read is skipped, never the run.
@@ -782,6 +792,7 @@ pub(crate) fn derive_stats(
 
     RunStats {
         schema_version: RUN_STATS_SCHEMA_VERSION,
+        roles: std::mem::take(&mut flows.roles),
         run,
         model: fold.start.as_ref().map(|s| s.model.clone()).filter(|m| !m.is_empty()),
         result: fold.complete.as_ref().map(|c| c.result.clone()),

@@ -1,7 +1,7 @@
 //! (#3353) The coding grader: each check is tied to the prompt sentence it grades, on copies only. SECURITY: the
 //! suite runs the model's code, in a sandbox unless `runtime.tests_on_host`. Why: #906.
 
-mod files;
+pub(crate) mod files;
 mod junit;
 #[cfg(test)]
 mod tests;
@@ -99,7 +99,7 @@ fn criteria_met(
     run: Option<&SuiteRun>,
 ) -> Option<Vec<CriterionResult>> {
     let mutants = spec.behaviors.as_ref().map_or(&[][..], |b| &b.mutants[..]);
-    let passing = run.and_then(|r| r.counts.as_ref()).map(|c| &c.passing[..]);
+    let passing = run.and_then(SuiteRun::passing_names);
     let one = |c: &Criterion| criterion_result(c, mutants, survived, passing);
     Some(spec.criteria.as_ref()?.iter().map(one).collect())
 }
@@ -478,6 +478,18 @@ impl SuiteRun {
             && self.counts.as_ref().is_some_and(|c| c.failed == 0)
     }
 
+    /// Red, yet its report names no failing test: a throwing hook, a parent test, a crash. Why: #3994.
+    fn unexplained_red(&self) -> bool {
+        !matches!(self.outcome, SuiteOutcome::Exited { code: Some(0) })
+            && self.counts.as_ref().is_some_and(|c| c.failed == 0)
+    }
+
+    /// `None` when the report cannot say which tests passed.
+    fn passing_names(&self) -> Option<&[String]> {
+        let counts = self.counts.as_ref().filter(|_| !self.unexplained_red())?;
+        Some(&counts.passing)
+    }
+
     fn passed_text(&self) -> String {
         self.counts
             .as_ref()
@@ -592,6 +604,13 @@ fn suite_check(
     let mut problems = vec![];
     if !run.green() {
         problems.push(format!("not green: {}", run.describe()));
+    }
+    if run.unexplained_red() {
+        problems.push(
+            "the suite's report names no failing test, so it cannot say which test failed, and no \
+             criterion is graded by a test's name"
+                .to_string(),
+        );
     }
     let gone = no_longer_passing(before, run);
     if !gone.is_empty() {
@@ -1190,7 +1209,7 @@ pub(crate) fn suite_placed(placement: &crate::providers::coding_task::RunPlaceme
 }
 
 /// Every graded run is recorded, one whose gate or prompt failed included. `placement` is the run's own, so the
-/// suite runs where the run's tests did. Why: #3354, #3832.
+/// suite runs where the run's tests did. `fixture_print` is [`files::fingerprint`] as the run started. Why: #3354, #3832.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     run_dir: &Path,
@@ -1201,6 +1220,7 @@ pub(crate) fn apply(
     loaded: &crate::workloads::types::LoadedWorkload,
     gate: Result<Option<WorkGateResult>>,
     placement: Option<crate::providers::coding_task::RunPlacement>,
+    fixture_print: Option<&str>,
 ) -> Result<Option<WorkGateResult>> {
     let Some(spec) = loaded
         .manifest
@@ -1221,15 +1241,12 @@ pub(crate) fn apply(
     let placement = placement.unwrap_or_else(crate::providers::coding_task::RunPlacement::read);
     let runner = Runner::for_workload(loaded, &placement);
     let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
+        _ if fixture_moved(fixture, fixture_print) => (not_graded(FIXTURE_MOVED.into()), None),
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
         (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
         (_, Err(e)) => (cannot_grade(e), None),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
-    let tests_added = tests_added.or_else(|| {
-        let baseline = baseline_test_count(fixture)?;
-        Some(graded.tests_passed? as i64 - baseline as i64)
-    });
     note_suite_builds(run_dir, runner.as_ref().ok());
     let record = record_or_stop(run_dir, graded, &ungraded, stopped)?;
     let passed = ungraded.passed && record.passed;
@@ -1242,6 +1259,15 @@ pub(crate) fn apply(
         details,
         tests_added,
     }))
+}
+
+const FIXTURE_MOVED: &str = "not graded: the eval's folder changed while the run went on, so the grader would judge the run \
+     by other files than it started from. Check the eval out at the run's commit in a folder of its own, then grade the \
+     kept run with `darkmux lab grade <run> --record --fixture <that folder>`";
+
+/// The grader reads the fixture itself, not the run's clone of it. Why: #3775.
+fn fixture_moved(fixture: &Path, started: Option<&str>) -> bool {
+    started.is_some_and(|s| files::fingerprint(fixture).ok().as_deref() != Some(s))
 }
 
 /// Best effort: provenance never fails a run. Why: #489, #3861.
@@ -1365,16 +1391,21 @@ fn grade_kept(
     record: bool,
     probe: crate::lab::runtimes::Probe,
 ) -> Result<GradeRecord> {
-    let loaded = graded_workload(run_dir, manifest)?;
+    let loaded = graded_workload(run_dir, manifest, fixture, record)?;
     let spec = declared_grade(&loaded)?;
-    let fixture_dir = run_fixture(run_dir, manifest, fixture)?;
-    let result = kept_result(run_dir, manifest)?;
+    let (fixture_dir, result) = started_and_left(run_dir, manifest, fixture)?;
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
     let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
     record.then(|| record_suite_builds(run_dir, &runner)).transpose()?;
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     Ok(graded)
+}
+
+/// What the run started from and what it left.
+fn started_and_left(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let result = kept_result(run_dir, manifest)?;
+    Ok((run_fixture(run_dir, manifest, fixture, &result)?, result))
 }
 
 /// 1 when any run fails or cannot be graded, else 0.
@@ -1395,6 +1426,34 @@ pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
         }
     }
     code
+}
+
+fn refuse_moved_grader(
+    manifest: &RunManifest,
+    loaded: &crate::workloads::types::LoadedWorkload,
+    fixture: Option<&Path>,
+    record: bool,
+) -> Result<()> {
+    match moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str()), fixture) {
+        Some(why) if record => bail!("not recorded: {why}"),
+        Some(why) => eprintln!("darkmux lab grade: {why}"),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Says so when `now`, the hash of the eval document to grade by, is not the run's. Why: #3776.
+fn moved_grader(manifest: &RunManifest, now: Option<&str>, fixture: Option<&Path>) -> Option<String> {
+    let ran = manifest.fixture.as_ref()?.extras.get("workload_sha256")?.as_str()?;
+    (now != Some(ran)).then(|| {
+        let whose = fixture.map_or_else(|| "installed now".to_string(), |f| format!("in {}", f.display()));
+        format!(
+            "the workload and grader {whose} are not the ones this run was made with, so a grade by them is not this \
+             run's. A changed grader is a new version of the eval: commit it and run the eval again. To record a grade by \
+             the run's own grader, check the eval out at the run's commit in a folder of its own and pass that folder with \
+             --fixture; to only see a grade, run it without --record"
+        )
+    })
 }
 
 fn prompt_and_runner(
@@ -1596,23 +1655,37 @@ fn kept_dispatch(manifest: &RunManifest) -> DispatchEnd {
 fn graded_workload(
     run_dir: &Path,
     manifest: &RunManifest,
+    fixture: Option<&Path>,
+    record: bool,
 ) -> Result<crate::workloads::types::LoadedWorkload> {
     let workload_id = manifest
         .workload
         .clone()
         .ok_or_else(|| anyhow!("{}: the manifest names no workload", run_dir.display()))?;
+    let loaded = match checkout_workload(&workload_id, fixture)? {
+        Some(loaded) => loaded,
+        None => installed_workload(&workload_id)?,
+    };
+    refuse_moved_grader(manifest, &loaded, fixture, record)?;
+    Ok(loaded)
+}
+
+/// The checkout passed with `--fixture` brings its own grader: the installed one may have changed since. Why: #3776.
+fn checkout_workload(id: &str, fixture: Option<&Path>) -> Result<Option<crate::workloads::types::LoadedWorkload>> {
+    let Some(home) = fixture.and_then(crate::workloads::load::eval_home_at) else { return Ok(None) };
+    crate::user_files::preflight_checkout(darkmux_types::config_enum::Scope::LabRun, &home, id)?;
+    crate::workloads::load::load_from_evals(id, &[home])
+}
+
+fn installed_workload(id: &str) -> Result<crate::workloads::types::LoadedWorkload> {
     let user_root = crate::lab::paths::resolve(crate::lab::paths::ResolveScope::ForceUser).root;
-    let loaded = crate::workloads::load::load(&workload_id, Some(&user_root));
-    crate::user_files::preflight_workload(
-        darkmux_types::config_enum::Scope::LabRun,
-        None,
-        loaded.as_ref().ok(),
-    )?;
+    let loaded = crate::workloads::load::load(id, Some(&user_root));
+    crate::user_files::preflight_workload(darkmux_types::config_enum::Scope::LabRun, None, loaded.as_ref().ok())?;
     loaded
 }
 
-/// Any checkout will do if it hashes to the run's `baseline_hash`. Why: #3354.
-fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<PathBuf> {
+/// Any checkout will do if it hashes to the run's `baseline_hash`. `kept` is the run's own sandbox. Why: #3354.
+fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>, kept: &Path) -> Result<PathBuf> {
     let fixture_dir = match fixture {
         Some(f) => f.to_path_buf(),
         None => manifest
@@ -1633,8 +1706,8 @@ fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -
             run_dir.display()
         )
     })?;
-    let now = crate::lab::sandbox_hash::hash_fixture_dir(&fixture_dir)?;
-    if now != baseline {
+    if !crate::lab::sandbox_hash::is_same_start(&fixture_dir, kept, baseline)? {
+        let now = crate::lab::sandbox_hash::hash_fixture_dir(&fixture_dir)?;
         bail!(
             "{} no longer matches what this run started from (hash {now}, the run recorded {baseline}): \
              check out the fixture at the run's commit and pass it with --fixture",

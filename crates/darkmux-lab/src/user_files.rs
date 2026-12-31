@@ -112,6 +112,18 @@ pub(crate) fn preflight_workload(
     preflight_bound(scope, profiles_file, binds.as_deref(), eval_manifest)
 }
 
+/// The same refusals for an eval graded from a checkout that need not be registered.
+pub(crate) fn preflight_checkout(scope: Scope, home: &crate::workloads::load::EvalHome, id: &str) -> Result<(), PreflightRefusal> {
+    let mut refusal = preflight_bound(scope, None, None, Some(home.fixture_dir.join(".fixture.json")))
+        .err()
+        .unwrap_or_else(|| PreflightRefusal::none(scope));
+    let found = home
+        .document(id)
+        .and_then(|doc| check_path_and::<WorkloadManifest>(UserFileKind::Workload, &doc, &workload_retired, &|_| Vec::new()));
+    refusal.files.extend(found);
+    refusal.into_result()
+}
+
 fn preflight_bound(
     scope: Scope,
     profiles_file: Option<&str>,

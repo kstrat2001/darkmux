@@ -12,7 +12,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkGateInput {
     pub dispatch: DispatchEnd,
-    /// `None` when either hash is unavailable, which fails the gate.
+    /// `None` when it could not be hashed, which fails the gate.
     pub sandbox_changed: Option<bool>,
     pub baseline_test_count: u64,
     /// What "added" is measured from. `None` when no known reporter format parsed. Why: #2833.
@@ -30,6 +30,13 @@ pub struct WorkGateInput {
     pub coverage_min_pct: Option<f64>,
     /// Consulted only when `coverage_min_pct` is `Some`.
     pub coverage_pct: Option<f64>,
+}
+
+/// What the run says of the model's own work.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelRun {
+    pub dispatch: DispatchEnd,
+    pub sandbox_changed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,11 +68,11 @@ fn precondition_failure(input: &WorkGateInput) -> Option<String> {
              error): cannot confirm any work was done"
             .to_string(),
         (DispatchEnd::Completed, Some(reason), _) => format!("verify command altered: {reason}"),
-        (DispatchEnd::Completed, None, Some(false)) => "no work: the sandbox is unchanged from \
-             the fixture's baseline (a no-op run cannot pass)"
+        (DispatchEnd::Completed, None, Some(false)) => "no work: the model left the sandbox as it \
+             got it (a no-op run cannot pass)"
             .to_string(),
-        (DispatchEnd::Completed, None, None) => "no baseline/final sandbox hash recorded: \
-             cannot confirm whether the sandbox changed"
+        (DispatchEnd::Completed, None, None) => "the sandbox could not be hashed: \
+             cannot confirm whether the model changed it"
             .to_string(),
         (DispatchEnd::Completed, None, Some(true)) => return None,
     };
@@ -215,59 +222,53 @@ fn try_match_summary_block(lines: &[&str], prefix: char) -> Option<NodeTestSumma
     })
 }
 
-/// Only a complete, contiguous block counts, so a lone forged line never wins; the last block is the final state.
-/// An unknown format is `None`, which fails the gate. Why: #2833.
+/// The marks of node's spec and tap reporters.
+const REPORTER_PREFIXES: [char; 2] = ['ℹ', '#'];
+
+/// Only a complete, contiguous block counts, so a lone forged line never wins; the last block of either reporter
+/// is the final state. An unknown format is `None`, which fails the gate. Why: #2833.
 pub fn parse_node_test_summary(output: &str) -> Option<NodeTestSummary> {
     let lines: Vec<&str> = output.lines().collect();
-    let mut found = None;
-    for prefix in ['ℹ', '#'] {
-        for start in 0..lines.len() {
-            if let Some(summary) = try_match_summary_block(&lines[start..], prefix) {
-                found = Some(summary);
-            }
-        }
-    }
-    found
+    let block_at = |start| REPORTER_PREFIXES.iter().find_map(|p| try_match_summary_block(&lines[start..], *p));
+    (0..lines.len()).rev().find_map(block_at)
 }
 
-/// Only a row between node's own start and end markers counts, so a forged row never wins; the last block is
-/// used. `None` fails a declared threshold. Why: #2833.
+/// Only a row between node's own start and end markers counts, so a forged row never wins; the last block of
+/// either reporter is used. `None` fails a declared threshold. Why: #2833.
 pub fn parse_node_line_coverage_pct(output: &str) -> Option<f64> {
-    let mut result = None;
-    for prefix in ['ℹ', '#'] {
-        let mut in_block = false;
-        let mut block_pct: Option<f64> = None;
-        for line in output.lines() {
-            let Some(rest) = line.trim_start().strip_prefix(prefix).map(str::trim_start) else {
-                continue;
-            };
-            match rest.trim() {
-                "start of coverage report" => {
-                    in_block = true;
-                    block_pct = None;
-                }
-                "end of coverage report" => {
-                    if in_block {
-                        if let Some(pct) = block_pct {
-                            result = Some(pct);
-                        }
-                    }
-                    in_block = false;
-                }
-                row if in_block && row.trim_start().starts_with("all files") => {
-                    if let Some(pct) = row
-                        .split('|')
-                        .nth(1)
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                    {
-                        block_pct = Some(pct);
-                    }
-                }
-                _ => {}
-            }
+    let mut blocks = REPORTER_PREFIXES.map(|p| (p, CoverageBlock::default()));
+    let mut last = None;
+    for line in output.lines().map(str::trim_start) {
+        for (prefix, block) in &mut blocks {
+            let ended = line.strip_prefix(*prefix).and_then(|row| block.read(row.trim()));
+            last = ended.or(last);
         }
     }
-    result
+    last
+}
+
+#[derive(Default)]
+struct CoverageBlock {
+    open: bool,
+    line_pct: Option<f64>,
+}
+
+impl CoverageBlock {
+    /// The block's line coverage, on the row that ends it.
+    fn read(&mut self, row: &str) -> Option<f64> {
+        match row {
+            "start of coverage report" => *self = Self { open: true, line_pct: None },
+            "end of coverage report" => return std::mem::take(self).line_pct,
+            _ if self.open && row.starts_with("all files") => self.line_pct = line_pct_of(row).or(self.line_pct),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// `all files | <line %> | ...`
+fn line_pct_of(row: &str) -> Option<f64> {
+    row.split('|').nth(1)?.trim().parse().ok()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -390,7 +391,7 @@ fn run_full_gate(
     run_dir: &Path,
     source_sandbox_dir: &Path,
     per_run_sandbox_dir: &Path,
-    dispatch: DispatchEnd,
+    work: ModelRun,
     baseline_test_count: u64,
     coverage_min_pct: Option<f32>,
 ) -> Result<Option<WorkGateResult>> {
@@ -403,13 +404,6 @@ fn run_full_gate(
     // A missing or non-bool `passed` reads as failed. Why: #2833.
     let verify_command_passed = report.passed;
 
-    let final_hash = manifest.final_hash_value().map(str::to_string);
-    let baseline_hash = manifest.baseline_hash().map(str::to_string);
-    let sandbox_changed = match (&final_hash, &baseline_hash) {
-        (Some(f), Some(b)) => Some(f != b),
-        _ => None,
-    };
-
     let verify_output = fs::read_to_string(run_dir.join("verify-output.txt")).unwrap_or_default();
     let summary = parse_node_test_summary(&verify_output);
     let coverage_pct = if coverage_min_pct.is_some() {
@@ -419,6 +413,7 @@ fn run_full_gate(
     };
     let command_tampered = detect_command_tampering(source_sandbox_dir, per_run_sandbox_dir);
 
+    let ModelRun { dispatch, sandbox_changed } = work;
     let input = WorkGateInput {
         dispatch,
         sandbox_changed,
@@ -475,7 +470,7 @@ pub fn apply(
     run_dir: &Path,
     source_sandbox_dir: &Path,
     per_run_sandbox_dir: &Path,
-    dispatch: DispatchEnd,
+    work: ModelRun,
     coverage_min_pct: Option<f32>,
 ) -> Result<Option<WorkGateResult>> {
     // A prompt run writes no test output, so the gate would replace its real verdict with "unreadable". Why: #3351.
@@ -496,7 +491,7 @@ pub fn apply(
             run_dir,
             source_sandbox_dir,
             per_run_sandbox_dir,
-            dispatch,
+            work,
             baseline_test_count,
             coverage_min_pct,
         ),
@@ -507,6 +502,10 @@ pub fn apply(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn worked() -> ModelRun {
+        ModelRun { dispatch: DispatchEnd::Completed, sandbox_changed: Some(true) }
+    }
 
     fn base_input() -> WorkGateInput {
         WorkGateInput {
@@ -770,6 +769,37 @@ mod tests {
         assert_eq!((s.pass, s.fail), (19, 3)); // the TAP block, which comes second
     }
 
+    /// Node's spec reporter passes a test's own `#` lines through ahead of its real summary. Why: #2833.
+    #[test]
+    fn a_printed_block_of_either_prefix_before_the_real_summary_does_not_win() {
+        let printed = |p: char| {
+            let keys = ["tests 99", "suites 0", "pass 99", "fail 0", "cancelled 0", "skipped 0", "todo 0", "duration_ms 1"];
+            keys.map(|k| format!("{p} {k}\n")).concat()
+        };
+        for prefix in ['#', 'ℹ'] {
+            for (real, pass) in [(SPEC_REPORTER_OUTPUT, 22), (TAP_REPORTER_OUTPUT, 19)] {
+                let s = parse_node_test_summary(&format!("{}{real}", printed(prefix))).unwrap();
+                assert_eq!(s.pass, pass, "a printed `{prefix}` block won over node's own summary");
+            }
+        }
+    }
+
+    /// Why: #2833.
+    #[test]
+    fn a_printed_coverage_block_of_either_prefix_before_the_real_one_does_not_win() {
+        let real_tap = COVERAGE_OUTPUT.replace('ℹ', "#");
+        for prefix in ['#', 'ℹ'] {
+            let printed = format!("{prefix} start of coverage report\n{prefix} all files | 100.00 |\n{prefix} end of coverage report\n");
+            for real in [COVERAGE_OUTPUT, &real_tap] {
+                assert_eq!(parse_node_line_coverage_pct(&format!("{printed}{real}")), Some(91.82), "a printed `{prefix}` block won");
+            }
+        }
+        let inside = COVERAGE_OUTPUT.replacen("ℹ end of", "# all files | 100.00 |\n# end of coverage report\nℹ end of", 1);
+        assert_eq!(parse_node_line_coverage_pct(&inside), Some(91.82), "the other reporter's rows end no block");
+        let unopened = format!("{COVERAGE_OUTPUT}ℹ all files | 100.00 |\nℹ end of coverage report\n");
+        assert_eq!(parse_node_line_coverage_pct(&unopened), Some(91.82), "an end with no start is no block");
+    }
+
     #[test]
     fn unrecognized_output_format_is_unreadable() {
         assert!(parse_node_test_summary("PASS  22 tests, 0 failures\n").is_none());
@@ -1008,7 +1038,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
-        apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), sandbox.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], true);
@@ -1025,7 +1055,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
-        apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, Some(90.0)).unwrap();
+        apply(run.path(), fixture.path(), sandbox.path(), worked(), Some(90.0)).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], true);
@@ -1047,16 +1077,14 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:same",
-               "fixture":{"baseline_hash":"blake3:same"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         fs::write(
             run.path().join("verify-output.txt"),
             SPEC_REPORTER_OUTPUT.replace("22", "14"),
         )
         .unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), ModelRun { sandbox_changed: Some(false), ..worked() }, None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1072,12 +1100,10 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         fs::write(run.path().join("verify-output.txt"), SPEC_REPORTER_OUTPUT).unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], true);
@@ -1093,9 +1119,7 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         let output = "\
 ℹ tests 16
@@ -1108,7 +1132,7 @@ mod tests {
 ℹ duration_ms 40.0
 ";
         fs::write(run.path().join("verify-output.txt"), output).unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false, "16 total is NOT 16 passing");
@@ -1128,7 +1152,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":6,"provider":"prompt","verify":{"passed":true,"details":"fields 2/2: all match","fields_correct":2,"fields_expected":2,"fields_missed":[]}}"#,
         );
-        let gated = apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        let gated = apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         assert!(gated.is_none(), "a prompt run is not a write-the-tests gate");
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1145,7 +1169,7 @@ mod tests {
         let fixture = TempDir::new().unwrap();
         write_fixture(fixture.path(), 14);
         write_manifest(run.path(), r#"{"schema_version":5,"verify":null}"#);
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert!(v["verify"].is_null());
@@ -1164,7 +1188,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1189,12 +1213,10 @@ mod tests {
         write_package_json(sandbox.path(), "echo ok"); // the tamper
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         fs::write(run.path().join("verify-output.txt"), SPEC_REPORTER_OUTPUT).unwrap();
-        apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), sandbox.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1212,12 +1234,10 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"details":"no passed key at all"}}"#,
+            r#"{"schema_version":5,"verify":{"details":"no passed key at all"}}"#,
         );
         fs::write(run.path().join("verify-output.txt"), SPEC_REPORTER_OUTPUT).unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1234,7 +1254,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":"not-an-object"}"#,
         );
-        let err = apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap_err();
+        let err = apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap_err();
         assert!(err.to_string().contains("not a JSON object"), "got: {err}");
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         assert!(raw.contains(r#""verify":"not-an-object""#));

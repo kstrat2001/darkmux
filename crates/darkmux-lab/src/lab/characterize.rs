@@ -28,6 +28,7 @@ pub fn characterize(opts: &CharacterizeOpts) -> Result<CharacterizeReport> {
         loop_override: None,
         // Never injects engagement context. Why: #1004.
         inject_context: None,
+        loop_caps: Vec::new(),
     };
     let outcomes = lab_run(run_opts)?;
     Ok(CharacterizeReport {
@@ -150,6 +151,7 @@ mod tests {
             run_dir: std::path::PathBuf::new(),
             ok,
             verify_passed,
+            sandbox_changed: None,
             duration_ms: secs * 1000,
             notes: vec!["provider=stub".into()],
             provider_error: None,

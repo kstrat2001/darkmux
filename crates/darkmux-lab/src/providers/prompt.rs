@@ -178,6 +178,7 @@ pub(crate) fn finish_run(f: &FinishInputs<'_>, d: &Dispatched) -> Result<RunResu
         verify,
         error: d.error(),
         placement: None,
+        sandbox_changed: None,
     })
 }
 

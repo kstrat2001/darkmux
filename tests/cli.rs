@@ -12454,7 +12454,40 @@ fn lab_loop_every_flag_reaches_the_loop_config_in_order() {
     assert_eq!(report["verdict"], "failed", "{stdout}");
     assert_eq!(report["verify_passed"], serde_json::Value::Null, "{stdout}");
     assert!(report["run_id"].as_str().unwrap().starts_with("labchar-stub-"), "{stdout}");
+    // `lab submit` refuses a run by this mark. Why: #3775.
+    let manifest = lab.home.path().join("lab").join(report["run_id"].as_str().unwrap()).join("manifest.json");
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    assert_eq!(
+        manifest["loop_changes"],
+        serde_json::json!([
+            "max-turns", "max-tokens", "timeout", "compact-threshold-tokens", "compact-threshold-ratio",
+            "compact-strategy", "bail-after-compactions", "context-window",
+        ])
+    );
     assert_eq!(out.status.code(), Some(1), "{stderr}");
+}
+
+/// Said before any model call, so a batch is not spent on runs that cannot be shared. Why: #3775.
+#[test]
+fn lab_run_warns_when_the_evals_folder_could_not_be_shared() {
+    let stub = RespondingStubServer::start();
+    let lab = LabStub::new(&stub);
+    let eval = lab.home.path().join("eval-fx");
+    fs::create_dir_all(eval.join("eval/workloads")).unwrap();
+    fs::write(eval.join(".fixture.json"), r#"{"name":"x","satisfies":"x@1","eval_dir":"eval"}"#).unwrap();
+    let doc = r#"{"workload":{"id":"x","provider":"prompt","role":"pr-reviewer","prompt":"say ack","requires_fixture":"x@1"}}"#;
+    fs::write(eval.join("eval/workloads/x.json"), doc).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&eval).status().unwrap().success());
+    lab.cmd().args(["lab", "fixture", "register"]).arg(&eval).assert().success();
+    let run = |quiet: &[&str]| {
+        let args = ["lab", "run", "x", "--profile", "stub", "--profiles-file", lab.profiles()];
+        out_text(&lab.cmd().args(args).args(quiet).output().unwrap())
+    };
+    let (stdout, stderr) = run(&[]);
+    let warned = "the eval's folder has uncommitted changes: runs from it cannot be shared with `darkmux lab submit`";
+    assert!(stderr.contains(warned), "{stdout}{stderr}");
+    assert_eq!(lab.run_ids().len(), 1, "a warning, never a refusal: {stdout}{stderr}");
+    assert!(!run(&["-q"]).1.contains(warned), "-q prints no warnings");
 }
 
 #[test]

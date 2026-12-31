@@ -974,6 +974,7 @@ impl WorkloadProvider for ToolBenchProvider {
             verify: Some(trials_verdict(&trial_refs, &scores_path)),
             error: None,
             placement: None,
+            sandbox_changed: None,
         })
     }
 

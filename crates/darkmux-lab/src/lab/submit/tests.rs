@@ -241,6 +241,20 @@ fn refusals_name_why() {
     assert!(!passed_from(&failed));
 }
 
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_run_the_loop_verb_changed_is_refused_by_what_it_changed() {
+    let b = bench();
+    let run = b.run("r1", "darkmux:m1", json!({"loop_changes": ["injected context", "context-window"]}));
+    let err = format!("{:#}", b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap_err());
+    assert!(err.contains("r1: `darkmux lab loop` changed its injected context, context-window"), "{err}");
+    assert!(err.contains("Run it with `darkmux lab run`"), "{err}");
+    let m = |v: Value| loop_changed(&json!({"loop_changes": v}));
+    assert_eq!((loop_changed(&json!({})), m(Value::Null), m(json!([]))), (None, None, None));
+    assert!(m(json!("odd")).is_some(), "a mark it cannot read is still a mark");
+}
+
 #[test]
 fn the_commit_is_the_one_checked_out_through_the_runs() {
     let a = "a".repeat(40);
@@ -385,16 +399,16 @@ fn a_word_boundary_is_ascii_as_in_javascript() {
 
 use darkmux_profiles::engine::ModelProvenance;
 
-struct Bench {
-    root: tempfile::TempDir,
-    fixture: PathBuf,
-    flows: PathBuf,
+pub(super) struct Bench {
+    pub(super) root: tempfile::TempDir,
+    pub(super) fixture: PathBuf,
+    pub(super) flows: PathBuf,
     weights: PathBuf,
     /// A minute from now, so the fixture commit and the weights are older.
-    start: u64,
+    pub(super) start: u64,
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -408,23 +422,24 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
 
-fn bench() -> Bench {
+pub(super) fn bench() -> Bench {
     bench_with(&[])
 }
 
-fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
+pub(super) fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("fixture");
     std::fs::create_dir(&fixture).unwrap();
     git(&fixture, &["init", "-q"]);
     std::fs::write(
         fixture.join(".fixture.json"),
-        r#"{"name":"pepper-grinder","version":2.0,"satisfies":"pg@2.0","eval_dir":"eval"}"#,
+        r#"{"name":"pepper-grinder","version":"2.0","satisfies":"pg@2.0","eval_dir":"eval"}"#,
     )
     .unwrap();
     std::fs::create_dir_all(fixture.join("eval/workloads")).unwrap();
     std::fs::write(fixture.join("eval/workloads/pg.json"), WORKLOAD_DOC).unwrap();
     for (path, text) in docs {
+        std::fs::create_dir_all(fixture.join(path).parent().unwrap()).unwrap();
         std::fs::write(fixture.join(path), text).unwrap();
     }
     git(&fixture, &["add", "."]);
@@ -443,7 +458,27 @@ fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
 }
 
 impl Bench {
-    fn run(&self, name: &str, model: &str, extra: Value) -> String {
+    /// Of the clone a run would work in, as `lab run` takes it.
+    fn cloned_hash(&self) -> String {
+        let clone = self.root.path().join("clone");
+        let _ = std::fs::remove_dir_all(&clone);
+        self.clone_to(&clone);
+        crate::lab::sandbox_hash::hash_sandbox_dir(&clone).unwrap()
+    }
+
+    pub(super) fn clone_to(&self, at: &Path) {
+        let left_out = [crate::lab::artifact_dirs::RUN_ARTIFACT_DIRS, &["eval"]].concat();
+        crate::lab::cow_clone::cow_clone_dir_excluding(&self.fixture, at, &left_out).unwrap();
+    }
+
+    /// What a run of `doc` at this checkout records.
+    pub(super) fn fixture_record(&self, path: &str, doc: &[u8]) -> Value {
+        json!({"source_path": self.fixture.display().to_string(),
+            "baseline_hash": self.cloned_hash(),
+            "eval_dir": "eval", "workload_path": path, "workload_sha256": sha256::hex(doc), "eval_inputs": {}})
+    }
+
+    pub(super) fn run(&self, name: &str, model: &str, extra: Value) -> String {
         let dir = self.root.path().join("runs").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let trajectory = [
@@ -455,8 +490,7 @@ impl Bench {
         let mut manifest = json!({
             "ok": true, "session_id": name, "profile": "p",
             "verify": {"passed": true, "details": "ok"},
-            "fixture": {"source_path": self.fixture.display().to_string(), "baseline_hash": "b",
-                "eval_dir": "eval", "workload_path": "eval/workloads/pg.json", "workload_sha256": sha256::hex(WORKLOAD_DOC)},
+            "fixture": self.fixture_record("eval/workloads/pg.json", WORKLOAD_DOC),
         });
         for (k, v) in extra.as_object().unwrap() {
             manifest[k] = v.clone();
@@ -465,7 +499,7 @@ impl Bench {
         dir.display().to_string()
     }
 
-    fn provenance(&self) -> ModelProvenance {
+    pub(super) fn provenance(&self) -> ModelProvenance {
         ModelProvenance {
             backend: Some("MLX".into()),
             quant: Some("4bit".into()),
@@ -476,7 +510,7 @@ impl Bench {
     }
 
     /// An Asahi machine where everything was in place before the runs.
-    fn machine(&self, provenance: Option<ModelProvenance>) -> Machine {
+    pub(super) fn machine(&self, provenance: Option<ModelProvenance>) -> Machine {
         Machine {
             chip: "Apple M2".into(),
             ram_gb: Some(8),
@@ -494,7 +528,7 @@ impl Bench {
         }
     }
 
-    fn gather(&self, machine: &Machine, runs: &[String], stated: &Stated) -> Result<(Built, Vec<String>)> {
+    pub(super) fn gather(&self, machine: &Machine, runs: &[String], stated: &Stated) -> Result<(Built, Vec<String>)> {
         let mut said = Vec::new();
         let built = gather_on(machine, runs, stated, &self.flows, &mut |s| said.push(s.to_string()))?;
         Ok((built, said))
@@ -511,7 +545,7 @@ fn gather_reads_the_runs_the_fixture_and_the_machine() {
     ];
     let (built, said) = b.gather(&b.machine(Some(b.provenance())), &runs, &Stated::default()).unwrap();
     let sha = git(&b.fixture, &["rev-parse", "HEAD"]);
-    assert_eq!(built.fixture, format!("kstrat2001/pepper-grinder@{} (pepper-grinder 2)", &sha[..7]));
+    assert_eq!(built.fixture, format!("kstrat2001/pepper-grinder@{} (pepper-grinder 2.0)", &sha[..7]));
     assert_eq!(built.bundle["fixture"]["commitSha"], sha);
     assert_eq!(said.len(), 1, "one model's weights are hashed once: {said:?}");
     let r1 = &built.bundle["runs"][0];
@@ -671,8 +705,6 @@ fn gather_refuses_what_it_cannot_share() {
 
     let other = b.run("other", "darkmux:m1", json!({"fixture": {"source_path": "/elsewhere", "baseline_hash": "b"}}));
     assert!(err(&[r1.clone(), other], &Stated::default()).contains("one fixture checkout at a time"));
-    let rebased = b.run("rebased", "darkmux:m1", json!({"fixture": {"source_path": b.fixture.display().to_string(), "baseline_hash": "c"}}));
-    assert!(err(&[r1.clone(), rebased], &Stated::default()).contains("different fixture contents"));
     let m2 = b.run("m2", "darkmux:m2", json!({}));
     let e = err(&[r1.clone(), m2], &Stated { quant: Some("4bit".into()), ..Default::default() });
     assert!(e.contains("describe one model; these runs used m1, m2"), "{e}");
@@ -755,7 +787,9 @@ fn a_fixture_checkout_that_cannot_say_what_ran_is_refused() {
     let _ = git(&b.fixture, &["commit", "-qm", "gone"]);
     let gone = git(&b.fixture, &["rev-parse", "HEAD"]);
     assert!(fixture_at(&b.fixture, &[], Some(&gone)).unwrap_err().to_string().contains("has no .fixture.json at"));
-    assert!(fixture_at(&b.root.path().join("not-a-checkout"), &[], Some(&head)).unwrap_err().to_string().contains("not a git checkout"));
+    let plain = b.root.path().join("not-a-checkout");
+    std::fs::create_dir(&plain).unwrap();
+    assert!(fixture_at(&plain, &[], Some(&head)).unwrap_err().to_string().contains("not a git checkout"));
 }
 
 #[test]
@@ -903,8 +937,7 @@ fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
     let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"reply":{"asks":["Say what you did."]}}}}}"#;
     let b = bench_with(&[("eval/workloads/graded.json", doc)]);
     let graded_doc = |verify: Value| {
-        json!({"verify": verify, "fixture": {"source_path": b.fixture.display().to_string(), "baseline_hash": "b",
-            "eval_dir": "eval", "workload_path": "eval/workloads/graded.json", "workload_sha256": sha256::hex(doc)}})
+        json!({"verify": verify, "fixture": b.fixture_record("eval/workloads/graded.json", doc)})
     };
     let ungraded = b.run("ungraded", "darkmux:m1", graded_doc(json!({"passed": true, "details": "raw ok"})));
     let err = b.gather(&b.machine(Some(b.provenance())), &[ungraded], &Stated::default()).unwrap_err().to_string();
@@ -930,6 +963,15 @@ fn a_graded_workloads_run_needs_its_grade() {
     let graded = json!({"verify": {"passed": false, "grade": {"passed": false, "checks": []}}});
     assert_eq!(ungraded_refusal(graded_doc, &ungraded), Some("declares a grader, but it was not graded"));
     assert_eq!(ungraded_refusal(graded_doc, &graded), None);
+    let criteria = |ids: &[&str]| json!({"verify": {"passed": true, "grade": {"passed": true, "checks": [],
+        "criteria": ids.iter().map(|id| json!({"id": id, "passed": true})).collect::<Vec<_>>()}}});
+    let declares = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"a"},{"id":"b"}]}}}}"#;
+    let other = Some("was graded by another version of its grader: the grade's criteria are not the ones it declares. \
+        Run it again from a clean clone of the eval and share that run");
+    assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"])), other, "a grader that declares none");
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a"])), other);
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"])), None);
+    assert_eq!(ungraded_refusal(declares, &graded), None, "a result that broke the suite has no criteria");
     for doc in [&br#"{"workload":{"id":"pg"}}"#[..], br#"{"workload":{"id":"pg","verify":{"grade":null}}}"#] {
         assert_eq!(ungraded_refusal(doc, &ungraded), None, "{}", String::from_utf8_lossy(doc));
     }
@@ -1550,10 +1592,8 @@ const DOCKER_DOC: &[u8] = br#"{"workload":{"id":"pg-docker","image":"node:24@sha
 
 impl Bench {
     fn docker_run(&self, name: &str, extra: Value) -> String {
-        let fixture = json!({"source_path": self.fixture.display().to_string(), "baseline_hash": "b", "eval_dir": "eval",
-            "workload_path": "eval/workloads/pg-docker.json", "workload_sha256": sha256::hex(DOCKER_DOC)});
         let mut extra = extra;
-        extra["fixture"] = fixture;
+        extra["fixture"] = self.fixture_record("eval/workloads/pg-docker.json", DOCKER_DOC);
         self.run(name, "darkmux:m1", extra)
     }
 }
@@ -1624,8 +1664,9 @@ fn a_criterion_not_graded_is_shared_as_not_passed_and_said() {
 /// Why: #3994.
 #[test]
 fn sharing_a_run_with_ungraded_criteria_says_so() {
-    let b = bench();
-    let run = b.run("r1", "darkmux:m1", json!({"isolation": {"sandbox": "seatbelt", "tests": "seatbelt"},
+    let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"raw-body"}]}}}}"#;
+    let b = bench_with(&[("eval/workloads/graded.json", doc)]);
+    let run = b.run("r1", "darkmux:m1", json!({"fixture": b.fixture_record("eval/workloads/graded.json", doc), "isolation": {"sandbox": "seatbelt", "tests": "seatbelt"},
         "verify": {"passed": false, "details": "d", "grade": {"passed": false, "checks": [], "ran_in": "seatbelt",
             "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}]}}}));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();

@@ -35,6 +35,21 @@ impl EvalRole {
     pub(crate) fn source(&self) -> RoleInputSource {
         self.source
     }
+
+    pub(crate) fn files(&self, eval_dir: &str) -> Vec<(String, String)> {
+        let hashes = [sha256_hex(self.json.as_bytes()), sha256_hex(self.md.as_bytes())];
+        role_file_paths(self.source, eval_dir, &self.role.id).into_iter().flatten().zip(hashes).collect()
+    }
+}
+
+/// `<id>.json`, then `<id>.md`, in the fixture. `None` when the role came from no eval file. Why: #3775.
+pub fn role_file_paths(source: RoleInputSource, eval_dir: &str, role_id: &str) -> Option<[String; 2]> {
+    let dir = match source {
+        RoleInputSource::Eval => format!("{eval_dir}/roles"),
+        RoleInputSource::LegacyRoot => "roles".to_string(),
+        RoleInputSource::Builtin | RoleInputSource::Unknown => return None,
+    };
+    Some(["json", "md"].map(|ext| format!("{dir}/{role_id}.{ext}")))
 }
 
 /// (#3363) The eval's fixture schema decides the layout, not darkmux's version, so every older eval keeps running.

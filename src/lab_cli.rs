@@ -114,6 +114,7 @@ fn cmd_lab_run_dispatch(
             quiet,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
     })?;
     if !quiet {
@@ -229,6 +230,7 @@ mod tests {
             run_dir: std::path::PathBuf::new(),
             ok: true,
             verify_passed: Some(false),
+            sandbox_changed: None,
             duration_ms: 0,
             notes,
             provider_error: None,

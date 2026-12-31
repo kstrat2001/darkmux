@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// The same lists the clone and the delta view use, so the three cannot drift. Why: #609.
-fn default_excludes() -> Vec<&'static str> {
+pub(crate) fn default_excludes() -> Vec<&'static str> {
     use crate::lab::artifact_dirs::{HASH_ONLY_EXCLUDES, RUN_ARTIFACT_DIRS};
     RUN_ARTIFACT_DIRS
         .iter()
@@ -29,6 +29,47 @@ pub(crate) fn hash_fixture_dir(fixture_dir: &Path) -> Result<String> {
     hash_dir_skipping(fixture_dir, &default_excludes(), eval_dir.as_deref())
 }
 
+/// Only a real `.DS_Store`: a text file under that name could carry a hint to the model. Why: #3775.
+pub(crate) fn is_finder_file(name: &str, raw: &[u8]) -> bool {
+    name == ".DS_Store" && raw.starts_with(b"\0\0\0\x01Bud1")
+}
+
+pub(crate) fn is_finder_at(root: &Path, rel: &Path) -> bool {
+    rel.file_name().and_then(|n| n.to_str()).filter(|n| *n == ".DS_Store").is_some_and(|name| {
+        std::fs::read(root.join(rel)).is_ok_and(|raw| is_finder_file(name, &raw))
+    })
+}
+
+/// Whether `fixture` is what hashed to `baseline`, apart from the Finder's files: as `kept`, the run's own sandbox,
+/// has them, or none. Why: #3775.
+pub(crate) fn is_same_start(fixture: &Path, kept: &Path, baseline: &str) -> Result<bool> {
+    Ok(hash_fixture_dir(fixture)? == baseline || hashes_without_finders(fixture, kept)?.iter().any(|h| h == baseline))
+}
+
+fn hashes_without_finders(fixture: &Path, kept: &Path) -> Result<[String; 2]> {
+    let (mut alone, mut as_kept) = without_finders(fixture, kept)?;
+    Ok([hash_files(&mut alone)?, hash_files(&mut as_kept)?])
+}
+
+/// `fixture`'s files without the Finder's, alone and beside those of `kept`.
+fn without_finders<'a>(fixture: &'a Path, kept: &'a Path) -> Result<(Vec<Hashed<'a>>, Vec<Hashed<'a>>)> {
+    let eval_dir = crate::lab::fixture::eval_dir_of(fixture);
+    let mut files = files_of(fixture, &default_excludes(), eval_dir.as_deref())?;
+    files.retain(|f| !f.is_finders());
+    let mut as_kept = files_of(kept, &default_excludes(), None)?;
+    as_kept.retain(Hashed::is_finders);
+    as_kept.extend(files.iter().cloned());
+    Ok((files, as_kept))
+}
+
+/// The files the hash covers, as `/`-separated paths. An unreadable name is left out.
+pub(crate) fn hashed_files(dir: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    collect_files(dir, dir, &default_excludes(), &mut files)?;
+    files.sort();
+    Ok(files.iter().filter_map(|(rel, _)| rel.to_str().map(str::to_string)).collect())
+}
+
 fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) -> Result<String> {
     if !sandbox_dir.exists() {
         return Err(anyhow::anyhow!(
@@ -43,23 +84,45 @@ fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) 
         ));
     }
 
-    let mut files = Vec::new();
-    collect_files(sandbox_dir, sandbox_dir, excludes, &mut files)?;
-    if let Some(skip) = skip {
-        files.retain(|(rel, _)| !rel.starts_with(skip));
-    }
-    files.sort();
+    hash_files(&mut files_of(sandbox_dir, excludes, skip)?)
+}
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Hashed<'a> {
+    rel: PathBuf,
+    kind: EntryKind,
+    root: &'a Path,
+}
+
+impl Hashed<'_> {
+    fn at(&self) -> PathBuf {
+        self.root.join(&self.rel)
+    }
+
+    fn is_finders(&self) -> bool {
+        is_finder_at(self.root, &self.rel)
+    }
+}
+
+fn files_of<'a>(root: &'a Path, excludes: &[&str], skip: Option<&str>) -> Result<Vec<Hashed<'a>>> {
+    let mut files = Vec::new();
+    collect_files(root, root, excludes, &mut files)?;
+    files.retain(|(rel, _)| !skip.is_some_and(|skip| rel.starts_with(skip)));
+    Ok(files.into_iter().map(|(rel, kind)| Hashed { rel, kind, root }).collect())
+}
+
+fn hash_files(files: &mut [Hashed]) -> Result<String> {
+    files.sort();
     let mut hasher = blake3::Hasher::new();
-    for (rel_path, kind) in &files {
+    for file in files.iter() {
         // Length-prefixed so (foo, "bar") and (foob, "ar") differ; raw bytes so a non-UTF-8 name never collapses to
         // U+FFFD. Why: #494.
-        let path_bytes = os_path_bytes(rel_path);
+        let path_bytes = os_path_bytes(&file.rel);
         hasher.update(&(path_bytes.len() as u64).to_le_bytes());
         hasher.update(&path_bytes);
 
-        let abs = sandbox_dir.join(rel_path);
-        match kind {
+        let abs = file.at();
+        match file.kind {
             EntryKind::File => {
                 let content = std::fs::read(&abs)
                     .with_context(|| format!("reading {}", abs.display()))?;
@@ -95,7 +158,7 @@ fn os_path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(p.to_string_lossy().into_owned().into_bytes())
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryKind {
     File,
     Symlink,

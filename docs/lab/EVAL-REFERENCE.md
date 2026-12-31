@@ -129,10 +129,14 @@ For a write-the-tests workload, "the suite still passes" says very little on its
 zero edits passes it too. A fixture that declares `baseline.test_count` turns on the work gate (run manifest
 `schema_version` 6), which reports `passed: true` only when:
 
-- the sandbox actually changed;
+- the model changed the sandbox. darkmux hashes it after its own setup (`setupContent`, `sandboxSeed`) and
+  again before the verify command, so what either of them writes is not counted as the model's work;
 - the suite now has more **passing** tests than the declared baseline. More tests is not enough: a model
   that neuters its own failing test with `.skip` or `.todo` gets no credit for it;
 - the verify command itself is unaltered from the fixture's.
+
+The passing count is read from the last complete summary `node --test` printed. A summary-shaped block that
+a test prints earlier in the output, or to stderr, is not read.
 
 `manifest.verify` then carries a `work_gate` evidence block beside `{passed, details}`: `tests_total`,
 `tests_passed`, `tests_added`, `tests_failed`, `tests_skipped`, `tests_todo`, `sandbox_changed`,
@@ -162,6 +166,10 @@ pepper-grinder's, whose untouched suite already passes (14 tests).
 | `style` | New test files contain what the prompt asks for. In pepper-grinder: `node:test`, `node:assert/strict`, `describe` and `it`. |
 | `behaviors` | The run's tests go red for every planted bug and stay green on edits that change no behavior ([below](#planted-bugs-and-harmless-edits)). |
 | `reply_required` | The run ended with a final reply. Its content is not graded. |
+
+The grader's run counts every test it ran, an eval's hidden checks included. An eval with hidden checks
+should not declare `suite.more_than_baseline`, which would count them as added tests. The `tests_added` a
+run records comes from the run's own verify command, which never sees hidden checks.
 
 **Skipped and `todo` tests.** A test the report marks skipped counts as skipped even when it also reports a
 failure, as a failing `todo` does in Node: it is neither a failure nor a pass, and on its own it does not
@@ -218,6 +226,8 @@ A criterion is graded:
 The grader records each one under `verify.grade.criteria` as met, missed or not graded
 (`"not_graded": true`, with `passed` false). One that depends on planted bugs is not graded when the bugs
 could not be, unless a test it names already failed.
+One that names tests is not graded when the suite ends red but its report names no failing test (a throwing
+`after` hook, for example): the report then cannot say which test failed.
 
 `lab submit` shares the criteria (bundle format 6), and the evals site shows which a run missed, each linked
 to its anchor at the eval's commit. The site cannot say "not graded" yet, so it shows such a criterion as
@@ -227,18 +237,30 @@ A criteria list the grader cannot grade (an undeclared or ungraded criterion, an
 its file exactly once) is refused before any model loads, naming every problem, and again when a run is
 graded.
 
-To add criteria to runs shared before the eval declared any, grade each kept run again with
-`darkmux lab grade <run> --record` and share it again.
+Criteria are part of the workload, so adding them to an eval makes a new version of it. Runs shared before
+stay as they were graded; run the eval again for results that carry the criteria.
+
+The grader reads the eval's folder itself, so do not edit it while a run goes on. When the files the model was
+given changed in the meantime (`node_modules` counts, the Finder's `.DS_Store` does not), the run is recorded as not graded, with the reason, and `lab submit` refuses it.
+The kept run can still be graded from a checkout at its commit, as the next section shows.
 
 ## Grading a kept run again
 
 `darkmux lab grade <run>...` grades kept runs again without re-running them, against the fixture content
 each run started from: the checkout must hash to the run's `baseline_hash`. When it has moved on, pass a
-checkout at the run's commit with `--fixture`.
+checkout at the run's commit with `--fixture`. An eval passed that way brings its own workload and grader, so
+the grade is by that commit's grader, not by the one registered now. `baseline_hash` leaves `node_modules` out,
+but the scope check reads it: when the run started with one, the checkout needs the same one, or the difference
+counts as the model's.
 
 `--record` writes the result into the run's manifest. It is refused, before anything is graded, when the
 grade could not be shown to be this run's:
 
+- **The workload is not the one the run was made with** (its hash is not the run's
+  `fixture.workload_sha256`). The grader is part of the workload, so a grade by a changed one is not this
+  run's. When you fix a grader, that is a new version of the eval: commit it, raise its version and run it
+  again. To record a grade by the run's own grader, check the eval out at the run's commit in a folder of its
+  own and pass that folder with `--fixture`.
 - **The run recorded no placement for its tests** (a run from before darkmux 5.11). No grade recorded now
   could be shown to have run where its tests did, so `lab submit` would refuse it.
 - **The current `runtime.sandbox` and `runtime.tests_on_host` would grade somewhere else** than where the
@@ -266,9 +288,15 @@ and zfs) and falls back to a deep copy everywhere else.
 
 - `fixture.baseline_hash`: the source state before the run, captured at clone time, without the `eval_dir`.
   It proves two runs started from the same place.
-- `final_hash`: the sandbox state after the dispatch, without the same built-in excludes as
-  [the registry's hash](#the-fixture-manifest-fixturejson). Two runs with the same `final_hash` left
-  bitwise-identical output.
+- `final_hash`: the sandbox as it was kept, after the dispatch and the verify command, without the same
+  built-in excludes as [the registry's hash](#the-fixture-manifest-fixturejson). Two runs with the same
+  `final_hash` left bitwise-identical output. Do not compare it with `baseline_hash` to tell whether the
+  model did anything: `verify.work_gate.sandbox_changed` says that.
+
+**What the run read from the eval's folder.** `baseline_hash` leaves the `eval_dir` out, so
+`fixture.eval_inputs` lists every other file the run read there, each with the hash of what was read: the
+role's `.json` and `.md`, a `coding-task` workload's `promptFile` and its `sandboxSeed` folder. The workload
+itself is `fixture.workload_sha256`. A run started by an older darkmux has no `eval_inputs`.
 
 **The role.** Each dispatch's `dispatch.start` record carries a `role` block:
 
@@ -283,6 +311,53 @@ stream, with no flag and no sidecar file (#557). Sources include `lms`, `host`, 
 `compaction`, `detector`, `thermal` and `battery`.
 
 **Derived numbers.** `darkmux run stats <run> --json` prints the full `RunStats` record.
+
+## What `lab submit` proves
+
+A result on the evals site names a commit of the eval. `lab submit` reads that commit from git, never from
+the checkout as it is now, and refuses each run that did not start from it, naming the run and the reason:
+
+- **The files the model was given.** The run's `baseline_hash` must be the hash of the commit's files. A run
+  with no `baseline_hash` is refused.
+- **The workload**, by `workload_sha256`, and the grade's criteria, which must be the ones it declares. The
+  files are compared as git checks them out, so a checkout with Windows line ends is still the same eval.
+- **The role and whatever else the run read from the eval's folder**, by `eval_inputs`. For a run from before
+  `eval_inputs`, the role's hashes come from its `dispatch.start` record; a run with neither is refused.
+
+A run that `darkmux lab loop` changed, by injecting a mission's context, by its own caps (`--max-turns`,
+`--max-tokens`, `--timeout`) or by its own compaction or context window, is refused too: its manifest lists the
+changes under `loop_changes`. Share a `lab run` instead.
+
+Any uncommitted change refuses every run from that folder. Files that git ignores do not count as a change, but
+they are not in the commit either, so what they do to a run depends on where they are:
+
+| In the eval's folder | What happens |
+|---|---|
+| `.DS_Store`, written by the Finder, whether git ignores it or not | Accepted, and `lab submit` says so when the model could see it. |
+| `node_modules`, and the other folders [the hash](#the-fixture-manifest-fixturejson) leaves out | Accepted, with a note: the hash does not cover them, so check that nothing in them was edited. |
+| Anything else (a log, a build, a `.env`) | Refused, naming the files: the model could read them. Move them out and run again. |
+
+`lab run` warns before the first model call when the eval's folder has uncommitted changes or such files, so
+a batch is not spent on runs that cannot be shared.
+
+The limits of this check:
+
+- It reads what the run recorded on this machine, so it catches a mistake or an edit, not someone who forges a
+  run's own records.
+- File modes are not hashed.
+- A limit on turns, tokens or time that was set through the environment or the config
+  (`DARKMUX_RUNTIME_MAX_TURNS`, `runtime.max_turns`) is not checked, so a run it cut short can be shared. The
+  `bounds` block of the run's `dispatch.start` flow record shows each limit and where it was set; a run whose role
+  has no tools has no such block.
+- An eval that uses git submodules cannot be shared: their files are not in its commit.
+- A run regraded by another version of its grader before darkmux refused that shows only when the two versions
+  declare different criteria. With the same criterion ids it cannot be told from the run's own grade.
+- A tracked file inside a folder the hash leaves out (`lib/coverage/rules.txt`) is compared with the run's kept
+  sandbox, so a run whose model changed that file is refused too. In a `sandboxSeed` folder such a file is not
+  compared at all.
+- On a disk that ignores case, a tracked top-level folder named like a run artifact in another case (`Target`,
+  `Coverage`) is left out of the sandbox but not out of the commit's hash, so runs of that eval are refused.
+  Name the folder something else.
 
 ## The submit bundle
 

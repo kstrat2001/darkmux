@@ -889,6 +889,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         &loaded(None),
         Ok(None),
         None,
+        None,
     )
     .unwrap();
     assert!(untouched.is_none());
@@ -900,6 +901,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         None,
         &loaded(Some(&s)),
         Ok(None),
+        None,
         None,
     )
     .unwrap()
@@ -929,6 +931,32 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         !run_dir.join(WORK_DIR).exists(),
         "the scratch copies are removed"
     );
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_run_whose_fixture_changed_meanwhile_is_not_graded_against_it() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, f) = kept_run(tmp.path(), Some(&kept_spec()), |_| {});
+    let started = files::fingerprint(&f).unwrap();
+    let loaded = crate::workloads::load::load("w", Some(&tmp.path().join("home"))).unwrap();
+    let grade = || {
+        let sandbox = run_dir.join("sandbox");
+        apply(&run_dir, &f, &sandbox, &DispatchEnd::Completed, None, &loaded, Ok(None), None, Some(&started)).unwrap().unwrap()
+    };
+    assert!(grade().passed);
+    write(&f, "test/a.t", "value=2");
+    let got = grade();
+    assert!(!got.passed && got.details.contains("not graded: the eval's folder changed while the run went on"), "{}", got.details);
+    assert!(got.details.contains("--record --fixture"), "{}", got.details);
+    let m: serde_json::Value = serde_json::from_slice(&fs::read(run_dir.join("manifest.json")).unwrap()).unwrap();
+    let mut shared = m.clone();
+    shared["ok"] = true.into();
+    let refused = crate::lab::submit::refusal_for(&shared, &serde_json::json!({"model": "m"}));
+    assert_eq!(refused, Some("it was not graded: its grader did not finish"));
 }
 
 #[test]
@@ -975,6 +1003,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         &loaded,
         Err(anyhow!("boom")),
         None,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -1009,6 +1038,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         Some(&raw),
         &loaded,
         Ok(None),
+        None,
         None,
     )
     .unwrap()
@@ -1078,6 +1108,7 @@ fn apply_with_spec(
         Some(&raw),
         &loaded,
         Ok(None),
+        None,
         None,
     );
     (run_dir, got)
@@ -1776,6 +1807,131 @@ fn a_kept_run_that_cannot_be_graded_is_refused() {
     assert!(format!("{err:#}").contains("declares no verify.grade"), "{err:#}");
 }
 
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_finder_file_that_changed_since_the_run_does_not_stop_a_regrade() {
+    const FINDER: &str = "\0\0\0\x01Bud1";
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, f) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        let hash = |d: &Path| crate::lab::sandbox_hash::hash_sandbox_dir(d).unwrap();
+        let (f, sandbox) = (tmp.path().join("fixture"), tmp.path().join("runs/r1/sandbox"));
+        for d in [&f, &sandbox] {
+            write(d, ".DS_Store", FINDER);
+            write(d, "src/.DS_Store", FINDER);
+        }
+        m["final_hash"] = hash(&sandbox).into();
+        m["fixture"]["baseline_hash"] = hash(&f).into();
+    });
+    let regraded = || regrade_at(&run_dir, None, true).map(|g| g.passed()).map_err(|e| format!("{e:#}"));
+    assert_eq!(regraded(), Ok(true));
+    write(&f, ".DS_Store", &format!("{FINDER}moved"));
+    assert_eq!(regraded(), Ok(true), "changed since");
+    fs::remove_file(f.join(".DS_Store")).unwrap();
+    fs::remove_file(f.join("src/.DS_Store")).unwrap();
+    assert_eq!(regraded(), Ok(true), "a clean clone");
+    write(&f, ".DS_Store", "the bug is on line 3");
+    assert!(regraded().unwrap_err().contains("no longer matches"));
+
+    let (run_dir, f) = kept_run(&tmp.path().join("b"), Some(&kept_spec()), |m| {
+        let sandbox = tmp.path().join("b/runs/r1/sandbox");
+        write(&sandbox, ".DS_Store", FINDER);
+        m["final_hash"] = crate::lab::sandbox_hash::hash_sandbox_dir(&sandbox).unwrap().into();
+    });
+    write(&f, ".DS_Store", FINDER);
+    assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "both browsed only after the start");
+
+    let (run_dir, _) = kept_run(&tmp.path().join("c"), Some(&kept_spec()), |m| {
+        let hash = |d: &Path| crate::lab::sandbox_hash::hash_sandbox_dir(d).unwrap();
+        let (f, sandbox) = (tmp.path().join("c/fixture"), tmp.path().join("c/runs/r1/sandbox"));
+        write(&f, ".DS_Store", FINDER);
+        write(&sandbox, ".DS_Store", &format!("{FINDER}moved"));
+        m["final_hash"] = hash(&sandbox).into();
+        m["fixture"]["baseline_hash"] = hash(&f).into();
+    });
+    assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "only the sandbox was browsed");
+}
+
+/// Why: #3776.
+#[test]
+#[serial_test::serial]
+fn a_grade_by_another_grader_than_the_runs_is_shown_but_never_recorded() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| m["fixture"]["workload_sha256"] = "the run's own".into());
+    let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    let err = format!("{:#}", regrade_at(&run_dir, None, true).err().unwrap());
+    assert!(err.contains("not recorded: the workload and grader installed now are not the ones this run was made with"), "{err}");
+    assert!(err.contains("a new version of the eval") && err.contains("without --record"), "{err}");
+    assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before);
+    assert!(regrade_at(&run_dir, None, false).unwrap().passed());
+}
+
+/// A kept run of an eval that was changed since, and a checkout of the eval as the run had it.
+fn kept_eval_run(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let doc = |spec: &GradeSpec| {
+        serde_json::json!({"workload": {"id": "w", "provider": "coding-task", "prompt": PROMPT, "requires_fixture": "w@1",
+            "verify": {"command": "true", "grade": spec}}})
+        .to_string()
+    };
+    let (f, ran) = (root.join("fixture"), doc(&kept_spec()));
+    write(&f, ".fixture.json", r#"{"name":"w","satisfies":"w@1","eval_dir":"eval"}"#);
+    write(&f, "eval/workloads/w.json", &ran);
+    let (run_dir, f) = kept_run(root, Some(&kept_spec()), |m| {
+        let sandbox = root.join("runs/r1/sandbox");
+        fs::remove_dir_all(sandbox.join("eval")).unwrap();
+        m["final_hash"] = crate::lab::sandbox_hash::hash_sandbox_dir(&sandbox).unwrap().into();
+        m["fixture"]["baseline_hash"] = crate::lab::sandbox_hash::hash_fixture_dir(&root.join("fixture")).unwrap().into();
+        m["fixture"]["workload_sha256"] = crate::lab::submit::sha256::hex(ran.as_bytes()).into();
+    });
+    let checkout = root.join("at-the-runs-commit");
+    crate::lab::cow_clone::cow_clone_dir(&f, &checkout).unwrap();
+    write(&f, "eval/workloads/w.json", &doc(&GradeSpec { scope: None, ..kept_spec() }));
+    let paths = crate::lab::paths::resolve(crate::lab::paths::ResolveScope::ForceUser);
+    let mut registry = crate::lab::registry::LabRegistry::default();
+    registry.register(&f, Some("w".into()), false).unwrap();
+    registry.save(&crate::lab::registry::default_registry_path(&paths)).unwrap();
+    (run_dir, f, checkout)
+}
+
+/// Why: #3776.
+#[test]
+#[serial_test::serial]
+fn the_evals_own_checkout_passed_with_fixture_is_the_grader_that_records() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, changed, checkout) = kept_eval_run(tmp.path());
+    let refused = |fixture: Option<&Path>| format!("{:#}", regrade_at(&run_dir, fixture, true).err().unwrap());
+    let err = refused(None);
+    assert!(err.contains("the workload and grader installed now are not") && err.contains("pass that folder with --fixture"), "{err}");
+    let err = refused(Some(&changed));
+    assert!(err.contains(&format!("the workload and grader in {} are not", changed.display())), "{err}");
+
+    let checks = |g: &Regrade| g.record.checks.iter().any(|c| c.id == "scope");
+    assert!(!checks(&regrade_at(&run_dir, None, false).unwrap()), "the grader installed now has no scope check");
+    let graded = regrade_at(&run_dir, Some(&checkout), true).unwrap();
+    assert!(graded.recorded && graded.passed() && checks(&graded), "{:?}", graded.record);
+
+    write(&checkout, "eval/workloads/w.json", r#"{"workload": {"id": "w", "provider": "coding-task", "requires_fixture": "w@1", "verfy": {}}}"#);
+    let err = format!("{:#}", regrade_at(&run_dir, Some(&checkout), false).err().unwrap());
+    assert!(err.contains("verfy"), "a typo never drops a check: {err}");
+}
+
+#[test]
+fn a_grader_is_the_runs_own_when_its_workload_is() {
+    let manifest = |sha: serde_json::Value| -> RunManifest { serde_json::from_value(serde_json::json!({"fixture": {"workload_sha256": sha}})).unwrap() };
+    let recorded = manifest("a".into());
+    assert_eq!(moved_grader(&recorded, Some("a"), None), None);
+    assert!(moved_grader(&recorded, Some("b"), None).is_some());
+    assert!(moved_grader(&recorded, None, None).is_some(), "a copy outside the eval is not the eval's document");
+    let unrecorded: RunManifest = serde_json::from_str("{}").unwrap();
+    assert_eq!(moved_grader(&unrecorded, Some("b"), None), None, "a workload of no eval records no hash");
+}
+
 /// Why: #3774.
 #[test]
 #[serial_test::serial]
@@ -2024,6 +2180,22 @@ fn a_criterion_is_missed_by_its_own_failing_test_and_ungraded_without_a_report()
     s.suite.as_mut().unwrap().command = "test -e test/c.t || sh run.sh ${REPORT}".into();
     let silent = graded(&s, tmp.path(), &tests);
     assert!(results(&silent).iter().all(|(_, word)| *word == "not graded"), "{silent:?}");
+}
+
+/// Why: #3994.
+#[test]
+fn a_criterion_is_not_graded_by_the_names_in_a_red_report_with_no_failing_test() {
+    for unnamed in ["after-hook nowhere=0", "parent nowhere=0"] {
+        let tmp = TempDir::new().unwrap();
+        let red = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", unnamed)]);
+        assert!(results(&red).iter().all(|(_, word)| *word == "not graded"), "{unnamed}: {red:?}");
+        let why = evidence(&red, "suite");
+        assert!(why.contains("not green: exit 1, 3 passing, 0 failing"), "{why}");
+        assert!(why.contains("names no failing test, so it cannot say which test failed"), "{why}");
+    }
+    let tmp = TempDir::new().unwrap();
+    let named = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
+    assert!(!evidence(&named, "suite").contains("cannot say"), "{named:?}");
 }
 
 /// Why: #3994.

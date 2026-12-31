@@ -83,6 +83,7 @@ mod tests {
                 }),
                 error: None,
                 placement: None,
+                sandbox_changed: None,
             })
         }
         fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {

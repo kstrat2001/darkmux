@@ -18,11 +18,21 @@ pub struct LoopCompactionOverride {
 
 impl LoopCompactionOverride {
     pub fn is_empty(&self) -> bool {
-        self.threshold_tokens.is_none()
-            && self.threshold_ratio.is_none()
-            && self.context_window.is_none()
-            && self.strategy.is_none()
-            && self.bail_after_compactions.is_none()
+        self.changed().is_empty()
+    }
+
+    /// The `lab loop` flags this carries, by name.
+    pub fn changed(&self) -> Vec<&'static str> {
+        [
+            ("compact-threshold-tokens", self.threshold_tokens.is_some()),
+            ("compact-threshold-ratio", self.threshold_ratio.is_some()),
+            ("compact-strategy", self.strategy.is_some()),
+            ("bail-after-compactions", self.bail_after_compactions.is_some()),
+            ("context-window", self.context_window.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect()
     }
 
     pub fn apply(&self, args: &mut darkmux_crew::dispatch::CompactionDispatchArgs) {
@@ -142,7 +152,7 @@ pub struct LoopReport {
     pub escalation: Option<String>,
     /// `None` when the workload declares no verify command.
     pub verify_passed: Option<bool>,
-    /// `None` when either hash is unrecorded.
+    /// By the model, setup and the verify command left out. `None` when it was not hashed. Why: #2833.
     pub sandbox_changed: Option<bool>,
     pub tool_calls: u32,
     pub turns: u32,
@@ -160,6 +170,7 @@ pub fn analyze_run(
     run_id: &str,
     end: &DispatchEnd,
     verify_passed: Option<bool>,
+    sandbox_changed: Option<bool>,
     duration_ms: u128,
     loop_config: Vec<String>,
 ) -> Result<LoopReport> {
@@ -167,7 +178,6 @@ pub fn analyze_run(
     let fold = crate::lab::inspect::checked_run_trajectory(run_dir)?;
     let (detectors, tool_calls) = (fold.detectors, fold.tool_calls());
     let (turns, compactions) = (fold.turns(), fold.compactions());
-    let sandbox_changed = read_sandbox_changed(run_dir);
 
     // An escalation exits non-zero but is not a failure. Why: #3039.
     let verdict = if end.escalation().is_some() {
@@ -267,11 +277,6 @@ fn build_notes(
     notes
 }
 
-fn read_sandbox_changed(run_dir: &Path) -> Option<bool> {
-    let manifest = crate::lab::manifest::RunManifest::read_lenient(run_dir)?;
-    Some(manifest.final_hash_value()? != manifest.baseline_hash()?)
-}
-
 pub fn print_report(report: &LoopReport) {
     println!();
     println!(
@@ -304,7 +309,7 @@ pub fn print_report(report: &LoopReport) {
         match report.sandbox_changed {
             Some(true) => "changed",
             Some(false) => "unchanged",
-            None => "(no baseline hash)",
+            None => "(not hashed)",
         }
     );
     println!("  tool calls:   {}", report.tool_calls);
@@ -350,12 +355,12 @@ mod tests {
     fn an_escalated_dispatch_is_its_own_verdict_not_failed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let end = DispatchEnd::Escalated { reason: "escalation_compaction_reread_loop".into() };
-        let r = analyze_run(tmp.path(), "esc-run", &end, Some(false), 1_000, vec![]).unwrap();
+        let r = analyze_run(tmp.path(), "esc-run", &end, Some(false), None, 1_000, vec![]).unwrap();
         assert_eq!(r.verdict, Verdict::Escalated);
         assert_eq!(r.escalation.as_deref(), Some("escalation_compaction_reread_loop"));
         assert!(!r.dispatch_ok);
         assert!(r.notes.iter().all(|n| !n.contains("did not exit cleanly")), "{:?}", r.notes);
-        let failed = analyze_run(tmp.path(), "f-run", &DispatchEnd::Failed, None, 1_000, vec![]).unwrap();
+        let failed = analyze_run(tmp.path(), "f-run", &DispatchEnd::Failed, None, None, 1_000, vec![]).unwrap();
         assert_eq!(failed.verdict, Verdict::Failed);
         assert_eq!(failed.escalation, None);
     }
@@ -491,13 +496,8 @@ mod tests {
                 r#"{"type":"dispatch.complete"}"#,
             ],
         );
-        fs::write(
-            run.join("manifest.json"),
-            r#"{"final_hash":"blake3:same","fixture":{"baseline_hash":"blake3:same"}}"#,
-        )
-        .unwrap();
         let report =
-            analyze_run(run, "phi4-run", &DispatchEnd::Completed, Some(true), 37_000, vec!["profile=loop-phi4".into()])
+            analyze_run(run, "phi4-run", &DispatchEnd::Completed, Some(true), Some(false), 37_000, vec!["profile=loop-phi4".into()])
                 .unwrap();
         assert_eq!(report.verdict, Verdict::InertFalsePass);
         assert_eq!(report.tool_calls, 0);
@@ -525,15 +525,10 @@ mod tests {
                 r#"{"type":"model.completed","seq":3}"#,
             ],
         );
-        fs::write(
-            run.join("manifest.json"),
-            r#"{"final_hash":"blake3:after","fixture":{"baseline_hash":"blake3:before"}}"#,
-        )
-        .unwrap();
         // Stale numbers that must never be read.
         fs::write(run.join("metrics.json"), r#"{"turns":18,"compactions":9}"#).unwrap();
 
-        let report = analyze_run(run, "struggle-run", &DispatchEnd::Completed, Some(true), 240_000, vec![]).unwrap();
+        let report = analyze_run(run, "struggle-run", &DispatchEnd::Completed, Some(true), Some(true), 240_000, vec![]).unwrap();
         assert_eq!(report.verdict, Verdict::Struggled);
         assert_eq!(report.tool_calls, 2);
         assert_eq!(report.detectors.cycle, 1);
@@ -557,12 +552,7 @@ mod tests {
                 r#"{"type":"tool.completed","ok":true}"#,
             ],
         );
-        fs::write(
-            run.join("manifest.json"),
-            r#"{"final_hash":"blake3:after","fixture":{"baseline_hash":"blake3:before"}}"#,
-        )
-        .unwrap();
-        let report = analyze_run(run, "clean-run", &DispatchEnd::Completed, Some(true), 60_000, vec![]).unwrap();
+        let report = analyze_run(run, "clean-run", &DispatchEnd::Completed, Some(true), Some(true), 60_000, vec![]).unwrap();
         assert_eq!(report.verdict, Verdict::Productive);
         assert_eq!(report.tool_calls, 3);
         assert!(fired_summary(&report.detectors).is_empty());
@@ -572,7 +562,7 @@ mod tests {
     fn analyze_run_missing_trajectory_degrades_to_failed() {
         let tmp = TempDir::new().unwrap();
         let run = tmp.path();
-        let report = analyze_run(run, "dead-run", &DispatchEnd::Failed, None, 1_000, vec![]).unwrap();
+        let report = analyze_run(run, "dead-run", &DispatchEnd::Failed, None, None, 1_000, vec![]).unwrap();
         assert_eq!(report.verdict, Verdict::Failed);
         assert_eq!(report.tool_calls, 0);
         assert_eq!(report.turns, 0);
@@ -591,7 +581,7 @@ mod tests {
                 r#"{"type":"dispatch.cycle.susp"#, // truncated — invalid JSON
             ],
         );
-        let report = analyze_run(run, "partial-run", &DispatchEnd::Completed, None, 5_000, vec![]).unwrap();
+        let report = analyze_run(run, "partial-run", &DispatchEnd::Completed, None, None, 5_000, vec![]).unwrap();
         assert_eq!(report.tool_calls, 1);
         assert_eq!(report.detectors.cycle, 0); // truncated line not counted
     }

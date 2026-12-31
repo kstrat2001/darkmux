@@ -2,6 +2,7 @@
 
 use super::tests::HomeGuard;
 use super::*;
+use crate::lab::loop_report::LoopCompactionOverride;
 use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, VerifyOutcome, WorkloadProvider};
 use std::sync::Mutex;
 use tempfile::TempDir;
@@ -19,6 +20,7 @@ pub(crate) struct Script {
     pub(crate) run_err_on_call: Option<u32>,
     pub(crate) escalation: Option<String>,
     pub(crate) rewrite: Option<(std::path::PathBuf, String)>,
+    pub(crate) sandbox_changed: Option<bool>,
 }
 
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
@@ -90,6 +92,7 @@ impl WorkloadProvider for ScriptedProvider {
             verify: s.verify.map(|passed| VerifyOutcome { passed, details: "scripted".into() }),
             error: if s.ok { None } else { Some("scripted error".into()) },
             placement: None,
+            sandbox_changed: s.sandbox_changed,
         })
     }
     fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
@@ -166,6 +169,7 @@ impl Lab {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
     }
 }
@@ -357,6 +361,7 @@ fn the_exit_gate_fails_on_a_failed_dispatch_or_a_failed_verify_only() {
         run_dir: std::path::PathBuf::new(),
         ok,
         verify_passed,
+        sandbox_changed: None,
         duration_ms: 0,
         notes: vec![],
         provider_error: None,
@@ -545,6 +550,32 @@ fn the_work_gate_overrides_the_raw_verify_and_fails_closed() {
     assert!(o.notes[3].starts_with("verify=fail (verify gate could not be applied: "), "{:?}", o.notes);
 }
 
+/// Why: #2833.
+#[test]
+#[serial_test::serial]
+fn the_gate_and_the_outcome_take_what_the_provider_measured_of_the_models_work() {
+    let lab = Lab::scripted(&["wc"]);
+    let src = lab.source_sandbox("wc");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join(".fixture.json"), r#"{"name":"wc","baseline":{"test_count":1}}"#).unwrap();
+    for (changed, want) in [(Some(false), "no work"), (Some(true), "passing-test count is unreadable"), (None, "could not be hashed")] {
+        script(Script {
+            ok: true,
+            verify: Some(true),
+            write_manifest: true,
+            manifest_verify: Some(serde_json::json!({ "passed": true, "details": "raw" })),
+            sandbox_changed: changed,
+            ..Default::default()
+        });
+        let o = lab.run("wc", 1).unwrap().remove(0);
+        assert_eq!((o.verify_passed, o.sandbox_changed), (Some(false), changed));
+        let m = manifest(&o);
+        assert!(m["verify"]["details"].as_str().unwrap().contains(want), "{m}");
+        assert_eq!(m["verify"]["work_gate"]["sandbox_changed"], serde_json::json!(changed));
+        assert_eq!(m["fixture"]["baseline_hash"], crate::lab::sandbox_hash::hash_fixture_dir(&src).unwrap());
+    }
+}
+
 /// Why: #3039.
 #[test]
 #[serial_test::serial]
@@ -584,10 +615,38 @@ fn an_injected_context_is_prepended_to_the_prompt() {
         quiet: false,
         loop_override: None,
         inject_context: Some("<ctx/>".into()),
+        loop_caps: Vec::new(),
     })
     .unwrap()
     .remove(0);
     assert_eq!(fs::read_to_string(o.run_dir.join("prompt")).unwrap(), "<ctx/>\n\nhi");
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_run_changed_by_the_loop_verb_says_so_in_its_manifest() {
+    let lab = Lab::scripted(&["wl"]);
+    let run = |loop_override, inject_context: Option<&str>, loop_caps: &[&'static str]| {
+        script(Script { ok: true, write_manifest: true, ..Default::default() });
+        let o = lab_run(RunOpts {
+            workload_id: "wl".into(),
+            profile_name: None,
+            runs: 1,
+            config_path: Some(lab.profiles.clone()),
+            quiet: true,
+            loop_override,
+            inject_context: inject_context.map(String::from),
+            loop_caps: loop_caps.to_vec(),
+        });
+        RunManifest::read(&o.unwrap().remove(0).run_dir).unwrap().extras.get("loop_changes").cloned()
+    };
+    assert_eq!(run(None, None, &[]), None);
+    assert_eq!(run(None, Some("  "), &[]), None, "a blank context is never spliced");
+    assert_eq!(run(None, Some("<ctx/>"), &[]), Some(serde_json::json!(["injected context"])));
+    let small = LoopCompactionOverride { context_window: Some(8000), ..Default::default() };
+    assert_eq!(run(Some(small), Some("<ctx/>"), &["max-turns"]), Some(serde_json::json!(["injected context", "max-turns", "context-window"])));
+    assert_eq!(run(None, None, &["max-turns", "timeout"]), Some(serde_json::json!(["max-turns", "timeout"])));
 }
 
 #[test]
@@ -602,6 +661,7 @@ fn an_undefined_profile_is_refused_before_any_run() {
         quiet: true,
         loop_override: None,
         inject_context: None,
+        loop_caps: Vec::new(),
     })
     .unwrap_err();
     assert!(err.to_string().contains("ghost"), "{err}");
@@ -654,6 +714,7 @@ fn run_notes_name_an_unexplained_failure() {
         verify: Some(VerifyOutcome { passed: false, details: "2 failing".into() }),
         error: None,
         placement: None,
+        sandbox_changed: None,
     };
     assert_eq!(run_notes("p", &r), ["provider=p", "wall=61s", "error: unknown", "verify=fail (2 failing)"]);
 }
@@ -735,6 +796,7 @@ fn an_escalated_run_is_counted_and_labeled_as_an_escalation_not_an_error() {
         run_dir: std::path::PathBuf::new(),
         ok: escalation.is_none(),
         verify_passed: None,
+        sandbox_changed: None,
         duration_ms: 0,
         notes: vec![],
         provider_error: None,
@@ -751,6 +813,7 @@ fn an_escalated_run_is_counted_and_labeled_as_an_escalation_not_an_error() {
         verify: None,
         error: Some("runtime exit: dispatching to model".into()),
         placement: None,
+        sandbox_changed: None,
     };
     let notes = run_notes("p", &r);
     assert_eq!(notes[2], "escalated: escalation_compaction_reread_loop");
@@ -766,6 +829,7 @@ fn the_batch_summary_counts_completed_and_errored_runs() {
         run_dir: std::path::PathBuf::new(),
         ok: provider_error.is_none(),
         verify_passed: None,
+        sandbox_changed: None,
         duration_ms: 0,
         notes: vec![],
         provider_error: provider_error.map(str::to_string),
@@ -901,4 +965,128 @@ fn a_batch_on_a_linked_source_copies_it_and_a_dead_link_stops_before_the_provide
     let err = format!("{:#}", lab.run("wlink", 1).unwrap_err());
     assert!(err.contains("is a symlink"), "{err}");
     assert_eq!(SCRIPT_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0, "the provider ran");
+}
+
+/// A `docker` on `PATH` whose `run` is the model at work: `work`, a shell script, sees `$SANDBOX`.
+struct FakeDocker {
+    dir: TempDir,
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl FakeDocker {
+    fn set(work: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+             version) echo 27.0.0 ;;\n\
+             image) echo 'sha256:fake|{version}' ;;\n\
+             run)\n\
+             for a; do case \"$a\" in *:/workspace|*:/workspace:*) SANDBOX=${{a%%:/workspace*}} ;; esac; done\n\
+             {work}\n\
+             echo '{{\"result\":\"stop\",\"final_assistant\":\"ack\"}}' ;;\n\
+             esac\n",
+            log = dir.path().join("log").display(),
+        );
+        darkmux_types::test_isolation::publish_executable(dir.path(), "docker", &script);
+        let path = std::env::var("PATH").unwrap_or_default();
+        let vars = [
+            ("PATH", format!("{}:{path}", dir.path().display())),
+            ("DARKMUX_SANDBOX", "docker".to_string()),
+            ("DARKMUX_TESTS_ON_HOST", "true".to_string()),
+            ("TMPDIR", dir.path().display().to_string()),
+        ];
+        let prev = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+        // SAFETY: every caller holds `#[serial_test::serial]`.
+        vars.iter().for_each(|(k, v)| unsafe { std::env::set_var(k, v) });
+        Self { dir, prev }
+    }
+}
+
+impl Drop for FakeDocker {
+    fn drop(&mut self) {
+        // SAFETY: every caller holds `#[serial_test::serial]`.
+        self.prev.iter().for_each(|(k, v)| unsafe {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        });
+    }
+}
+
+/// One real `coding-task` run of an eval, with no model: `work` sees the run's `$SANDBOX` and the eval's `$EVAL`.
+fn coding_run_of_an_eval(work: &str) -> (RunOutcome, RunManifest) {
+    let root = TempDir::new().unwrap();
+    let eval = root.path().join("eval-fx");
+    let write = |at: &str, text: &str| {
+        fs::create_dir_all(eval.join(at).parent().unwrap()).unwrap();
+        fs::write(eval.join(at), text).unwrap();
+    };
+    write(".fixture.json", r#"{"schema_version":"1.2","name":"x","satisfies":"x@1","eval_dir":"eval"}"#);
+    write("a.txt", "one\n");
+    write(".DS_Store", "\0\0\0\x01Bud1");
+    write("eval/roles/fixer.json", r#"{"id":"fixer","description":"d","skills":[],"tool_palette":{"allow":["edit"],"deny":[]},"escalation_contract":"bail-with-explanation"}"#);
+    write("eval/roles/fixer.md", "Fix it.");
+    write("eval/workloads/task.md", "Say ack.");
+    write("eval/workloads/start/seed.txt", "seeded");
+    write("eval/workloads/x.json", r#"{"workload":{"id":"x","provider":"coding-task","role":"fixer","promptFile":"task.md",
+        "sandboxSeed":"start","requires_fixture":"x@1","verify":{"grade":{"reply":{"asks":["Say ack."],"required":true},"scope":{"asks":["Say ack."],"append_only":[],"may_add":["seed.txt"]}}}}}"#);
+    let port = ack_endpoint();
+    let lab = Lab::new(
+        &format!(
+            r#"{{"default_profile":"stub","profiles":{{"stub":{{"models":[{{"id":"stub-model","n_ctx":32000,"endpoint":"stub"}}]}}}},
+                "endpoints":{{"stub":{{"url":"http://127.0.0.1:{port}"}}}}}}"#
+        ),
+        &[],
+    );
+    let mut registry = crate::lab::registry::LabRegistry::default();
+    registry.register(&eval, Some("x".into()), false).unwrap();
+    registry.save(&crate::lab::registry::default_registry_path(&paths::resolve(ResolveScope::ForceUser))).unwrap();
+    let docker = FakeDocker::set(&format!("EVAL='{}'\n{work}", eval.display()));
+    let outcome = lab.run("x", 1).unwrap().remove(0);
+    let said = || format!("{:?}\n{}", outcome.notes, fs::read_to_string(docker.dir.path().join("log")).unwrap_or_default());
+    let manifest = RunManifest::read(&outcome.run_dir).unwrap_or_else(|e| panic!("{e:#}: {}", said()));
+    assert!(outcome.ok, "{}", said());
+    (outcome, manifest)
+}
+
+/// Why: #3775, #2833.
+#[test]
+#[serial_test::serial]
+fn a_real_coding_run_records_what_it_read_and_whether_the_model_changed_anything() {
+    use crate::lab::submit::sha256;
+    let (idle, manifest) = coding_run_of_an_eval("");
+    assert_eq!(idle.sandbox_changed, Some(false), "darkmux's own setup is not the model's work");
+    let inputs = manifest.fixture.unwrap().extras["eval_inputs"].clone();
+    let mut read: Vec<_> = inputs.as_object().unwrap().keys().cloned().collect();
+    read.sort();
+    assert_eq!(read, ["eval/roles/fixer.json", "eval/roles/fixer.md", "eval/workloads/start", "eval/workloads/task.md"]);
+    assert_eq!(inputs["eval/workloads/task.md"], sha256::hex(b"Say ack."));
+    assert_eq!(inputs["eval/roles/fixer.md"], sha256::hex(b"Fix it."));
+    assert!(inputs["eval/workloads/start"].as_str().unwrap().starts_with("blake3:"));
+
+    let (busy, _) = coding_run_of_an_eval("echo two > \"$SANDBOX/a.txt\"");
+    assert_eq!(busy.sandbox_changed, Some(true), "{:?}", busy.notes);
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn an_eval_edited_while_the_model_works_does_not_grade_the_run() {
+    let evidence = |m: &RunManifest| m.verify_report().unwrap().grade.as_ref().unwrap().checks.iter().map(|c| c.evidence.clone()).collect::<String>();
+    let (kept, manifest) = coding_run_of_an_eval("");
+    assert_eq!(kept.verify_passed, Some(true), "{:?}", evidence(&manifest));
+    for edit in ["echo edited > \"$EVAL/a.txt\"", "mkdir \"$EVAL/node_modules\"; echo 1 > \"$EVAL/node_modules/a.js\"", "echo hint > \"$EVAL/.DS_Store\""] {
+        let (edited, manifest) = coding_run_of_an_eval(edit);
+        assert_eq!(edited.verify_passed, Some(false));
+        assert!(evidence(&manifest).contains("the eval's folder changed while the run went on"), "{edit}: {}", evidence(&manifest));
+    }
+    let (browsed, manifest) = coding_run_of_an_eval("printf '\\0\\0\\0\\001Bud1moved' > \"$EVAL/.DS_Store\"");
+    assert_eq!(browsed.verify_passed, Some(true), "the Finder's own file: {}", evidence(&manifest));
+    let (noted, manifest) = coding_run_of_an_eval("echo n > \"$EVAL/eval/notes.md\"");
+    assert_eq!(noted.verify_passed, Some(true), "the model never sees that folder: {}", evidence(&manifest));
+    let (planted, manifest) = coding_run_of_an_eval("mkdir \"$SANDBOX/node_modules\"; echo 1 > \"$SANDBOX/node_modules/a.js\"");
+    assert_eq!(planted.verify_passed, Some(false));
+    assert!(evidence(&manifest).contains("added node_modules/a.js"), "the model's own: {}", evidence(&manifest));
 }

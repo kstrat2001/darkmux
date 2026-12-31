@@ -134,6 +134,16 @@ pub(crate) struct EvalDocument {
     /// Inside the fixture, with `/` between the parts.
     pub workload_path: String,
     pub workload_sha256: String,
+    /// The eval's other files this batch read, by path in the fixture, hashed as read. Why: #3775.
+    pub inputs: std::collections::BTreeMap<String, String>,
+}
+
+impl EvalDocument {
+    /// A path the document names, as a path in the fixture.
+    pub(crate) fn beside(&self, rel: &str) -> String {
+        let dir = self.workload_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        format!("{dir}/{rel}")
+    }
 }
 
 /// `source` lets the run banner name the tier that won. Why: #2553.
@@ -197,6 +207,9 @@ pub(crate) struct RunResult {
     pub escalation: Option<String>,
     /// Kept so the grader places the suite where the run placed its own tests. Why: #3953.
     pub placement: Option<crate::providers::coding_task::RunPlacement>,
+    /// By the model: what setup and the verify command wrote is not its work. `None` when it was not hashed.
+    /// Why: #2833.
+    pub sandbox_changed: Option<bool>,
 }
 
 impl RunResult {

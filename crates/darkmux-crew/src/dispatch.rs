@@ -104,7 +104,7 @@ pub enum LabInputs {
     Builtin,
 }
 
-pub use crate::role_inputs::EvalRole;
+pub use crate::role_inputs::{role_file_paths, EvalRole};
 
 pub use crate::role_inputs::RoleLayout;
 
@@ -117,6 +117,14 @@ impl LabInputs {
         match self {
             LabInputs::Eval(eval) => eval.source(),
             LabInputs::Builtin => darkmux_flow::payload::RoleInputSource::Builtin,
+        }
+    }
+
+    /// The role files this run took from the eval, as `(path in the fixture, SHA-256)`. Why: #3775.
+    pub fn role_files(&self, eval_dir: &str) -> Vec<(String, String)> {
+        match self {
+            LabInputs::Eval(eval) => eval.files(eval_dir),
+            LabInputs::Builtin => Vec::new(),
         }
     }
 }

@@ -162,6 +162,7 @@ impl WorkloadProvider for CodingTaskProvider {
             }
         };
 
+        let work = ModelWork::begin(sandbox_dir);
         let started = std::time::Instant::now();
         // The profile is the operator's source of truth for compaction. Why: #368.
         let mut compaction = darkmux_crew::dispatch::CompactionDispatchArgs::from_profile(profile);
@@ -209,7 +210,7 @@ impl WorkloadProvider for CodingTaskProvider {
         }
         preserve.disarm();
 
-        let verify_outcome = run_verify_command(verify.as_ref(), run_dir, sandbox_dir)?;
+        let (sandbox_changed, verify_outcome) = work.end_then_verify(verify.as_ref(), run_dir, sandbox_dir)?;
 
         // The agent may claim completion that verify contradicts. Why: #420.
         let final_assistant_text = extract_reply_text(stdout);
@@ -241,17 +242,8 @@ impl WorkloadProvider for CodingTaskProvider {
             }
         }
 
-        // Best-effort provenance of the state the model left. Why: #488.
-        let final_hash = match crate::lab::sandbox_hash::hash_sandbox_dir(sandbox_dir) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                eprintln!(
-                    "darkmux: warn — final_hash for {} skipped: {e}",
-                    sandbox_dir.display()
-                );
-                None
-            }
-        };
+        // The kept sandbox's identity, which a regrade checks: the verify command's own files are in it. Why: #3953.
+        let final_hash = hash_or_warn(sandbox_dir, "final_hash");
         finish_run(
             FinishInputs {
                 loaded,
@@ -262,6 +254,7 @@ impl WorkloadProvider for CodingTaskProvider {
                 duration_ms,
                 sandbox_dir,
                 final_hash,
+                sandbox_changed,
                 refused_artifacts: &refused_artifacts,
                 verify: verify_outcome,
                 test_builds: verify.as_ref().and_then(VerifyPlan::builds),
@@ -333,6 +326,36 @@ impl WorkloadProvider for CodingTaskProvider {
             verify,
             notes,
         })
+    }
+}
+
+/// Best effort: provenance never fails a run. Why: #488.
+fn hash_or_warn(sandbox_dir: &Path, what: &str) -> Option<String> {
+    crate::lab::sandbox_hash::hash_sandbox_dir(sandbox_dir)
+        .map_err(|e| eprintln!("darkmux: warn: {what} for {} skipped: {e}", sandbox_dir.display()))
+        .ok()
+}
+
+/// The sandbox from after setup until before the verify command: only what the model did. Why: #2833.
+struct ModelWork {
+    before: Option<String>,
+}
+
+impl ModelWork {
+    fn begin(sandbox_dir: &Path) -> Self {
+        Self { before: hash_or_warn(sandbox_dir, "the hash before the model's work") }
+    }
+
+    /// Whether the model changed the sandbox, then the verify command's outcome.
+    fn end_then_verify(
+        self,
+        plan: Option<&VerifyPlan>,
+        run_dir: &Path,
+        sandbox_dir: &Path,
+    ) -> Result<(Option<bool>, Option<crate::workloads::types::VerifyOutcome>)> {
+        let after = hash_or_warn(sandbox_dir, "the hash after the model's work");
+        let changed = self.before.zip(after).map(|(before, after)| before != after);
+        Ok((changed, run_verify_command(plan, run_dir, sandbox_dir)?))
     }
 }
 
@@ -458,6 +481,32 @@ pub(crate) fn resolve_prompt(loaded: &LoadedWorkload) -> Result<String> {
         "coding-task workload \"{}\" must define prompt or promptFile",
         loaded.manifest.workload.id
     ))
+}
+
+/// Makes the eval's `promptFile` part of the loaded workload, and hashes it: every run of the batch then gets the
+/// text that was recorded. Why: #3775.
+pub(crate) fn pin_eval_prompt(loaded: &mut LoadedWorkload) -> Result<()> {
+    let w = &loaded.manifest.workload;
+    let (Some(doc), None, Some(rel)) = (&mut loaded.eval_document, &w.prompt, &w.prompt_file) else { return Ok(()) };
+    if w.provider != "coding-task" {
+        return Ok(());
+    }
+    let path = loaded.base_dir.join(rel);
+    let text = fs::read_to_string(&path).with_context(|| format!("reading promptFile at {}", path.display()))?;
+    let hash = crate::lab::submit::sha256::hex(text.as_bytes());
+    doc.inputs.insert(doc.beside(rel), hash);
+    loaded.manifest.workload.prompt = Some(text);
+    loaded.manifest.workload.prompt_file = None;
+    Ok(())
+}
+
+/// The eval folder that setup copies into the sandbox, as `(path in the fixture, hash)`. Why: #3775.
+pub(crate) fn eval_seed(loaded: &LoadedWorkload) -> Option<(String, String)> {
+    let doc = loaded.eval_document.as_ref().filter(|_| loaded.manifest.workload.provider == "coding-task")?;
+    let seed = manifest_seed_path(loaded)?;
+    let dir = loaded.base_dir.join(&seed);
+    let hash = dir.is_dir().then(|| hash_or_warn(&dir, "the hash of the eval's sandboxSeed")).flatten()?;
+    Some((doc.beside(&seed), hash))
 }
 
 /// `coder` by default: a role that denies edit and write contradicts an editing task. Why: #341.
@@ -981,7 +1030,8 @@ fn verify_result(
     };
     match ran {
         Bounded::Finished { success, code, stdout, stderr } => {
-            let output = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+            // Stdout last: the runner's summary is there, and the gate reads the last one. Why: #2833.
+            let output = format!("{}\n{}", String::from_utf8_lossy(&stderr), String::from_utf8_lossy(&stdout));
             let details = if success {
                 "verify command exited 0".into()
             } else {
@@ -1086,6 +1136,7 @@ pub(crate) struct FinishInputs<'a> {
     pub duration_ms: u128,
     pub sandbox_dir: &'a Path,
     pub final_hash: Option<String>,
+    pub sandbox_changed: Option<bool>,
     pub refused_artifacts: &'a [RefusedArtifact],
     pub verify: Option<crate::workloads::types::VerifyOutcome>,
     /// What the verify command got, `None` when none started; the grader adds its suite's. Why: #3861.
@@ -1141,6 +1192,7 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
         verify: f.verify,
         error: d.error(),
         placement: Some(f.placement),
+        sandbox_changed: f.sandbox_changed,
     })
 }
 
@@ -1363,8 +1415,8 @@ mod tests {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
             let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default() };
-            let r = finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement: placed(darkmux_sandbox::BackendKind::Docker) }, &d).unwrap();
-            assert_eq!(r.ok, ok, "case {i}");
+            let r = finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: Some(ok), refused_artifacts: &[], verify: None, test_builds: Default::default(), placement: placed(darkmux_sandbox::BackendKind::Docker) }, &d).unwrap();
+            assert_eq!((r.ok, r.sandbox_changed), (ok, Some(ok)), "case {i}");
             assert_eq!(r.escalation.as_deref(), escalation, "case {i}");
             assert_eq!(r.error.is_some(), errored, "case {i}: an escalation is not an error");
             let manifest: serde_json::Value =
@@ -1421,7 +1473,7 @@ mod tests {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
             let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             let recorded = manifest["isolation"].get("runtimes").cloned();
             let expected = want.then(|| serde_json::json!({"node": "24.22.3"}));
@@ -1448,7 +1500,7 @@ mod tests {
             fs::create_dir_all(&run_dir).unwrap();
             let node = [("node".to_string(), "24.22.3".to_string())].into();
             let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: node };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Some(builds("node", &["22.23.5"])), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Some(builds("node", &["22.23.5"])), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["isolation"].get("default_runtimes").cloned(), want, "declared {declared:?}: {manifest}");
         }
@@ -1465,7 +1517,7 @@ mod tests {
             let run_dir = tmp.path().join(format!("started{i}"));
             fs::create_dir_all(&run_dir).unwrap();
             let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds, placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds, placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["isolation"].get("tests_never_started").and_then(|v| v.as_bool()), want, "case {i}: {manifest}");
         }
@@ -1559,7 +1611,7 @@ mod tests {
             let run_dir = tmp.path().join(format!("img{i}"));
             fs::create_dir_all(&run_dir).unwrap();
             let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
-            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             let recorded = manifest["isolation"].get("image_runtimes").cloned();
             assert_eq!(recorded, want.then(|| serde_json::json!({"node": "22.21.1"})), "case {i}: {manifest}");
@@ -1713,6 +1765,46 @@ mod tests {
         spec.sandbox_seed = Some("custom-seed".into());
         let loaded = make_loaded(spec, tmp.path().to_path_buf());
         assert_eq!(manifest_seed_path(&loaded), Some("custom-seed".into()));
+    }
+
+    /// Why: #3775.
+    #[test]
+    fn what_a_run_reads_beside_the_evals_document_is_hashed_as_read() {
+        use crate::workloads::types::EvalDocument;
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("task.md"), "Fix the bug.").unwrap();
+        fs::create_dir(tmp.path().join("start")).unwrap();
+        fs::write(tmp.path().join("start/a.txt"), "seeded").unwrap();
+        let mut spec = basic_spec();
+        (spec.prompt, spec.prompt_file, spec.sandbox_seed) = (None, Some("task.md".into()), Some("start".into()));
+        let mut loaded = make_loaded(spec.clone(), tmp.path().to_path_buf());
+        pin_eval_prompt(&mut loaded).unwrap();
+        assert_eq!(eval_seed(&loaded), None);
+        assert!(loaded.manifest.workload.prompt_file.is_some(), "a workload of no eval is left as it is");
+
+        loaded.eval_document = Some(EvalDocument {
+            eval_dir: "eval".into(),
+            workload_path: "eval/workloads/w.json".into(),
+            workload_sha256: String::new(),
+            inputs: Default::default(),
+        });
+        pin_eval_prompt(&mut loaded).unwrap();
+        fs::write(tmp.path().join("task.md"), "edited during the batch").unwrap();
+        assert_eq!(resolve_prompt(&loaded).unwrap(), "Fix the bug.", "every run gets the text that was hashed");
+        let inputs = &loaded.eval_document.as_ref().unwrap().inputs;
+        assert_eq!(inputs["eval/workloads/task.md"], crate::lab::submit::sha256::hex(b"Fix the bug."));
+        let hash = crate::lab::sandbox_hash::hash_sandbox_dir(&tmp.path().join("start")).unwrap();
+        assert_eq!(eval_seed(&loaded), Some(("eval/workloads/start".into(), hash)));
+
+        let mut single = loaded.clone();
+        single.manifest.workload.provider = "prompt".into();
+        (single.manifest.workload.prompt, single.manifest.workload.prompt_file) = (None, Some("task.md".into()));
+        pin_eval_prompt(&mut single).unwrap();
+        assert!(single.manifest.workload.prompt_file.is_some(), "a one-call workload reads its prompt from the run's copy");
+        assert_eq!(eval_seed(&single), None);
+
+        fs::remove_dir_all(tmp.path().join("start")).unwrap();
+        assert_eq!(eval_seed(&loaded), None, "setup copies nothing when there is no folder");
     }
 
     /// Why: #341.
@@ -2722,6 +2814,35 @@ mod tests {
         spec
     }
 
+    /// Why: #2833.
+    #[test]
+    fn what_setup_and_the_verify_command_write_is_not_the_models_work() {
+        let tmp = TempDir::new().unwrap();
+        let (run_dir, sandbox) = (tmp.path().join("run"), tmp.path().join("sandbox"));
+        fs::create_dir_all(&sandbox).unwrap();
+        fs::write(sandbox.join("a.txt"), "fixture").unwrap();
+        let hash = |d: &Path| crate::lab::sandbox_hash::hash_sandbox_dir(d).unwrap();
+        let baseline = hash(&sandbox);
+        let mut spec = verify_spec("echo built > out.log");
+        spec.setup_content = [("seeded.txt".to_string(), "by darkmux".to_string())].into();
+        let loaded = make_loaded(spec, tmp.path().to_path_buf());
+        CodingTaskProvider.setup(&loaded, &run_dir, &sandbox).unwrap();
+        let plan = verify_plan(&loaded, &sandbox, |_| Ok(TestRunner::host())).unwrap();
+
+        let idle = ModelWork::begin(&sandbox);
+        let (changed, verify) = idle.end_then_verify(plan.as_ref(), &run_dir, &sandbox).unwrap();
+        assert!(verify.unwrap().passed && sandbox.join("out.log").exists());
+        assert_ne!(hash(&sandbox), baseline, "darkmux and the command did write");
+        assert_eq!(changed, Some(false), "the model wrote nothing");
+
+        let busy = ModelWork::begin(&sandbox);
+        fs::write(sandbox.join("a.txt"), "edited").unwrap();
+        assert_eq!(busy.end_then_verify(plan.as_ref(), &run_dir, &sandbox).unwrap().0, Some(true));
+
+        let gone = ModelWork::begin(&tmp.path().join("missing"));
+        assert_eq!(gone.end_then_verify(None, &run_dir, &sandbox).unwrap().0, None, "unhashed is unknown, never unchanged");
+    }
+
     /// The path holds a space, a quote, `$(...)` and a backtick, as a home folder could. Why: #3846.
     fn an_evil_sandbox(tmp: &Path) -> (PathBuf, PathBuf) {
         let home = tmp.join("Kain's hôme $(touch pwned) `touch pwned2`");
@@ -3054,6 +3175,17 @@ mod tests {
         let spawn = Bounded::SpawnFailed(std::io::Error::other("no sh"));
         assert!(!verify_result(Ok(spawn), "x", &docker_runner).unwrap().0);
         assert!(verify_result(Ok(Bounded::Interrupted), "x", &docker_runner).is_err());
+    }
+
+    /// Node writes its summary to stdout; a test can print one of its own to stderr. Why: #2833.
+    #[test]
+    fn what_a_test_prints_to_stderr_never_follows_the_runners_summary() {
+        let block = |n: u32| format!("ℹ tests {n}\nℹ suites 0\nℹ pass {n}\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1");
+        for (stdout, stderr) in [(block(2), block(99)), (block(2), String::new())] {
+            let ran = Bounded::Finished { success: true, code: Some(0), stdout: stdout.into(), stderr: stderr.into() };
+            let (_, _, output) = verify_result(Ok(ran), "npm test", &TestRunner::host()).unwrap();
+            assert_eq!(crate::lab::verify_gate::parse_node_test_summary(&output).map(|s| s.pass), Some(2), "{output}");
+        }
     }
 
     /// Why: #906.

@@ -115,6 +115,7 @@ darkmux lab run pepper-grinder</code></pre>
     <h3>Grade a kept run again</h3>
     <pre><code>darkmux lab grade &lt;run&gt; [&lt;run&gt;...]     <span class="comment"># prints each check; the model does not run again</span>
 darkmux lab grade &lt;run&gt; --record       <span class="comment"># also write the result into the run's manifest</span></code></pre>
+    <p><code>--record</code> needs the workload the run was made with. A changed grader is a new version of the eval, so its grade is shown but never recorded on an old run: run the eval again. To record a grade by the run's own grader, check the eval out at the run's commit in a folder of its own and pass that folder with <code>--fixture</code>.</p>
     <p>The grade runs against the fixture content the run started from. If the checkout has moved on, <code>lab grade</code> refuses (<code>no longer matches what this run started from</code>): check out the fixture at the run's commit and pass it with <code>--fixture</code>.</p>
     <p><code>--record</code> is also refused when darkmux can't show that the grade ran where the run's tests did:</p>
     <ul>

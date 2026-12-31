@@ -155,6 +155,7 @@ fn lab_run_refuses_an_unknown_key_before_minting() {
         quiet: true,
         loop_override: None,
         inject_context: None,
+        loop_caps: Vec::new(),
     })
     .unwrap_err()
     .to_string();
@@ -559,6 +560,7 @@ fn lab_run_refuses_the_bad_fixture_its_workload_binds() {
         quiet: true,
         loop_override: None,
         inject_context: None,
+        loop_caps: Vec::new(),
     })
     .unwrap_err()
     .to_string();
