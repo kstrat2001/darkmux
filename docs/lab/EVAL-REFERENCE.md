@@ -167,6 +167,10 @@ pepper-grinder's, whose untouched suite already passes (14 tests).
 | `behaviors` | The run's tests go red for every planted bug and stay green on edits that change no behavior ([below](#planted-bugs-and-harmless-edits)). |
 | `reply_required` | The run ended with a final reply. Its content is not graded. |
 
+The grader's run counts every test it ran, an eval's hidden checks included. An eval with hidden checks
+should not declare `suite.more_than_baseline`, which would count them as added tests. The `tests_added` a
+run records comes from the run's own verify command, which never sees hidden checks.
+
 **Skipped and `todo` tests.** A test the report marks skipped counts as skipped even when it also reports a
 failure, as a failing `todo` does in Node: it is neither a failure nor a pass, and on its own it does not
 catch a planted bug. One exception: a `todo` that throws after it has returned, from a timer for example,
@@ -222,6 +226,8 @@ A criterion is graded:
 The grader records each one under `verify.grade.criteria` as met, missed or not graded
 (`"not_graded": true`, with `passed` false). One that depends on planted bugs is not graded when the bugs
 could not be, unless a test it names already failed.
+One that names tests is not graded when the suite ends red but its report names no failing test (a throwing
+`after` hook, for example): the report then cannot say which test failed.
 
 `lab submit` shares the criteria (bundle format 6), and the evals site shows which a run missed, each linked
 to its anchor at the eval's commit. The site cannot say "not graded" yet, so it shows such a criterion as

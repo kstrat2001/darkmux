@@ -99,7 +99,7 @@ fn criteria_met(
     run: Option<&SuiteRun>,
 ) -> Option<Vec<CriterionResult>> {
     let mutants = spec.behaviors.as_ref().map_or(&[][..], |b| &b.mutants[..]);
-    let passing = run.and_then(|r| r.counts.as_ref()).map(|c| &c.passing[..]);
+    let passing = run.and_then(SuiteRun::passing_names);
     let one = |c: &Criterion| criterion_result(c, mutants, survived, passing);
     Some(spec.criteria.as_ref()?.iter().map(one).collect())
 }
@@ -478,6 +478,18 @@ impl SuiteRun {
             && self.counts.as_ref().is_some_and(|c| c.failed == 0)
     }
 
+    /// Red, yet its report names no failing test: a throwing hook, a parent test, a crash. Why: #3994.
+    fn unexplained_red(&self) -> bool {
+        !matches!(self.outcome, SuiteOutcome::Exited { code: Some(0) })
+            && self.counts.as_ref().is_some_and(|c| c.failed == 0)
+    }
+
+    /// `None` when the report cannot say which tests passed.
+    fn passing_names(&self) -> Option<&[String]> {
+        let counts = self.counts.as_ref().filter(|_| !self.unexplained_red())?;
+        Some(&counts.passing)
+    }
+
     fn passed_text(&self) -> String {
         self.counts
             .as_ref()
@@ -592,6 +604,13 @@ fn suite_check(
     let mut problems = vec![];
     if !run.green() {
         problems.push(format!("not green: {}", run.describe()));
+    }
+    if run.unexplained_red() {
+        problems.push(
+            "the suite's report names no failing test, so it cannot say which test failed, and no \
+             criterion is graded by a test's name"
+                .to_string(),
+        );
     }
     let gone = no_longer_passing(before, run);
     if !gone.is_empty() {
@@ -1226,10 +1245,6 @@ pub(crate) fn apply(
         (_, Err(e)) => (cannot_grade(e), None),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
-    let tests_added = tests_added.or_else(|| {
-        let baseline = baseline_test_count(fixture)?;
-        Some(graded.tests_passed? as i64 - baseline as i64)
-    });
     note_suite_builds(run_dir, runner.as_ref().ok());
     let record = record_or_stop(run_dir, graded, &ungraded, stopped)?;
     let passed = ungraded.passed && record.passed;

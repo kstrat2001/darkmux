@@ -2028,6 +2028,22 @@ fn a_criterion_is_missed_by_its_own_failing_test_and_ungraded_without_a_report()
 
 /// Why: #3994.
 #[test]
+fn a_criterion_is_not_graded_by_the_names_in_a_red_report_with_no_failing_test() {
+    for unnamed in ["after-hook nowhere=0", "parent nowhere=0"] {
+        let tmp = TempDir::new().unwrap();
+        let red = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", unnamed)]);
+        assert!(results(&red).iter().all(|(_, word)| *word == "not graded"), "{unnamed}: {red:?}");
+        let why = evidence(&red, "suite");
+        assert!(why.contains("not green: exit 1, 3 passing, 0 failing"), "{why}");
+        assert!(why.contains("names no failing test, so it cannot say which test failed"), "{why}");
+    }
+    let tmp = TempDir::new().unwrap();
+    let named = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
+    assert!(!evidence(&named, "suite").contains("cannot say"), "{named:?}");
+}
+
+/// Why: #3994.
+#[test]
 fn a_grade_says_which_criteria_were_not_graded() {
     let tmp = TempDir::new().unwrap();
     let record = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
