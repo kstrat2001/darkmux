@@ -1,7 +1,7 @@
 //! Live previews from a `.darkmux/preview.json` recipe, in the selected sandbox. Design, trust and what a preview
 //! can reach: DESIGN.md, "Client previews run in their own container". Why: #3456, #3112, #3451.
 
-use crate::client_wire::{PreviewStage, PreviewState};
+use crate::client_wire::{GitBusy, PreviewStage, PreviewState};
 
 #[cfg(unix)]
 #[path = "client_preview_at.rs"]
@@ -473,6 +473,8 @@ struct Entry {
     stage: Option<PreviewStage>,
     /// Kept until the dev server starts or the preview ends. Why: #3787.
     installing: Option<InstallHold>,
+    /// Why: #3787.
+    busy: Option<GitBusy>,
 }
 
 /// While it lives, nothing else changes the work copy. Why: #3787.
@@ -482,16 +484,22 @@ pub type InstallHold = Box<dyn Send>;
 pub enum CopyLock {
     /// A clean start has it from the moment it is asked for.
     Held(InstallHold),
-    /// Asked once an install turns out to be due; an `Err` says what holds the copy.
+    /// Asked once an install turns out to be due.
     WhenDue(TakeCopy),
 }
 
-pub type TakeCopy = Box<dyn FnOnce() -> Result<InstallHold, String> + Send>;
+pub type TakeCopy = Box<dyn FnOnce() -> Result<InstallHold, NotYours> + Send>;
+
+/// `busy` is what holds the work copy, when something does. Why: #3787.
+pub struct NotYours {
+    pub why: String,
+    pub busy: Option<GitBusy>,
+}
 
 impl CopyLock {
     fn split(self) -> (Option<InstallHold>, TakeCopy) {
         match self {
-            CopyLock::Held(hold) => (Some(hold), Box::new(|| Err("its hold on this work copy is gone".to_string()))),
+            CopyLock::Held(hold) => (Some(hold), Box::new(|| Err(NotYours { why: "its hold on this work copy is gone".to_string(), busy: None }))),
             CopyLock::WhenDue(take) => (None, take),
         }
     }
@@ -1230,6 +1238,7 @@ impl Previews {
             port: e.port,
             hmr_port: e.hmr_port,
             log_tail: failed.as_ref().map(|_| tail(&e.log, 20)),
+            busy: e.busy.clone().filter(|_| failed.is_some()),
             error: failed,
             stage: e.stage.clone().filter(|_| e.status.live()),
         }
@@ -1319,6 +1328,7 @@ impl Previews {
             last_asked: (self.clock)(),
             stage: None,
             installing,
+            busy: None,
         }));
         let snap = Self::snapshot(name, &entry.lock().unwrap());
         entries.insert(name.to_string(), entry.clone());
@@ -1451,6 +1461,7 @@ impl Previews {
             last_asked: (self.clock)(),
             stage: None,
             installing: None,
+            busy: None,
         };
         self.entries.lock().unwrap().insert(name.to_string(), Arc::new(Mutex::new(entry)));
         Serving { run, port }
@@ -2073,8 +2084,9 @@ fn planned_spec(
 fn settle_copy(entry: &Arc<Mutex<Entry>>, take: Option<TakeCopy>, before_install: impl FnOnce() -> Result<(), Halt>) -> Result<(), Halt> {
     let held = entry.lock().unwrap().installing.take();
     let Some(take) = take else { return Ok(()) };
-    let hold = held.map_or_else(take, Ok).map_err(|holder| {
-        format!("the preview has to install first, but {holder}; start it again when that ends")
+    let hold = held.map_or_else(take, Ok).map_err(|not| {
+        entry.lock().unwrap().busy = not.busy;
+        format!("the preview has to install first, but {}; start it again when that ends", not.why)
     })?;
     // Out of a stop's reach until the copy is only the sandbox's to change.
     before_install()?;

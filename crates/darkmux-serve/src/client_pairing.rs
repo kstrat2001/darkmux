@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client_git::WorkCopy;
-use crate::client_preview::CopyLock;
+use crate::client_preview::{CopyLock, NotYours};
 use crate::client_wire::*;
 use darkmux_types::client_capability::ClientCapability;
 use darkmux_types::client_code::ClientCode;
@@ -3867,8 +3867,10 @@ fn copy_when_due(state: &ClientServerState, dir: &Path) -> CopyLock {
     let (state, dir) = (state.clone(), dir.to_path_buf());
     CopyLock::WhenDue(Box::new(move || match copy_for(&state, &dir, PREVIEW_INSTALL) {
         Ok(held) => Ok(Box::new(held)),
-        Err(NotTaken::Stopping) => Err("darkmux client serve is stopping".to_string()),
-        Err(NotTaken::HeldBy(h, id)) => Err(held_by_words(&h, id.as_deref())),
+        Err(NotTaken::Stopping) => Err(NotYours { why: "darkmux client serve is stopping".to_string(), busy: None }),
+        Err(NotTaken::HeldBy(holder, work_id)) => {
+            Err(NotYours { why: held_by_words(&holder, work_id.as_deref()), busy: Some(GitBusy { holder, work_id }) })
+        }
     }))
 }
 

@@ -6634,7 +6634,8 @@ async fn a_previews_install_lets_the_work_copy_go_however_it_ends() {
     start_installing(&h, &token, (&name, &ws), serde_json::json!({})).await;
     std::fs::write(ws.join("break"), "").unwrap();
     std::fs::write(ws.join("go"), "").unwrap();
-    preview_until(&h, &token, &name, &["failed"]).await;
+    let broken = preview_until(&h, &token, &name, &["failed"]).await;
+    assert!(broken["busy"].is_null(), "nothing to wait for: {broken}");
     free_soon(&h, &ws).await;
     std::fs::remove_file(ws.join("break")).unwrap();
     std::fs::remove_file(ws.join("go")).unwrap();
@@ -6668,8 +6669,18 @@ async fn a_due_install_is_not_run_under_a_run_in_the_same_work_copy() {
     let failed = preview_until(&h, &token, &name, &["ready", "failed"]).await;
     let why = "the preview has to install first, but `git push` is going in this work copy; start it again when that ends";
     assert_eq!((failed["status"].as_str(), failed["error"].as_str()), (Some("failed"), Some(why)), "{failed}");
+    assert_eq!(failed["busy"], serde_json::json!({"holder": "git:push", "work_id": null}), "{failed}");
     assert_eq!(installs(&ws), 0);
     drop(held);
+    let run = serde_json::json!({"role": "coder", "message": "wait", "workspace": name});
+    let (code, v) = call(&h, post("/client/work", Some(&token), run)).await;
+    assert_eq!(code, 202, "{v}");
+    let id = v["work_id"].as_str().unwrap().to_string();
+    assert_eq!(call(&h, post(&path, Some(&token), serde_json::json!({}))).await.0, 202);
+    let failed = preview_until(&h, &token, &name, &["ready", "failed"]).await;
+    assert_eq!(failed["busy"], serde_json::json!({"holder": "run", "work_id": id}), "{failed}");
+    cancel(&h, Some(&token), &id).await;
+    wait_done(&h, &token, &id).await;
     assert_eq!(start_with(&h, &token, &name, None).await.0, 202);
 
     let held = take_copy(&h.state, &ws.canonicalize().unwrap(), "git:push").unwrap();

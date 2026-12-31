@@ -918,7 +918,7 @@ fn a_backend_switch_deletes_nothing_under_whatever_holds_the_work_copy() {
     let mine = dir.path().join("mine");
     std::fs::create_dir_all(mine.join(".darkmux")).unwrap();
     std::fs::copy(wt.join(".darkmux/preview.json"), mine.join(".darkmux/preview.json")).unwrap();
-    let busy = CopyLock::WhenDue(Box::new(|| Err("run w-1 is already working in this work copy".to_string())));
+    let busy = CopyLock::WhenDue(Box::new(|| Err(NotYours { why: "run w-1 is already working in this work copy".to_string(), busy: None })));
     previews.start_holding(BackendKind::Seatbelt, "w", &wt, &RecipeSource::Checkout(mine), ((), busy)).unwrap();
     let v = until_status(&previews, "w", &["failed"], Duration::from_secs(20));
     assert!(v["error"].as_str().unwrap().contains("run w-1 is already working in this work copy"), "{v}");
@@ -967,4 +967,27 @@ fn a_clean_start_asked_again_while_it_fetches_its_toolchain_frees_the_copy() {
     previews.stop_installing("w");
     assert!(!held.load(std::sync::atomic::Ordering::SeqCst), "free at once, not when the fetch ends");
     assert_eq!(previews.status("w").unwrap().status, "stopped");
+}
+
+/// Why: #3787.
+#[test]
+fn a_preview_stopped_while_it_fetches_its_toolchain_stays_stopped_and_makes_no_sandbox() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (previews, docker, _seatbelt) = two_backends(dir.path());
+    *docker.fetch.lock().unwrap() = Some((Duration::from_millis(500), None));
+    let wt = a_workspace(dir.path(), serde_json::json!({"schema_version": "1.0", "command": "sleep 30", "install": {"command": "true"}}));
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let name_held = Arc::new(());
+    previews
+        .start_holding(BackendKind::Docker, "w", &wt, &RecipeSource::Checkout(wt.clone()), (name_held.clone(), Holding::lock(&held)))
+        .unwrap();
+    assert!(previews.stop("w"));
+    let ended = (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(25));
+        Arc::strong_count(&name_held) == 1
+    });
+    assert_eq!(previews.status("w").unwrap().status, "stopped");
+    assert!(docker.specs.lock().unwrap().is_empty(), "a sandbox was made for a stopped preview");
+    assert!(ended, "its thread went on");
+    assert!(!held.load(std::sync::atomic::Ordering::SeqCst), "it still holds the work copy");
 }
