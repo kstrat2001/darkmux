@@ -1380,17 +1380,20 @@ fn grade_kept(
     record: bool,
     probe: crate::lab::runtimes::Probe,
 ) -> Result<GradeRecord> {
-    let loaded = graded_workload(run_dir, manifest)?;
+    let loaded = graded_workload(run_dir, manifest, fixture, record)?;
     let spec = declared_grade(&loaded)?;
-    refuse_moved_grader(manifest, &loaded, record)?;
-    let fixture_dir = run_fixture(run_dir, manifest, fixture)?;
-    let result = kept_result(run_dir, manifest)?;
+    let (fixture_dir, result) = started_and_left(run_dir, manifest, fixture)?;
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
     let (prompt, runner) = prompt_and_runner(&loaded, &placement)?;
     let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
     record.then(|| record_suite_builds(run_dir, &runner)).transpose()?;
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     Ok(graded)
+}
+
+/// What the run started from and what it left.
+fn started_and_left(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    Ok((run_fixture(run_dir, manifest, fixture)?, kept_result(run_dir, manifest)?))
 }
 
 /// 1 when any run fails or cannot be graded, else 0.
@@ -1413,8 +1416,13 @@ pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
     code
 }
 
-fn refuse_moved_grader(manifest: &RunManifest, loaded: &crate::workloads::types::LoadedWorkload, record: bool) -> Result<()> {
-    match moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str())) {
+fn refuse_moved_grader(
+    manifest: &RunManifest,
+    loaded: &crate::workloads::types::LoadedWorkload,
+    fixture: Option<&Path>,
+    record: bool,
+) -> Result<()> {
+    match moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str()), fixture) {
         Some(why) if record => bail!("not recorded: {why}"),
         Some(why) => eprintln!("darkmux lab grade: {why}"),
         None => {}
@@ -1422,14 +1430,17 @@ fn refuse_moved_grader(manifest: &RunManifest, loaded: &crate::workloads::types:
     Ok(())
 }
 
-/// Says so when `now`, the installed eval document's hash, is not the run's. Why: #3776.
-fn moved_grader(manifest: &RunManifest, now: Option<&str>) -> Option<String> {
+/// Says so when `now`, the hash of the eval document to grade by, is not the run's. Why: #3776.
+fn moved_grader(manifest: &RunManifest, now: Option<&str>, fixture: Option<&Path>) -> Option<String> {
     let ran = manifest.fixture.as_ref()?.extras.get("workload_sha256")?.as_str()?;
     (now != Some(ran)).then(|| {
-        "the workload and grader installed now are not the ones this run was made with, so a grade by them is not this \
-         run's. A changed grader is a new version of the eval: commit it and run the eval again. To record a grade by the \
-         run's own grader, check the eval out at the run's commit first; to only see today's grade, run it without --record"
-            .to_string()
+        let whose = fixture.map_or_else(|| "installed now".to_string(), |f| format!("in {}", f.display()));
+        format!(
+            "the workload and grader {whose} are not the ones this run was made with, so a grade by them is not this \
+             run's. A changed grader is a new version of the eval: commit it and run the eval again. To record a grade by \
+             the run's own grader, check the eval out at the run's commit in a folder of its own and pass that folder with \
+             --fixture; to only see a grade, run it without --record"
+        )
     })
 }
 
@@ -1632,18 +1643,32 @@ fn kept_dispatch(manifest: &RunManifest) -> DispatchEnd {
 fn graded_workload(
     run_dir: &Path,
     manifest: &RunManifest,
+    fixture: Option<&Path>,
+    record: bool,
 ) -> Result<crate::workloads::types::LoadedWorkload> {
     let workload_id = manifest
         .workload
         .clone()
         .ok_or_else(|| anyhow!("{}: the manifest names no workload", run_dir.display()))?;
+    let loaded = match checkout_workload(&workload_id, fixture)? {
+        Some(loaded) => loaded,
+        None => installed_workload(&workload_id)?,
+    };
+    refuse_moved_grader(manifest, &loaded, fixture, record)?;
+    Ok(loaded)
+}
+
+/// The checkout passed with `--fixture` brings its own grader: the installed one may have changed since. Why: #3776.
+fn checkout_workload(id: &str, fixture: Option<&Path>) -> Result<Option<crate::workloads::types::LoadedWorkload>> {
+    let Some(home) = fixture.and_then(crate::workloads::load::eval_home_at) else { return Ok(None) };
+    crate::user_files::preflight_checkout(darkmux_types::config_enum::Scope::LabRun, &home, id)?;
+    crate::workloads::load::load_from_evals(id, &[home])
+}
+
+fn installed_workload(id: &str) -> Result<crate::workloads::types::LoadedWorkload> {
     let user_root = crate::lab::paths::resolve(crate::lab::paths::ResolveScope::ForceUser).root;
-    let loaded = crate::workloads::load::load(&workload_id, Some(&user_root));
-    crate::user_files::preflight_workload(
-        darkmux_types::config_enum::Scope::LabRun,
-        None,
-        loaded.as_ref().ok(),
-    )?;
+    let loaded = crate::workloads::load::load(id, Some(&user_root));
+    crate::user_files::preflight_workload(darkmux_types::config_enum::Scope::LabRun, None, loaded.as_ref().ok())?;
     loaded
 }
 

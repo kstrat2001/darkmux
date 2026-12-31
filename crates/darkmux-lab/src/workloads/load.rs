@@ -107,16 +107,19 @@ pub(crate) fn eval_homes() -> Vec<EvalHome> {
     registry
         .fixtures
         .iter()
-        .filter_map(|(name, f)| {
-            let manifest = crate::lab::fixture::FixtureManifest::load_from_dir(&f.path).ok()?;
-            Some(EvalHome {
-                name: name.clone(),
-                fixture_dir: f.path.clone(),
-                eval_dir: manifest.eval_dir?,
-                satisfies: manifest.satisfies?,
-            })
-        })
+        .filter_map(|(name, f)| Some(EvalHome { name: name.clone(), ..eval_home_at(&f.path)? }))
         .collect()
+}
+
+/// The eval checked out at `dir`, registered or not, named by its manifest.
+pub(crate) fn eval_home_at(dir: &Path) -> Option<EvalHome> {
+    let manifest = crate::lab::fixture::FixtureManifest::load_from_dir(dir).ok()?;
+    Some(EvalHome {
+        name: manifest.name,
+        fixture_dir: dir.to_path_buf(),
+        eval_dir: manifest.eval_dir?,
+        satisfies: manifest.satisfies?,
+    })
 }
 
 pub(crate) fn eval_home_of(loaded: &LoadedWorkload) -> Option<EvalHome> {
@@ -127,7 +130,7 @@ pub(crate) fn eval_home_of(loaded: &LoadedWorkload) -> Option<EvalHome> {
 }
 
 /// An error when several evals define `id`, or when its document binds another fixture. Why: #3361.
-fn load_from_evals(id: &str, homes: &[EvalHome]) -> Result<Option<LoadedWorkload>> {
+pub(crate) fn load_from_evals(id: &str, homes: &[EvalHome]) -> Result<Option<LoadedWorkload>> {
     let defined: Vec<(&EvalHome, PathBuf)> = homes.iter().filter_map(|h| Some((h, h.document(id)?))).collect();
     let (home, doc) = match defined.as_slice() {
         [] => return Ok(None),

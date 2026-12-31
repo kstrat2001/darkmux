@@ -244,7 +244,8 @@ stay as they were graded; run the eval again for results that carry the criteria
 
 `darkmux lab grade <run>...` grades kept runs again without re-running them, against the fixture content
 each run started from: the checkout must hash to the run's `baseline_hash`. When it has moved on, pass a
-checkout at the run's commit with `--fixture`.
+checkout at the run's commit with `--fixture`. An eval passed that way brings its own workload and grader, so
+the grade is by that commit's grader, not by the one registered now.
 
 `--record` writes the result into the run's manifest. It is refused, before anything is graded, when the
 grade could not be shown to be this run's:
@@ -252,7 +253,8 @@ grade could not be shown to be this run's:
 - **The workload is not the one the run was made with** (its hash is not the run's
   `fixture.workload_sha256`). The grader is part of the workload, so a grade by a changed one is not this
   run's. When you fix a grader, that is a new version of the eval: commit it, raise its version and run it
-  again. To record a grade by the run's own grader, check the eval out at the run's commit first.
+  again. To record a grade by the run's own grader, check the eval out at the run's commit in a folder of its
+  own and pass that folder with `--fixture`.
 - **The run recorded no placement for its tests** (a run from before darkmux 5.11). No grade recorded now
   could be shown to have run where its tests did, so `lab submit` would refuse it.
 - **The current `runtime.sandbox` and `runtime.tests_on_host` would grade somewhere else** than where the

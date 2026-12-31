@@ -1792,15 +1792,66 @@ fn a_grade_by_another_grader_than_the_runs_is_shown_but_never_recorded() {
     assert!(regrade_at(&run_dir, None, false).unwrap().passed());
 }
 
+/// A kept run of an eval that was changed since, and a checkout of the eval as the run had it.
+fn kept_eval_run(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let doc = |spec: &GradeSpec| {
+        serde_json::json!({"workload": {"id": "w", "provider": "coding-task", "prompt": PROMPT, "requires_fixture": "w@1",
+            "verify": {"command": "true", "grade": spec}}})
+        .to_string()
+    };
+    let (f, ran) = (root.join("fixture"), doc(&kept_spec()));
+    write(&f, ".fixture.json", r#"{"name":"w","satisfies":"w@1","eval_dir":"eval"}"#);
+    write(&f, "eval/workloads/w.json", &ran);
+    let (run_dir, f) = kept_run(root, Some(&kept_spec()), |m| {
+        let sandbox = root.join("runs/r1/sandbox");
+        fs::remove_dir_all(sandbox.join("eval")).unwrap();
+        m["final_hash"] = crate::lab::sandbox_hash::hash_sandbox_dir(&sandbox).unwrap().into();
+        m["fixture"]["baseline_hash"] = crate::lab::sandbox_hash::hash_fixture_dir(&root.join("fixture")).unwrap().into();
+        m["fixture"]["workload_sha256"] = crate::lab::submit::sha256::hex(ran.as_bytes()).into();
+    });
+    let checkout = root.join("at-the-runs-commit");
+    crate::lab::cow_clone::cow_clone_dir(&f, &checkout).unwrap();
+    write(&f, "eval/workloads/w.json", &doc(&GradeSpec { scope: None, ..kept_spec() }));
+    let paths = crate::lab::paths::resolve(crate::lab::paths::ResolveScope::ForceUser);
+    let mut registry = crate::lab::registry::LabRegistry::default();
+    registry.register(&f, Some("w".into()), false).unwrap();
+    registry.save(&crate::lab::registry::default_registry_path(&paths)).unwrap();
+    (run_dir, f, checkout)
+}
+
+/// Why: #3776.
+#[test]
+#[serial_test::serial]
+fn the_evals_own_checkout_passed_with_fixture_is_the_grader_that_records() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, changed, checkout) = kept_eval_run(tmp.path());
+    let refused = |fixture: Option<&Path>| format!("{:#}", regrade_at(&run_dir, fixture, true).err().unwrap());
+    let err = refused(None);
+    assert!(err.contains("the workload and grader installed now are not") && err.contains("pass that folder with --fixture"), "{err}");
+    let err = refused(Some(&changed));
+    assert!(err.contains(&format!("the workload and grader in {} are not", changed.display())), "{err}");
+
+    let checks = |g: &Regrade| g.record.checks.iter().any(|c| c.id == "scope");
+    assert!(!checks(&regrade_at(&run_dir, None, false).unwrap()), "the grader installed now has no scope check");
+    let graded = regrade_at(&run_dir, Some(&checkout), true).unwrap();
+    assert!(graded.recorded && graded.passed() && checks(&graded), "{:?}", graded.record);
+
+    write(&checkout, "eval/workloads/w.json", r#"{"workload": {"id": "w", "provider": "coding-task", "requires_fixture": "w@1", "verfy": {}}}"#);
+    let err = format!("{:#}", regrade_at(&run_dir, Some(&checkout), false).err().unwrap());
+    assert!(err.contains("verfy"), "a typo never drops a check: {err}");
+}
+
 #[test]
 fn a_grader_is_the_runs_own_when_its_workload_is() {
     let manifest = |sha: serde_json::Value| -> RunManifest { serde_json::from_value(serde_json::json!({"fixture": {"workload_sha256": sha}})).unwrap() };
     let recorded = manifest("a".into());
-    assert_eq!(moved_grader(&recorded, Some("a")), None);
-    assert!(moved_grader(&recorded, Some("b")).is_some());
-    assert!(moved_grader(&recorded, None).is_some(), "a copy outside the eval is not the eval's document");
+    assert_eq!(moved_grader(&recorded, Some("a"), None), None);
+    assert!(moved_grader(&recorded, Some("b"), None).is_some());
+    assert!(moved_grader(&recorded, None, None).is_some(), "a copy outside the eval is not the eval's document");
     let unrecorded: RunManifest = serde_json::from_str("{}").unwrap();
-    assert_eq!(moved_grader(&unrecorded, Some("b")), None, "a workload of no eval records no hash");
+    assert_eq!(moved_grader(&unrecorded, Some("b"), None), None, "a workload of no eval records no hash");
 }
 
 /// Why: #3774.
