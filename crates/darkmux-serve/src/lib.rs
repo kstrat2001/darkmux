@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +75,7 @@ pub mod source_state;
 pub mod wire;
 /// Why: #2928.
 mod live_hub;
+mod sse_slots;
 /// The one token sum, shared by `run list` and `/runs`. Why: #2902.
 pub mod usage_sum;
 // Test-only, so a Playwright fixture cannot drift from what the server emits. Why: #1637.
@@ -84,9 +85,6 @@ mod wire_fixtures;
 /// Excludes the long-lived SSE route. Why: #925.
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 
-/// Why: #925.
-const MAX_CONCURRENT_SSE: usize = 64;
-
 /// A longer line (a corrupt file with no newline) is skipped, not allocated. Why: #925.
 const MAX_FLOW_LINE_BYTES: usize = 1 << 20; // 1 MiB
 
@@ -94,22 +92,13 @@ const MAX_FLOW_LINE_BYTES: usize = 1 << 20; // 1 MiB
 pub(crate) struct AppState {
     flows_dir: PathBuf,
     /// Why: #925.
-    sse_open: Arc<AtomicUsize>,
+    sse_slots: Arc<sse_slots::SseSlots>,
     panels: panel::PanelState,
     fleet: fleet_view::FleetContext,
     /// Always `Some` in production; `None` only from the test-only `build_router`. Why: #1585.
     lab_dir: Option<PathBuf>,
     /// Per router, not a process global, so `/health` names only its own daemon's socket. Why: #2928.
     live_ingest: Option<Arc<live_hub::IngestState>>,
-}
-
-/// Why: #925.
-struct SseSlot(Arc<AtomicUsize>);
-
-impl Drop for SseSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 fn is_valid_date(date: &str) -> Option<&str> {
@@ -230,7 +219,7 @@ pub(crate) fn build_router_full(
 ) -> Router {
     let state = AppState {
         flows_dir,
-        sse_open: Arc::new(AtomicUsize::new(0)),
+        sse_slots: sse_slots::SseSlots::new(),
         lab_dir,
         panels: panel::PanelState::default(),
         fleet,
@@ -2345,19 +2334,13 @@ async fn flow_stream_handler(
     let date_owned = date.to_string();
     // A reader that is neither this machine nor a token holder gets each event
     // line with host facts redacted (`redaction.rs`).
+    let peer = peer.map(|c| c.0);
     let redaction: Option<Arc<redaction::Redaction>> =
-        (!caller_is_local_or_holds_token(peer.map(|c| c.0), &headers)).then(|| Arc::new(redaction::Redaction::derive()));
+        (!caller_is_local_or_holds_token(peer, &headers)).then(|| Arc::new(redaction::Redaction::derive()));
 
-    // Why: #925.
-    let prev = state.sse_open.fetch_add(1, Ordering::SeqCst);
-    if prev >= MAX_CONCURRENT_SSE {
-        state.sse_open.fetch_sub(1, Ordering::SeqCst);
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many concurrent streams",
-        ));
-    }
-    let slot = SseSlot(Arc::clone(&state.sse_open));
+    let Some(slot) = state.sse_slots.take(sse_slots::remote_reader(peer, &headers)) else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "too many concurrent streams"));
+    };
 
     // Probed once: a misconfigured URL degrades to the file tail, never a 500.
     let redis_url = darkmux_flow::redis_url();

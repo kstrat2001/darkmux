@@ -81,7 +81,7 @@ pub(crate) fn arrival(
     }
 }
 
-fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
+pub(crate) fn forwarded_for(headers: &HeaderMap) -> Option<IpAddr> {
     one(headers, "x-forwarded-for").and_then(|v| v.parse::<IpAddr>().ok())
 }
 

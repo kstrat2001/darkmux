@@ -2079,7 +2079,7 @@ mod tests {
     fn app_state() -> AppState {
         AppState {
             flows_dir: std::path::PathBuf::new(),
-            sse_open: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            sse_slots: crate::sse_slots::SseSlots::new(),
             lab_dir: None,
             panels: PanelState::default(),
             fleet: crate::fleet_view::FleetContext::hermetic(),

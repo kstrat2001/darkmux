@@ -3507,6 +3507,69 @@
     }
 
 
+    /// A stream opened by `peer`, held for as long as the answer is. `through` is what `tailscale serve` names it as.
+    async fn open_stream(app: &Router, peer: &str, through: Option<&str>) -> Response {
+        let mut req = Request::builder().uri("/flow/2026-12-01/stream").header("host", "localhost").body(Body::empty()).unwrap();
+        if let Some(from) = through {
+            req.headers_mut().insert("x-forwarded-for", from.parse().unwrap());
+        }
+        req.extensions_mut().insert(ConnectInfo(crate::local_peer::operator(peer.parse::<SocketAddr>().unwrap())));
+        app.clone().oneshot(req).await.unwrap()
+    }
+
+    /// As many of `tries` as opened, held.
+    async fn hold_streams(app: &Router, tries: usize, who: impl Fn(usize) -> (String, Option<String>)) -> Vec<Response> {
+        let mut held = Vec::new();
+        for i in 0..tries {
+            let (peer, through) = who(i);
+            let r = open_stream(app, &peer, through.as_deref()).await;
+            if r.status() == StatusCode::OK {
+                held.push(r);
+            }
+        }
+        held
+    }
+
+    /// Why: #3751.
+    #[tokio::test]
+    async fn remote_readers_never_take_the_live_streams_this_machine_keeps() {
+        let app = build_router(TempDir::new().unwrap().path().to_path_buf());
+        let held = hold_streams(&app, 100, |i| (format!("100.64.0.{i}:5555"), None)).await;
+        assert_eq!(held.len(), 32, "half of the 64, however many readers ask");
+        let mine = hold_streams(&app, 33, |_| ("127.0.0.1:5555".into(), None)).await;
+        assert_eq!(mine.len(), 32, "the other half is still here");
+        let refused = open_stream(&app, "127.0.0.1:5555", None).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
+        assert_eq!(open_stream(&app, "100.64.0.9:5555", None).await.status(), StatusCode::OK, "each frees its slot as it closes");
+    }
+
+    /// Why: #3751.
+    #[tokio::test]
+    async fn one_remote_address_holds_only_its_part_of_the_live_streams() {
+        for behind_serve in [false, true] {
+            let app = build_router(TempDir::new().unwrap().path().to_path_buf());
+            let from = |ip: &str| if behind_serve { ("127.0.0.1:5555".to_string(), Some(ip.to_string())) } else { (format!("{ip}:5555"), None) };
+            let held = hold_streams(&app, 40, |_| from("100.64.0.7")).await;
+            assert_eq!(held.len(), 16, "behind tailscale serve: {behind_serve}");
+            let others = hold_streams(&app, 1, |_| from("100.64.0.8")).await;
+            assert_eq!(others.len(), 1, "another device still gets one, behind tailscale serve: {behind_serve}");
+            drop(held);
+            assert_eq!(hold_streams(&app, 1, |_| from("100.64.0.7")).await.len(), 1);
+        }
+        // Named by itself, not by tailscale serve, so the name counts for nothing.
+        let app = build_router(TempDir::new().unwrap().path().to_path_buf());
+        let forged = hold_streams(&app, 40, |i| ("100.64.0.7:5555".into(), Some(format!("100.64.1.{i}")))).await;
+        assert_eq!(forged.len(), 16);
+    }
+
+    /// This machine may use every slot no one else does. Why: #3751.
+    #[tokio::test]
+    async fn this_machine_may_hold_every_live_stream() {
+        let app = build_router(TempDir::new().unwrap().path().to_path_buf());
+        assert_eq!(hold_streams(&app, 70, |_| ("127.0.0.1:5555".into(), None)).await.len(), 64);
+    }
+
     fn sample_addr() -> std::net::SocketAddr {
         "127.0.0.1:8765".parse().expect("addr parses")
     }
