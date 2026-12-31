@@ -184,7 +184,18 @@ pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
     let doc: Value = serde_json::from_slice(doc).ok()?;
     let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
     let graded = manifest.pointer("/verify/grade").is_some_and(|g| !g.is_null());
-    (declares && !graded).then_some("declares a grader, but it was not graded")
+    if declares && !graded {
+        return Some("declares a grader, but it was not graded");
+    }
+    let recorded = criterion_ids(manifest, "/verify/grade/criteria");
+    // A regrade by a later grader could be recorded before darkmux refused it. Why: #3776.
+    (!recorded.is_empty() && recorded != criterion_ids(&doc, "/workload/verify/grade/criteria"))
+        .then_some("was graded by another version of its grader: the grade's criteria are not the ones it declares")
+}
+
+fn criterion_ids<'a>(v: &'a Value, at: &str) -> BTreeSet<&'a str> {
+    let list = v.pointer(at).and_then(Value::as_array);
+    list.into_iter().flatten().filter_map(|c| c.get("id")?.as_str()).collect()
 }
 
 /// Read from the reflog: a committer date says when a commit was made, not checked out. Why: #3953.

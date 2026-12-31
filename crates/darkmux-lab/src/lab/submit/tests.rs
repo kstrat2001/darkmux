@@ -934,6 +934,14 @@ fn a_graded_workloads_run_needs_its_grade() {
     let graded = json!({"verify": {"passed": false, "grade": {"passed": false, "checks": []}}});
     assert_eq!(ungraded_refusal(graded_doc, &ungraded), Some("declares a grader, but it was not graded"));
     assert_eq!(ungraded_refusal(graded_doc, &graded), None);
+    let criteria = |ids: &[&str]| json!({"verify": {"passed": true, "grade": {"passed": true, "checks": [],
+        "criteria": ids.iter().map(|id| json!({"id": id, "passed": true})).collect::<Vec<_>>()}}});
+    let declares = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"a"},{"id":"b"}]}}}}"#;
+    let other = Some("was graded by another version of its grader: the grade's criteria are not the ones it declares");
+    assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"])), other, "a grader that declares none");
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a"])), other);
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"])), None);
+    assert_eq!(ungraded_refusal(declares, &graded), None, "a result that broke the suite has no criteria");
     for doc in [&br#"{"workload":{"id":"pg"}}"#[..], br#"{"workload":{"id":"pg","verify":{"grade":null}}}"#] {
         assert_eq!(ungraded_refusal(doc, &ungraded), None, "{}", String::from_utf8_lossy(doc));
     }
@@ -1626,8 +1634,9 @@ fn a_criterion_not_graded_is_shared_as_not_passed_and_said() {
 /// Why: #3994.
 #[test]
 fn sharing_a_run_with_ungraded_criteria_says_so() {
-    let b = bench();
-    let run = b.run("r1", "darkmux:m1", json!({"isolation": {"sandbox": "seatbelt", "tests": "seatbelt"},
+    let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"raw-body"}]}}}}"#;
+    let b = bench_with(&[("eval/workloads/graded.json", doc)]);
+    let run = b.run("r1", "darkmux:m1", json!({"fixture": b.fixture_record("eval/workloads/graded.json", doc), "isolation": {"sandbox": "seatbelt", "tests": "seatbelt"},
         "verify": {"passed": false, "details": "d", "grade": {"passed": false, "checks": [], "ran_in": "seatbelt",
             "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}]}}}));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();

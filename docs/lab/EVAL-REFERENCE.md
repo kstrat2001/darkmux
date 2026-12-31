@@ -237,8 +237,8 @@ A criteria list the grader cannot grade (an undeclared or ungraded criterion, an
 its file exactly once) is refused before any model loads, naming every problem, and again when a run is
 graded.
 
-To add criteria to runs shared before the eval declared any, grade each kept run again with
-`darkmux lab grade <run> --record` and share it again.
+Criteria are part of the workload, so adding them to an eval makes a new version of it. Runs shared before
+stay as they were graded; run the eval again for results that carry the criteria.
 
 ## Grading a kept run again
 
@@ -249,6 +249,10 @@ checkout at the run's commit with `--fixture`.
 `--record` writes the result into the run's manifest. It is refused, before anything is graded, when the
 grade could not be shown to be this run's:
 
+- **The workload is not the one the run was made with** (its hash is not the run's
+  `fixture.workload_sha256`). The grader is part of the workload, so a grade by a changed one is not this
+  run's. When you fix a grader, that is a new version of the eval: commit it, raise its version and run it
+  again. To record a grade by the run's own grader, check the eval out at the run's commit first.
 - **The run recorded no placement for its tests** (a run from before darkmux 5.11). No grade recorded now
   could be shown to have run where its tests did, so `lab submit` would refuse it.
 - **The current `runtime.sandbox` and `runtime.tests_on_host` would grade somewhere else** than where the
@@ -307,7 +311,7 @@ the checkout as it is now, and refuses each run that did not start from it, nami
 
 - **The files the model was given.** The run's `baseline_hash` must be the hash of the commit's files. A run
   with no `baseline_hash` is refused.
-- **The workload**, by `workload_sha256`.
+- **The workload**, by `workload_sha256`, and the grade's criteria, which must be the ones it declares.
 - **The role and whatever else the run read from the eval's folder**, by `eval_inputs`. For a run from before
   `eval_inputs`, the role's hashes come from its `dispatch.start` record; a run with neither is refused.
 

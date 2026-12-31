@@ -1382,6 +1382,11 @@ fn grade_kept(
 ) -> Result<GradeRecord> {
     let loaded = graded_workload(run_dir, manifest)?;
     let spec = declared_grade(&loaded)?;
+    match (record, moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str()))) {
+        (true, Some(why)) => bail!("not recorded: {why}"),
+        (false, Some(why)) => eprintln!("darkmux lab grade: {why}"),
+        (_, None) => {}
+    }
     let fixture_dir = run_fixture(run_dir, manifest, fixture)?;
     let result = kept_result(run_dir, manifest)?;
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
@@ -1410,6 +1415,17 @@ pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
         }
     }
     code
+}
+
+/// Says so when `now`, the installed eval document's hash, is not the run's. Why: #3776.
+fn moved_grader(manifest: &RunManifest, now: Option<&str>) -> Option<String> {
+    let ran = manifest.fixture.as_ref()?.extras.get("workload_sha256")?.as_str()?;
+    (now != Some(ran)).then(|| {
+        "the workload and grader installed now are not the ones this run was made with, so a grade by them is not this \
+         run's. A changed grader is a new version of the eval: commit it and run the eval again. To record a grade by the \
+         run's own grader, check the eval out at the run's commit first; to only see today's grade, run it without --record"
+            .to_string()
+    })
 }
 
 fn prompt_and_runner(

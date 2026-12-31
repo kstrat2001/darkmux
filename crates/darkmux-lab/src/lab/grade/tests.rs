@@ -1776,6 +1776,33 @@ fn a_kept_run_that_cannot_be_graded_is_refused() {
     assert!(format!("{err:#}").contains("declares no verify.grade"), "{err:#}");
 }
 
+/// Why: #3776.
+#[test]
+#[serial_test::serial]
+fn a_grade_by_another_grader_than_the_runs_is_shown_but_never_recorded() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, _) = kept_run(tmp.path(), Some(&kept_spec()), |m| m["fixture"]["workload_sha256"] = "the run's own".into());
+    let before = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    let err = format!("{:#}", regrade_at(&run_dir, None, true).err().unwrap());
+    assert!(err.contains("not recorded: the workload and grader installed now are not the ones this run was made with"), "{err}");
+    assert!(err.contains("a new version of the eval") && err.contains("without --record"), "{err}");
+    assert_eq!(fs::read_to_string(run_dir.join("manifest.json")).unwrap(), before);
+    assert!(regrade_at(&run_dir, None, false).unwrap().passed());
+}
+
+#[test]
+fn a_grader_is_the_runs_own_when_its_workload_is() {
+    let manifest = |sha: serde_json::Value| -> RunManifest { serde_json::from_value(serde_json::json!({"fixture": {"workload_sha256": sha}})).unwrap() };
+    let recorded = manifest("a".into());
+    assert_eq!(moved_grader(&recorded, Some("a")), None);
+    assert!(moved_grader(&recorded, Some("b")).is_some());
+    assert!(moved_grader(&recorded, None).is_some(), "a copy outside the eval is not the eval's document");
+    let unrecorded: RunManifest = serde_json::from_str("{}").unwrap();
+    assert_eq!(moved_grader(&unrecorded, Some("b")), None, "a workload of no eval records no hash");
+}
+
 /// Why: #3774.
 #[test]
 #[serial_test::serial]
