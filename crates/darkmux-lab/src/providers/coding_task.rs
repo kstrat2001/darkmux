@@ -981,7 +981,8 @@ fn verify_result(
     };
     match ran {
         Bounded::Finished { success, code, stdout, stderr } => {
-            let output = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+            // Stdout last: the runner's summary is there, and the gate reads the last one. Why: #2833.
+            let output = format!("{}\n{}", String::from_utf8_lossy(&stderr), String::from_utf8_lossy(&stdout));
             let details = if success {
                 "verify command exited 0".into()
             } else {
@@ -3054,6 +3055,17 @@ mod tests {
         let spawn = Bounded::SpawnFailed(std::io::Error::other("no sh"));
         assert!(!verify_result(Ok(spawn), "x", &docker_runner).unwrap().0);
         assert!(verify_result(Ok(Bounded::Interrupted), "x", &docker_runner).is_err());
+    }
+
+    /// Node writes its summary to stdout; a test can print one of its own to stderr. Why: #2833.
+    #[test]
+    fn what_a_test_prints_to_stderr_never_follows_the_runners_summary() {
+        let block = |n: u32| format!("ℹ tests {n}\nℹ suites 0\nℹ pass {n}\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1");
+        for (stdout, stderr) in [(block(2), block(99)), (block(2), String::new())] {
+            let ran = Bounded::Finished { success: true, code: Some(0), stdout: stdout.into(), stderr: stderr.into() };
+            let (_, _, output) = verify_result(Ok(ran), "npm test", &TestRunner::host()).unwrap();
+            assert_eq!(crate::lab::verify_gate::parse_node_test_summary(&output).map(|s| s.pass), Some(2), "{output}");
+        }
     }
 
     /// Why: #906.

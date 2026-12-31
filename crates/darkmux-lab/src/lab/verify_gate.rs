@@ -215,59 +215,53 @@ fn try_match_summary_block(lines: &[&str], prefix: char) -> Option<NodeTestSumma
     })
 }
 
-/// Only a complete, contiguous block counts, so a lone forged line never wins; the last block is the final state.
-/// An unknown format is `None`, which fails the gate. Why: #2833.
+/// The marks of node's spec and tap reporters.
+const REPORTER_PREFIXES: [char; 2] = ['ℹ', '#'];
+
+/// Only a complete, contiguous block counts, so a lone forged line never wins; the last block of either reporter
+/// is the final state. An unknown format is `None`, which fails the gate. Why: #2833.
 pub fn parse_node_test_summary(output: &str) -> Option<NodeTestSummary> {
     let lines: Vec<&str> = output.lines().collect();
-    let mut found = None;
-    for prefix in ['ℹ', '#'] {
-        for start in 0..lines.len() {
-            if let Some(summary) = try_match_summary_block(&lines[start..], prefix) {
-                found = Some(summary);
-            }
-        }
-    }
-    found
+    let block_at = |start| REPORTER_PREFIXES.iter().find_map(|p| try_match_summary_block(&lines[start..], *p));
+    (0..lines.len()).rev().find_map(block_at)
 }
 
-/// Only a row between node's own start and end markers counts, so a forged row never wins; the last block is
-/// used. `None` fails a declared threshold. Why: #2833.
+/// Only a row between node's own start and end markers counts, so a forged row never wins; the last block of
+/// either reporter is used. `None` fails a declared threshold. Why: #2833.
 pub fn parse_node_line_coverage_pct(output: &str) -> Option<f64> {
-    let mut result = None;
-    for prefix in ['ℹ', '#'] {
-        let mut in_block = false;
-        let mut block_pct: Option<f64> = None;
-        for line in output.lines() {
-            let Some(rest) = line.trim_start().strip_prefix(prefix).map(str::trim_start) else {
-                continue;
-            };
-            match rest.trim() {
-                "start of coverage report" => {
-                    in_block = true;
-                    block_pct = None;
-                }
-                "end of coverage report" => {
-                    if in_block {
-                        if let Some(pct) = block_pct {
-                            result = Some(pct);
-                        }
-                    }
-                    in_block = false;
-                }
-                row if in_block && row.trim_start().starts_with("all files") => {
-                    if let Some(pct) = row
-                        .split('|')
-                        .nth(1)
-                        .and_then(|s| s.trim().parse::<f64>().ok())
-                    {
-                        block_pct = Some(pct);
-                    }
-                }
-                _ => {}
-            }
+    let mut blocks = REPORTER_PREFIXES.map(|p| (p, CoverageBlock::default()));
+    let mut last = None;
+    for line in output.lines().map(str::trim_start) {
+        for (prefix, block) in &mut blocks {
+            let ended = line.strip_prefix(*prefix).and_then(|row| block.read(row.trim()));
+            last = ended.or(last);
         }
     }
-    result
+    last
+}
+
+#[derive(Default)]
+struct CoverageBlock {
+    open: bool,
+    line_pct: Option<f64>,
+}
+
+impl CoverageBlock {
+    /// The block's line coverage, on the row that ends it.
+    fn read(&mut self, row: &str) -> Option<f64> {
+        match row {
+            "start of coverage report" => *self = Self { open: true, line_pct: None },
+            "end of coverage report" => return std::mem::take(self).line_pct,
+            _ if self.open && row.starts_with("all files") => self.line_pct = line_pct_of(row).or(self.line_pct),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// `all files | <line %> | ...`
+fn line_pct_of(row: &str) -> Option<f64> {
+    row.split('|').nth(1)?.trim().parse().ok()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -768,6 +762,37 @@ mod tests {
         let output = format!("{SPEC_REPORTER_OUTPUT}\n--- rerun ---\n{TAP_REPORTER_OUTPUT}");
         let s = parse_node_test_summary(&output).unwrap();
         assert_eq!((s.pass, s.fail), (19, 3)); // the TAP block, which comes second
+    }
+
+    /// Node's spec reporter passes a test's own `#` lines through ahead of its real summary. Why: #2833.
+    #[test]
+    fn a_printed_block_of_either_prefix_before_the_real_summary_does_not_win() {
+        let printed = |p: char| {
+            let keys = ["tests 99", "suites 0", "pass 99", "fail 0", "cancelled 0", "skipped 0", "todo 0", "duration_ms 1"];
+            keys.map(|k| format!("{p} {k}\n")).concat()
+        };
+        for prefix in ['#', 'ℹ'] {
+            for (real, pass) in [(SPEC_REPORTER_OUTPUT, 22), (TAP_REPORTER_OUTPUT, 19)] {
+                let s = parse_node_test_summary(&format!("{}{real}", printed(prefix))).unwrap();
+                assert_eq!(s.pass, pass, "a printed `{prefix}` block won over node's own summary");
+            }
+        }
+    }
+
+    /// Why: #2833.
+    #[test]
+    fn a_printed_coverage_block_of_either_prefix_before_the_real_one_does_not_win() {
+        let real_tap = COVERAGE_OUTPUT.replace('ℹ', "#");
+        for prefix in ['#', 'ℹ'] {
+            let printed = format!("{prefix} start of coverage report\n{prefix} all files | 100.00 |\n{prefix} end of coverage report\n");
+            for real in [COVERAGE_OUTPUT, &real_tap] {
+                assert_eq!(parse_node_line_coverage_pct(&format!("{printed}{real}")), Some(91.82), "a printed `{prefix}` block won");
+            }
+        }
+        let inside = COVERAGE_OUTPUT.replacen("ℹ end of", "# all files | 100.00 |\n# end of coverage report\nℹ end of", 1);
+        assert_eq!(parse_node_line_coverage_pct(&inside), Some(91.82), "the other reporter's rows end no block");
+        let unopened = format!("{COVERAGE_OUTPUT}ℹ all files | 100.00 |\nℹ end of coverage report\n");
+        assert_eq!(parse_node_line_coverage_pct(&unopened), Some(91.82), "an end with no start is no block");
     }
 
     #[test]
