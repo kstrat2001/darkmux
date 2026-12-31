@@ -183,6 +183,7 @@ PreviewLink.expires_in_secs: integer
 PreviewLink.url: string
 PreviewStage.code: string
 PreviewStage.detail: string
+PreviewState.busy?: GitBusy | null
 PreviewState.error?: string | null
 PreviewState.hmr_port: integer
 PreviewState.log_tail?: string | null
