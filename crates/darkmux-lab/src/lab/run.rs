@@ -2,7 +2,7 @@
 use crate::lab::artifact_dirs;
 use crate::lab::cow_clone::{cow_clone_dir_excluding, real_source};
 use crate::lab::lifecycle;
-use crate::lab::manifest::{ManifestFixture, RunManifest, MANIFEST_FILE};
+use crate::lab::manifest::{ManifestFixture, RunManifest, LOOP_CHANGES, MANIFEST_FILE};
 use darkmux_types::session_id::{RunId, SessionId};
 use crate::lab::paths::{self, ResolveScope};
 use crate::lab::sandbox_hash::hash_sandbox_dir;
@@ -418,8 +418,8 @@ impl OneRun<'_> {
         if let Err(e) = record_model_hardware(run_dir, self.model_hardware) {
             warn(self.opts.quiet, &format!("recording which machine served the models skipped: {e}"));
         }
-        if let Err(e) = record_eval_workload(run_dir, self.workload, seed) {
-            warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
+        if let Err(e) = record_what_ran(run_dir, self.workload, seed, &loop_changes(self.opts)) {
+            warn(self.opts.quiet, &format!("recording which workload ran skipped: {e}"));
         }
         let coverage_min_pct = self.workload.manifest.workload.verify.as_ref().and_then(|v| v.coverage_min_pct);
         let gate = crate::lab::verify_gate::apply(
@@ -785,22 +785,45 @@ fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::Model
     manifest.write(run_dir)
 }
 
-/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361, #3776.
-fn record_eval_workload(
+fn loop_changes(opts: &RunOpts) -> Vec<&'static str> {
+    let injected = opts.inject_context.as_deref().is_some_and(|c| !c.trim().is_empty());
+    let settings = opts.loop_override.as_ref().map(|o| o.changed()).unwrap_or_default();
+    injected.then_some("injected context").into_iter().chain(settings).collect()
+}
+
+/// Together, so a run that lost its loop mark has no eval document to submit either. Why: #3775.
+fn record_what_ran(
     run_dir: &Path,
     loaded: &crate::workloads::types::LoadedWorkload,
     seed: Option<(String, String)>,
+    loop_changes: &[&str],
 ) -> Result<()> {
-    let Some(doc) = &loaded.eval_document else { return Ok(()) };
+    if loaded.eval_document.is_none() && loop_changes.is_empty() {
+        return Ok(());
+    }
+    let mut manifest = RunManifest::read(run_dir)?;
+    if !loop_changes.is_empty() {
+        manifest.extras.insert(LOOP_CHANGES.into(), serde_json::json!(loop_changes));
+    }
+    if let Some(doc) = &loaded.eval_document {
+        record_eval_workload(&mut manifest, doc, seed);
+    }
+    manifest.write(run_dir)
+}
+
+/// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361, #3776.
+fn record_eval_workload(
+    manifest: &mut RunManifest,
+    doc: &crate::workloads::types::EvalDocument,
+    seed: Option<(String, String)>,
+) {
     let mut inputs = doc.inputs.clone();
     inputs.extend(seed);
-    let mut manifest = RunManifest::read(run_dir)?;
     let fixture = manifest.fixture.get_or_insert_with(Default::default);
     fixture.extras.insert("eval_dir".into(), serde_json::json!(doc.eval_dir));
     fixture.extras.insert("workload_path".into(), serde_json::json!(doc.workload_path));
     fixture.extras.insert("workload_sha256".into(), serde_json::json!(doc.workload_sha256));
     fixture.extras.insert("eval_inputs".into(), serde_json::json!(inputs));
-    manifest.write(run_dir)
 }
 
 /// The registry resolves at the darkmux root, never from `paths` or the cwd. Why: #2613.
@@ -1750,7 +1773,7 @@ mod tests {
 
         let run_dir = tmp.path().join("run");
         std::fs::write(run_dir.join(MANIFEST_FILE), r#"{"run_id": "r", "fixture": {"baseline_hash": "h"}}"#).unwrap();
-        record_eval_workload(&run_dir, &load("pg", None).unwrap(), Some(("eval/workloads/sandbox".into(), "blake3:s".into()))).unwrap();
+        record_what_ran(&run_dir, &load("pg", None).unwrap(), Some(("eval/workloads/sandbox".into(), "blake3:s".into())), &[]).unwrap();
         assert_eq!(RunManifest::read(&run_dir).unwrap().fixture.unwrap().extras["eval_inputs"], serde_json::json!({"eval/workloads/sandbox": "blake3:s"}));
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(run_dir.join(MANIFEST_FILE)).unwrap()).unwrap();

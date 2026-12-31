@@ -2,6 +2,7 @@
 
 use super::tests::HomeGuard;
 use super::*;
+use crate::lab::loop_report::LoopCompactionOverride;
 use crate::workloads::types::{InspectionReport, LoadedWorkload, RunResult, VerifyOutcome, WorkloadProvider};
 use std::sync::Mutex;
 use tempfile::TempDir;
@@ -617,6 +618,31 @@ fn an_injected_context_is_prepended_to_the_prompt() {
     .unwrap()
     .remove(0);
     assert_eq!(fs::read_to_string(o.run_dir.join("prompt")).unwrap(), "<ctx/>\n\nhi");
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_run_changed_by_the_loop_verb_says_so_in_its_manifest() {
+    let lab = Lab::scripted(&["wl"]);
+    let run = |loop_override, inject_context: Option<&str>| {
+        script(Script { ok: true, write_manifest: true, ..Default::default() });
+        let o = lab_run(RunOpts {
+            workload_id: "wl".into(),
+            profile_name: None,
+            runs: 1,
+            config_path: Some(lab.profiles.clone()),
+            quiet: true,
+            loop_override,
+            inject_context: inject_context.map(String::from),
+        });
+        RunManifest::read(&o.unwrap().remove(0).run_dir).unwrap().extras.get("loop_changes").cloned()
+    };
+    assert_eq!(run(None, None), None);
+    assert_eq!(run(None, Some("  ")), None, "a blank context is never spliced");
+    assert_eq!(run(None, Some("<ctx/>")), Some(serde_json::json!(["injected context"])));
+    let small = LoopCompactionOverride { context_window: Some(8000), ..Default::default() };
+    assert_eq!(run(Some(small), Some("<ctx/>")), Some(serde_json::json!(["injected context", "context-window"])));
 }
 
 #[test]

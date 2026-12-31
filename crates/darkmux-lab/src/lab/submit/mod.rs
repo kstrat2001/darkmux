@@ -173,6 +173,20 @@ pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     None
 }
 
+/// Why: #3775.
+fn loop_changed(manifest: &Value) -> Option<String> {
+    let mark = manifest.get(crate::lab::manifest::LOOP_CHANGES).filter(|v| !v.is_null())?;
+    let names: Vec<&str> = mark.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if mark.as_array().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    let what = if names.is_empty() { "settings".to_string() } else { names.join(", ") };
+    Some(format!(
+        "`darkmux lab loop` changed its {what}, so it is not a run of the eval as its author wrote it. \
+         Run it with `darkmux lab run` and share that run"
+    ))
+}
+
 /// The `grader` row is written for nothing else. Why: #3774.
 fn grader_did_not_finish(manifest: &Value) -> bool {
     let checks = manifest.pointer("/verify/grade/checks").and_then(Value::as_array);
@@ -1290,7 +1304,10 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
     // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
-    let refused = refusal_for(&manifest, &stats).map(str::to_string).or_else(|| isolation::regrade_moved(&manifest));
+    let refused = refusal_for(&manifest, &stats)
+        .map(str::to_string)
+        .or_else(|| loop_changed(&manifest))
+        .or_else(|| isolation::regrade_moved(&manifest));
     Ok(match refused {
         Some(why) => Err(format!("{run_id}: {why}")),
         None => Ok(Input { run_id, dir, roles, manifest, stats }),

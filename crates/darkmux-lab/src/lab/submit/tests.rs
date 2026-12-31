@@ -241,6 +241,20 @@ fn refusals_name_why() {
     assert!(!passed_from(&failed));
 }
 
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_run_the_loop_verb_changed_is_refused_by_what_it_changed() {
+    let b = bench();
+    let run = b.run("r1", "darkmux:m1", json!({"loop_changes": ["injected context", "context-window"]}));
+    let err = format!("{:#}", b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap_err());
+    assert!(err.contains("r1: `darkmux lab loop` changed its injected context, context-window"), "{err}");
+    assert!(err.contains("Run it with `darkmux lab run`"), "{err}");
+    let m = |v: Value| loop_changed(&json!({"loop_changes": v}));
+    assert_eq!((loop_changed(&json!({})), m(Value::Null), m(json!([]))), (None, None, None));
+    assert!(m(json!("odd")).is_some(), "a mark it cannot read is still a mark");
+}
+
 #[test]
 fn the_commit_is_the_one_checked_out_through_the_runs() {
     let a = "a".repeat(40);

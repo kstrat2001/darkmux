@@ -95,6 +95,9 @@ pub struct RunManifest {
     pub extras: Map<String, Value>,
 }
 
+/// What `darkmux lab loop` changed about a run, by flag name; absent when nothing was. Why: #3775.
+pub const LOOP_CHANGES: &str = "loop_changes";
+
 /// Recorded by name; the run's own log names the tag.
 pub const RUNTIME_IMAGE_TESTS: &str = "darkmux-runtime";
 

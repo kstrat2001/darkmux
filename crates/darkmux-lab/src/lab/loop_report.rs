@@ -18,11 +18,21 @@ pub struct LoopCompactionOverride {
 
 impl LoopCompactionOverride {
     pub fn is_empty(&self) -> bool {
-        self.threshold_tokens.is_none()
-            && self.threshold_ratio.is_none()
-            && self.context_window.is_none()
-            && self.strategy.is_none()
-            && self.bail_after_compactions.is_none()
+        self.changed().is_empty()
+    }
+
+    /// The `lab loop` flags this carries, by name.
+    pub fn changed(&self) -> Vec<&'static str> {
+        [
+            ("compact-threshold-tokens", self.threshold_tokens.is_some()),
+            ("compact-threshold-ratio", self.threshold_ratio.is_some()),
+            ("compact-strategy", self.strategy.is_some()),
+            ("bail-after-compactions", self.bail_after_compactions.is_some()),
+            ("context-window", self.context_window.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, set)| set.then_some(name))
+        .collect()
     }
 
     pub fn apply(&self, args: &mut darkmux_crew::dispatch::CompactionDispatchArgs) {
