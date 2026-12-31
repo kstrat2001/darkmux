@@ -212,7 +212,8 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close t
       <li><code>darkmux mission abort &lt;mission-id&gt;</code> means it was dropped. Its launch stops: the step that is running is ended, no further step or model call starts, and open phases become <code>Abandoned</code>. The run reads as aborted, and the launch exits 130, as after Ctrl-C. Then the worktrees and branches the mission made are deleted. For a phase that was still open, that includes unsaved work; the output says how many uncommitted files were lost and which commit the branch was at. A worktree you locked is kept.</li>
       <li><code>darkmux mission abort &lt;mission-id&gt; --phase &lt;id&gt;</code> does that for one phase and leaves the rest of the mission alone: the other phases go on, except a task that needs one of its steps. A call already sent to a hosted model is waited for, and its reply is not used. A launch that was still running then ends as <code>degraded</code>, or as aborted when it is a coder run or a single <code>darkmux dispatch</code>, which has no other phase.</li>
     </ul>
-    <p>Either command also cleans up after a launch that already failed, and changes no recorded outcome. For a phase that has already ended, <code>abort</code> keeps what <code>finalize</code> keeps:</p>
+    <p>Ctrl-C on a running launch records the same as <code>abort</code>: the mission is aborted and its open phases are <code>Abandoned</code>. It deletes nothing, so run one of these commands afterward to clean up.</p>
+    <p>Either command also cleans up after a launch that already failed or was stopped, and changes no recorded outcome. For a phase that has already ended, <code>abort</code> keeps what <code>finalize</code> keeps:</p>
     <ul>
       <li>a worktree git itself refuses to remove: one with uncommitted or untracked files, a lock, or a submodule or another repository inside;</li>
       <li>commits that are on no remote and no other local branch;</li>
@@ -223,7 +224,7 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close t
     <figure class="diagram">
       <svg viewBox="0 0 360 412" role="img" aria-labelledby="dg-life-t dg-life-d">
         <title id="dg-life-t">Mission lifecycle</title>
-        <desc id="dg-life-d">mission launch creates a mission in Active. From Active there are two terminals. Finalized, the success terminal, is reached when the mission's graph run ends or by mission finalize. Aborted, the teardown terminal, is reached by mission abort. On finalize every open phase becomes Complete, a Planned phase being started first; at the end of a graph run each phase is set from its recorded outcome; on abort every open phase becomes Abandoned. A phase that is already Complete or Abandoned keeps its status. A phase goes from Planned to Running to Complete, or to Abandoned from Planned or Running.</desc>
+        <desc id="dg-life-d">mission launch creates a mission in Active. From Active there are two terminals. Finalized, the success terminal, is reached when the mission's graph run ends or by mission finalize. Aborted, the teardown terminal, is reached by mission abort, or by Ctrl-C on the launch. On finalize every open phase becomes Complete, a Planned phase being started first; at the end of a graph run each phase is set from its recorded outcome; on abort every open phase becomes Abandoned. A phase that is already Complete or Abandoned keeps its status. A phase goes from Planned to Running to Complete, or to Abandoned from Planned or Running.</desc>
         <defs>
           <marker id="dg-life-a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah" d="M0 0L10 5L0 10z"/></marker>
           <marker id="dg-life-ag" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ah g" d="M0 0L10 5L0 10z"/></marker>
@@ -241,7 +242,8 @@ darkmux mission finalize &lt;mission-id&gt;      <span class="comment"># close t
         <text class="g" x="10" y="114">graph run ends,</text>
         <text class="g" x="10" y="127">or mission finalize</text>
         <path class="e g" d="M150 98V134H90V168" marker-end="url(#dg-life-ag)"/>
-        <text class="w" x="222" y="120">mission abort</text>
+        <text class="w" x="222" y="114">mission abort,</text>
+        <text class="w" x="222" y="127">or Ctrl-C</text>
         <path class="e w" d="M210 98V134H270V168" marker-end="url(#dg-life-aw)"/>
 
         <rect class="box g" x="10" y="170" width="160" height="36" rx="5"/>

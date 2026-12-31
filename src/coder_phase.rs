@@ -1027,7 +1027,15 @@ impl Teardown<'_> {
 fn already_abandoned(phase: &crew::types::Phase, kind: MissionTerminal) -> Option<crew::types::Phase> {
     crew::step_stop::aborted(Some(&phase.mission_id), None)?;
     let now = load_phase_record(&phase.mission_id, &phase.id).ok()?;
-    (kind == MissionTerminal::Abort && now.status == crew::types::PhaseStatus::Abandoned).then_some(now)
+    let ended = now.status == crew::types::PhaseStatus::Abandoned && !ended_by_a_signal(phase);
+    (kind == MissionTerminal::Abort && ended).then_some(now)
+}
+
+/// A launch a signal stopped records its mission aborted too, and that deletes nothing. Why: #4045.
+fn ended_by_a_signal(phase: &crew::types::Phase) -> bool {
+    let steps = crew::lifecycle::load_steps_for_phase(&phase.mission_id, &phase.id).unwrap_or_default();
+    let by_command = [darkmux_types::interrupt::MISSION_ABORT, crew::step_stop::PHASE_ABORT];
+    steps.iter().filter_map(|s| s.stop_reason.as_deref()).any(|stop| !by_command.contains(&stop))
 }
 
 enum Found {

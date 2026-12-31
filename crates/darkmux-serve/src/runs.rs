@@ -7116,17 +7116,19 @@ mod tests {
         );
     }
 
-    /// A run's status is decided once, and every view renders it. Why: #3158.
+    /// A run's status is decided once, and every view renders it. A signal's stop was saved as finalized before #4045.
+    /// Why: #3158.
     #[test]
     #[serial_test::serial]
     fn a_finalized_run_the_operator_stopped_reads_aborted_for_a_mission_and_a_dispatch() {
         let _g = CrewGuard::new();
         let flows = TempDir::new().unwrap();
         let finalize = |id: &str, config: &str, stop: Option<&str>| {
-            let m = minimal_mission(id, vec![], Some(MissionSpec { config_id: config.to_string(), inputs_fingerprint: "fp".to_string(), origin: None }));
+            let mut m = minimal_mission(id, vec![], Some(MissionSpec { config_id: config.to_string(), inputs_fingerprint: "fp".to_string(), origin: None }));
+            m.status = MissionStatus::Finalized;
             darkmux_crew::lifecycle::save_mission(&m).unwrap();
             let env = MissionEnvelope { stop_reason: stop.map(str::to_string), ..MissionEnvelope::new(id, MissionOutcomeStatus::Error, &[]) };
-            darkmux_crew::envelope::finalize_mission(&env);
+            darkmux_crew::lifecycle::save_envelope(id, &env).unwrap();
         };
         finalize("m-stopped", "review", Some("SIGTERM"));
         finalize("d-stopped", "dispatch", Some("SIGTERM"));

@@ -627,13 +627,13 @@ fn reconcile_mission_phases_terminal(mission_id: &str) {
 fn reconcile_phase_warning(mission_id: &str, phase: &Phase, refused: Option<&anyhow::Error>) -> String {
     match refused {
         None => format!(
-            "warning: mission `{mission_id}` phase `{}` was still {:?} while the mission reached \
-             Finalized: reconciled to Abandoned (#1504 defensive backstop)",
+            "warning: mission `{mission_id}` phase `{}` was still {:?} while the mission \
+             ended: reconciled to Abandoned (#1504 defensive backstop)",
             phase.id, phase.status
         ),
         Some(e) => format!(
-            "warning: mission `{mission_id}` phase `{}` was still {:?} while the mission reached \
-             Finalized: NOT reconciled, left as it is: {e:#}",
+            "warning: mission `{mission_id}` phase `{}` was still {:?} while the mission \
+             ended: NOT reconciled, left as it is: {e:#}",
             phase.id, phase.status
         ),
     }

@@ -1944,6 +1944,11 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert!(ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort));
         assert!(!ended_as(PhaseStatus::Complete, MissionTerminal::Abort));
         assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Finalize));
+
+        let mut cut = ended;
+        cut.stop_reason = Some("SIGINT".to_string());
+        crew::lifecycle::save_step("m", "p1", &cut).unwrap();
+        assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort), "a signal ended it, not an abort (#4045)");
     }
 
     #[test]

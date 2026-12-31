@@ -4128,7 +4128,7 @@ fn mission_launch_generic_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
         serde_json::from_str(&fs::read_to_string(missions_dir.join(&mission_id).join("mission.json")).unwrap())
             .unwrap();
     assert_eq!(
-        mission_json["status"], "finalized",
+        mission_json["status"], "aborted",
         "an interrupted generic-graph run must reach a terminal mission status, never stay active: {mission_json}"
     );
 
@@ -4452,8 +4452,9 @@ fn launch_at_the_sign_off_prompt_on(by_name: bool, env: &[(&str, &str)]) -> (Abo
 fn assert_ended_at_the_prompt_by(launch: &mut AbortableLaunch, exit: i32, stop: &str) {
     assert_eq!(launch.exit_code(), Some(exit), "{stop}");
     assert!(launch.ran().is_empty(), "nothing was approved: {:?}", launch.ran());
-    let mission = if stop.starts_with("SIG") { "finalized" } else { "aborted" };
-    assert_eq!(launch.json("mission.json")["status"], mission, "{stop}");
+    assert_eq!(launch.json("mission.json")["status"], "aborted", "{stop}");
+    assert_eq!(launch.handles_of("mission.abort"), [launch.mission_id.clone()], "{stop}: one terminal record");
+    assert!(launch.handles_of("mission.close").is_empty(), "{stop}");
     assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
     assert_eq!(launch.step("one", "a-step"), stopped(stop));
     let envelope = launch.json("envelope.json");
@@ -4468,6 +4469,54 @@ fn one_ctrl_c_at_the_sign_off_prompt_stops_the_mission_and_records_it() {
     let (mut launch, mut terminal) = launch_at_the_sign_off_prompt();
     terminal.type_in("\u{3}");
     assert_ended_at_the_prompt_by(&mut launch, 130, "SIGINT");
+}
+
+fn outcomes_of(envelope: &serde_json::Value) -> Vec<&str> {
+    envelope["phases"].as_array().unwrap().iter().map(|p| p["outcome"].as_str().unwrap()).collect()
+}
+
+/// Why: #4045.
+#[test]
+fn ctrl_c_abandons_the_phase_it_stopped_and_keeps_the_ones_that_had_completed() {
+    let mut launch = AbortableLaunch::start(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "true")] },
+        { "id": "two", "tasks": [shell_task("b", &[], "true"), shell_task("c", &["b"], "sleep 60")] },
+        { "id": "three", "tasks": [shell_task("d", &[], "true")] },
+    ]));
+    launch.wait_for("the held step", |l| l.ran().len() == 3);
+    // SAFETY: the launch this test started, still its unreaped child.
+    assert_eq!(unsafe { libc::kill(launch.child.id() as i32, libc::SIGINT) }, 0);
+    assert_eq!(launch.exit_code(), Some(130));
+
+    assert_eq!(launch.json("mission.json")["status"], "aborted");
+    let phases = ["one", "two", "three"].map(|p| launch.phase_status(p));
+    assert_eq!(phases, ["complete", "abandoned", "abandoned"].map(serde_json::Value::from));
+    let envelope = launch.json("envelope.json");
+    assert_eq!(outcomes_of(&envelope), ["complete", "abandoned", "abandoned"], "{envelope}");
+    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &"SIGINT".into()), "{envelope}");
+    assert_eq!(envelope["phases"][1]["reason"], "stopped by the operator (SIGINT)", "{envelope}");
+    assert_eq!((launch.handles_of("mission.abort").len(), launch.handles_of("mission.close").len()), (1, 0));
+
+    let board = launch.cli(&["mission", "status"]);
+    assert!(board.contains("ABORTED (1)") && !board.contains("FINALIZED"), "{board}");
+    assert!(!board.contains("degraded"), "{board}");
+}
+
+/// The next phase starts, and closes this one, only once its first step is approved. Why: #4045.
+#[test]
+fn ctrl_c_at_the_sign_off_prompt_of_a_later_phase_keeps_the_phase_that_had_completed() {
+    let mut gated = shell_task("b", &[], "true");
+    gated["steps"][0]["gate"] = "operator".into();
+    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("a", &[], "true")] }, { "id": "two", "tasks": [gated] }]);
+    let mut terminal = None;
+    let launch = AbortableLaunch::launching(phases, |command, _| terminal = Some(Terminal::around(command, false)));
+    let mut terminal = terminal.unwrap();
+    terminal.wait_for("Approve? [y/N]");
+    let mut launch = launch.minted();
+    terminal.type_in("\u{3}");
+    assert_eq!((launch.exit_code(), launch.ran()), (Some(130), vec!["a".to_string()]));
+    assert_eq!(launch.json("mission.json")["status"], "aborted");
+    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("complete".into(), "abandoned".into()));
 }
 
 #[test]
@@ -5213,7 +5262,7 @@ fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
         serde_json::from_str(&fs::read_to_string(missions_dir.join(&mission_id).join("mission.json")).unwrap())
             .unwrap();
     assert_eq!(
-        mission_json["status"], "finalized",
+        mission_json["status"], "aborted",
         "an interrupted dispatch must reach a terminal mission status, never stay active: {mission_json}"
     );
 
@@ -5667,11 +5716,11 @@ fn radio_sigterm_forwards_to_the_launched_child_which_finalizes() {
 
     let mission_json = wait_for_mission_status(
         &missions_dir.join(&mission_id).join("mission.json"),
-        "finalized",
+        "aborted",
         std::time::Duration::from_secs(30),
     );
     assert_eq!(
-        mission_json["status"], "finalized",
+        mission_json["status"], "aborted",
         "a targeted SIGTERM on radio's own pid must be FORWARDED to the launched child so \
          its own LaunchFinalizeGuard runs — the mission must never be left `active` just \
          because radio itself already exited (#2477): {mission_json}"
@@ -13497,6 +13546,14 @@ fn mission_launch_signal_after_a_clean_step_closes_run_error_not_complete() {
     }
     assert!(all.contains("\"run.error\""), "the interrupted run must close run.error: {all}");
     assert!(!all.contains("\"run.complete\""), "an interrupted run must never close run.complete");
+
+    // The mission says what the run says, and its phase ended before the signal. Why: #4045.
+    let mission = one_mission_dir(&home);
+    let status = |path: &std::path::Path| {
+        serde_json::from_str::<serde_json::Value>(&fs::read_to_string(path).unwrap()).unwrap()["status"].clone()
+    };
+    let phases: Vec<_> = walk_json(&mission.join("phases")).iter().map(|p| p["status"].clone()).collect();
+    assert_eq!((status(&mission.join("mission.json")), phases), ("aborted".into(), vec!["complete".into()]));
 }
 
 // Same gate as its one caller, so a release-profile build has no dead code.
@@ -15446,6 +15503,40 @@ fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
         assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
         assert!(said.contains(tip.trim()), "it names the commit the branch was at: {said}");
         assert_eq!(f.record("envelope.json"), before, "the mission's recorded outcome changed");
+    }
+}
+
+/// A signal records the abort and deletes nothing; `mission abort` or `finalize` after it cleans up. Why: #4045.
+#[test]
+fn a_coder_launch_a_signal_stopped_keeps_its_worktree_until_the_mission_is_ended_by_command() {
+    use darkmux_types::host_git::fixture::git;
+    for verb in ["abort", "finalize"] {
+        let f = FailingCoder::new();
+        let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+        wait_for(|| f.at("listed").exists());
+        fs::write(f.at("wt/by-hand"), "x").unwrap();
+        // SAFETY: the launch this test started, still its unreaped child.
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+
+        let before = f.record("envelope.json");
+        let phase = before["phases"][0]["phase_id"].as_str().unwrap().to_string();
+        let phase_file = format!("phases/{phase}.json");
+        let recorded = || (f.record("mission.json")["status"].clone(), f.record(&phase_file)["status"].clone());
+        assert_eq!(recorded(), ("aborted".into(), "abandoned".into()), "{before}");
+        assert!(f.at("wt/by-hand").exists(), "Ctrl-C deletes nothing");
+
+        let end = || ran(f.command(&["mission", verb, &f.mission()]));
+        let (ok, said) = end();
+        assert!(ok && f.at("wt/by-hand").exists(), "unsaved work was deleted: {said}");
+        assert!(said.contains("kept worktree") && said.contains("branch -D feat/x"), "{said}");
+
+        fs::remove_file(f.at("wt/by-hand")).unwrap();
+        let (ok, said) = end();
+        assert!(ok && !f.at("wt").exists(), "the worktree is still there: {said}");
+        assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
+        assert_eq!(recorded(), ("aborted".into(), "abandoned".into()));
+        assert_eq!(f.record("envelope.json"), before, "the recorded outcome changed");
     }
 }
 

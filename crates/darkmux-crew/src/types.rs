@@ -198,7 +198,8 @@ pub enum MissionStatus {
     /// Terminal (SUCCESS path). Named for the `mission finalize` verb.
     Finalized,
     /// Terminal (FAILURE path). A mission the operator tore down with
-    /// `mission abort`, or one reconciled after its process died.
+    /// `mission abort` or stopped with a signal to its launch (#4045), or one
+    /// reconciled after its process died.
     ///
     /// (#1627) Before this existed, `abort` wrote `Finalized` — the status
     /// whose own doc, one line up, calls it the SUCCESS path. So a review that
