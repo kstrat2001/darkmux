@@ -4453,7 +4453,7 @@ fn assert_ended_at_the_prompt_by(launch: &mut AbortableLaunch, exit: i32, stop: 
     assert_eq!(launch.exit_code(), Some(exit), "{stop}");
     assert!(launch.ran().is_empty(), "nothing was approved: {:?}", launch.ran());
     assert_eq!(launch.json("mission.json")["status"], "aborted", "{stop}");
-    assert_eq!(launch.handles_of("mission.abort"), [launch.mission_id.clone()], "{stop}: one terminal record");
+    assert_eq!(launch.handles_of("mission.abort"), std::slice::from_ref(&launch.mission_id), "{stop}: one terminal record");
     assert!(launch.handles_of("mission.close").is_empty(), "{stop}");
     assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
     assert_eq!(launch.step("one", "a-step"), stopped(stop));
