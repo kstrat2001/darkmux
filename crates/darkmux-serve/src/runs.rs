@@ -707,6 +707,8 @@ struct FlowMissionAgg {
     terminal_ts: Option<String>,
     terminal_status: Option<RunStatus>,
     terminal_was_abort: bool,
+    /// Its launch ended and left it Active, for a person to work or sign off. Why: #3760.
+    left_active: bool,
     close: crate::run_lifecycle::CloseFold,
     session_ids: Vec<String>,
     last_key: Option<u64>,
@@ -765,6 +767,10 @@ impl FlowMissionAgg {
         ) {
             return;
         }
+        if action == FlowAction::RunComplete && !names_an_outcome(v) {
+            self.left_active = true;
+            return;
+        }
         let Some(ending) = crate::run_lifecycle::ending_of_record(v) else { return };
         let bookend_terminal = matches!(action, FlowAction::RunComplete | FlowAction::RunError);
         self.close.fold(ts, ending, bookend_terminal);
@@ -774,6 +780,27 @@ impl FlowMissionAgg {
         // An abort ranks first and sticks. Why: #3089.
         self.terminal_was_abort |= ending.and_then(|e| e.reason) == Some(AbandonReason::Aborted)
             || matches!(action, FlowAction::MissionAbort);
+    }
+}
+
+/// A launch that finalizes its mission has always named the outcome on its `run.complete`; a freeform launch, or
+/// one that stops at a sign-off gate, names none and leaves the mission Active. Why: #3760.
+fn names_an_outcome(run_complete: &serde_json::Value) -> bool {
+    matches!(darkmux_flow::reader::payload_of(run_complete), Some(darkmux_flow::Payload::RunComplete(p)) if p.status.is_some())
+}
+
+fn flow_mission_status(agg: &FlowMissionAgg, sessions: &[&SessionAgg], now_ms: u64) -> RunStatus {
+    if agg.terminal_ts.is_some() {
+        // Why: #1627.
+        return if agg.terminal_was_abort { RunStatus::Abandoned } else { agg.terminal_status.unwrap_or(RunStatus::Complete) };
+    }
+    if agg.left_active {
+        return active_mission_status(sessions, now_ms).0;
+    }
+    if sessions.iter().any(|s| session_is_live(s, now_ms)) {
+        RunStatus::Running
+    } else {
+        RunStatus::Abandoned
     }
 }
 
@@ -812,15 +839,8 @@ fn flow_mission_to_run(
         .filter_map(|s| flow_index.get(s.as_str()).map(|a| (s.as_str(), a)))
         .collect();
     let status_sessions = mission_status_sessions(mission_id, &sessions);
-    let any_live = status_sessions.iter().any(|s| session_is_live(s, now_ms));
-    let status = match (&agg.terminal_ts, agg.terminal_was_abort, agg.terminal_status) {
-        // Why: #1627.
-        (Some(_), true, _) => RunStatus::Abandoned,
-        (Some(_), false, Some(term_stat)) => term_stat,
-        (Some(_), false, None) => RunStatus::Complete,
-        (None, _, _) if any_live => RunStatus::Running,
-        (None, _, _) => RunStatus::Abandoned,
-    };
+    let sessions_bare: Vec<&SessionAgg> = status_sessions.iter().map(|s| s.as_ref()).collect();
+    let status = flow_mission_status(agg, &sessions_bare, now_ms);
     // `status` alone cannot tell the two `Abandoned` arms apart. Why: #1907.
     let abandoned_reason = if status == RunStatus::Abandoned {
         Some(if agg.terminal_was_abort { AbandonReason::Aborted } else { AbandonReason::NoTerminal })
@@ -1116,6 +1136,45 @@ fn mission_status_sessions<'a>(mission_id: &str, sessions: &[(&str, &'a SessionA
         .collect()
 }
 
+/// What the sessions say of a mission still Active, one rule for its owner and for a peer that sees only its
+/// records. `sessions` is not empty. Why: #3760.
+fn active_mission_status(sessions: &[&SessionAgg], now_ms: u64) -> (RunStatus, Option<DispatchSessionEvidence>) {
+    if sessions.iter().all(|s| s.terminal_status.is_some()) {
+        // The most recent terminal decides, not `any()`. A same-session-id retry's later success is lost
+        // upstream: a named gap. Why: #2748.
+        let most_recent_terminal_is_abandoned = sessions
+            .iter()
+            .filter(|s| s.terminal_status.is_some())
+            .max_by(|a, b| {
+                let ts_cmp = a
+                    .terminal_ts
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.terminal_ts.as_deref().unwrap_or(""));
+                // A tie reads Abandoned: never hide a recorded abandonment. Why: #2748.
+                ts_cmp.then_with(|| {
+                    let a_abandoned = a.terminal_status == Some(RunStatus::Abandoned);
+                    let b_abandoned = b.terminal_status == Some(RunStatus::Abandoned);
+                    a_abandoned.cmp(&b_abandoned)
+                })
+            })
+            .is_some_and(|s| s.terminal_status == Some(RunStatus::Abandoned));
+        if most_recent_terminal_is_abandoned {
+            // Why: #2682.
+            return (RunStatus::Abandoned, Some(DispatchSessionEvidence::RecordedEnd));
+        }
+        if sessions.iter().any(|s| s.terminal_status == Some(RunStatus::Error)) {
+            return (RunStatus::Error, None);
+        }
+        return (RunStatus::Running, None);
+    }
+    if sessions.iter().any(|s| session_is_live(s, now_ms)) {
+        (RunStatus::Running, None)
+    } else {
+        (RunStatus::Abandoned, Some(DispatchSessionEvidence::StaleNoTerminal))
+    }
+}
+
 /// The one place the judgment lives; `mission_run_status` wraps it. Why: #2682.
 fn mission_run_status_and_evidence(
     mission: &Mission,
@@ -1129,35 +1188,6 @@ fn mission_run_status_and_evidence(
             let Some(started_ts) = mission.started_ts else {
                 return (RunStatus::Planned, None);
             };
-            if !sessions.is_empty() && sessions.iter().all(|s| s.terminal_status.is_some()) {
-                // The most recent terminal decides, not `any()`. A same-session-id retry's later success is lost
-                // upstream: a named gap. Why: #2748.
-                let most_recent_terminal_is_abandoned = sessions
-                    .iter()
-                    .filter(|s| s.terminal_status.is_some())
-                    .max_by(|a, b| {
-                        let ts_cmp = a
-                            .terminal_ts
-                            .as_deref()
-                            .unwrap_or("")
-                            .cmp(b.terminal_ts.as_deref().unwrap_or(""));
-                        // A tie reads Abandoned: never hide a recorded abandonment. Why: #2748.
-                        ts_cmp.then_with(|| {
-                            let a_abandoned = a.terminal_status == Some(RunStatus::Abandoned);
-                            let b_abandoned = b.terminal_status == Some(RunStatus::Abandoned);
-                            a_abandoned.cmp(&b_abandoned)
-                        })
-                    })
-                    .is_some_and(|s| s.terminal_status == Some(RunStatus::Abandoned));
-                if most_recent_terminal_is_abandoned {
-                    // Why: #2682.
-                    return (RunStatus::Abandoned, Some(DispatchSessionEvidence::RecordedEnd));
-                }
-                if sessions.iter().any(|s| s.terminal_status == Some(RunStatus::Error)) {
-                    return (RunStatus::Error, None);
-                }
-                return (RunStatus::Running, None);
-            }
             if sessions.is_empty() {
                 // No session was ever attributable: the verdict rests on the mission's own age. Why: #2682.
                 let idle_ms = now_ms.saturating_sub(started_ts.saturating_mul(1_000));
@@ -1170,11 +1200,7 @@ fn mission_run_status_and_evidence(
                     )
                 };
             }
-            if sessions.iter().any(|s| session_is_live(s, now_ms)) {
-                (RunStatus::Running, None)
-            } else {
-                (RunStatus::Abandoned, Some(DispatchSessionEvidence::StaleNoTerminal))
-            }
+            active_mission_status(sessions, now_ms)
         }
         // Never through the envelope: a killed run must not inherit a success. Why: #1627.
         MissionStatus::Aborted => (RunStatus::Abandoned, None),
@@ -6904,6 +6930,7 @@ mod tests {
             serde_json::json!({
                 "ts": darkmux_flow::ts_utc_now(),
                 "action": "run.complete",
+                "payload": {"result_class": "ok", "status": "Clean"},
                 "session_id": "mission-review-on-the-hub",
                 "mission_id": "review-on-the-hub",
                 "machine_id": "m1-max-32gb-studio",
@@ -6927,6 +6954,95 @@ mod tests {
         let runs_error = build_runs(flows.path(), None, &fleet_error);
         let row_error = runs_error.iter().find(|r| r.id == "review-on-the-hub").unwrap();
         assert_eq!(row_error.status, RunStatus::Error);
+    }
+
+    fn left_active_record(action: &str, session: &str, ts: &str, payload: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "ts": ts, "action": action, "handle": "coder-phase", "session_id": session, "payload": payload,
+            "mission_id": "left-active", "machine_id": "m1-max-32gb-studio", "machine_uid": "PEER-UID-1",
+        })
+    }
+
+    /// The launch's own records, the run's bookends around `work`, `run_end` last.
+    fn launch_records(ts: &str, work: &[(&str, serde_json::Value)], run_end: (&str, serde_json::Value)) -> Vec<serde_json::Value> {
+        let run = |action: &str, payload| left_active_record(action, "left-active.run", ts, payload);
+        let mut records = vec![run("mission.start", serde_json::json!({})), run("run.start", serde_json::json!({}))];
+        for (end, payload) in work {
+            records.push(left_active_record("dispatch.start", "left-active.task.t1", ts, serde_json::json!({})));
+            records.push(left_active_record(end, "left-active.task.t1", ts, payload.clone()));
+        }
+        records.push(run(run_end.0, run_end.1));
+        records
+    }
+
+    fn left_active_row(fleet: &[serde_json::Value]) -> Run {
+        let flows = TempDir::new().unwrap();
+        build_runs(flows.path(), None, fleet).into_iter().find(|r| r.id == "left-active").expect("the mission's row")
+    }
+
+    /// The same records, read by a peer and then by the machine that holds the mission. Why: #3760.
+    #[test]
+    #[serial_test::serial]
+    fn a_peer_reads_a_mission_its_launch_left_active_as_the_owner_does() {
+        let _g = CrewGuard::new();
+        let _budget = InactivityBudgetGuard::seconds(60);
+        let none = || serde_json::json!({});
+        let gate = || serde_json::json!({"result_class": "ok", "gate": "coder-phase"});
+        let failed = || serde_json::json!({"result_class": "error"});
+        let stopped = || serde_json::json!({"result_class": "error", "stop_reason": "SIGINT"});
+        let cases = [
+            ("freeform", vec![], ("run.complete", none()), RunStatus::Running),
+            ("at its gate", vec![("dispatch.complete", none())], ("run.complete", gate()), RunStatus::Running),
+            ("at its gate, a seat failed", vec![("dispatch.error", failed())], ("run.complete", gate()), RunStatus::Error),
+            ("unknown step kinds", vec![], ("run.error", failed()), RunStatus::Error),
+            ("stopped", vec![("dispatch.error", stopped())], ("run.error", stopped()), RunStatus::Abandoned),
+        ];
+        // A mission may wait for days, so the second time is long past the liveness window.
+        for ts in [darkmux_flow::ts_utc_now(), format!("{}T00:00:00Z", cutoff_date_string(1))] {
+            for (what, work, run_end, want) in &cases {
+                let records = launch_records(&ts, work, run_end.clone());
+                let peer = left_active_row(&records);
+                assert!(!peer.tracked, "{what}: the peer's reading");
+                assert_eq!(peer.status, *want, "{what} at {ts}: {peer:?}");
+                assert!(*want != RunStatus::Running || peer.completed_ts.is_none(), "{what} at {ts}: it has not completed");
+
+                darkmux_crew::lifecycle::save_mission(&minimal_mission("left-active", vec![], None)).unwrap();
+                let owner = left_active_row(&records);
+                std::fs::remove_dir_all(_g.join("missions").join("left-active")).unwrap();
+                assert!(owner.tracked, "{what}: the owner's reading");
+                assert_eq!(owner.status, peer.status, "{what} at {ts}");
+            }
+        }
+    }
+
+    /// Why: #3760.
+    #[test]
+    #[serial_test::serial]
+    fn a_missions_close_or_abort_after_its_gate_ends_it_on_a_peer() {
+        let _g = CrewGuard::new();
+        let gate = serde_json::json!({"result_class": "ok", "gate": "coder-phase"});
+        let (launched, signed_off) = ("2026-09-27T10:00:00Z", "2026-09-28T09:00:00Z");
+        for (end, status, completed) in [("mission.close", RunStatus::Complete, parse_flow_ts(signed_off)), ("mission.abort", RunStatus::Abandoned, None)] {
+            let mut records = launch_records(launched, &[], ("run.complete", gate.clone()));
+            records.push(left_active_record(end, "left-active.run", signed_off, serde_json::json!({})));
+            let flows = TempDir::new().unwrap();
+            let runs = build_runs_in(flows.path(), None, &records, &ScanWindow::since(1_790_467_200)).runs;
+            let row = runs.iter().find(|r| r.id == "left-active").unwrap();
+            assert_eq!((row.status, row.completed_ts), (status, completed), "{end}: it ends at the sign-off, not the gate");
+        }
+    }
+
+    /// A launch that decided its outcome ended its mission too, though the close was lost. Why: #3760.
+    #[test]
+    #[serial_test::serial]
+    fn a_run_that_names_its_outcome_ends_the_mission_on_a_peer_without_a_close() {
+        let _g = CrewGuard::new();
+        for (outcome, want) in [("Clean", RunStatus::Complete), ("Degraded", RunStatus::Degraded)] {
+            let end = ("run.complete", serde_json::json!({"result_class": "ok", "status": outcome}));
+            let row = left_active_row(&launch_records(&darkmux_flow::ts_utc_now(), &[], end));
+            assert_eq!(row.status, want, "{row:?}");
+            assert!(row.completed_ts.is_some());
+        }
     }
 
     /// `with_starts` false leaves the starts out, as when they aged out of the window.

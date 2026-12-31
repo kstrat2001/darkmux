@@ -5128,6 +5128,38 @@ fn mission_launch_wall_clock_bound_fires_mid_dispatch_and_reaps_curl() {
     assert_eq!(row["dispatch_id"], format!("{mission_id}.run"), "a mission row names its own run session: {row}");
 }
 
+/// Why: #3760.
+#[test]
+fn a_freeform_mission_reads_running_on_its_own_machine_and_on_a_peer_until_it_is_finalized() {
+    let (studio, laptop, flows) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let configs = studio.path().join("mission-configs");
+    fs::create_dir_all(&configs).unwrap();
+    let config = r#"{"id": "by-hand", "name": "By hand", "schema_version": "3.4", "description": "worked by hand",
+        "phases": [{"id": "p1", "description": "first"}]}"#;
+    fs::write(configs.join("by-hand.json"), config).unwrap();
+    let run = |machine: &str, home: &TempDir, args: &[&str]| {
+        let mut cmd = darkmux_std_cmd();
+        cmd.env("DARKMUX_HOME", home.path()).env("DARKMUX_FLOWS_DIR", flows.path()).env("DARKMUX_MACHINE_ID", machine);
+        let out = cmd.args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    run("studio", &studio, &["mission", "launch", "by-hand"]);
+    let status_on = |machine: &str, home: &TempDir| {
+        let list: serde_json::Value = serde_json::from_slice(&run(machine, home, &["run", "list", "--json", "--all"])).unwrap();
+        let rows = list["runs"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{list}");
+        (rows[0]["status"].as_str().unwrap().to_string(), rows[0]["id"].as_str().unwrap().to_string())
+    };
+    let (own, id) = status_on("studio", &studio);
+    assert_eq!((own.as_str(), status_on("laptop", &laptop).0.as_str()), ("running", "running"));
+
+    run("studio", &studio, &["mission", "finalize", &id]);
+    let own = status_on("studio", &studio).0;
+    assert_eq!(status_on("laptop", &laptop).0, own, "the two agree once it is finalized");
+    assert_ne!(own, "running");
+}
+
 /// Why: #2262.
 #[test]
 fn dispatch_sigterm_mid_dispatch_finalizes_and_reaps_curl() {
