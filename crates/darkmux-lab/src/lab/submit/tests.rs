@@ -433,7 +433,7 @@ pub(super) fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
     git(&fixture, &["init", "-q"]);
     std::fs::write(
         fixture.join(".fixture.json"),
-        r#"{"name":"pepper-grinder","version":2.0,"satisfies":"pg@2.0","eval_dir":"eval"}"#,
+        r#"{"name":"pepper-grinder","version":"2.0","satisfies":"pg@2.0","eval_dir":"eval"}"#,
     )
     .unwrap();
     std::fs::create_dir_all(fixture.join("eval/workloads")).unwrap();
@@ -458,10 +458,23 @@ pub(super) fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
 }
 
 impl Bench {
+    /// Of the clone a run would work in, as `lab run` takes it.
+    fn cloned_hash(&self) -> String {
+        let clone = self.root.path().join("clone");
+        let _ = std::fs::remove_dir_all(&clone);
+        self.clone_to(&clone);
+        crate::lab::sandbox_hash::hash_sandbox_dir(&clone).unwrap()
+    }
+
+    pub(super) fn clone_to(&self, at: &Path) {
+        let left_out = [crate::lab::artifact_dirs::RUN_ARTIFACT_DIRS, &["eval"]].concat();
+        crate::lab::cow_clone::cow_clone_dir_excluding(&self.fixture, at, &left_out).unwrap();
+    }
+
     /// What a run of `doc` at this checkout records.
     pub(super) fn fixture_record(&self, path: &str, doc: &[u8]) -> Value {
         json!({"source_path": self.fixture.display().to_string(),
-            "baseline_hash": crate::lab::sandbox_hash::hash_fixture_dir(&self.fixture).unwrap(),
+            "baseline_hash": self.cloned_hash(),
             "eval_dir": "eval", "workload_path": path, "workload_sha256": sha256::hex(doc), "eval_inputs": {}})
     }
 
@@ -532,7 +545,7 @@ fn gather_reads_the_runs_the_fixture_and_the_machine() {
     ];
     let (built, said) = b.gather(&b.machine(Some(b.provenance())), &runs, &Stated::default()).unwrap();
     let sha = git(&b.fixture, &["rev-parse", "HEAD"]);
-    assert_eq!(built.fixture, format!("kstrat2001/pepper-grinder@{} (pepper-grinder 2)", &sha[..7]));
+    assert_eq!(built.fixture, format!("kstrat2001/pepper-grinder@{} (pepper-grinder 2.0)", &sha[..7]));
     assert_eq!(built.bundle["fixture"]["commitSha"], sha);
     assert_eq!(said.len(), 1, "one model's weights are hashed once: {said:?}");
     let r1 = &built.bundle["runs"][0];
@@ -774,7 +787,9 @@ fn a_fixture_checkout_that_cannot_say_what_ran_is_refused() {
     let _ = git(&b.fixture, &["commit", "-qm", "gone"]);
     let gone = git(&b.fixture, &["rev-parse", "HEAD"]);
     assert!(fixture_at(&b.fixture, &[], Some(&gone)).unwrap_err().to_string().contains("has no .fixture.json at"));
-    assert!(fixture_at(&b.root.path().join("not-a-checkout"), &[], Some(&head)).unwrap_err().to_string().contains("not a git checkout"));
+    let plain = b.root.path().join("not-a-checkout");
+    std::fs::create_dir(&plain).unwrap();
+    assert!(fixture_at(&plain, &[], Some(&head)).unwrap_err().to_string().contains("not a git checkout"));
 }
 
 #[test]
@@ -951,7 +966,8 @@ fn a_graded_workloads_run_needs_its_grade() {
     let criteria = |ids: &[&str]| json!({"verify": {"passed": true, "grade": {"passed": true, "checks": [],
         "criteria": ids.iter().map(|id| json!({"id": id, "passed": true})).collect::<Vec<_>>()}}});
     let declares = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"a"},{"id":"b"}]}}}}"#;
-    let other = Some("was graded by another version of its grader: the grade's criteria are not the ones it declares");
+    let other = Some("was graded by another version of its grader: the grade's criteria are not the ones it declares. \
+        Run it again from a clean clone of the eval and share that run");
     assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"])), other, "a grader that declares none");
     assert_eq!(ungraded_refusal(declares, &criteria(&["a"])), other);
     assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"])), None);

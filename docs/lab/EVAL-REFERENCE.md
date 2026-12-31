@@ -311,26 +311,40 @@ the checkout as it is now, and refuses each run that did not start from it, nami
 
 - **The files the model was given.** The run's `baseline_hash` must be the hash of the commit's files. A run
   with no `baseline_hash` is refused.
-- **The workload**, by `workload_sha256`, and the grade's criteria, which must be the ones it declares.
+- **The workload**, by `workload_sha256`, and the grade's criteria, which must be the ones it declares. The
+  files are compared as git checks them out, so a checkout with Windows line ends is still the same eval.
 - **The role and whatever else the run read from the eval's folder**, by `eval_inputs`. For a run from before
   `eval_inputs`, the role's hashes come from its `dispatch.start` record; a run with neither is refused.
 
 A run that `darkmux lab loop` changed, by injecting a mission's context or by setting its own compaction or
 context window, is refused too: its manifest lists the changes under `loop_changes`. Share a `lab run` instead.
 
-Files that git ignores are not in the commit, so what they do to a run depends on where they are:
+Any uncommitted change refuses every run from that folder. Files that git ignores do not count as a change, but
+they are not in the commit either, so what they do to a run depends on where they are:
 
 | In the eval's folder | What happens |
 |---|---|
-| `.DS_Store`, written by the Finder | Accepted, and `lab submit` says so. |
+| `.DS_Store`, written by the Finder, whether git ignores it or not | Accepted, and `lab submit` says so when the model could see it. |
 | `node_modules`, and the other folders [the hash](#the-fixture-manifest-fixturejson) leaves out | Accepted, with a note: the hash does not cover them, so check that nothing in them was edited. |
 | Anything else (a log, a build, a `.env`) | Refused, naming the files: the model could read them. Move them out and run again. |
 
 `lab run` warns before the first model call when the eval's folder has uncommitted changes or such files, so
 a batch is not spent on runs that cannot be shared.
 
-Two limits. File modes are not hashed. And the check reads what the run recorded on this machine: it catches
-a mistake or an edit, not someone who forges a run's own records.
+The limits of this check:
+
+- It reads what the run recorded on this machine, so it catches a mistake or an edit, not someone who forges a
+  run's own records.
+- File modes are not hashed.
+- An eval that uses git submodules cannot be shared: their files are not in its commit.
+- A run regraded by another version of its grader before darkmux refused that shows only when the two versions
+  declare different criteria. With the same criterion ids it cannot be told from the run's own grade.
+- A tracked file inside a folder the hash leaves out (`lib/coverage/rules.txt`) is compared with the run's kept
+  sandbox, so a run whose model changed that file is refused too. In a `sandboxSeed` folder such a file is not
+  compared at all.
+- On a disk that ignores case, a tracked top-level folder named like a run artifact in another case (`Target`,
+  `Coverage`) is left out of the sandbox but not out of the commit's hash, so runs of that eval are refused.
+  Name the folder something else.
 
 ## The submit bundle
 

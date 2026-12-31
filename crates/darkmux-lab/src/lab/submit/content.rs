@@ -11,38 +11,37 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// The commit's files as git checks them out, so the checkout as it is now proves nothing and hides nothing.
-struct CommitCopy {
+pub(super) struct CommitCopy {
     _tmp: Scratch,
     dir: PathBuf,
     hash: String,
-    short: String,
-    eval_dir: String,
+    pub(super) short: String,
+    pub(super) eval_dir: String,
     /// Files the commit holds that reach a sandbox but that no content hash covers.
     unhashed: Vec<String>,
 }
 
-/// Every refused run is named with its reason. Returns what the submitter should know.
-pub(super) fn prove(source: &Path, commit_sha: &str, eval_dir: &str, inputs: &[Input]) -> Result<Vec<String>> {
-    let copy = CommitCopy::of(source, commit_sha, eval_dir)?;
-    let ignored = ignored_files(source);
-    let mut notes: Vec<String> = unhashed_note(&ignored, eval_dir).into_iter().collect();
-    let mut refused = Vec::new();
-    for input in inputs {
-        let started = copy.start_of(input, source, &ignored);
-        let checked = started.and_then(|note| copy.eval_files_of(input).and_then(|()| copy.unhashed_of(input)).map(|()| note));
-        match checked {
-            Ok(note) => notes.extend(note.map(|n| format!("{}: {n}", input.run_id))),
-            Err(why) => refused.push(format!("{}: {why}", input.run_id)),
-        }
-    }
-    if !refused.is_empty() {
-        bail!("not submitted:\n  {}", refused.join("\n  "));
-    }
-    Ok(notes)
-}
-
 impl CommitCopy {
-    fn of(source: &Path, commit_sha: &str, eval_dir: &str) -> Result<Self> {
+    /// Every refused run is named with its reason. Returns what the submitter should know.
+    pub(super) fn prove(&self, source: &Path, inputs: &[Input]) -> Result<Vec<String>> {
+        let untracked = untracked_files(source);
+        let mut notes: Vec<String> = unhashed_note(&untracked, &self.eval_dir).into_iter().collect();
+        let mut refused = Vec::new();
+        for input in inputs {
+            let started = self.start_of(input, source, &untracked);
+            let checked = started.and_then(|note| self.eval_files_of(input, source, &untracked).and_then(|()| self.unhashed_of(input)).map(|()| note));
+            match checked {
+                Ok(note) => notes.extend(note.map(|n| format!("{}: {n}", input.run_id))),
+                Err(why) => refused.push(format!("{}: {why}", input.run_id)),
+            }
+        }
+        if !refused.is_empty() {
+            bail!("not submitted:\n  {}", refused.join("\n  "));
+        }
+        Ok(notes)
+    }
+
+    pub(super) fn of(source: &Path, commit_sha: &str, eval_dir: &str) -> Result<Self> {
         let tmp = Scratch::new().context("making a folder for the fixture's commit")?;
         let dir = tmp.0.join("commit");
         std::fs::create_dir(&dir)?;
@@ -72,7 +71,7 @@ impl CommitCopy {
     }
 
     /// `Ok(Some)` when the run's only extra files were the Finder's own.
-    fn start_of(&self, input: &Input, source: &Path, ignored: &[String]) -> std::result::Result<Option<String>, String> {
+    fn start_of(&self, input: &Input, source: &Path, untracked: &[String]) -> std::result::Result<Option<String>, String> {
         let short = &self.short;
         let Some(baseline) = fixture_field(&input.manifest, "baseline_hash") else {
             return Err(format!(
@@ -84,7 +83,7 @@ impl CommitCopy {
         }
         let sandbox = input.dir.join("sandbox");
         let kept = sandbox_hash::hashed_files(&sandbox).unwrap_or_default();
-        let held: Vec<String> = ignored.iter().filter(|f| is_hashed(f, &self.eval_dir)).cloned().collect();
+        let held: Vec<String> = untracked.iter().filter(|f| is_hashed(f, &self.eval_dir)).cloned().collect();
         for (from, files) in [(sandbox.as_path(), finder_files(&sandbox, &kept)), (source, finder_files(source, &held))] {
             if self.hash_with(from, &files).as_deref() == Some(baseline.as_str()) {
                 return Ok(Some(format!("its folder also held the Finder's {}; the rest is the eval at {short}", listed(&files))));
@@ -97,42 +96,53 @@ impl CommitCopy {
                 listed(&held)
             ));
         }
-        Err(self.changed_text())
+        Err(self.changed_text(source))
     }
 
-    fn changed_text(&self) -> String {
+    fn changed_text(&self, source: &Path) -> String {
         let short = &self.short;
-        let submodules = match self.dir.join(".gitmodules").exists() {
-            true => " The eval uses git submodules, which this check cannot prove.",
-            false => "",
-        };
+        if self.dir.join(".gitmodules").exists() {
+            return "the eval uses git submodules, whose files are not in its commit, so its runs cannot be shared".into();
+        }
+        if HostGit::trusted(source).stdout(&["config", "--type=bool", "core.sparseCheckout"]).as_deref() == Some("true") {
+            return format!("the eval's folder is a sparse checkout, so files of the eval were missing from it. {AGAIN}");
+        }
         format!(
             "the files it started from are not the eval's at {short}. The folder was edited before the run, or was on \
              another commit (name it with --commit <sha>), or held files that git ignores (a log, a build, a .env) and \
-             that have changed since.{submodules} {AGAIN}"
+             that have changed since. {AGAIN}"
         )
     }
 
-    /// The commit's hash with `files` of `from` added. `None` when one cannot be read.
     fn hash_with(&self, from: &Path, files: &[String]) -> Option<String> {
+        self.with_added(from, files, || sandbox_hash::hash_fixture_dir(&self.dir).ok())
+    }
+
+    /// `read` while `files` of `from` are added to the commit's copy. `None` when one cannot be read.
+    fn with_added(&self, from: &Path, files: &[String], read: impl FnOnce() -> Option<String>) -> Option<String> {
         let added: Vec<PathBuf> = files.iter().map(|f| self.dir.join(f)).filter(|at| !at.exists()).collect();
         let copied = added.iter().all(|at| {
             let rel = at.strip_prefix(&self.dir).unwrap_or(at);
             at.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::copy(from.join(rel), at).is_ok()
         });
-        let hash = copied.then(|| sandbox_hash::hash_fixture_dir(&self.dir).ok()).flatten();
+        let hash = copied.then(read).flatten();
         added.iter().for_each(|at| drop(std::fs::remove_file(at)));
         hash
     }
 
     /// The role, and whatever else the run read from the eval's folder, which `baseline_hash` leaves out. Why: #3363.
-    fn eval_files_of(&self, input: &Input) -> std::result::Result<(), String> {
+    fn eval_files_of(&self, input: &Input, source: &Path, untracked: &[String]) -> std::result::Result<(), String> {
         let recorded = input.manifest.pointer("/fixture/eval_inputs").and_then(Value::as_object);
         let files = match recorded {
             Some(files) => files.iter().map(|(p, h)| (p.clone(), h.as_str().unwrap_or_default().to_string())).collect(),
             None => self.role_files_from_flows(input)?,
         };
-        match files.iter().find(|(path, hash)| self.hash_of(path).as_deref() != Some(hash)) {
+        let finder = finder_files(source, untracked);
+        let is_the_evals = |path: &str, hash: &str| {
+            let browsed = || self.with_added(source, &finder, || self.hash_of(path));
+            self.hash_of(path).as_deref() == Some(hash) || browsed().as_deref() == Some(hash)
+        };
+        match files.iter().find(|(path, hash)| !is_the_evals(path, hash)) {
             None => Ok(()),
             Some((path, _)) => Err(format!(
                 "it read {path}, and that was not the eval's at {} (it was changed, or is not in the commit). {AGAIN}",
@@ -145,9 +155,13 @@ impl CommitCopy {
     fn role_files_from_flows(&self, input: &Input) -> std::result::Result<Vec<(String, String)>, String> {
         let unnamed = |r: &DispatchRoleInputs| r.source == RoleInputSource::Unknown;
         if input.roles.is_empty() || input.roles.iter().any(unnamed) {
+            let so = match self.dir.join(&self.eval_dir).join("roles").is_dir() {
+                true => "so it may not be the eval's",
+                false => "and the eval brings no role of its own, so nothing here can show it",
+            };
             return Err(format!(
                 "nothing says which role text the model got (an older darkmux made it, or its flow records are \
-                 gone), so it may not be the eval's. {AGAIN}"
+                 gone), {so}. {AGAIN}"
             ));
         }
         if let Some(path) = self.unrecorded_read(input) {
@@ -169,7 +183,7 @@ impl CommitCopy {
     }
 
     /// As the run hashed it: a folder by its tree, a file by its SHA-256.
-    fn hash_of(&self, path: &str) -> Option<String> {
+    pub(super) fn hash_of(&self, path: &str) -> Option<String> {
         if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return None;
         }
@@ -222,13 +236,12 @@ fn role_files(role: &DispatchRoleInputs, eval_dir: &str) -> Vec<(String, String)
 
 /// What `lab run` says before it spends anything on runs that could not be shared.
 pub(crate) fn unshareable_checkout(source: &Path, eval_dir: &str) -> Option<String> {
-    let status = HostGit::trusted(source).stdout(&["status", "--porcelain", "--", "."])?;
-    if !status.is_empty() {
+    if has_changes(source, &["--", "."])? {
         return Some("the eval's folder has uncommitted changes: runs from it cannot be shared with `darkmux lab submit`".into());
     }
-    let ignored = ignored_files(source);
-    let finder = finder_files(source, &ignored);
-    let held: Vec<String> = ignored.into_iter().filter(|f| is_hashed(f, eval_dir) && !finder.contains(f)).collect();
+    let untracked = untracked_files(source);
+    let finder = finder_files(source, &untracked);
+    let held: Vec<String> = untracked.into_iter().filter(|f| is_hashed(f, eval_dir) && !finder.contains(f)).collect();
     (!held.is_empty()).then(|| {
         format!(
             "the eval's folder holds files that git ignores ({}), and the model can read them: runs from it cannot be \
@@ -238,8 +251,32 @@ pub(crate) fn unshareable_checkout(source: &Path, eval_dir: &str) -> Option<Stri
     })
 }
 
-fn ignored_files(source: &Path) -> Vec<String> {
-    let out = HostGit::trusted(source).output(&["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
+/// Its commit says what ran only when nothing in it was changed.
+pub(super) fn refuse_changed_checkout(source: &Path) -> Result<()> {
+    match has_changes(source, &[]) {
+        Some(false) => Ok(()),
+        Some(true) => bail!("the fixture checkout has uncommitted changes; its commit would not say what ran"),
+        None if source.is_dir() => bail!("the fixture folder {} is not a git checkout, so no commit says what ran", source.display()),
+        None => bail!(
+            "the fixture folder {} is gone (moved, renamed or deleted), so its commit cannot be read. Put the checkout back \
+             there, then share the run",
+            source.display()
+        ),
+    }
+}
+
+/// Apart from the Finder's own files. `None` when `source` is not a git checkout.
+fn has_changes(source: &Path, within: &[&str]) -> Option<bool> {
+    let args = [&["status", "--porcelain", "-z", "--untracked-files=all"], within].concat();
+    let out = HostGit::trusted(source).output(&args).ok().filter(|o| o.status.success())?;
+    let changes = nul_separated(&out.stdout);
+    let untracked: Vec<String> = changes.iter().filter_map(|c| c.strip_prefix("?? ")).map(str::to_string).collect();
+    Some(finder_files(source, &untracked).len() < changes.len())
+}
+
+/// In a checkout with no changes these are the files git ignores, and the Finder's.
+fn untracked_files(source: &Path) -> Vec<String> {
+    let out = HostGit::trusted(source).output(&["ls-files", "-z", "--others"]);
     out.ok().filter(|o| o.status.success()).map(|o| nul_separated(&o.stdout)).unwrap_or_default()
 }
 

@@ -204,7 +204,8 @@ pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
     let recorded = criterion_ids(manifest, "/verify/grade/criteria");
     // A regrade by a later grader could be recorded before darkmux refused it. Why: #3776.
     (!recorded.is_empty() && recorded != criterion_ids(&doc, "/workload/verify/grade/criteria"))
-        .then_some("was graded by another version of its grader: the grade's criteria are not the ones it declares")
+        .then_some("was graded by another version of its grader: the grade's criteria are not the ones it declares. \
+            Run it again from a clean clone of the eval and share that run")
 }
 
 fn criterion_ids<'a>(v: &'a Value, at: &str) -> BTreeSet<&'a str> {
@@ -907,12 +908,6 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
-}
-
-fn proven_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<(Vec<EvalWorkload>, Vec<String>)> {
-    let workloads = eval_workloads(source, commit_sha, fixture_manifest, inputs)?;
-    let eval_dir = fixture_manifest.get("eval_dir").and_then(Value::as_str).unwrap_or_default();
-    Ok((workloads, content::prove(source, commit_sha, eval_dir, inputs)?))
 }
 
 fn format_note(bundle: &Value) -> Option<String> {
@@ -1755,9 +1750,7 @@ pub fn fixture_at(source: &Path, starts: &[Option<u64>], stated_commit: Option<&
         let out = host.output(args).ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
-    if git(&["status", "--porcelain"]).as_deref() != Some("") {
-        bail!("the fixture checkout has uncommitted changes (or is not a git checkout); its commit would not say what ran");
-    }
+    content::refuse_changed_checkout(source)?;
     let commit_sha = match stated_commit {
         Some(c) => c.to_string(),
         None => commit_through(&git(&["reflog", "show", "--date=unix", "--format=%H %gd", "HEAD"]).unwrap_or_default(), starts)?,
@@ -1774,7 +1767,7 @@ pub fn fixture_at(source: &Path, starts: &[Option<u64>], stated_commit: Option<&
 }
 
 /// The eval owns its workload and grader, so any other document is refused, every run named. Why: #3361.
-fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<Vec<EvalWorkload>> {
+fn proven_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<(Vec<EvalWorkload>, Vec<String>)> {
     let short = &commit_sha[..7.min(commit_sha.len())];
     let Some(eval_dir) = fixture_manifest.get("eval_dir").and_then(Value::as_str) else {
         bail!(
@@ -1782,36 +1775,43 @@ fn eval_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inp
              only an eval that does can be shared (#3361)"
         );
     };
+    let copy = content::CommitCopy::of(source, commit_sha, eval_dir)?;
     let mut proved = Vec::new();
     let mut refused = Vec::new();
     for input in inputs {
-        let (path, sha) = (fixture_field(&input.manifest, "workload_path"), fixture_field(&input.manifest, "workload_sha256"));
-        let (Some(path), Some(sha)) = (path, sha) else {
-            refused.push(format!("{}: its workload did not come from the eval's {eval_dir}/ (another copy, or a darkmux before 5.6)", input.run_id));
-            continue;
-        };
-        if !is_eval_document(&path, eval_dir) {
-            refused.push(format!("{}: its workload {path} is not in the eval's {eval_dir}/", input.run_id));
-            continue;
-        }
-        let at_commit = darkmux_types::host_git::HostGit::trusted(source)
-            .output(&["show", &format!("{commit_sha}:{path}")])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout);
-        match at_commit.map(|doc| (sha256::hex(&doc), ungraded_refusal(&doc, &input.manifest), doc)) {
-            None => refused.push(format!("{}: the fixture has no {path} at {short}", input.run_id)),
-            Some((at, _, _)) if at != sha => {
-                refused.push(format!("{}: its workload {path} is not the one at {short} (it was changed)", input.run_id))
-            }
-            Some((_, Some(why), _)) => refused.push(format!("{}: its workload {path} {why}", input.run_id)),
-            Some((_, None, doc)) => proved.push(EvalWorkload { path, sha256: sha, doc }),
+        match eval_workload(source, commit_sha, &copy, input) {
+            Ok(w) => proved.push(w),
+            Err(why) => refused.push(format!("{}: {why}", input.run_id)),
         }
     }
     if !refused.is_empty() {
         bail!("not submitted:\n  {}", refused.join("\n  "));
     }
-    Ok(proved)
+    Ok((proved, copy.prove(source, inputs)?))
+}
+
+fn eval_workload(source: &Path, commit_sha: &str, copy: &content::CommitCopy, input: &Input) -> std::result::Result<EvalWorkload, String> {
+    let (short, eval_dir) = (&copy.short, &copy.eval_dir);
+    let field = |key: &str| fixture_field(&input.manifest, key);
+    let (Some(path), Some(ran)) = (field("workload_path"), field("workload_sha256")) else {
+        return Err(format!("its workload did not come from the eval's {eval_dir}/ (another copy, or a darkmux before 5.6)"));
+    };
+    if !is_eval_document(&path, eval_dir) {
+        return Err(format!("its workload {path} is not in the eval's {eval_dir}/"));
+    }
+    let shown = darkmux_types::host_git::HostGit::trusted(source).output(&["show", &format!("{commit_sha}:{path}")]);
+    let Some(doc) = shown.ok().filter(|o| o.status.success()).map(|o| o.stdout) else {
+        return Err(format!("the fixture has no {path} at {short}"));
+    };
+    let sha256 = sha256::hex(&doc);
+    // A checkout may write other line ends than the commit's own bytes. Why: #3775.
+    if sha256 != ran && copy.hash_of(&path).as_deref() != Some(ran.as_str()) {
+        return Err(format!("its workload {path} is not the one at {short} (it was changed)"));
+    }
+    match ungraded_refusal(&doc, &input.manifest) {
+        Some(why) => Err(format!("its workload {path} {why}")),
+        None => Ok(EvalWorkload { path, sha256, doc }),
+    }
 }
 
 /// Never a path that climbs out of the fixture. Why: #3361.

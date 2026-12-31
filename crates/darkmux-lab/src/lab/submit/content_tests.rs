@@ -24,7 +24,7 @@ fn run_now(b: &Bench, name: &str, extra: Value) -> String {
     let run = b.run(name, "darkmux:m1", extra);
     let sandbox = Path::new(&run).join("sandbox");
     let _ = std::fs::remove_dir_all(&sandbox);
-    crate::lab::cow_clone::cow_clone_dir_excluding(&b.fixture, &sandbox, &[RUN_ARTIFACT_DIRS, &["eval"]].concat()).unwrap();
+    b.clone_to(&sandbox);
     run
 }
 
@@ -126,6 +126,88 @@ fn the_finders_own_files_do_not_refuse_an_honest_run() {
     assert!(e.contains("smuggled: the fixture folder also held files that git ignores (.DS_Store)"), "{e}");
 }
 
+/// Most evals have no ignore rule for it. Why: #3775.
+#[test]
+fn the_finders_own_files_need_no_ignore_rule() {
+    let b = bench_with(&[("lib/a.txt", b"a")]);
+    std::fs::create_dir(b.fixture.join("browsed")).unwrap();
+    for at in [".DS_Store", "lib/.DS_Store", "eval/.DS_Store", "browsed/.DS_Store"] {
+        std::fs::write(b.fixture.join(at), FINDER).unwrap();
+    }
+    assert_eq!(unshareable_checkout(&b.fixture, "eval"), None);
+    let run = run_now(&b, "browsed", json!({}));
+    assert!(submit(&b, std::slice::from_ref(&run)).unwrap().iter().any(|n| n.contains("held the Finder's .DS_Store")));
+    std::fs::remove_dir_all(Path::new(&run).join("sandbox")).unwrap();
+    assert!(submit(&b, std::slice::from_ref(&run)).is_ok(), "shown by the checkout when the sandbox is gone");
+
+    std::fs::write(b.fixture.join("lib/.DS_Store"), "the bug is on line 3").unwrap();
+    assert!(unshareable_checkout(&b.fixture, "eval").unwrap().contains("uncommitted changes"));
+    assert!(refused(&b, run).contains("uncommitted changes"));
+}
+
+#[test]
+fn the_finders_file_in_a_seed_folder_does_not_refuse_a_run() {
+    let b = bench_with(&[("eval/workloads/sandbox/a.txt", b"seeded")]);
+    let seed = b.fixture.join("eval/workloads/sandbox");
+    let seeded = |name: &str| {
+        let run = run_now(&b, name, json!({}));
+        let tree = sandbox_hash::hash_sandbox_dir(&seed).unwrap();
+        edit_record(&run, |f| f["eval_inputs"] = json!({"eval/workloads/sandbox": tree}));
+        run
+    };
+    std::fs::write(seed.join(".DS_Store"), FINDER).unwrap();
+    assert!(submit(&b, &[seeded("browsed")]).is_ok());
+    ignore(&b, ".DS_Store\n");
+    std::fs::write(seed.join(".DS_Store"), "the bug is on line 3").unwrap();
+    assert!(refused(&b, seeded("smuggled")).contains("smuggled: it read eval/workloads/sandbox, and that was not"));
+}
+
+/// The run read the document as git checked it out; the bundle names it by the commit's own bytes. Why: #3775.
+#[test]
+fn a_checkout_with_windows_line_ends_is_the_same_eval() {
+    let doc = b"{\n  \"workload\": {\"id\": \"lf\"}\n}\n";
+    for attributes in [&b""[..], b"* text eol=crlf\n"] {
+        let b = bench_with(&[("eval/workloads/lf.json", doc), (".gitattributes", attributes), ("task.md", b"one\ntwo\n")]);
+        if attributes.is_empty() {
+            let _ = git(&b.fixture, &["config", "core.autocrlf", "true"]);
+        }
+        for file in ["eval/workloads/lf.json", "task.md", ".gitattributes"] {
+            std::fs::remove_file(b.fixture.join(file)).unwrap();
+        }
+        let _ = git(&b.fixture, &["checkout", "--", "."]);
+        let read = std::fs::read(b.fixture.join("eval/workloads/lf.json")).unwrap();
+        assert!(read.windows(2).any(|w| w == b"\r\n"), "the checkout must have Windows line ends");
+        let run = run_now(&b, "windows", json!({"fixture": b.fixture_record("eval/workloads/lf.json", &read)}));
+        let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
+        assert_eq!(built.bundle["runs"][0]["workloadSha256"], sha256::hex(doc));
+    }
+}
+
+#[test]
+fn a_checkout_that_cannot_prove_a_run_is_named_for_what_it_is() {
+    let with_submodule = bench_with(&[(".gitmodules", b"[submodule \"lib\"]\n")]);
+    let sparse = bench_with(&[("lib/a.txt", b"a")]);
+    let _ = git(&sparse.fixture, &["config", "core.sparseCheckout", "true"]);
+    let cases = [
+        (&with_submodule, "the eval uses git submodules, whose files are not in its commit, so its runs cannot be shared"),
+        (&sparse, "the eval's folder is a sparse checkout, so files of the eval were missing"),
+    ];
+    for (b, want) in cases {
+        let run = run_now(b, "r", json!({}));
+        assert!(submit(b, std::slice::from_ref(&run)).is_ok(), "the same files prove themselves");
+        edit_record(&run, |f| f["baseline_hash"] = json!("blake3:other"));
+        let e = refused(b, run);
+        assert!(e.contains(want) && !e.contains("was edited"), "{e}");
+    }
+    let moved = bench();
+    let run = run_now(&moved, "r", json!({}));
+    std::fs::rename(&moved.fixture, moved.root.path().join("elsewhere")).unwrap();
+    let e = refused(&moved, run.clone());
+    assert!(e.contains("is gone (moved, renamed or deleted)") && !e.contains("uncommitted"), "{e}");
+    std::fs::create_dir(&moved.fixture).unwrap();
+    assert!(refused(&moved, run).contains("is not a git checkout"));
+}
+
 #[test]
 fn installed_modules_do_not_refuse_a_run_but_are_named() {
     let b = bench();
@@ -210,6 +292,13 @@ fn an_older_runs_role_is_proved_from_its_flow_records() {
     assert!(e.contains("root: it read roles/judge.json"), "{e}");
     let e = refused(&b, older("silent", None));
     assert!(e.contains("silent: nothing says which role text the model got"), "{e}");
+    assert!(e.contains("so it may not be the eval's"), "{e}");
+    let without = bench();
+    let run = run_now(&without, "own", json!({}));
+    edit_record(&run, |f| drop(f.as_object_mut().unwrap().remove("eval_inputs")));
+    let e = refused(&without, run);
+    assert!(e.contains("own: nothing says which role text the model got") && !e.contains("may not be the eval's"), "{e}");
+    assert!(e.contains("the eval brings no role of its own"), "{e}");
     let e = refused(&b, older("newer", Some(role("a_newer_source", ROLE_MD))));
     assert!(e.contains("newer: nothing says which role text the model got"), "{e}");
 }
