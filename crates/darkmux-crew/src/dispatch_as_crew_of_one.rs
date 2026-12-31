@@ -213,7 +213,9 @@ fn finalize(mission_id: &str, phase_id: &str, status: MissionOutcomeStatus, reas
 /// Best-effort reconcile if `run_step_graph` errs, as `mission_launch::reconcile_and_finalize_on_error` does (#1504).
 fn reconcile_on_error(mission_id: &str, phase_id: &str, reason: &str) {
     let _ = lifecycle::phase_abandon(phase_id);
-    let _ = lifecycle::mission_close_with_reasoning(mission_id, Some(&format!("dispatch run errored: {reason}")));
+    let stopped = darkmux_types::interrupt::stop_reason().is_some();
+    let terminal = if stopped { MissionStatus::Aborted } else { MissionStatus::Finalized };
+    let _ = lifecycle::mission_terminal_with_reasoning(mission_id, terminal, Some(&format!("dispatch run errored: {reason}")));
 }
 
 /// The mission id of `session`'s run: refused outside a mission run, or when that mission already exists.
@@ -852,6 +854,27 @@ mod tests {
     fn rebuilt_opts(task: &crate::types::Task, step: &crate::types::Step) -> DispatchOpts {
         crate::step_kinds::builtins::dispatch_opts_for(step, task, &BTreeMap::new(), &crate::step_kinds::StepRunCtx::for_test())
             .expect("reconstructing DispatchOpts from the crew-of-one step")
+    }
+
+    /// Why: #4045.
+    #[serial_test::serial]
+    #[test]
+    fn a_run_whose_graph_failed_reads_aborted_only_when_a_signal_had_stopped_it() {
+        // It raises the process-wide interrupt flag.
+        darkmux_types::run_in_own_process!();
+        let _isolated = darkmux_types::test_isolation::IsolatedState::new();
+        darkmux_types::interrupt::reset_for_test();
+        let ended = |id: &str| {
+            let (mission, phase, task, _) = build_graph(&test_opts("coder", "hi"), id);
+            mint(&mission, &phase, &task, "coder").unwrap();
+            reconcile_on_error(id, &phase.id, "no such step kind");
+            (lifecycle::load_mission_by_id(id).unwrap().status, lifecycle::load_phase_by_id(&phase.id).unwrap().status)
+        };
+        assert_eq!(ended("dispatch-coder-1-failed"), (MissionStatus::Finalized, PhaseStatus::Abandoned));
+        darkmux_types::interrupt::simulate_sigint_for_test();
+        let stopped = ended("dispatch-coder-1-stopped");
+        darkmux_types::interrupt::reset_for_test();
+        assert_eq!(stopped, (MissionStatus::Aborted, PhaseStatus::Abandoned));
     }
 
     #[serial_test::serial]

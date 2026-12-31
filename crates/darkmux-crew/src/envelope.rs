@@ -292,21 +292,51 @@ fn follow_abort(envelope: &mut MissionEnvelope) {
     let mission_id = &envelope.mission_id;
     let cut = envelope.phases.iter_mut().filter(|p| phase_was_cut(mission_id, p, stop.is_some()));
     for phase in cut {
-        phase.outcome = PhaseOutcomeKind::Abandoned;
-        phase.reason = Some("the operator aborted it (`darkmux mission abort`)".to_string());
+        abandon(phase, "the operator aborted it (`darkmux mission abort`)".to_string());
         if envelope.status == MissionOutcomeStatus::Clean {
             envelope.status = MissionOutcomeStatus::Degraded;
         }
     }
 }
 
+fn abandon(phase: &mut PhaseOutcome, reason: String) {
+    phase.outcome = PhaseOutcomeKind::Abandoned;
+    phase.reason = Some(reason);
+}
+
 fn follow_mission_abort(envelope: &mut MissionEnvelope, stop: &str) {
     envelope.stop_reason.get_or_insert_with(|| stop.to_string());
+    read_as_error(envelope, format!("the operator aborted the mission (`{stop}`)"));
+}
+
+fn read_as_error(envelope: &mut MissionEnvelope, reason: String) {
     if envelope.status != MissionOutcomeStatus::Error {
         envelope.status = MissionOutcomeStatus::Error;
         envelope.outcome = None;
-        envelope.reason = Some(format!("the operator aborted the mission (`{stop}`)"));
+        envelope.reason = Some(reason);
     }
+}
+
+/// The operator's stop that ended the whole mission, not one phase of it. Why: #4045.
+fn mission_stop(envelope: &MissionEnvelope) -> Option<&str> {
+    envelope.stop_reason.as_deref().filter(|stop| *stop != crate::step_stop::PHASE_ABORT)
+}
+
+/// The mission and each phase the stop cut say so, as `darkmux mission abort` records them. Why: #4045.
+fn follow_own_stop(envelope: &mut MissionEnvelope) {
+    let Some(stop) = mission_stop(envelope).map(str::to_string) else { return };
+    read_as_error(envelope, format!("the operator stopped the mission ({stop})"));
+    let mission_id = &envelope.mission_id;
+    for phase in envelope.phases.iter_mut().filter(|p| stop_cut_phase(mission_id, p)) {
+        abandon(phase, format!("stopped by the operator ({stop})"));
+    }
+}
+
+/// A phase whose every step ended by itself had ended before the stop, although the launch closes it only once the next
+/// one starts. Why: #4045.
+fn stop_cut_phase(mission_id: &str, phase: &PhaseOutcome) -> bool {
+    let steps = lifecycle::load_steps_for_phase(mission_id, &phase.phase_id).unwrap_or_default();
+    steps.iter().any(|s| s.stopped_by_operator() && s.stop_reason.as_deref() != Some(crate::step_stop::PHASE_ABORT))
 }
 
 /// An abort of the mission ends every phase that had not ended yet. Why: #3158.
@@ -329,6 +359,7 @@ fn stamp_operator_stop(envelope: &mut MissionEnvelope) {
 fn end_run(envelope: &mut MissionEnvelope, close: impl FnOnce(&MissionEnvelope)) {
     follow_abort(envelope);
     stamp_operator_stop(envelope);
+    follow_own_stop(envelope);
     close(envelope);
     // An abort that landed during the close refused it, so it is read once more. Why: #3158.
     follow_abort(envelope);
@@ -376,6 +407,10 @@ fn drive_phases(envelope: &MissionEnvelope) {
     }
 }
 
+fn mission_terminal(envelope: &MissionEnvelope) -> MissionStatus {
+    if mission_stop(envelope).is_some() { MissionStatus::Aborted } else { MissionStatus::Finalized }
+}
+
 fn close_mission(envelope: &MissionEnvelope, payload: Option<serde_json::Value>) {
     let reason = envelope
         .reason
@@ -383,11 +418,11 @@ fn close_mission(envelope: &MissionEnvelope, payload: Option<serde_json::Value>)
         .unwrap_or_else(|| envelope.status.default_reason().to_string());
     if let Err(e) = lifecycle::mission_terminal_with_reasoning_and_payload(
         &envelope.mission_id,
-        crate::types::MissionStatus::Finalized,
+        mission_terminal(envelope),
         Some(&reason),
         payload,
     ) {
-        // (#1433) Quiet only when already Finalized; a refusal otherwise leaves the envelope disagreeing with disk.
+        // (#1433) Quiet only when already ended; a refusal otherwise leaves the envelope disagreeing with disk.
         let current = lifecycle::load_mission_by_id(&envelope.mission_id).map(|m| m.status).ok();
         if classify_mission_close_refusal(current) == FinalizeRefusal::Drift {
             eprintln!(
@@ -438,7 +473,7 @@ fn records_emitted_block(mission_id: &str) -> (crate::records_emitted::RecordsEm
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Mission, MissionStatus, Phase, PhaseStatus};
+    use crate::types::{Mission, MissionStatus, NodeStatus, Phase, PhaseStatus};
 
 
     fn tally(completed: usize, errored: usize, never_ran: usize, degraded: usize) -> RunTally {
@@ -662,6 +697,84 @@ mod tests {
         errored.reason = Some("its own reason".into());
         let saved = finalize_mission_with_payload(&errored, None);
         assert_eq!((saved.reason.as_deref(), saved.stop_reason.as_deref()), (Some("its own reason"), Some("darkmux mission abort")));
+    }
+
+    fn seed_phase_with_step(mission_id: &str, phase_id: &str, steps: &[(NodeStatus, Option<&str>)]) {
+        seed_phase(mission_id, phase_id);
+        for (i, (status, stop)) in steps.iter().enumerate() {
+            let mut step: crate::types::Step = serde_json::from_value(serde_json::json!({
+                "id": format!("{phase_id}-s{i}"), "task_id": "t", "kind": "procedural.shell", "status": "planned"
+            }))
+            .unwrap();
+            (step.status, step.stop_reason) = (*status, stop.map(str::to_string));
+            lifecycle::save_step(mission_id, phase_id, &step).unwrap();
+        }
+    }
+
+    fn outcome(phase_id: &str, outcome: PhaseOutcomeKind) -> PhaseOutcome {
+        PhaseOutcome { phase_id: phase_id.to_string(), outcome, reason: Some("its own".to_string()) }
+    }
+
+    /// Why: #4045.
+    #[serial_test::serial]
+    #[test]
+    fn a_signal_aborts_the_mission_and_abandons_only_the_phases_it_stopped() {
+        use NodeStatus::{Abandoned, Complete, Error};
+        // It raises the process-wide interrupt flag.
+        darkmux_types::run_in_own_process!();
+        let _g = CrewGuard::new();
+        darkmux_types::interrupt::reset_for_test();
+        seed_mission("m1");
+        seed_phase_with_step("m1", "done", &[(Complete, None)]);
+        seed_phase_with_step("m1", "mixed", &[(Complete, None), (Error, None)]);
+        seed_phase_with_step("m1", "cut", &[(Complete, None), (Abandoned, Some("SIGINT"))]);
+        seed_phase_with_step("m1", "other", &[(Complete, None), (Abandoned, Some(crate::step_stop::PHASE_ABORT))]);
+        seed_phase("m1", "unlisted");
+        darkmux_types::interrupt::simulate_sigint_for_test();
+        let mut envelope = MissionEnvelope::new("m1", MissionOutcomeStatus::Error, &[]);
+        envelope.phases = vec![
+            outcome("done", PhaseOutcomeKind::Complete),
+            outcome("mixed", PhaseOutcomeKind::Degraded),
+            outcome("cut", PhaseOutcomeKind::Degraded),
+            outcome("other", PhaseOutcomeKind::Degraded),
+        ];
+        let saved = finalize_mission_with_payload(&envelope, None);
+        darkmux_types::interrupt::reset_for_test();
+
+        assert_eq!(mission_status("m1"), MissionStatus::Aborted);
+        let on_disk = ["done", "mixed", "cut", "other", "unlisted"].map(|p| phase_status("m1", p));
+        let (kept, ended) = (PhaseStatus::Complete, PhaseStatus::Abandoned);
+        assert_eq!(on_disk, [kept, kept, ended, kept, ended]);
+        let outcomes: Vec<_> = saved.phases.iter().map(|p| (p.outcome, p.reason.as_deref().unwrap())).collect();
+        let own = |outcome| (outcome, "its own");
+        let cut = (PhaseOutcomeKind::Abandoned, "stopped by the operator (SIGINT)");
+        assert_eq!(outcomes, [own(PhaseOutcomeKind::Complete), own(PhaseOutcomeKind::Degraded), cut, own(PhaseOutcomeKind::Degraded)]);
+    }
+
+    /// Why: #4045.
+    #[serial_test::serial]
+    #[test]
+    fn only_a_stop_of_the_whole_run_aborts_the_mission() {
+        // It raises the process-wide interrupt flag.
+        darkmux_types::run_in_own_process!();
+        let _g = CrewGuard::new();
+        let end = |id: &str, status, stop: Option<&str>| {
+            seed_mission(id);
+            let envelope = MissionEnvelope { stop_reason: stop.map(str::to_string), ..MissionEnvelope::new(id, status, &[]) };
+            let saved = finalize_mission_with_payload(&envelope, None);
+            (mission_status(id), saved.status, saved.reason)
+        };
+        use MissionOutcomeStatus::{Clean, Degraded, Error};
+        darkmux_types::interrupt::reset_for_test();
+        assert_eq!(end("m-phase", Error, Some(crate::step_stop::PHASE_ABORT)), (MissionStatus::Finalized, Error, None));
+        darkmux_types::interrupt::simulate_sighup_for_test();
+        assert_eq!(end("m-clean", Clean, None), (MissionStatus::Finalized, Clean, None), "it had finished before the signal");
+        let stopped = Some("the operator stopped the mission (SIGHUP)".to_string());
+        assert_eq!(end("m-degraded", Degraded, None), (MissionStatus::Aborted, Error, stopped));
+        darkmux_types::interrupt::reset_for_test();
+        darkmux_types::interrupt::mark_bound_exceeded();
+        assert_eq!(end("m-bound", Degraded, None), (MissionStatus::Finalized, Degraded, None), "a time limit is no signal");
+        darkmux_types::interrupt::reset_for_test();
     }
 
     /// Why: #3158.

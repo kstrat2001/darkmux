@@ -179,7 +179,8 @@ Burn-down/remaining-work tracking is [planned](#8-planned-not-yet-shipped).
   creates and starts it; the operator's verbs are the two terminals,
   `finalize` (success: drive non-terminal phases → Complete, tear down
   worktrees, mission → Finalized) and `abort` (kill: phases → Abandoned, the
-  same teardown, and the unsaved work of phases that were open goes too). Each persisted with operator reasoning. (The hand-built
+  same teardown, and the unsaved work of phases that were open goes too). Each persisted with operator reasoning.
+  Ctrl-C (or a kill signal) on the launch records the same `Aborted` and `Abandoned`, and tears nothing down. (The hand-built
   `start`, `pause` and `resume` verbs were removed in 5.0, #2954.)
 - **Phase:** `Planned → Running → Complete | Abandoned`. Phase status is
   **derived by the mission graph** and reconciled by `mission finalize` /
