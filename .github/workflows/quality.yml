@@ -198,7 +198,7 @@ jobs:
       platform: ${{ steps.plan.outputs.platform }}
       changed_lines: ${{ steps.floor.outputs.changed_lines }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # `--in-diff` needs the merge base to compute the changed lines.
           fetch-depth: 0
@@ -207,7 +207,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # One cache for the plan and every shard: what they reuse is the
           # registry and the installed cargo-mutants. Their own builds happen
@@ -305,7 +305,7 @@ jobs:
             python3 scripts/ci-mutants-nightly.py check --out plan
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           # Every shard reads the SAME diff and exclusions from here, so the
           # plan's count and the shards' `--shard i/N` partition one list.
@@ -461,13 +461,13 @@ jobs:
       # A sweep's shards are never empty, so there zero mutants is a failure.
       REPORT_MODE: ${{ needs.mutants-in-diff-plan.outputs.sweep == 'true' && 'full' || 'diff' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
         run: |
           rustup toolchain install 1.97.1 --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The plan job's cache (see its comment). It already saved one;
           # N parallel shards saving the same key would only race.
@@ -481,7 +481,7 @@ jobs:
         run: cargo install cargo-mutants --locked --version 27.1.0
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           # The version ci.yml's test job pins.
           tool: cargo-nextest@0.9.140
@@ -492,7 +492,7 @@ jobs:
       - name: Summary script self-test
         run: python3 scripts/ci-mutants-summary.py --self-test
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: mutants-in-diff-plan
           path: plan
@@ -571,7 +571,7 @@ jobs:
             --job-status "${{ job.status }}" \
             mutants-out/mutants.out mutants.out >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           # v4 requires run-unique artifact names — the shard index makes
@@ -637,13 +637,13 @@ jobs:
       PLANNED: ${{ needs.mutants-in-diff-plan.outputs.planned }}
       SUBJECT: ${{ needs.mutants-in-diff-plan.outputs.sweep == 'true' && 'the nightly sweep' || 'this PR''s changed lines' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Summary script self-test
         run: python3 scripts/ci-mutants-summary.py --self-test
 
       - name: Download shard artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: mutants-in-diff-shard-*
           path: shard-artifacts
@@ -681,14 +681,14 @@ jobs:
     permissions:
       contents: write   # pushes the mutation-sweep branch (main only)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: mutants-in-diff-plan
           path: plan
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: mutants-in-diff-shard-*
           path: shard-artifacts
@@ -754,7 +754,7 @@ jobs:
     env:
       DIFF_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || inputs.diff_base }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -762,7 +762,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: mutants-in-diff-extra
 
@@ -782,7 +782,7 @@ jobs:
         run: cargo install cargo-mutants --locked --version 27.1.0
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.140
 
@@ -972,7 +972,7 @@ jobs:
             echo "Skipped — no added Rust line under \`runtime/\` could plausibly produce a mutant."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: mutants-in-diff-runtime
@@ -1036,7 +1036,7 @@ jobs:
             echo "Skipped — no added Rust line under \`plugins/darkmux-bundler-rust/\` could plausibly produce a mutant."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: mutants-in-diff-bundler
@@ -1065,13 +1065,13 @@ jobs:
       contents: write   # pushes the badge branch (main only)
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
         run: |
           rustup toolchain install 1.97.1 --profile minimal --component llvm-tools-preview
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: coverage
           # `runtime/` is its own Cargo workspace with its own target dir.
@@ -1083,7 +1083,7 @@ jobs:
         run: cargo install cargo-llvm-cov --locked
 
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.140
 
@@ -1159,7 +1159,7 @@ jobs:
       - name: Cache rust-code-analysis
         if: ${{ !cancelled() }}
         id: rca-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/rust-code-analysis-cli
           key: rust-code-analysis-cli-0.0.25-${{ runner.os }}
@@ -1238,35 +1238,35 @@ jobs:
           git commit -qm "coverage badge: $(python3 -c "import json;print(json.load(open('coverage.json'))['message'])")"
           git push -q origin badges
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: coverage-json
           path: cov.json
           if-no-files-found: ignore
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: coverage-full-json
           path: cov-full.json
           if-no-files-found: ignore
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: coverage-runtime-json
           path: cov-runtime.json
           if-no-files-found: ignore
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: coverage-runtime-full-json
           path: cov-runtime-full.json
           if-no-files-found: ignore
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: crap-report

@@ -80,7 +80,7 @@ jobs:
         run: echo "JOB_STARTED_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
 
       - name: Checkout review tooling (trusted main — NOT the reviewed PR)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # (#1359) checkout's default `clean: true` runs `git clean -ffdx`,
           # whose -x deletes gitignored files — including target/ — so every
@@ -536,7 +536,7 @@ jobs:
 
       - name: Upload review envelope (debugging + audit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: review-envelope
           path: ${{ runner.temp }}/qa/envelope.json

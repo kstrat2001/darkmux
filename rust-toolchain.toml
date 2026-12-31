@@ -6,8 +6,8 @@
 # deliberate PR, reviewed on its own, instead of an ambush attached to
 # whoever pushed next.
 #
-# BUMPING: change `channel` here AND the `dtolnay/rust-toolchain@<version>`
-# refs in .github/workflows/. To find every site:
+# BUMPING: change `channel` here AND each `toolchain: <version>` given to
+# `dtolnay/rust-toolchain` in .github/workflows/. To find every site:
 #
 #     grep -rn '1\.97' rust-toolchain.toml .github/workflows/
 #
