@@ -318,8 +318,9 @@ the checkout as it is now, and refuses each run that did not start from it, nami
 - **The role and whatever else the run read from the eval's folder**, by `eval_inputs`. For a run from before
   `eval_inputs`, the role's hashes come from its `dispatch.start` record; a run with neither is refused.
 
-A run that `darkmux lab loop` changed, by injecting a mission's context or by setting its own compaction or
-context window, is refused too: its manifest lists the changes under `loop_changes`. Share a `lab run` instead.
+A run that `darkmux lab loop` changed, by injecting a mission's context, by its own caps (`--max-turns`,
+`--max-tokens`, `--timeout`) or by its own compaction or context window, is refused too: its manifest lists the
+changes under `loop_changes`. Share a `lab run` instead.
 
 Any uncommitted change refuses every run from that folder. Files that git ignores do not count as a change, but
 they are not in the commit either, so what they do to a run depends on where they are:

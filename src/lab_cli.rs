@@ -114,6 +114,7 @@ fn cmd_lab_run_dispatch(
             quiet,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
     })?;
     if !quiet {

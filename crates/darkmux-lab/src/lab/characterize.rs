@@ -28,6 +28,7 @@ pub fn characterize(opts: &CharacterizeOpts) -> Result<CharacterizeReport> {
         loop_override: None,
         // Never injects engagement context. Why: #1004.
         inject_context: None,
+        loop_caps: Vec::new(),
     };
     let outcomes = lab_run(run_opts)?;
     Ok(CharacterizeReport {

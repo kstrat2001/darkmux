@@ -25,6 +25,8 @@ pub struct RunOpts {
     pub loop_override: Option<crate::lab::loop_report::LoopCompactionOverride>,
     /// Spliced in front of the workload's prompt: the loop lab's with-context arm. Why: #1004.
     pub inject_context: Option<String>,
+    /// The caps the loop verb set for this process, by flag name; the dispatch reads the values from the live settings.
+    pub loop_caps: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -786,7 +788,7 @@ fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::Model
 fn loop_changes(opts: &RunOpts) -> Vec<&'static str> {
     let injected = opts.inject_context.as_deref().is_some_and(|c| !c.trim().is_empty());
     let settings = opts.loop_override.as_ref().map(|o| o.changed()).unwrap_or_default();
-    injected.then_some("injected context").into_iter().chain(settings).collect()
+    injected.then_some("injected context").into_iter().chain(opts.loop_caps.iter().copied()).chain(settings).collect()
 }
 
 /// Together, so a run that lost its loop mark has no eval document to submit either. Why: #3775.
@@ -949,6 +951,7 @@ mod tests {
                 quiet: true,
                 loop_override: None,
                 inject_context: None,
+                loop_caps: Vec::new(),
             })
             .unwrap_err()
             .to_string();
@@ -1179,6 +1182,7 @@ mod tests {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
         .unwrap_err();
 
@@ -1457,6 +1461,7 @@ mod tests {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         }
     }
 
@@ -2437,6 +2442,7 @@ mod tests {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
         .unwrap_err();
         assert!(err.to_string().contains("Set `\"default_profile\": \"<name>\"`"), "{err}");
@@ -2513,6 +2519,7 @@ mod tests {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
         .unwrap();
 
@@ -2689,6 +2696,7 @@ mod tests {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         });
         unsafe {
             match prev {
@@ -2790,6 +2798,7 @@ mod tests {
                 quiet: true,
                 loop_override: None,
                 inject_context: None,
+                loop_caps: Vec::new(),
             })
         });
 

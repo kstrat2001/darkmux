@@ -33,7 +33,14 @@ struct LoopFlag {
 struct LoopPlan {
     overlay: LoopCompactionOverride,
     loop_config: Vec<String>,
-    caps: Vec<(&'static str, String)>,
+    caps: Vec<Cap>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Cap {
+    label: &'static str,
+    env: &'static str,
+    value: String,
 }
 
 impl LabLoopArgs {
@@ -91,7 +98,7 @@ impl LabLoopArgs {
         }
         let caps = given
             .into_iter()
-            .filter_map(|f| Some((f.cap_env?, f.value?)))
+            .filter_map(|f| Some(Cap { label: f.label, env: f.cap_env?, value: f.value? }))
             .collect();
         Ok(LoopPlan { overlay, loop_config, caps })
     }
@@ -126,9 +133,9 @@ fn loop_verb(args: &LabLoopArgs) -> Result<i32> {
     Ok(verdict_exit(report.verdict))
 }
 
-fn apply_caps(caps: &[(&'static str, String)]) {
-    for (env, value) in caps {
-        std::env::set_var(env, value);
+fn apply_caps(caps: &[Cap]) {
+    for cap in caps {
+        std::env::set_var(cap.env, &cap.value);
     }
 }
 
@@ -143,6 +150,7 @@ fn run_arm(args: &LabLoopArgs, plan: &LoopPlan, inject: Option<String>) -> Resul
         // No compaction flag: the dispatch takes the exact `lab run` compaction path.
         loop_override: (!plan.overlay.is_empty()).then(|| plan.overlay.clone()),
         inject_context: inject,
+        loop_caps: plan.caps.iter().map(|c| c.label).collect(),
     })?;
     let outcome = outcomes
         .into_iter()
@@ -361,12 +369,13 @@ mod tests {
     #[test]
     fn every_cap_reaches_its_env_var_as_a_bare_number() {
         let caps = every_flag().plan().unwrap().caps;
+        let cap = |label, env, value: &str| Cap { label, env, value: value.to_string() };
         assert_eq!(
             caps,
             vec![
-                ("DARKMUX_RUNTIME_MAX_TURNS", "7".to_string()),
-                ("DARKMUX_RUNTIME_MAX_TOKENS", "900".to_string()),
-                ("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "33".to_string()),
+                cap("max-turns", "DARKMUX_RUNTIME_MAX_TURNS", "7"),
+                cap("max-tokens", "DARKMUX_RUNTIME_MAX_TOKENS", "900"),
+                cap("timeout", "DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "33"),
             ]
         );
         assert!(bare("w").plan().unwrap().caps.is_empty());

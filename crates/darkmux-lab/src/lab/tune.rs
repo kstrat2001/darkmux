@@ -53,6 +53,7 @@ pub fn tune(opts: &TuneOpts) -> Result<TuneReport> {
         // This varies the model's behavior across runs, not the loop config (#986).
         loop_override: None,
         inject_context: None, // tune() never injects engagement-context (#1004)
+        loop_caps: Vec::new(),
     })?;
     let stats = compute_stats(&outcomes);
     Ok(TuneReport {

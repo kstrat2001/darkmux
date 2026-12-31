@@ -1614,11 +1614,13 @@ pub(crate) enum LabCmd {
         #[arg(required = true)]
         runs: Vec<String>,
         /// The fixture checkout to grade against, when the run's own has
-        /// moved on (it must hash to what the run started from).
+        /// moved on (it must hash to what the run started from). An eval's
+        /// checkout brings its own grader.
         #[arg(long)]
         fixture: Option<String>,
         /// Also write each grade into its run's manifest, so `run inspect`
         /// and `lab submit` read the graded verdict. Refused when the
+        /// workload is not the one the run was made with, or when the
         /// current `runtime.sandbox` and `runtime.tests_on_host` place the
         /// suite elsewhere than the run's tests ran.
         #[arg(long)]

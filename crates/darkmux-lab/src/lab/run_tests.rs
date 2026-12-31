@@ -169,6 +169,7 @@ impl Lab {
             quiet: true,
             loop_override: None,
             inject_context: None,
+            loop_caps: Vec::new(),
         })
     }
 }
@@ -614,6 +615,7 @@ fn an_injected_context_is_prepended_to_the_prompt() {
         quiet: false,
         loop_override: None,
         inject_context: Some("<ctx/>".into()),
+        loop_caps: Vec::new(),
     })
     .unwrap()
     .remove(0);
@@ -625,7 +627,7 @@ fn an_injected_context_is_prepended_to_the_prompt() {
 #[serial_test::serial]
 fn a_run_changed_by_the_loop_verb_says_so_in_its_manifest() {
     let lab = Lab::scripted(&["wl"]);
-    let run = |loop_override, inject_context: Option<&str>| {
+    let run = |loop_override, inject_context: Option<&str>, loop_caps: &[&'static str]| {
         script(Script { ok: true, write_manifest: true, ..Default::default() });
         let o = lab_run(RunOpts {
             workload_id: "wl".into(),
@@ -635,14 +637,16 @@ fn a_run_changed_by_the_loop_verb_says_so_in_its_manifest() {
             quiet: true,
             loop_override,
             inject_context: inject_context.map(String::from),
+            loop_caps: loop_caps.to_vec(),
         });
         RunManifest::read(&o.unwrap().remove(0).run_dir).unwrap().extras.get("loop_changes").cloned()
     };
-    assert_eq!(run(None, None), None);
-    assert_eq!(run(None, Some("  ")), None, "a blank context is never spliced");
-    assert_eq!(run(None, Some("<ctx/>")), Some(serde_json::json!(["injected context"])));
+    assert_eq!(run(None, None, &[]), None);
+    assert_eq!(run(None, Some("  "), &[]), None, "a blank context is never spliced");
+    assert_eq!(run(None, Some("<ctx/>"), &[]), Some(serde_json::json!(["injected context"])));
     let small = LoopCompactionOverride { context_window: Some(8000), ..Default::default() };
-    assert_eq!(run(Some(small), Some("<ctx/>")), Some(serde_json::json!(["injected context", "context-window"])));
+    assert_eq!(run(Some(small), Some("<ctx/>"), &["max-turns"]), Some(serde_json::json!(["injected context", "max-turns", "context-window"])));
+    assert_eq!(run(None, None, &["max-turns", "timeout"]), Some(serde_json::json!(["max-turns", "timeout"])));
 }
 
 #[test]
@@ -657,6 +661,7 @@ fn an_undefined_profile_is_refused_before_any_run() {
         quiet: true,
         loop_override: None,
         inject_context: None,
+        loop_caps: Vec::new(),
     })
     .unwrap_err();
     assert!(err.to_string().contains("ghost"), "{err}");
