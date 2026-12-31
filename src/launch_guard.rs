@@ -91,6 +91,11 @@ fn signal_exit_code() -> Option<i32> {
     Some(128 + darkmux_types::interrupt::received_signal().unwrap_or(libc::SIGINT))
 }
 
+/// `code`, unless a signal is why it failed. For a caller that returns its exit code. Why: #3732.
+pub(crate) fn failure_exit_code(code: i32) -> i32 {
+    signal_exit_code().unwrap_or(code)
+}
+
 /// Prints the `Err` first: the exit would skip `main`'s report and lose it.
 /// Through [`crate::multicall::error_report`], byte-for-byte what `main` prints. Why: #2462.
 pub(crate) fn report_reap_and_exit_on_signal(err: &anyhow::Error) {

@@ -5383,6 +5383,160 @@ fn lab_run_sigterm_mid_dispatch_finalizes_lifecycle_and_reaps_curl() {
     assert_eq!((&row["status"], &row["abandoned_reason"]), (&serde_json::json!("abandoned"), &serde_json::json!("aborted")), "{row}");
 }
 
+/// A fleet listener that takes a submission and never answers it. Any other request is hung up on.
+fn start_silent_fleet_listener() -> HangingStubServer {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("binding the silent listener");
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (accepted_tx, closed_tx) = (accepted_tx.clone(), closed_tx.clone());
+            std::thread::spawn(move || {
+                use std::io::Read;
+                if !read_http_request(&mut stream).starts_with("POST /fleet/work ") {
+                    return;
+                }
+                let _ = accepted_tx.send(());
+                let _ = stream.set_read_timeout(None);
+                while matches!(stream.read(&mut [0u8; 64]), Ok(n) if n > 0) {}
+                let _ = closed_tx.send(());
+            });
+        }
+    });
+    HangingStubServer { port, accepted_rx, closed_rx }
+}
+
+/// This machine, with `peer-b` in its roster at a [`start_silent_fleet_listener`]. Why: #3732.
+struct SilentPeer {
+    listener: HangingStubServer,
+    home: TempDir,
+    flows: TempDir,
+    os_home: TempDir,
+}
+
+impl SilentPeer {
+    fn new(profiles: &str) -> Self {
+        let peer = Self {
+            listener: start_silent_fleet_listener(),
+            home: TempDir::new().unwrap(),
+            flows: TempDir::new().unwrap(),
+            os_home: TempDir::new().unwrap(),
+        };
+        fs::write(peer.home.path().join("profiles.json"), profiles).unwrap();
+        fs::write(
+            peer.home.path().join("fleet.json"),
+            r#"{"version":"2","machines":{"peer-b":{"id":"peer-b","address":"127.0.0.1","added_unix_ms":1}}}"#,
+        )
+        .unwrap();
+        let tool = peer.home.path().join("tailscale");
+        let node = r#"{"Node":{"StableID":"nPEERB","Name":"peer-b.fleet.test.","Addresses":["127.0.0.1/32"]}}"#;
+        fs::write(&tool, format!("#!/bin/sh\n[ \"$1\" = whois ] || exit 1\necho '{node}'\n")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Warm-up: the first exec of a fresh executable can take seconds on macOS. Why: #2976.
+        let _ = std::process::Command::new(&tool).arg("warm-up").status();
+        peer
+    }
+
+    /// `(exit code, stdout, stderr)` of `args`, sent `signal` once the peer holds its connection.
+    fn signaled_while_waiting(&self, args: &[&str], env: &[(&str, &str)], signal: &str) -> (Option<i32>, String, String) {
+        let home = self.home.path();
+        let mut cmd = darkmux_std_cmd();
+        let path = spawn_env(&cmd, "PATH");
+        let (out, err) = (home.join("stdout.log"), home.join("stderr.log"));
+        let mut child = cmd
+            .env("PATH", format!("{}:{}", home.display(), path.display()))
+            .env("HOME", self.os_home.path())
+            .env("DARKMUX_HOME", home)
+            .env("DARKMUX_FLOWS_DIR", self.flows.path())
+            .env("DARKMUX_FLEET_FILE", home.join("fleet.json"))
+            .env("DARKMUX_FLEET_LISTENER_PORT", self.listener.port.to_string())
+            .env("DARKMUX_PROFILES", home.join("profiles.json"))
+            .env("DARKMUX_MACHINE_ID", "local-a")
+            .env("DARKMUX_SERVE_TOKEN", "test-token-3732")
+            .envs(env.iter().copied())
+            .args(args)
+            .stdout(fs::File::create(&out).unwrap())
+            .stderr(fs::File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        let said = || (fs::read_to_string(&out).unwrap(), fs::read_to_string(&err).unwrap());
+        assert!(self.listener.wait_for_a_connection(std::time::Duration::from_secs(20)), "the peer was never asked: {:?}", said());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none(), "it was not waiting on the peer: {:?}", said());
+        assert!(std::process::Command::new("kill").args([signal, &child.id().to_string()]).status().unwrap().success());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("still waiting on the peer 5s after the signal: {:?}", said());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert!(
+            self.listener.wait_for_a_connection_to_close(std::time::Duration::from_secs(3)),
+            "the peer still holds the connection, so it cannot drop a queued job"
+        );
+        let (stdout, stderr) = said();
+        (status.code(), stdout, stderr)
+    }
+}
+
+/// Why: #3732.
+#[test]
+fn a_signal_ends_a_dispatch_waiting_on_a_peer() {
+    for (signal, exit) in [("-INT", 130), ("-TERM", 143)] {
+        let peer = SilentPeer::new(&utility_binding_profiles_json());
+        let args = ["dispatch", "pr-reviewer", "hang please", "--profile", "deep@peer-b"];
+        let (code, _, stderr) = peer.signaled_while_waiting(&args, &[], signal);
+        assert_eq!(code, Some(exit), "{stderr}");
+        assert!(stderr.contains("interrupted by an operator signal"), "{stderr}");
+        assert!(stderr.contains("may still be running on peer-b"), "{stderr}");
+
+        // The peer's records open and close its run; this machine opened none, so none is left open.
+        let records = flow_actions(&peer.flows);
+        let actions: Vec<_> = records.iter().filter_map(|r| r["action"].as_str()).collect();
+        assert_eq!(actions, ["dispatch.route"]);
+        let runs = darkmux_cmd()
+            .args(["run", "list", "--json", "--all"])
+            .env("DARKMUX_HOME", peer.home.path())
+            .env("DARKMUX_FLOWS_DIR", peer.flows.path())
+            .env("DARKMUX_MACHINE_ID", "local-a")
+            .output()
+            .unwrap();
+        let runs: serde_json::Value = serde_json::from_slice(&runs.stdout).unwrap();
+        assert_eq!(runs["runs"], serde_json::json!([]), "{runs}");
+    }
+}
+
+/// Why: #3732.
+#[test]
+fn a_signal_ends_a_radio_answer_waiting_on_a_peer_and_asks_no_other_seat() {
+    let (router_port, asked_here) = start_counting_refusal_stub();
+    let peer = SilentPeer::new(&utility_binding_profiles_json());
+    let (code, stdout, stderr) = peer.signaled_while_waiting(
+        &["radio", "what's the weather like on mars?"],
+        &[
+            ("DARKMUX_RADIO_ANSWERER_PROFILE", "deep@peer-b"),
+            ("DARKMUX_LMSTUDIO_URL", &format!("http://127.0.0.1:{router_port}")),
+            ("DARKMUX_LMS_BIN", "/usr/bin/true"),
+        ],
+        "-INT",
+    );
+    assert_eq!(code, Some(130), "{stdout}\n{stderr}");
+    assert!(stdout.contains("interrupted by an operator signal"), "{stdout}\n{stderr}");
+    assert!(!stdout.contains("this machine's own seat"), "a stopped question is not asked again here: {stdout}");
+    assert_eq!(asked_here.load(std::sync::atomic::Ordering::SeqCst), 1, "only the router was asked here");
+}
+
 /// Radio's routing seat has its own container-free dispatch path, separate from `dispatch`'s. Why: #2463.
 #[test]
 fn radio_sigterm_mid_dispatch_reaps_curl() {
@@ -5434,7 +5588,8 @@ fn radio_sigterm_mid_dispatch_reaps_curl() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    assert!(!exit_status.success(), "a signal-interrupted radio dispatch must not exit 0");
+    // Why: #3732.
+    assert_eq!(exit_status.code(), Some(143), "as an interrupted `darkmux dispatch` exits");
 
     assert!(
         stub.wait_for_a_connection_to_close(std::time::Duration::from_secs(3)),

@@ -65,13 +65,13 @@ pub fn run(text: &str, dry_run: bool) -> Result<i32> {
                 }
                 // The model was reached for routing but not for answering: the
                 // user got a degraded reply, and a script must be able to tell.
-                Err(e) => Ok(print_answer_failure(&answer_failure_output(&e, &catalog))),
+                Err(e) => Ok(crate::launch_guard::failure_exit_code(print_answer_failure(&answer_failure_output(&e, &catalog)))),
             }
         }
         // The routing seat never ran: the error once (it names its own fix) and a non-zero exit. Why: #2042.
         RouteDecision::Unavailable { error } => {
             eprintln!("{}", unreachable_text(&error));
-            Ok(1)
+            Ok(crate::launch_guard::failure_exit_code(1))
         }
         RouteDecision::Route { command, args } => {
             println!("radio: routing to `mission launch {command}`: from your text");
