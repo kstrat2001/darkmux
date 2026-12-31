@@ -994,6 +994,7 @@ impl FakeDocker {
             ("PATH", format!("{}:{path}", dir.path().display())),
             ("DARKMUX_SANDBOX", "docker".to_string()),
             ("DARKMUX_TESTS_ON_HOST", "true".to_string()),
+            ("TMPDIR", dir.path().display().to_string()),
         ];
         let prev = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
         // SAFETY: every caller holds `#[serial_test::serial]`.
@@ -1024,12 +1025,13 @@ fn coding_run_of_an_eval(work: &str) -> (RunOutcome, RunManifest) {
     };
     write(".fixture.json", r#"{"schema_version":"1.2","name":"x","satisfies":"x@1","eval_dir":"eval"}"#);
     write("a.txt", "one\n");
+    write(".DS_Store", "\0\0\0\x01Bud1");
     write("eval/roles/fixer.json", r#"{"id":"fixer","description":"d","skills":[],"tool_palette":{"allow":["edit"],"deny":[]},"escalation_contract":"bail-with-explanation"}"#);
     write("eval/roles/fixer.md", "Fix it.");
     write("eval/workloads/task.md", "Say ack.");
     write("eval/workloads/start/seed.txt", "seeded");
     write("eval/workloads/x.json", r#"{"workload":{"id":"x","provider":"coding-task","role":"fixer","promptFile":"task.md",
-        "sandboxSeed":"start","requires_fixture":"x@1","verify":{"grade":{"reply":{"asks":["Say ack."],"required":true}}}}}"#);
+        "sandboxSeed":"start","requires_fixture":"x@1","verify":{"grade":{"reply":{"asks":["Say ack."],"required":true},"scope":{"asks":["Say ack."],"append_only":[],"may_add":["seed.txt"]}}}}}"#);
     let port = ack_endpoint();
     let lab = Lab::new(
         &format!(
@@ -1075,7 +1077,16 @@ fn an_eval_edited_while_the_model_works_does_not_grade_the_run() {
     let evidence = |m: &RunManifest| m.verify_report().unwrap().grade.as_ref().unwrap().checks.iter().map(|c| c.evidence.clone()).collect::<String>();
     let (kept, manifest) = coding_run_of_an_eval("");
     assert_eq!(kept.verify_passed, Some(true), "{:?}", evidence(&manifest));
-    let (edited, manifest) = coding_run_of_an_eval("echo edited > \"$EVAL/a.txt\"");
-    assert_eq!(edited.verify_passed, Some(false));
-    assert!(evidence(&manifest).contains("the eval's folder changed while the run went on"), "{}", evidence(&manifest));
+    for edit in ["echo edited > \"$EVAL/a.txt\"", "mkdir \"$EVAL/node_modules\"; echo 1 > \"$EVAL/node_modules/a.js\"", "echo hint > \"$EVAL/.DS_Store\""] {
+        let (edited, manifest) = coding_run_of_an_eval(edit);
+        assert_eq!(edited.verify_passed, Some(false));
+        assert!(evidence(&manifest).contains("the eval's folder changed while the run went on"), "{edit}: {}", evidence(&manifest));
+    }
+    let (browsed, manifest) = coding_run_of_an_eval("printf '\\0\\0\\0\\001Bud1moved' > \"$EVAL/.DS_Store\"");
+    assert_eq!(browsed.verify_passed, Some(true), "the Finder's own file: {}", evidence(&manifest));
+    let (noted, manifest) = coding_run_of_an_eval("echo n > \"$EVAL/eval/notes.md\"");
+    assert_eq!(noted.verify_passed, Some(true), "the model never sees that folder: {}", evidence(&manifest));
+    let (planted, manifest) = coding_run_of_an_eval("mkdir \"$SANDBOX/node_modules\"; echo 1 > \"$SANDBOX/node_modules/a.js\"");
+    assert_eq!(planted.verify_passed, Some(false));
+    assert!(evidence(&manifest).contains("added node_modules/a.js"), "the model's own: {}", evidence(&manifest));
 }

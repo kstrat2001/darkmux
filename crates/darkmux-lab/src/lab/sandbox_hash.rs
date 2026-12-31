@@ -29,6 +29,30 @@ pub(crate) fn hash_fixture_dir(fixture_dir: &Path) -> Result<String> {
     hash_dir_skipping(fixture_dir, &default_excludes(), eval_dir.as_deref())
 }
 
+/// Only a real `.DS_Store`: a text file under that name could carry a hint to the model. Why: #3775.
+pub(crate) fn is_finder_file(name: &str, raw: &[u8]) -> bool {
+    name == ".DS_Store" && raw.starts_with(b"\0\0\0\x01Bud1")
+}
+
+/// Whether `fixture` is what hashed to `baseline`, apart from the Finder's files: as `kept`, the run's own sandbox,
+/// has them, or none. Why: #3775.
+pub(crate) fn is_same_start(fixture: &Path, kept: &Path, baseline: &str) -> Result<bool> {
+    let eval_dir = crate::lab::fixture::eval_dir_of(fixture);
+    let of_finder = |f: &Hashed| {
+        f.rel.file_name() == Some(".DS_Store".as_ref()) && std::fs::read(f.at()).is_ok_and(|raw| is_finder_file(".DS_Store", &raw))
+    };
+    let mut files = files_of(fixture, &default_excludes(), eval_dir.as_deref())?;
+    if hash_files(&mut files)? == baseline {
+        return Ok(true);
+    }
+    files.retain(|f| !of_finder(f));
+    if hash_files(&mut files)? == baseline {
+        return Ok(true);
+    }
+    files.extend(files_of(kept, &default_excludes(), None)?.into_iter().filter(of_finder));
+    Ok(hash_files(&mut files)? == baseline)
+}
+
 /// The files the hash covers, as `/`-separated paths. An unreadable name is left out.
 pub(crate) fn hashed_files(dir: &Path) -> Result<Vec<String>> {
     let mut files = Vec::new();
@@ -51,23 +75,41 @@ fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) 
         ));
     }
 
-    let mut files = Vec::new();
-    collect_files(sandbox_dir, sandbox_dir, excludes, &mut files)?;
-    if let Some(skip) = skip {
-        files.retain(|(rel, _)| !rel.starts_with(skip));
-    }
-    files.sort();
+    hash_files(&mut files_of(sandbox_dir, excludes, skip)?)
+}
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Hashed<'a> {
+    rel: PathBuf,
+    kind: EntryKind,
+    root: &'a Path,
+}
+
+impl Hashed<'_> {
+    fn at(&self) -> PathBuf {
+        self.root.join(&self.rel)
+    }
+}
+
+fn files_of<'a>(root: &'a Path, excludes: &[&str], skip: Option<&str>) -> Result<Vec<Hashed<'a>>> {
+    let mut files = Vec::new();
+    collect_files(root, root, excludes, &mut files)?;
+    files.retain(|(rel, _)| !skip.is_some_and(|skip| rel.starts_with(skip)));
+    Ok(files.into_iter().map(|(rel, kind)| Hashed { rel, kind, root }).collect())
+}
+
+fn hash_files(files: &mut [Hashed]) -> Result<String> {
+    files.sort();
     let mut hasher = blake3::Hasher::new();
-    for (rel_path, kind) in &files {
+    for file in files.iter() {
         // Length-prefixed so (foo, "bar") and (foob, "ar") differ; raw bytes so a non-UTF-8 name never collapses to
         // U+FFFD. Why: #494.
-        let path_bytes = os_path_bytes(rel_path);
+        let path_bytes = os_path_bytes(&file.rel);
         hasher.update(&(path_bytes.len() as u64).to_le_bytes());
         hasher.update(&path_bytes);
 
-        let abs = sandbox_dir.join(rel_path);
-        match kind {
+        let abs = file.at();
+        match file.kind {
             EntryKind::File => {
                 let content = std::fs::read(&abs)
                     .with_context(|| format!("reading {}", abs.display()))?;

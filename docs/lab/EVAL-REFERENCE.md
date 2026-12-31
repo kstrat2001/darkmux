@@ -241,7 +241,7 @@ Criteria are part of the workload, so adding them to an eval makes a new version
 stay as they were graded; run the eval again for results that carry the criteria.
 
 The grader reads the eval's folder itself, so do not edit it while a run goes on. When the files the model was
-given changed in the meantime, the run is recorded as not graded, with the reason, and `lab submit` refuses it.
+given changed in the meantime (`node_modules` counts, the Finder's `.DS_Store` does not), the run is recorded as not graded, with the reason, and `lab submit` refuses it.
 The kept run can still be graded from a checkout at its commit, as the next section shows.
 
 ## Grading a kept run again
@@ -249,7 +249,9 @@ The kept run can still be graded from a checkout at its commit, as the next sect
 `darkmux lab grade <run>...` grades kept runs again without re-running them, against the fixture content
 each run started from: the checkout must hash to the run's `baseline_hash`. When it has moved on, pass a
 checkout at the run's commit with `--fixture`. An eval passed that way brings its own workload and grader, so
-the grade is by that commit's grader, not by the one registered now.
+the grade is by that commit's grader, not by the one registered now. `baseline_hash` leaves `node_modules` out,
+but the scope check reads it: when the run started with one, the checkout needs the same one, or the difference
+counts as the model's.
 
 `--record` writes the result into the run's manifest. It is refused, before anything is graded, when the
 grade could not be shown to be this run's:
@@ -343,6 +345,10 @@ The limits of this check:
 - It reads what the run recorded on this machine, so it catches a mistake or an edit, not someone who forges a
   run's own records.
 - File modes are not hashed.
+- A limit on turns, tokens or time that was set through the environment or the config
+  (`DARKMUX_RUNTIME_MAX_TURNS`, `runtime.max_turns`) is not checked, so a run it cut short can be shared. The
+  `bounds` block of the run's `dispatch.start` flow record shows each limit and where it was set; a run whose role
+  has no tools has no such block.
 - An eval that uses git submodules cannot be shared: their files are not in its commit.
 - A run regraded by another version of its grader before darkmux refused that shows only when the two versions
   declare different criteria. With the same criterion ids it cannot be told from the run's own grade.

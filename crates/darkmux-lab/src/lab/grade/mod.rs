@@ -1,7 +1,7 @@
 //! (#3353) The coding grader: each check is tied to the prompt sentence it grades, on copies only. SECURITY: the
 //! suite runs the model's code, in a sandbox unless `runtime.tests_on_host`. Why: #906.
 
-mod files;
+pub(crate) mod files;
 mod junit;
 #[cfg(test)]
 mod tests;
@@ -1209,7 +1209,7 @@ pub(crate) fn suite_placed(placement: &crate::providers::coding_task::RunPlaceme
 }
 
 /// Every graded run is recorded, one whose gate or prompt failed included. `placement` is the run's own, so the
-/// suite runs where the run's tests did. `fixture_hash` is the fixture's as the run started. Why: #3354, #3832.
+/// suite runs where the run's tests did. `fixture_print` is [`files::fingerprint`] as the run started. Why: #3354, #3832.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     run_dir: &Path,
@@ -1220,7 +1220,7 @@ pub(crate) fn apply(
     loaded: &crate::workloads::types::LoadedWorkload,
     gate: Result<Option<WorkGateResult>>,
     placement: Option<crate::providers::coding_task::RunPlacement>,
-    fixture_hash: Option<&str>,
+    fixture_print: Option<&str>,
 ) -> Result<Option<WorkGateResult>> {
     let Some(spec) = loaded
         .manifest
@@ -1241,7 +1241,7 @@ pub(crate) fn apply(
     let placement = placement.unwrap_or_else(crate::providers::coding_task::RunPlacement::read);
     let runner = Runner::for_workload(loaded, &placement);
     let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
-        _ if fixture_moved(fixture, fixture_hash) => (not_graded(FIXTURE_MOVED.into()), None),
+        _ if fixture_moved(fixture, fixture_print) => (not_graded(FIXTURE_MOVED.into()), None),
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
         (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
         (_, Err(e)) => (cannot_grade(e), None),
@@ -1267,7 +1267,7 @@ const FIXTURE_MOVED: &str = "not graded: the eval's folder changed while the run
 
 /// The grader reads the fixture itself, not the run's clone of it. Why: #3775.
 fn fixture_moved(fixture: &Path, started: Option<&str>) -> bool {
-    started.is_some_and(|s| crate::lab::sandbox_hash::hash_fixture_dir(fixture).ok().as_deref() != Some(s))
+    started.is_some_and(|s| files::fingerprint(fixture).ok().as_deref() != Some(s))
 }
 
 /// Best effort: provenance never fails a run. Why: #489, #3861.
@@ -1404,7 +1404,8 @@ fn grade_kept(
 
 /// What the run started from and what it left.
 fn started_and_left(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
-    Ok((run_fixture(run_dir, manifest, fixture)?, kept_result(run_dir, manifest)?))
+    let result = kept_result(run_dir, manifest)?;
+    Ok((run_fixture(run_dir, manifest, fixture, &result)?, result))
 }
 
 /// 1 when any run fails or cannot be graded, else 0.
@@ -1683,8 +1684,8 @@ fn installed_workload(id: &str) -> Result<crate::workloads::types::LoadedWorkloa
     loaded
 }
 
-/// Any checkout will do if it hashes to the run's `baseline_hash`. Why: #3354.
-fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -> Result<PathBuf> {
+/// Any checkout will do if it hashes to the run's `baseline_hash`. `kept` is the run's own sandbox. Why: #3354.
+fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>, kept: &Path) -> Result<PathBuf> {
     let fixture_dir = match fixture {
         Some(f) => f.to_path_buf(),
         None => manifest
@@ -1705,8 +1706,8 @@ fn run_fixture(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Path>) -
             run_dir.display()
         )
     })?;
-    let now = crate::lab::sandbox_hash::hash_fixture_dir(&fixture_dir)?;
-    if now != baseline {
+    if !crate::lab::sandbox_hash::is_same_start(&fixture_dir, kept, baseline)? {
+        let now = crate::lab::sandbox_hash::hash_fixture_dir(&fixture_dir)?;
         bail!(
             "{} no longer matches what this run started from (hash {now}, the run recorded {baseline}): \
              check out the fixture at the run's commit and pass it with --fixture",

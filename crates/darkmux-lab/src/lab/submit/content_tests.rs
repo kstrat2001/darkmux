@@ -115,6 +115,8 @@ fn the_finders_own_files_do_not_refuse_an_honest_run() {
     let run = run_now(&b, "browsed", json!({}));
     let told = |notes: Vec<String>| notes.iter().any(|n| n.contains("browsed: its folder also held the Finder's .DS_Store"));
     assert!(told(submit(&b, &[run.clone(), run_now(&b, "again", json!({}))]).unwrap()));
+    std::fs::write(b.fixture.join(".DS_Store"), [FINDER, b"moved"].concat()).unwrap();
+    assert!(told(submit(&b, std::slice::from_ref(&run)).unwrap()), "changed since the run");
     std::fs::remove_file(b.fixture.join(".DS_Store")).unwrap();
     assert!(told(submit(&b, std::slice::from_ref(&run)).unwrap()), "shown by the kept sandbox when the checkout is clean again");
     std::fs::write(b.fixture.join(".DS_Store"), FINDER).unwrap();
@@ -183,22 +185,49 @@ fn a_checkout_with_windows_line_ends_is_the_same_eval() {
     }
 }
 
+/// `lib` is a submodule that was not filled in. Plumbing, as a commit hook may refuse this author.
+fn with_submodule() -> Bench {
+    let b = bench_with(&[(".gitmodules", b"[submodule \"lib\"]\n\tpath = lib\n\turl = https://example.com/lib\n")]);
+    let head = git(&b.fixture, &["rev-parse", "HEAD"]);
+    git(&b.fixture, &["update-index", "--add", "--cacheinfo", &format!("160000,{head},lib")]);
+    let tree = git(&b.fixture, &["write-tree"]);
+    let commit = git(&b.fixture, &["commit-tree", &tree, "-p", &head, "-m", "lib"]);
+    git(&b.fixture, &["update-ref", "HEAD", &commit]);
+    std::fs::create_dir(b.fixture.join("lib")).unwrap();
+    b
+}
+
 #[test]
 fn a_checkout_that_cannot_prove_a_run_is_named_for_what_it_is() {
-    let with_submodule = bench_with(&[(".gitmodules", b"[submodule \"lib\"]\n")]);
-    let sparse = bench_with(&[("lib/a.txt", b"a")]);
-    let _ = git(&sparse.fixture, &["config", "core.sparseCheckout", "true"]);
-    let cases = [
-        (&with_submodule, "the eval uses git submodules, whose files are not in its commit, so its runs cannot be shared"),
-        (&sparse, "the eval's folder is a sparse checkout, so files of the eval were missing"),
-    ];
-    for (b, want) in cases {
+    let refusal = |b: &Bench| {
         let run = run_now(b, "r", json!({}));
-        assert!(submit(b, std::slice::from_ref(&run)).is_ok(), "the same files prove themselves");
         edit_record(&run, |f| f["baseline_hash"] = json!("blake3:other"));
-        let e = refused(b, run);
-        assert!(e.contains(want) && !e.contains("was edited"), "{e}");
-    }
+        refused(b, run)
+    };
+    let submodule = "the eval uses git submodules, whose files are not in its commit, so its runs cannot be shared";
+    let sparse = "the eval's folder is a sparse checkout, so files of the eval were missing";
+    let b = with_submodule();
+    let e = refusal(&b);
+    assert!(e.contains("was edited") && e.contains("may have been in it") && !e.contains(submodule), "not filled in: {e}");
+    std::fs::write(b.fixture.join("lib/.git"), "gitdir: x").unwrap();
+    assert!(refusal(&b).contains("may have been in it"), "git's own file is no content");
+    std::fs::remove_file(b.fixture.join("lib/.git")).unwrap();
+    std::fs::write(b.fixture.join("lib/a.txt"), "a").unwrap();
+    let e = refusal(&b);
+    assert!(e.contains(submodule) && !e.contains("was edited"), "{e}");
+
+    let b = bench_with(&[("lib/a.txt", b"a"), ("eval/notes.md", b"n")]);
+    git(&b.fixture, &["config", "core.sparseCheckout", "true"]);
+    let e = refusal(&b);
+    assert!(e.contains("was edited") && e.contains("may have been missing from it") && !e.contains(sparse), "{e}");
+    git(&b.fixture, &["sparse-checkout", "set", "--no-cone", "/*", "!/lib"]);
+    assert!(!b.fixture.join("lib/a.txt").exists());
+    let e = refusal(&b);
+    assert!(e.contains(sparse) && !e.contains("was edited"), "{e}");
+    git(&b.fixture, &["sparse-checkout", "set", "--no-cone", "/*", "!/eval/notes.md"]);
+    assert!(!b.fixture.join("eval/notes.md").exists());
+    assert!(refusal(&b).contains("was edited"), "the model never sees that one");
+
     let moved = bench();
     let run = run_now(&moved, "r", json!({}));
     std::fs::rename(&moved.fixture, moved.root.path().join("elsewhere")).unwrap();

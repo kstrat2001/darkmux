@@ -343,15 +343,15 @@ struct OneRun<'a> {
 }
 
 struct StartedFrom {
-    /// The fixture's own, for a graded run; `baseline_hash` is the clone's.
-    fixture_hash: Option<String>,
+    /// Of the fixture itself, for a graded run; `baseline_hash` is the clone's.
+    fixture_print: Option<String>,
     baseline_hash: Option<String>,
     seed: Option<(String, String)>,
 }
 
-fn hash_for_grading(loaded: &crate::workloads::types::LoadedWorkload, source: &Path) -> Option<String> {
+fn print_for_grading(loaded: &crate::workloads::types::LoadedWorkload, source: &Path) -> Option<String> {
     let graded = loaded.manifest.workload.verify.as_ref().is_some_and(|v| v.grade.is_some());
-    graded.then(|| crate::lab::sandbox_hash::hash_fixture_dir(source).ok()).flatten()
+    graded.then(|| crate::lab::grade::files::fingerprint(source).ok()).flatten()
 }
 
 impl OneRun<'_> {
@@ -376,7 +376,7 @@ impl OneRun<'_> {
         let per_run_sandbox_dir = run_dir.join("sandbox");
         let eval_dir = self.prune.eval_dir(&source_sandbox_dir);
         let started_from = StartedFrom {
-            fixture_hash: hash_for_grading(self.workload, &source_sandbox_dir),
+            fixture_print: print_for_grading(self.workload, &source_sandbox_dir),
             baseline_hash: materialize_sandbox(&source_sandbox_dir, &per_run_sandbox_dir, eval_dir.as_deref(), self.opts.quiet)?,
             seed: crate::providers::coding_task::eval_seed(self.workload),
         };
@@ -460,7 +460,7 @@ impl OneRun<'_> {
             self.workload,
             gate,
             result.placement.clone(),
-            started.fixture_hash.as_deref(),
+            started.fixture_print.as_deref(),
         );
         // A graded run has a verdict even with no verify command of its own. Why: #3353.
         if result.verify.is_none() && self.workload.manifest.workload.verify.as_ref().is_some_and(|v| v.grade.is_some()) {

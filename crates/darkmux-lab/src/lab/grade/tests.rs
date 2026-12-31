@@ -941,7 +941,7 @@ fn a_run_whose_fixture_changed_meanwhile_is_not_graded_against_it() {
     let tmp = TempDir::new().unwrap();
     let _home = Home::set(&tmp.path().join("home"));
     let (run_dir, f) = kept_run(tmp.path(), Some(&kept_spec()), |_| {});
-    let started = crate::lab::sandbox_hash::hash_fixture_dir(&f).unwrap();
+    let started = files::fingerprint(&f).unwrap();
     let loaded = crate::workloads::load::load("w", Some(&tmp.path().join("home"))).unwrap();
     let grade = || {
         let sandbox = run_dir.join("sandbox");
@@ -1805,6 +1805,39 @@ fn a_kept_run_that_cannot_be_graded_is_refused() {
     let (run_dir, _) = kept_run(&tmp.path().join("g"), None, |_| {});
     let err = regrade_at(&run_dir, None, true).err().unwrap();
     assert!(format!("{err:#}").contains("declares no verify.grade"), "{err:#}");
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_finder_file_that_changed_since_the_run_does_not_stop_a_regrade() {
+    const FINDER: &str = "\0\0\0\x01Bud1";
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, f) = kept_run(tmp.path(), Some(&kept_spec()), |m| {
+        let hash = |d: &Path| crate::lab::sandbox_hash::hash_sandbox_dir(d).unwrap();
+        let (f, sandbox) = (tmp.path().join("fixture"), tmp.path().join("runs/r1/sandbox"));
+        for d in [&f, &sandbox] {
+            write(d, ".DS_Store", FINDER);
+            write(d, "src/.DS_Store", FINDER);
+        }
+        m["final_hash"] = hash(&sandbox).into();
+        m["fixture"]["baseline_hash"] = hash(&f).into();
+    });
+    let regraded = || regrade_at(&run_dir, None, true).map(|g| g.passed()).map_err(|e| format!("{e:#}"));
+    assert_eq!(regraded(), Ok(true));
+    write(&f, ".DS_Store", &format!("{FINDER}moved"));
+    assert_eq!(regraded(), Ok(true), "changed since");
+    fs::remove_file(f.join(".DS_Store")).unwrap();
+    fs::remove_file(f.join("src/.DS_Store")).unwrap();
+    assert_eq!(regraded(), Ok(true), "a clean clone");
+    write(&f, ".DS_Store", "the bug is on line 3");
+    assert!(regraded().unwrap_err().contains("no longer matches"));
+
+    let (run_dir, f) = kept_run(&tmp.path().join("b"), Some(&kept_spec()), |_| {});
+    write(&f, ".DS_Store", FINDER);
+    assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "browsed only after the run");
 }
 
 /// Why: #3776.

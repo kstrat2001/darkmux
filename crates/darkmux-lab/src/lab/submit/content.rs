@@ -19,6 +19,8 @@ pub(super) struct CommitCopy {
     pub(super) eval_dir: String,
     /// Files the commit holds that reach a sandbox but that no content hash covers.
     unhashed: Vec<String>,
+    /// The commit names these folders but holds none of their files.
+    submodules: Vec<String>,
 }
 
 impl CommitCopy {
@@ -60,11 +62,13 @@ impl CommitCopy {
         git(&["read-tree", commit_sha])?;
         git(&["checkout-index", "--all", "--force"])?;
         let tracked = nul_separated(&git(&["ls-files", "-z"])?);
+        let submodules = nul_separated(&git(&["ls-files", "-s", "-z"])?).iter().filter_map(|l| submodule_path(l)).collect();
         Ok(CommitCopy {
             hash: sandbox_hash::hash_fixture_dir(&dir)?,
             short: commit_sha[..7.min(commit_sha.len())].to_string(),
             eval_dir: eval_dir.to_string(),
             unhashed: tracked.into_iter().filter(|f| reaches_unhashed(f, eval_dir)).collect(),
+            submodules,
             dir,
             _tmp: tmp,
         })
@@ -100,18 +104,16 @@ impl CommitCopy {
     }
 
     fn changed_text(&self, source: &Path) -> String {
-        let short = &self.short;
-        if self.dir.join(".gitmodules").exists() {
-            return "the eval uses git submodules, whose files are not in its commit, so its runs cannot be shared".into();
-        }
-        if HostGit::trusted(source).stdout(&["config", "--type=bool", "core.sparseCheckout"]).as_deref() == Some("true") {
-            return format!("the eval's folder is a sparse checkout, so files of the eval were missing from it. {AGAIN}");
-        }
-        format!(
-            "the files it started from are not the eval's at {short}. The folder was edited before the run, or was on \
-             another commit (name it with --commit <sha>), or held files that git ignores (a log, a build, a .env) and \
-             that have changed since. {AGAIN}"
-        )
+        let submodule = self.submodules.iter().map(|at| holds_files(&source.join(at))).max();
+        let sparse = HostGit::trusted(source).stdout(&["config", "--type=bool", "core.sparseCheckout"]).as_deref() == Some("true");
+        changed_text(&self.short, submodule, sparse.then(|| self.lacks_files(source)))
+    }
+
+    /// Whether files the hash covers were left out of `source` by a sparse checkout.
+    fn lacks_files(&self, source: &Path) -> bool {
+        let index = HostGit::trusted(source).output(&["ls-files", "-t", "-z"]);
+        let listed = index.ok().filter(|o| o.status.success()).map(|o| nul_separated(&o.stdout)).unwrap_or_default();
+        listed.iter().filter_map(|l| l.strip_prefix("S ")).any(|f| is_hashed(f, &self.eval_dir))
     }
 
     fn hash_with(&self, from: &Path, files: &[String]) -> Option<String> {
@@ -251,6 +253,31 @@ pub(crate) fn unshareable_checkout(source: &Path, eval_dir: &str) -> Option<Stri
     })
 }
 
+/// `submodule` and `sparse` are `None` for an eval without them, and true when they are why the files differ.
+fn changed_text(short: &str, submodule: Option<bool>, sparse: Option<bool>) -> String {
+    if submodule == Some(true) {
+        return "the eval uses git submodules, whose files are not in its commit, so its runs cannot be shared".into();
+    }
+    if sparse == Some(true) {
+        return format!("the eval's folder is a sparse checkout, so files of the eval were missing from it. {AGAIN}");
+    }
+    let maybe = [
+        submodule.map(|_| " The files of the eval's git submodules may have been in it: they are not in the commit."),
+        sparse.map(|_| " It is a sparse checkout, so files of the eval may have been missing from it."),
+    ];
+    format!(
+        "the files it started from are not the eval's at {short}. The folder was edited before the run, or was on \
+         another commit (name it with --commit <sha>), or held files that git ignores (a log, a build, a .env) and \
+         that have changed since.{} {AGAIN}",
+        maybe.into_iter().flatten().collect::<String>()
+    )
+}
+
+/// Git's own entry aside.
+fn holds_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| e.file_name() != ".git"))
+}
+
 /// Its commit says what ran only when nothing in it was changed.
 pub(super) fn refuse_changed_checkout(source: &Path) -> Result<()> {
     match has_changes(source, &[]) {
@@ -278,6 +305,11 @@ fn has_changes(source: &Path, within: &[&str]) -> Option<bool> {
 fn untracked_files(source: &Path) -> Vec<String> {
     let out = HostGit::trusted(source).output(&["ls-files", "-z", "--others"]);
     out.ok().filter(|o| o.status.success()).map(|o| nul_separated(&o.stdout)).unwrap_or_default()
+}
+
+/// From a line of `git ls-files -s`: a gitlink's mode is 160000.
+fn submodule_path(line: &str) -> Option<String> {
+    line.strip_prefix("160000 ")?.split_once('\t').map(|(_, path)| path.to_string())
 }
 
 fn nul_separated(raw: &[u8]) -> Vec<String> {
@@ -314,11 +346,10 @@ fn unhashed_note(ignored: &[String], eval_dir: &str) -> Option<String> {
     })
 }
 
-/// Only a real `.DS_Store`: a text file under that name could carry a hint to the model.
 fn finder_files(root: &Path, files: &[String]) -> Vec<String> {
-    const HEADER: &[u8] = b"\0\0\0\x01Bud1";
     let is_finder = |f: &String| {
-        f.rsplit('/').next() == Some(".DS_Store") && std::fs::read(root.join(f)).is_ok_and(|raw| raw.starts_with(HEADER))
+        f.rsplit('/').next() == Some(".DS_Store")
+            && std::fs::read(root.join(f)).is_ok_and(|raw| sandbox_hash::is_finder_file(".DS_Store", &raw))
     };
     files.iter().filter(|f| is_finder(f)).cloned().collect()
 }

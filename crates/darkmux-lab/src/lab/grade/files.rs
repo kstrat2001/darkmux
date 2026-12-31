@@ -68,6 +68,25 @@ pub(crate) fn compare(fixture: &Path, result: &Path) -> Result<Changes> {
     Ok(changes)
 }
 
+/// Over the files [`compare`] reads of a fixture, `node_modules` included, which `baseline_hash` leaves out.
+/// Why: #3775.
+pub(crate) fn fingerprint(fixture: &Path) -> Result<String> {
+    let mut files = walk(fixture)?;
+    drop_eval_dir(fixture, &mut files);
+    let mut hasher = blake3::Hasher::new();
+    for (path, entry) in &files {
+        let (kind, content) = match entry {
+            Entry::File(bytes) => (b"f", bytes.as_slice()),
+            Entry::Symlink(target) => (b"l", target.as_bytes()),
+        };
+        for part in [path.as_bytes(), kind, content] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part);
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// It never reaches the sandbox, so its absence is not a deletion. Why: #3361.
 fn drop_eval_dir(fixture: &Path, before: &mut BTreeMap<String, Entry>) {
     if let Some(dir) = crate::lab::fixture::eval_dir_of(fixture) {
@@ -101,11 +120,16 @@ fn walk_into(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Entry>) -> std
         let rel = join_rel(prefix, &name);
         if kind.is_dir() {
             walk_into(&path, &rel, out)?;
-        } else if let Some(e) = read_entry(&path, kind).map_err(unreadable(&rel))? {
+        } else if let Some(e) = read_entry(&path, kind).map_err(unreadable(&rel))?.filter(|e| !is_finders(&name, e)) {
             out.insert(rel, e);
         }
     }
     Ok(())
+}
+
+/// Browsing a folder changes these on either side, so they say nothing about the model. Why: #3775.
+fn is_finders(name: &str, entry: &Entry) -> bool {
+    matches!(entry, Entry::File(raw) if crate::lab::sandbox_hash::is_finder_file(name, raw))
 }
 
 /// A link's own type, never its target's.
