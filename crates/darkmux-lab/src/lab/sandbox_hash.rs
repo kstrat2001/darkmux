@@ -33,6 +33,7 @@ pub(crate) fn hash_fixture_dir(fixture_dir: &Path) -> Result<String> {
 pub(crate) fn hashed_files(dir: &Path) -> Result<Vec<String>> {
     let mut files = Vec::new();
     collect_files(dir, dir, &default_excludes(), &mut files)?;
+    files.sort();
     Ok(files.iter().filter_map(|(rel, _)| rel.to_str().map(str::to_string)).collect())
 }
 
