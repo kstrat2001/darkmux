@@ -2326,6 +2326,7 @@ async fn flow_stream_handler(
     State(state): State<AppState>,
     Path(date_raw): Path<String>,
     peer: Option<ConnectInfo<SocketAddr>>,
+    forwarder: Option<axum::Extension<local_peer::Forwarder>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Sse<futures::stream::BoxStream<'static, Result<Event, std::convert::Infallible>>>, (StatusCode, &'static str)> {
     let Some(date) = is_valid_date(&date_raw) else {
@@ -2338,7 +2339,8 @@ async fn flow_stream_handler(
     let redaction: Option<Arc<redaction::Redaction>> =
         (!caller_is_local_or_holds_token(peer, &headers)).then(|| Arc::new(redaction::Redaction::derive()));
 
-    let Some(slot) = state.sse_slots.take(sse_slots::remote_reader(peer, &headers)) else {
+    let reader = sse_slots::remote_reader(peer, &headers, forwarder.map(|f| f.0)).await;
+    let Some(slot) = state.sse_slots.take(reader) else {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "too many concurrent streams"));
     };
 

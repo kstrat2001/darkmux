@@ -2,6 +2,7 @@
 
 use crate::bounded_serve::VIEWER;
 use crate::fleet_listener::{KeySlot, KeySlots};
+use crate::local_peer::Forwarder;
 use axum::http::HeaderMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -45,13 +46,17 @@ impl SseSlots {
     }
 }
 
-/// `None` for this machine's operator. `tailscale serve` reaches the loopback and names its reader; no one
-/// else's word is taken for an address. Why: #3751.
-pub(crate) fn remote_reader(peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+/// `None` for this machine's operator. `tailscale serve` reaches the loopback and names its reader; everything
+/// else there is one address, whatever it names. Why: #3751.
+pub(crate) async fn remote_reader(peer: Option<SocketAddr>, headers: &HeaderMap, forwarder: Option<Forwarder>) -> Option<IpAddr> {
     if crate::is_local_request(peer, headers) {
         return None;
     }
     let from = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |p| p.ip().to_canonical());
-    let named = || crate::client_tailnet::forwarded_for(headers).map(|ip| ip.to_canonical());
-    Some(if from.is_loopback() { named().unwrap_or(from) } else { from })
+    if !from.is_loopback() {
+        return Some(from);
+    }
+    let here = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let Some((named, forwarder)) = crate::client_tailnet::forwarded_for(headers).zip(forwarder) else { return Some(here) };
+    Some(if forwarder.may_name_its_reader().await { named.to_canonical() } else { here })
 }

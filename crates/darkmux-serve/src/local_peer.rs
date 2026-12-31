@@ -165,6 +165,18 @@ impl PeerConn {
     }
 }
 
+#[cfg(test)]
+impl PeerConn {
+    /// A connection already judged.
+    pub(crate) fn judged_as(remote: SocketAddr, process: PeerProcess) -> Self {
+        if process == PeerProcess::Operator {
+            hold(remote);
+        }
+        let judged = tokio::sync::OnceCell::new_with(Some(process));
+        PeerConn { verdict: Arc::new(Verdict { remote, judged }), ..PeerConn::new(remote, None, this_machine()) }
+    }
+}
+
 async fn verdict(conn: &PeerConn) -> &PeerProcess {
     conn.verdict.judged.get_or_init(|| verdict_of(conn)).await
 }
@@ -174,19 +186,46 @@ pub(crate) async fn may_take_a_judged_slot(conn: &PeerConn) -> bool {
     !verdict(conn).await.is_contained()
 }
 
+/// What forwarded a request here from this machine, for a handler that must know whether to believe it. It does not
+/// keep the connection's record alive. Why: #3751.
+#[derive(Clone)]
+pub(crate) struct Forwarder {
+    remote: SocketAddr,
+    local: Option<SocketAddr>,
+    accepted: Instant,
+    rounds: Arc<Rounds>,
+    verdict: std::sync::Weak<Verdict>,
+}
+
+impl Forwarder {
+    fn of(conn: &PeerConn) -> Self {
+        let PeerConn { remote, local, accepted, rounds, verdict } = conn.clone();
+        Forwarder { remote, local, accepted, rounds, verdict: Arc::downgrade(&verdict) }
+    }
+
+    /// Looked up at most once a connection. Not for contained work, nor once the connection ended.
+    pub(crate) async fn may_name_its_reader(self) -> bool {
+        let Some(verdict) = self.verdict.upgrade() else { return false };
+        let Forwarder { remote, local, accepted, rounds, .. } = self;
+        may_take_a_judged_slot(&PeerConn { remote, local, accepted, rounds, verdict }).await
+    }
+}
+
 /// Applied once to the app, not per connection.
 pub(crate) fn judged(app: Router) -> Router {
     app.layer(axum::middleware::from_fn(judge_peer))
 }
 
-/// A proxied request costs no lookup; the connection's record is taken off the request, so no handler outlives it.
+/// A proxied request costs no lookup unless its handler asks for one; the connection's record is taken off the request, so no handler outlives it.
 async fn judge_peer(mut req: Request, next: Next) -> Response {
     if let Some(ConnectInfo(conn)) = req.extensions_mut().remove::<ConnectInfo<PeerConn>>() {
         req.extensions_mut().insert(ConnectInfo(conn.remote));
-        if conn.remote.ip().to_canonical().is_loopback()
-            && !crate::carries_proxy_header(req.headers())
-        {
-            verdict(&conn).await;
+        if conn.remote.ip().to_canonical().is_loopback() {
+            if crate::carries_proxy_header(req.headers()) {
+                req.extensions_mut().insert(Forwarder::of(&conn));
+            } else {
+                verdict(&conn).await;
+            }
         }
     }
     next.run(req).await

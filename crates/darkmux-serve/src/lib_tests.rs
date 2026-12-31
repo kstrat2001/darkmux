@@ -3507,14 +3507,19 @@
     }
 
 
-    /// A stream opened by `peer`, held for as long as the answer is. `through` is what `tailscale serve` names it as.
+    /// A stream opened by `peer`, held for as long as the answer is. `through` is what it says it forwards for.
     async fn open_stream(app: &Router, peer: &str, through: Option<&str>) -> Response {
+        open_stream_as(app, peer, through, crate::local_peer::PeerProcess::Operator).await
+    }
+
+    async fn open_stream_as(app: &Router, peer: &str, through: Option<&str>, process: crate::local_peer::PeerProcess) -> Response {
         let mut req = Request::builder().uri("/flow/2026-12-01/stream").header("host", "localhost").body(Body::empty()).unwrap();
         if let Some(from) = through {
             req.headers_mut().insert("x-forwarded-for", from.parse().unwrap());
         }
-        req.extensions_mut().insert(ConnectInfo(crate::local_peer::operator(peer.parse::<SocketAddr>().unwrap())));
-        app.clone().oneshot(req).await.unwrap()
+        let conn = crate::local_peer::PeerConn::judged_as(peer.parse().unwrap(), process);
+        req.extensions_mut().insert(ConnectInfo(conn.clone()));
+        crate::local_peer::judged(app.clone()).oneshot(req).await.unwrap()
     }
 
     /// As many of `tries` as opened, held.
@@ -3561,6 +3566,27 @@
         let app = build_router(TempDir::new().unwrap().path().to_path_buf());
         let forged = hold_streams(&app, 40, |i| ("100.64.0.7:5555".into(), Some(format!("100.64.1.{i}")))).await;
         assert_eq!(forged.len(), 16);
+    }
+
+    /// Contained work reaches the loopback too, and could name a new reader each time. Why: #3751.
+    #[tokio::test]
+    async fn contained_work_on_this_machine_is_one_address_whatever_it_says_it_forwards_for() {
+        use crate::local_peer::PeerProcess as P;
+        for (process, want) in [
+            (P::SandboxedWork, 16),
+            (P::ContainerForwarder("com.docker.backend".into()), 16),
+            // tailscaled runs as another user, so what holds its end cannot be told.
+            (P::Unknown("not this user's"), 20),
+        ] {
+            let app = build_router(TempDir::new().unwrap().path().to_path_buf());
+            let mut held = Vec::new();
+            for i in 0..20 {
+                let (peer, named) = (format!("127.0.0.{}:5555", 1 + i % 2), format!("100.64.1.{i}"));
+                let r = open_stream_as(&app, &peer, (i % 4 != 0 || want == 20).then_some(named.as_str()), process.clone()).await;
+                held.extend((r.status() == StatusCode::OK).then_some(r));
+            }
+            assert_eq!(held.len(), want, "{process:?}");
+        }
     }
 
     /// This machine may use every slot no one else does. Why: #3751.
