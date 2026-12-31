@@ -197,6 +197,9 @@ pub(crate) struct RunResult {
     pub escalation: Option<String>,
     /// Kept so the grader places the suite where the run placed its own tests. Why: #3953.
     pub placement: Option<crate::providers::coding_task::RunPlacement>,
+    /// By the model: what setup and the verify command wrote is not its work. `None` when it was not hashed.
+    /// Why: #2833.
+    pub sandbox_changed: Option<bool>,
 }
 
 impl RunResult {

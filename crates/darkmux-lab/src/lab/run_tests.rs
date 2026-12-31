@@ -19,6 +19,7 @@ pub(crate) struct Script {
     pub(crate) run_err_on_call: Option<u32>,
     pub(crate) escalation: Option<String>,
     pub(crate) rewrite: Option<(std::path::PathBuf, String)>,
+    pub(crate) sandbox_changed: Option<bool>,
 }
 
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
@@ -90,6 +91,7 @@ impl WorkloadProvider for ScriptedProvider {
             verify: s.verify.map(|passed| VerifyOutcome { passed, details: "scripted".into() }),
             error: if s.ok { None } else { Some("scripted error".into()) },
             placement: None,
+            sandbox_changed: s.sandbox_changed,
         })
     }
     fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
@@ -357,6 +359,7 @@ fn the_exit_gate_fails_on_a_failed_dispatch_or_a_failed_verify_only() {
         run_dir: std::path::PathBuf::new(),
         ok,
         verify_passed,
+        sandbox_changed: None,
         duration_ms: 0,
         notes: vec![],
         provider_error: None,
@@ -545,6 +548,32 @@ fn the_work_gate_overrides_the_raw_verify_and_fails_closed() {
     assert!(o.notes[3].starts_with("verify=fail (verify gate could not be applied: "), "{:?}", o.notes);
 }
 
+/// Why: #2833.
+#[test]
+#[serial_test::serial]
+fn the_gate_and_the_outcome_take_what_the_provider_measured_of_the_models_work() {
+    let lab = Lab::scripted(&["wc"]);
+    let src = lab.source_sandbox("wc");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join(".fixture.json"), r#"{"name":"wc","baseline":{"test_count":1}}"#).unwrap();
+    for (changed, want) in [(Some(false), "no work"), (Some(true), "passing-test count is unreadable"), (None, "could not be hashed")] {
+        script(Script {
+            ok: true,
+            verify: Some(true),
+            write_manifest: true,
+            manifest_verify: Some(serde_json::json!({ "passed": true, "details": "raw" })),
+            sandbox_changed: changed,
+            ..Default::default()
+        });
+        let o = lab.run("wc", 1).unwrap().remove(0);
+        assert_eq!((o.verify_passed, o.sandbox_changed), (Some(false), changed));
+        let m = manifest(&o);
+        assert!(m["verify"]["details"].as_str().unwrap().contains(want), "{m}");
+        assert_eq!(m["verify"]["work_gate"]["sandbox_changed"], serde_json::json!(changed));
+        assert_eq!(m["fixture"]["baseline_hash"], crate::lab::sandbox_hash::hash_fixture_dir(&src).unwrap());
+    }
+}
+
 /// Why: #3039.
 #[test]
 #[serial_test::serial]
@@ -654,6 +683,7 @@ fn run_notes_name_an_unexplained_failure() {
         verify: Some(VerifyOutcome { passed: false, details: "2 failing".into() }),
         error: None,
         placement: None,
+        sandbox_changed: None,
     };
     assert_eq!(run_notes("p", &r), ["provider=p", "wall=61s", "error: unknown", "verify=fail (2 failing)"]);
 }
@@ -735,6 +765,7 @@ fn an_escalated_run_is_counted_and_labeled_as_an_escalation_not_an_error() {
         run_dir: std::path::PathBuf::new(),
         ok: escalation.is_none(),
         verify_passed: None,
+        sandbox_changed: None,
         duration_ms: 0,
         notes: vec![],
         provider_error: None,
@@ -751,6 +782,7 @@ fn an_escalated_run_is_counted_and_labeled_as_an_escalation_not_an_error() {
         verify: None,
         error: Some("runtime exit: dispatching to model".into()),
         placement: None,
+        sandbox_changed: None,
     };
     let notes = run_notes("p", &r);
     assert_eq!(notes[2], "escalated: escalation_compaction_reread_loop");
@@ -766,6 +798,7 @@ fn the_batch_summary_counts_completed_and_errored_runs() {
         run_dir: std::path::PathBuf::new(),
         ok: provider_error.is_none(),
         verify_passed: None,
+        sandbox_changed: None,
         duration_ms: 0,
         notes: vec![],
         provider_error: provider_error.map(str::to_string),

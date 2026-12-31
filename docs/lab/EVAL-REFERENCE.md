@@ -129,10 +129,14 @@ For a write-the-tests workload, "the suite still passes" says very little on its
 zero edits passes it too. A fixture that declares `baseline.test_count` turns on the work gate (run manifest
 `schema_version` 6), which reports `passed: true` only when:
 
-- the sandbox actually changed;
+- the model changed the sandbox. darkmux hashes it after its own setup (`setupContent`, `sandboxSeed`) and
+  again before the verify command, so what either of them writes is not counted as the model's work;
 - the suite now has more **passing** tests than the declared baseline. More tests is not enough: a model
   that neuters its own failing test with `.skip` or `.todo` gets no credit for it;
 - the verify command itself is unaltered from the fixture's.
+
+The passing count is read from the last complete summary `node --test` printed. A summary-shaped block that
+a test prints earlier in the output, or to stderr, is not read.
 
 `manifest.verify` then carries a `work_gate` evidence block beside `{passed, details}`: `tests_total`,
 `tests_passed`, `tests_added`, `tests_failed`, `tests_skipped`, `tests_todo`, `sandbox_changed`,
@@ -266,9 +270,10 @@ and zfs) and falls back to a deep copy everywhere else.
 
 - `fixture.baseline_hash`: the source state before the run, captured at clone time, without the `eval_dir`.
   It proves two runs started from the same place.
-- `final_hash`: the sandbox state after the dispatch, without the same built-in excludes as
-  [the registry's hash](#the-fixture-manifest-fixturejson). Two runs with the same `final_hash` left
-  bitwise-identical output.
+- `final_hash`: the sandbox as it was kept, after the dispatch and the verify command, without the same
+  built-in excludes as [the registry's hash](#the-fixture-manifest-fixturejson). Two runs with the same
+  `final_hash` left bitwise-identical output. Do not compare it with `baseline_hash` to tell whether the
+  model did anything: `verify.work_gate.sandbox_changed` says that.
 
 **The role.** Each dispatch's `dispatch.start` record carries a `role` block:
 

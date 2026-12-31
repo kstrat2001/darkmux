@@ -158,6 +158,7 @@ fn analyze_outcome(outcome: &darkmux_lab::lab::run::RunOutcome, loop_config: Vec
         &outcome.run_id,
         &outcome.end(),
         outcome.verify_passed,
+        outcome.sandbox_changed,
         outcome.duration_ms,
         loop_config,
     )
@@ -458,6 +459,7 @@ mod tests {
             run_dir: tmp.path().to_path_buf(),
             ok: false,
             verify_passed: Some(false),
+            sandbox_changed: None,
             duration_ms: 1,
             notes: vec![],
             provider_error: None,

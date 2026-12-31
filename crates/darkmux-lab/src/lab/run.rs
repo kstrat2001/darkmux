@@ -36,6 +36,8 @@ pub struct RunOutcome {
     pub ok: bool,
     /// `None` when the workload declares no verify. Why: #2982.
     pub verify_passed: Option<bool>,
+    /// By the model itself; `None` when it was not hashed. Why: #2833.
+    pub sandbox_changed: Option<bool>,
     pub duration_ms: u128,
     pub notes: Vec<String>,
     /// Set when the provider raised an error instead of returning a result; `ok` is then false. Why: #2986.
@@ -373,6 +375,7 @@ impl OneRun<'_> {
             run_dir,
             ok: result.ok,
             verify_passed: result.verify.as_ref().map(|v| v.passed),
+            sandbox_changed: result.sandbox_changed,
             duration_ms: result.duration_ms,
             notes,
             provider_error: None,
@@ -399,13 +402,12 @@ impl OneRun<'_> {
         if let Err(e) = record_eval_workload(run_dir, self.workload) {
             warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
         }
-        // After the enrichment: the gate compares both hashes on disk. Why: #2833.
         let coverage_min_pct = self.workload.manifest.workload.verify.as_ref().and_then(|v| v.coverage_min_pct);
         let gate = crate::lab::verify_gate::apply(
             run_dir,
             source,
             sandbox,
-            result.end(),
+            crate::lab::verify_gate::ModelRun { dispatch: result.end(), sandbox_changed: result.sandbox_changed },
             coverage_min_pct,
         );
         let gate = crate::lab::grade::apply(
@@ -530,6 +532,7 @@ fn errored_outcome(
         run_dir,
         ok: false,
         verify_passed: None,
+        sandbox_changed: None,
         duration_ms: elapsed.as_millis(),
         provider_error: Some(error),
         escalation: None,
@@ -2427,6 +2430,7 @@ mod tests {
                     verify: Some(VerifyOutcome { passed: true, details: "stub".into() }),
                     error: None,
                     placement: None,
+                    sandbox_changed: None,
                 })
             }
             fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
@@ -2504,7 +2508,7 @@ mod tests {
             ) -> Result<RunResult> {
                 fs::write(run_dir.join(MANIFEST_FILE), r#"{"run_id": "r"}"#)?;
                 fs::write(loaded.base_dir.join("pg.json"), "edited while the run went on")?;
-                Ok(RunResult { escalation: None, ok: true, duration_ms: 1, verify: None, error: None, placement: None })
+                Ok(RunResult { escalation: None, ok: true, duration_ms: 1, verify: None, error: None, placement: None, sandbox_changed: None })
             }
             fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
                 Ok(InspectionReport::default())
@@ -2573,6 +2577,7 @@ mod tests {
                     verify: Some(VerifyOutcome { passed: true, details: "stub".into() }),
                     error: None,
                     placement: None,
+                    sandbox_changed: None,
                 })
             }
             fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
@@ -2665,6 +2670,7 @@ mod tests {
                     verify: Some(VerifyOutcome { passed: true, details: "stub".into() }),
                     error: None,
                     placement: None,
+                    sandbox_changed: None,
                 })
             }
             fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {

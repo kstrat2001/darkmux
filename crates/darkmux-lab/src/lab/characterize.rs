@@ -150,6 +150,7 @@ mod tests {
             run_dir: std::path::PathBuf::new(),
             ok,
             verify_passed,
+            sandbox_changed: None,
             duration_ms: secs * 1000,
             notes: vec!["provider=stub".into()],
             provider_error: None,

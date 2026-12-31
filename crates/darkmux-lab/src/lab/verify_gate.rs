@@ -12,7 +12,7 @@ use std::path::Path;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkGateInput {
     pub dispatch: DispatchEnd,
-    /// `None` when either hash is unavailable, which fails the gate.
+    /// `None` when it could not be hashed, which fails the gate.
     pub sandbox_changed: Option<bool>,
     pub baseline_test_count: u64,
     /// What "added" is measured from. `None` when no known reporter format parsed. Why: #2833.
@@ -30,6 +30,13 @@ pub struct WorkGateInput {
     pub coverage_min_pct: Option<f64>,
     /// Consulted only when `coverage_min_pct` is `Some`.
     pub coverage_pct: Option<f64>,
+}
+
+/// What the run says of the model's own work.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelRun {
+    pub dispatch: DispatchEnd,
+    pub sandbox_changed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,11 +68,11 @@ fn precondition_failure(input: &WorkGateInput) -> Option<String> {
              error): cannot confirm any work was done"
             .to_string(),
         (DispatchEnd::Completed, Some(reason), _) => format!("verify command altered: {reason}"),
-        (DispatchEnd::Completed, None, Some(false)) => "no work: the sandbox is unchanged from \
-             the fixture's baseline (a no-op run cannot pass)"
+        (DispatchEnd::Completed, None, Some(false)) => "no work: the model left the sandbox as it \
+             got it (a no-op run cannot pass)"
             .to_string(),
-        (DispatchEnd::Completed, None, None) => "no baseline/final sandbox hash recorded: \
-             cannot confirm whether the sandbox changed"
+        (DispatchEnd::Completed, None, None) => "the sandbox could not be hashed: \
+             cannot confirm whether the model changed it"
             .to_string(),
         (DispatchEnd::Completed, None, Some(true)) => return None,
     };
@@ -384,7 +391,7 @@ fn run_full_gate(
     run_dir: &Path,
     source_sandbox_dir: &Path,
     per_run_sandbox_dir: &Path,
-    dispatch: DispatchEnd,
+    work: ModelRun,
     baseline_test_count: u64,
     coverage_min_pct: Option<f32>,
 ) -> Result<Option<WorkGateResult>> {
@@ -397,13 +404,6 @@ fn run_full_gate(
     // A missing or non-bool `passed` reads as failed. Why: #2833.
     let verify_command_passed = report.passed;
 
-    let final_hash = manifest.final_hash_value().map(str::to_string);
-    let baseline_hash = manifest.baseline_hash().map(str::to_string);
-    let sandbox_changed = match (&final_hash, &baseline_hash) {
-        (Some(f), Some(b)) => Some(f != b),
-        _ => None,
-    };
-
     let verify_output = fs::read_to_string(run_dir.join("verify-output.txt")).unwrap_or_default();
     let summary = parse_node_test_summary(&verify_output);
     let coverage_pct = if coverage_min_pct.is_some() {
@@ -413,6 +413,7 @@ fn run_full_gate(
     };
     let command_tampered = detect_command_tampering(source_sandbox_dir, per_run_sandbox_dir);
 
+    let ModelRun { dispatch, sandbox_changed } = work;
     let input = WorkGateInput {
         dispatch,
         sandbox_changed,
@@ -469,7 +470,7 @@ pub fn apply(
     run_dir: &Path,
     source_sandbox_dir: &Path,
     per_run_sandbox_dir: &Path,
-    dispatch: DispatchEnd,
+    work: ModelRun,
     coverage_min_pct: Option<f32>,
 ) -> Result<Option<WorkGateResult>> {
     // A prompt run writes no test output, so the gate would replace its real verdict with "unreadable". Why: #3351.
@@ -490,7 +491,7 @@ pub fn apply(
             run_dir,
             source_sandbox_dir,
             per_run_sandbox_dir,
-            dispatch,
+            work,
             baseline_test_count,
             coverage_min_pct,
         ),
@@ -501,6 +502,10 @@ pub fn apply(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn worked() -> ModelRun {
+        ModelRun { dispatch: DispatchEnd::Completed, sandbox_changed: Some(true) }
+    }
 
     fn base_input() -> WorkGateInput {
         WorkGateInput {
@@ -1033,7 +1038,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
-        apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), sandbox.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], true);
@@ -1050,7 +1055,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
-        apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, Some(90.0)).unwrap();
+        apply(run.path(), fixture.path(), sandbox.path(), worked(), Some(90.0)).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], true);
@@ -1072,16 +1077,14 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:same",
-               "fixture":{"baseline_hash":"blake3:same"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         fs::write(
             run.path().join("verify-output.txt"),
             SPEC_REPORTER_OUTPUT.replace("22", "14"),
         )
         .unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), ModelRun { sandbox_changed: Some(false), ..worked() }, None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1097,12 +1100,10 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         fs::write(run.path().join("verify-output.txt"), SPEC_REPORTER_OUTPUT).unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], true);
@@ -1118,9 +1119,7 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         let output = "\
 ℹ tests 16
@@ -1133,7 +1132,7 @@ mod tests {
 ℹ duration_ms 40.0
 ";
         fs::write(run.path().join("verify-output.txt"), output).unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false, "16 total is NOT 16 passing");
@@ -1153,7 +1152,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":6,"provider":"prompt","verify":{"passed":true,"details":"fields 2/2: all match","fields_correct":2,"fields_expected":2,"fields_missed":[]}}"#,
         );
-        let gated = apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        let gated = apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         assert!(gated.is_none(), "a prompt run is not a write-the-tests gate");
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1170,7 +1169,7 @@ mod tests {
         let fixture = TempDir::new().unwrap();
         write_fixture(fixture.path(), 14);
         write_manifest(run.path(), r#"{"schema_version":5,"verify":null}"#);
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert!(v["verify"].is_null());
@@ -1189,7 +1188,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1214,12 +1213,10 @@ mod tests {
         write_package_json(sandbox.path(), "echo ok"); // the tamper
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"passed":true,"details":"verify command exited 0"}}"#,
+            r#"{"schema_version":5,"verify":{"passed":true,"details":"verify command exited 0"}}"#,
         );
         fs::write(run.path().join("verify-output.txt"), SPEC_REPORTER_OUTPUT).unwrap();
-        apply(run.path(), fixture.path(), sandbox.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), sandbox.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1237,12 +1234,10 @@ mod tests {
         write_fixture(fixture.path(), 14);
         write_manifest(
             run.path(),
-            r#"{"schema_version":5,"final_hash":"blake3:after",
-               "fixture":{"baseline_hash":"blake3:before"},
-               "verify":{"details":"no passed key at all"}}"#,
+            r#"{"schema_version":5,"verify":{"details":"no passed key at all"}}"#,
         );
         fs::write(run.path().join("verify-output.txt"), SPEC_REPORTER_OUTPUT).unwrap();
-        apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap();
+        apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap();
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(v["verify"]["passed"], false);
@@ -1259,7 +1254,7 @@ mod tests {
             run.path(),
             r#"{"schema_version":5,"verify":"not-an-object"}"#,
         );
-        let err = apply(run.path(), fixture.path(), fixture.path(), DispatchEnd::Completed, None).unwrap_err();
+        let err = apply(run.path(), fixture.path(), fixture.path(), worked(), None).unwrap_err();
         assert!(err.to_string().contains("not a JSON object"), "got: {err}");
         let raw = fs::read_to_string(run.path().join("manifest.json")).unwrap();
         assert!(raw.contains(r#""verify":"not-an-object""#));

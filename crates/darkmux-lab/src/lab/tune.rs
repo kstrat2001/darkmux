@@ -254,6 +254,7 @@ mod tests {
             run_dir: PathBuf::from("/tmp"),
             ok: true,
             verify_passed: Some(true),
+            sandbox_changed: None,
             duration_ms: (secs as u128) * 1000,
             notes: vec![],
             provider_error: None,
