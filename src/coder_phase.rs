@@ -883,6 +883,8 @@ struct Teardown<'a> {
     mission: &'a crew::types::Mission,
     conv: Option<&'a crate::conventions::Conventions>,
     kind: MissionTerminal,
+    /// This command put the abort on the mission, so its phases were read while they were open. Why: #4045.
+    recorded_abort: bool,
     stop_wait: std::time::Duration,
 }
 
@@ -959,7 +961,19 @@ impl Teardown<'_> {
                 _ => crew::lifecycle::phase_complete(&phase.id),
             },
         };
-        flip.or_else(|e| already_abandoned(phase, self.kind).ok_or(e))
+        flip.or_else(|e| self.already_abandoned(phase).filter(|_| self.an_abort_ended_it()).ok_or(e))
+    }
+
+    /// The phase, when it is already as an abort would leave it.
+    fn already_abandoned(&self, phase: &crew::types::Phase) -> Option<crew::types::Phase> {
+        let now = load_phase_record(&phase.mission_id, &phase.id).ok()?;
+        (self.kind == MissionTerminal::Abort && now.status == crew::types::PhaseStatus::Abandoned).then_some(now)
+    }
+
+    /// A launch that stops because its mission was aborted may end the phase first, which is the end the abort asked
+    /// for. A signal, or the phase's own failure, may have ended it too, and that deletes nothing. Why: #3763, #4045.
+    fn an_abort_ended_it(&self) -> bool {
+        self.recorded_abort || stopped_by_an_abort(&self.mission.id)
     }
 
     /// Whether this command, or the launch it stopped, ended the phase: only then may its unsaved work go. Why: #3763.
@@ -968,6 +982,9 @@ impl Teardown<'_> {
         let flipped = self.flip_phase(phase);
         match &flipped {
             Ok(_) => println!("{}", style::success(&format!("✓ phase {} → {to}", phase.id))),
+            Err(_) if self.already_abandoned(phase).is_some() => {
+                println!("{}", style::dim(&format!("phase {} was already {to}, not by this command", phase.id)));
+            }
             Err(e) => eprintln!(
                 "{}",
                 style::warn(&format!(
@@ -1022,20 +1039,10 @@ impl Teardown<'_> {
     }
 }
 
-/// A launch that stops because its mission was aborted may end the phase first, which is the end the abort asked for. In
-/// a mission that goes on, the launch abandons only a phase that failed by itself. Why: #3763.
-fn already_abandoned(phase: &crew::types::Phase, kind: MissionTerminal) -> Option<crew::types::Phase> {
-    crew::step_stop::aborted(Some(&phase.mission_id), None)?;
-    let now = load_phase_record(&phase.mission_id, &phase.id).ok()?;
-    let ended = now.status == crew::types::PhaseStatus::Abandoned && !ended_by_a_signal(phase);
-    (kind == MissionTerminal::Abort && ended).then_some(now)
-}
-
-/// A launch a signal stopped records its mission aborted too, and that deletes nothing. Why: #4045.
-fn ended_by_a_signal(phase: &crew::types::Phase) -> bool {
-    let steps = crew::lifecycle::load_steps_for_phase(&phase.mission_id, &phase.id).unwrap_or_default();
-    let by_command = [darkmux_types::interrupt::MISSION_ABORT, crew::step_stop::PHASE_ABORT];
-    steps.iter().filter_map(|s| s.stop_reason.as_deref()).any(|stop| !by_command.contains(&stop))
+/// The mission's launch ended because of an abort, by the stop its envelope records. Why: #4045.
+fn stopped_by_an_abort(mission_id: &str) -> bool {
+    let envelope = crew::lifecycle::load_envelope(mission_id).ok().flatten();
+    envelope.and_then(|e| e.stop_reason).as_deref() == Some(darkmux_types::interrupt::MISSION_ABORT)
 }
 
 enum Found {
@@ -1219,8 +1226,9 @@ fn terminate(mission: &crew::types::Mission, phases: Vec<crew::types::Phase>, ki
     // A pure-planning mission can be closed from a non-git dir: phases still flip. Why: #1463.
     let root = repo_root().ok();
     let conv = repo_conventions();
-    let teardown = Teardown { root: root.as_deref(), mission, conv: conv.as_ref(), kind, stop_wait: STOP_WAIT };
     let ending = Ending::begin(mission_id, kind);
+    let recorded_abort = ending.recorded_abort();
+    let teardown = Teardown { root: root.as_deref(), mission, conv: conv.as_ref(), kind, recorded_abort, stop_wait: STOP_WAIT };
     teardown.run(&ending.phases_as_found(phases), || {
         ending.close(mission_id, reasoning);
         // Reconcile the steps whatever the close did: `mission status`'s step drift rules suggest this command. Why: #2310.
@@ -1258,6 +1266,10 @@ impl Ending {
             MissionTerminal::Finalize => Self::Finalize,
             MissionTerminal::Abort => Self::Abort(Box::new(crew::lifecycle::mission_abort_begin(mission_id))),
         }
+    }
+
+    fn recorded_abort(&self) -> bool {
+        matches!(self, Self::Abort(begun) if begun.is_ok())
     }
 
     /// `phases`, with what each was when the abort was recorded: one that ended before it ended by itself. Why: #3763.
@@ -1338,7 +1350,7 @@ pub fn abort(mission_id: &str, phase_id: Option<&str>) -> Result<i32> {
         style::header(&format!("▶ mission abort: {} · phase {}", mission_id, phase.id))
     );
     let kind = MissionTerminal::Abort;
-    let teardown = Teardown { root: Some(&root), mission, conv: conv.as_ref(), kind, stop_wait: STOP_WAIT };
+    let teardown = Teardown { root: Some(&root), mission, conv: conv.as_ref(), kind, recorded_abort: false, stop_wait: STOP_WAIT };
     teardown.run(&[phase], || {});
     // Abandoning this phase may have left every phase terminal. Why: #1433.
     close_without_its_launch(mission_id);

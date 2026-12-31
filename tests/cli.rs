@@ -4502,6 +4502,52 @@ fn ctrl_c_abandons_the_phase_it_stopped_and_keeps_the_ones_that_had_completed() 
     assert!(!board.contains("degraded"), "{board}");
 }
 
+/// Why: #4045.
+#[test]
+fn an_abort_that_overlaps_a_signal_ends_every_open_phase_without_a_warning() {
+    let mut launch = AbortableLaunch::start(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "sleep 60")] },
+        { "id": "two", "tasks": [shell_task("b", &[], "true")] },
+    ]));
+    launch.wait_for("the held step", |l| l.ran().len() == 1);
+    // Held, so it meets both at once, and may name either.
+    signal_to(&launch.child, libc::SIGSTOP);
+    std::thread::scope(|s| {
+        let abort = s.spawn(|| launch.cli(&["mission", "abort", &launch.mission_id]));
+        launch.wait_for("the abort", |l| l.json("mission.json")["status"] == "aborted");
+        signal_to(&launch.child, libc::SIGINT);
+        signal_to(&launch.child, libc::SIGCONT);
+        let said = abort.join().unwrap();
+        assert!(!said.contains("failed") && said.contains("→ Abandoned"), "{said}");
+    });
+    assert_eq!(launch.exit_code(), Some(130));
+    assert_eq!(["one", "two"].map(|p| launch.phase_status(p)), ["abandoned", "abandoned"].map(serde_json::Value::from));
+    assert_eq!((launch.handles_of("mission.abort").len(), launch.handles_of("mission.close").len()), (1, 0));
+}
+
+/// The abort read the phases as open, and the signal ended them before the abort was recorded. Why: #4045.
+#[test]
+fn an_abort_that_lost_to_a_signal_says_the_phases_had_ended() {
+    let mut launch = AbortableLaunch::start(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "sleep 60")] },
+        { "id": "two", "tasks": [shell_task("b", &[], "true")] },
+    ]));
+    let held = launch.home.path().to_path_buf();
+    let mut abort = darkmux_std_cmd();
+    abort.args(["mission", "abort", &launch.mission_id]).current_dir(launch.repo.path());
+    abort.env("DARKMUX_HOME", &held).env("DARKMUX_FLOWS_DIR", launch.flows.path());
+    hold_its_git(&mut abort, &held);
+    let abort = piped(abort);
+    launch.wait_for("the abort to read the phases", |_| held.join("asked").exists());
+    signal_to(&launch.child, libc::SIGINT);
+    assert_eq!(launch.exit_code(), Some(130));
+    fs::write(held.join("go-on"), "").unwrap();
+    let (_, said) = ended_saying(abort);
+    assert_eq!(said.matches("not by this command").count(), 2, "{said}");
+    assert!(!said.contains("failed"), "{said}");
+    assert_eq!((launch.handles_of("mission.abort").len(), launch.handles_of("mission.close").len()), (1, 0));
+}
+
 /// The next phase starts, and closes this one, only once its first step is approved. Why: #4045.
 #[test]
 fn ctrl_c_at_the_sign_off_prompt_of_a_later_phase_keeps_the_phase_that_had_completed() {
@@ -15537,6 +15583,100 @@ fn a_coder_launch_a_signal_stopped_keeps_its_worktree_until_the_mission_is_ended
         assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
         assert_eq!(recorded(), ("aborted".into(), "abandoned".into()));
         assert_eq!(f.record("envelope.json"), before, "the recorded outcome changed");
+    }
+}
+
+fn signal_to(child: &std::process::Child, signal: i32) {
+    // SAFETY: a launch this test started, still its unreaped child.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+}
+
+/// `command` has read its mission's records and waits in its first git call, `asked` made, until `go-on`.
+fn hold_its_git(command: &mut std::process::Command, root: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var("PATH").unwrap();
+    let held = format!(
+        "#!/bin/sh\nPATH='{path}'\n: > '{root}/asked'\ni=0; while [ ! -e '{root}/go-on' ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\nexec git \"$@\"\n",
+        root = root.display()
+    );
+    let bin = root.join("held");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("git"), held).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    command.env("PATH", format!("{}:{}:{path}", bin.display(), docker_shim_dir().display()));
+}
+
+/// The abort is recorded while the phase is open and the launch still stops from the signal. Why: #4045.
+#[test]
+fn an_abort_that_overlaps_a_signal_removes_the_worktree_in_either_order() {
+    use darkmux_types::host_git::fixture::git;
+    let slow = LASTING_DOCKER.replace("  kill) ", "  kill) : > stopping; i=0; while [ ! -e let-go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; ");
+    for signal_first in [true, false] {
+        let f = FailingCoder::new();
+        let mut child = f.launch_under(&slow).spawn().unwrap();
+        wait_for(|| f.at("listed").exists());
+        fs::write(f.at("wt/by-hand"), "x").unwrap();
+        let start_abort = || {
+            let abort = piped(f.command(&["mission", "abort", &f.mission()]));
+            wait_for(|| f.record("mission.json")["status"] == "aborted");
+            abort
+        };
+        let abort = if signal_first {
+            signal_to(&child, libc::SIGINT);
+            wait_for(|| f.at("stopping").exists());
+            start_abort()
+        } else {
+            // Held, so it meets both at once, and may name either.
+            signal_to(&child, libc::SIGSTOP);
+            let abort = start_abort();
+            signal_to(&child, libc::SIGINT);
+            signal_to(&child, libc::SIGCONT);
+            wait_for(|| f.at("stopping").exists());
+            abort
+        };
+        fs::write(f.at("let-go"), "").unwrap();
+        let (ok, said) = ended_saying(abort);
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+
+        let mission = f.at("state/missions").join(f.mission());
+        let steps: String = walkdir_files(&mission.join("steps")).iter().map(|p| fs::read_to_string(p).unwrap()).collect();
+        assert!(!signal_first || steps.contains("SIGINT"), "the signal stopped the launch: {steps}");
+        assert!(ok && !said.contains("failed"), "signal first: {signal_first}: {said}");
+        assert!(!f.at("wt").exists(), "the worktree is still there (signal first: {signal_first}): {said}");
+        assert!(git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "the branch is still there: {said}");
+        let flows: String = walkdir_files(&f.at("state/flows")).iter().map(|p| fs::read_to_string(p).unwrap()).collect();
+        let count = |action: &str| flows.matches(&format!("\"{action}\"")).count();
+        assert_eq!((count("mission.run.abort"), count("mission.abort"), count("mission.close")), (1, 1, 0), "signal first: {signal_first}: {said}");
+    }
+}
+
+/// The abort read the phase as open, and the signal ended all of it before the abort was recorded. Why: #4045.
+#[test]
+fn an_abort_that_lost_to_a_signal_keeps_the_unsaved_work() {
+    use darkmux_types::host_git::fixture::git;
+    for committed in [false, true] {
+        let f = FailingCoder::new();
+        let mut child = f.launch_under(LASTING_DOCKER).spawn().unwrap();
+        wait_for(|| f.at("listed").exists());
+        fs::write(f.at("wt/by-hand"), "x").unwrap();
+        if committed {
+            git(&f.at("wt"), &["add", "by-hand"]);
+            git(&f.at("wt"), &["commit", "-q", "-m", "by hand"]);
+        }
+
+        let mut abort = f.command(&["mission", "abort", &f.mission()]);
+        hold_its_git(&mut abort, &f.root);
+        let abort = piped(abort);
+        wait_for(|| f.at("asked").exists());
+
+        signal_to(&child, libc::SIGINT);
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        assert_eq!(f.record("mission.json")["status"], "aborted", "the signal recorded it, not the abort");
+        fs::write(f.at("go-on"), "").unwrap();
+        let (_, said) = ended_saying(abort);
+        assert!(said.contains("not by this command") && !said.contains("failed"), "the abort had read the phase as open: {said}");
+        assert!(f.at("wt/by-hand").exists(), "unsaved work was deleted (committed: {committed}): {said}");
+        assert!(!git(&f.at("repo"), &["branch", "--list", "feat/x"]).trim().is_empty(), "its branch was deleted: {said}");
     }
 }
 

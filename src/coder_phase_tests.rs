@@ -1889,7 +1889,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
                 status != PhaseStatus::Running
             });
             let stop_wait = std::time::Duration::from_secs(20);
-            let teardown = Teardown { root: None, mission: &mission, conv: None, kind: MissionTerminal::Abort, stop_wait };
+            let teardown = Teardown { root: None, mission: &mission, conv: None, kind: MissionTerminal::Abort, recorded_abort: true, stop_wait };
             teardown.run(&[phase("p1", "m", PhaseStatus::Running)], || {});
             launch.join().unwrap()
         });
@@ -1913,42 +1913,45 @@ edit loop detected on src/widget.rs in an earlier dispatch
                 drop(lock);
             });
             let stop_wait = std::time::Duration::from_secs(20);
-            let teardown = Teardown { root: None, mission: &mission, conv: None, kind: MissionTerminal::Abort, stop_wait };
+            let teardown = Teardown { root: None, mission: &mission, conv: None, kind: MissionTerminal::Abort, recorded_abort: true, stop_wait };
             teardown.run(&[], || assert_eq!(launch_state("m"), LaunchState::Ended, "closed while the launch still wrote it"));
         });
     }
 
-    /// Why: #3763.
+    /// Why: #3763, #4045.
     #[test]
     #[serial_test::serial]
-    fn an_abort_accepts_a_phase_only_the_launch_it_stopped_already_ended() {
+    fn an_abort_accepts_an_abandoned_phase_only_when_an_abort_ended_it() {
+        use MissionTerminal::{Abort, Finalize};
         let _g = CrewEnvGuard::new();
         seed_finalize_mission("m", &[("p1", PhaseStatus::Running)]);
         let mission = load_mission_record("m").unwrap();
         let open = phase("p1", "m", PhaseStatus::Running);
-        let ended_as = |status, kind| {
+        let ended_as = |status, kind, recorded_abort| {
             crew::lifecycle::save_phase(&phase("p1", "m", status)).unwrap();
-            let teardown = Teardown { root: None, mission: &mission, conv: None, kind, stop_wait: std::time::Duration::ZERO };
+            let teardown = Teardown { root: None, mission: &mission, conv: None, kind, recorded_abort, stop_wait: std::time::Duration::ZERO };
             teardown.flip_phase(&open).is_ok()
         };
-        assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort), "the mission goes on, so the phase failed by itself");
+        assert!(!ended_as(PhaseStatus::Abandoned, Abort, false), "the mission goes on, so the phase failed by itself");
 
         let step: crew::types::Step =
             serde_json::from_value(serde_json::json!({ "id": "s1", "task_id": "t1", "kind": "procedural.shell", "status": "planned" })).unwrap();
         crew::lifecycle::save_step("m", "p1", &step).unwrap();
-        assert!(ended_as(PhaseStatus::Running, MissionTerminal::Abort));
+        assert!(ended_as(PhaseStatus::Running, Abort, false));
         let ended = crew::lifecycle::load_step("m", "p1", "s1").unwrap();
         assert_eq!(ended.stop_reason.as_deref(), Some("darkmux mission abort --phase"), "with no launch left to name it");
 
-        let _begun = crew::lifecycle::mission_abort_begin("m").unwrap();
-        assert!(ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort));
-        assert!(!ended_as(PhaseStatus::Complete, MissionTerminal::Abort));
-        assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Finalize));
+        assert!(ended_as(PhaseStatus::Abandoned, Abort, true), "this command's own abort was recorded while it was open");
+        assert!(!ended_as(PhaseStatus::Complete, Abort, true));
+        assert!(!ended_as(PhaseStatus::Abandoned, Finalize, false));
 
-        let mut cut = ended;
-        cut.stop_reason = Some("SIGINT".to_string());
-        crew::lifecycle::save_step("m", "p1", &cut).unwrap();
-        assert!(!ended_as(PhaseStatus::Abandoned, MissionTerminal::Abort), "a signal ended it, not an abort (#4045)");
+        for (stop, accepted) in [("SIGINT", false), ("darkmux mission abort --phase", false), ("darkmux mission abort", true)] {
+            let mut envelope = crew::envelope::MissionEnvelope::new("m", crew::envelope::MissionOutcomeStatus::Error, &[]);
+            envelope.stop_reason = Some(stop.to_string());
+            crew::lifecycle::save_envelope("m", &envelope).unwrap();
+            assert_eq!(ended_as(PhaseStatus::Abandoned, Abort, false), accepted, "its launch was stopped by {stop}");
+            assert!(!ended_as(PhaseStatus::Complete, Abort, false) && !ended_as(PhaseStatus::Abandoned, Finalize, false));
+        }
     }
 
     #[test]
@@ -2101,7 +2104,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         kind: MissionTerminal,
     ) {
         let stop_wait = std::time::Duration::ZERO;
-        Teardown { root: Some(repo), mission, conv, kind, stop_wait }.run(std::slice::from_ref(phase), || {});
+        Teardown { root: Some(repo), mission, conv, kind, recorded_abort: false, stop_wait }.run(std::slice::from_ref(phase), || {});
     }
 
     /// `#[serial]` only: the cwd is process-wide.
@@ -2725,7 +2728,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
             let stop_wait = std::time::Duration::from_secs(60);
             let began = std::time::Instant::now();
-            Teardown { root: Some(&f.repo), mission: &m, conv: None, kind, stop_wait }.run(&[phase("p1", "m", read)], || {});
+            Teardown { root: Some(&f.repo), mission: &m, conv: None, kind, recorded_abort: false, stop_wait }.run(&[phase("p1", "m", read)], || {});
             assert!(began.elapsed() < stop_wait / 2, "{status:?}, read as {read:?}: it waited");
             assert!(f.wt.exists() && f.branch_exists("phase"), "{status:?}, read as {read:?}: the launch still runs");
         }
@@ -2755,7 +2758,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
         let p = phase("p1", "m", PhaseStatus::Abandoned);
         let stop_wait = std::time::Duration::ZERO;
-        let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, stop_wait };
+        let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, recorded_abort: false, stop_wait };
         assert!(matches!(teardown.tear_down(&p, false, None), Found::Nothing));
     }
 
@@ -2779,7 +2782,7 @@ edit loop detected on src/widget.rs in an earlier dispatch
             });
             let m = crew::loader::load_missions().unwrap().into_iter().find(|m| m.id == "m").unwrap();
             let p = phase("p1", "m", PhaseStatus::Running);
-            let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, stop_wait: waits };
+            let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, recorded_abort: false, stop_wait: waits };
             teardown.run(&[p], || assert_eq!(phase_status_now("p1"), PhaseStatus::Abandoned, "ended before the wait: that stops the launch"));
             assert_eq!(!f.wt.exists(), removed, "waited {waits:?} for a launch that holds {holds_for:?}");
             assert_eq!(!f.branch_exists("phase"), removed);
@@ -2819,9 +2822,37 @@ edit loop detected on src/widget.rs in an earlier dispatch
         let ending = Ending::begin("m", MissionTerminal::Abort);
         crew::lifecycle::phase_abandon("p1").unwrap();
         let stop_wait = std::time::Duration::ZERO;
-        let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, stop_wait };
+        let teardown = Teardown { root: Some(&f.repo), mission: &m, conv: None, kind: MissionTerminal::Abort, recorded_abort: true, stop_wait };
         teardown.run(&ending.phases_as_found(read_running), || {});
         assert!(!f.wt.exists() && !f.branch_exists("phase"), "its launch ended it because of the abort");
+    }
+
+    /// The launch had named its stop a signal when the abort was recorded, and only then ended its phase. Why: #4045.
+    #[test]
+    #[serial_test::serial]
+    fn a_mission_abort_recorded_before_a_signaled_launch_ended_the_phase_removes_its_work() {
+        use crew::envelope::{MissionEnvelope, MissionOutcomeStatus};
+        let _g = CrewEnvGuard::new();
+        let f = PlantedWorktree::new();
+        seed_worktree_phase(&f, PhaseStatus::Running, Some((crew::types::NodeStatus::Complete, FAR_FUTURE)));
+        std::fs::write(f.wt.join("work"), "x").unwrap();
+        let (m, read_running) = load_mission_and_phases("m").unwrap();
+        let lock = crew::lifecycle::hold_launch_lock("m").unwrap().unwrap();
+        let _cwd = CwdGuard::enter(&f.repo);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while mission_status_now("m") != crew::types::MissionStatus::Aborted {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                crew::lifecycle::phase_abandon("p1").unwrap();
+                let mut envelope = MissionEnvelope::new("m", MissionOutcomeStatus::Error, &[]);
+                envelope.stop_reason = Some("SIGINT".to_string());
+                crew::lifecycle::save_envelope("m", &envelope).unwrap();
+                drop(lock);
+            });
+            terminate(&m, read_running, MissionTerminal::Abort, None);
+        });
+        assert!(!f.wt.exists() && !f.branch_exists("phase"), "the abort was asked for while the phase was open");
     }
 
     /// Two processes that both close the mission can leave the envelope of the wrong one. Why: #3763.
