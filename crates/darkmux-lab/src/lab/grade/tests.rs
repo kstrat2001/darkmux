@@ -1842,6 +1842,16 @@ fn a_finder_file_that_changed_since_the_run_does_not_stop_a_regrade() {
     });
     write(&f, ".DS_Store", FINDER);
     assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "both browsed only after the start");
+
+    let (run_dir, _) = kept_run(&tmp.path().join("c"), Some(&kept_spec()), |m| {
+        let hash = |d: &Path| crate::lab::sandbox_hash::hash_sandbox_dir(d).unwrap();
+        let (f, sandbox) = (tmp.path().join("c/fixture"), tmp.path().join("c/runs/r1/sandbox"));
+        write(&f, ".DS_Store", FINDER);
+        write(&sandbox, ".DS_Store", &format!("{FINDER}moved"));
+        m["final_hash"] = hash(&sandbox).into();
+        m["fixture"]["baseline_hash"] = hash(&f).into();
+    });
+    assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "only the sandbox was browsed");
 }
 
 /// Why: #3776.

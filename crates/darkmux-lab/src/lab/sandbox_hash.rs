@@ -43,16 +43,23 @@ pub(crate) fn is_finder_at(root: &Path, rel: &Path) -> bool {
 /// Whether `fixture` is what hashed to `baseline`, apart from the Finder's files: as `kept`, the run's own sandbox,
 /// has them, or none. Why: #3775.
 pub(crate) fn is_same_start(fixture: &Path, kept: &Path, baseline: &str) -> Result<bool> {
-    if hash_fixture_dir(fixture)? == baseline {
-        return Ok(true);
-    }
+    Ok(hash_fixture_dir(fixture)? == baseline || hashes_without_finders(fixture, kept)?.iter().any(|h| h == baseline))
+}
+
+fn hashes_without_finders(fixture: &Path, kept: &Path) -> Result<[String; 2]> {
+    let (mut alone, mut as_kept) = without_finders(fixture, kept)?;
+    Ok([hash_files(&mut alone)?, hash_files(&mut as_kept)?])
+}
+
+/// `fixture`'s files without the Finder's, alone and beside those of `kept`.
+fn without_finders<'a>(fixture: &'a Path, kept: &'a Path) -> Result<(Vec<Hashed<'a>>, Vec<Hashed<'a>>)> {
     let eval_dir = crate::lab::fixture::eval_dir_of(fixture);
     let mut files = files_of(fixture, &default_excludes(), eval_dir.as_deref())?;
     files.retain(|f| !f.is_finders());
     let mut as_kept = files_of(kept, &default_excludes(), None)?;
     as_kept.retain(Hashed::is_finders);
     as_kept.extend(files.iter().cloned());
-    Ok(hash_files(&mut files)? == baseline || hash_files(&mut as_kept)? == baseline)
+    Ok((files, as_kept))
 }
 
 /// The files the hash covers, as `/`-separated paths. An unreadable name is left out.
