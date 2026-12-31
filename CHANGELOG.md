@@ -12,6 +12,25 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
+## [5.16.2] - 2026-12-31
+
+Fixes for missions started from a git hook, stopping at the sign-off prompt, tool calls written as XML, and radio answers. A step that finished with failed work now shows it in the viewer. One change to know about: a step that runs in another folder during a git hook may now be refused, where 5.16.1 ran it against the wrong repository.
+
+### Fixed
+
+- **A mission started from a git hook or alias no longer changes the wrong repository (#4042).** Git hands a hook variables that point at its own repository, and every command darkmux started got them, even in another folder. A step in the directory darkmux was started in, or with no directory, still sees exactly what the commit holds. A step in another directory gets the commit's index only when git finds the same repository and work tree there. Anywhere else it works in the repository it finds there. If darkmux cannot tell which repository the variables belong to, the step fails and says why.
+- **One Ctrl-C at the operator sign-off prompt stops the mission and records it as stopped (#4042),** even right after Enter. `mission abort`, a kill signal and the run's time limit also end the wait. In the editor panel, an abort from another terminal does not end the wait yet. One Ctrl-C right after Enter at `radio`'s launch prompt is no longer lost.
+- **A tool call that the model writes as XML text keeps its arguments as written (#4042).** Writing a JSON file no longer fails, and a search for a quoted phrase keeps its quotes. Quotes around a file path or a listed choice are still dropped.
+- **Narrative compaction no longer installs a cut-off summary as if it were complete (#4042).** It asks once for a shorter one. If no whole summary comes back, it uses the longer cut one and tells the model that the end is missing. A compactor call that finishes now counts as progress, so a slow retry no longer gets a working run stopped.
+- **Another dispatch no longer unloads the local model while radio is answering (#4042).** A dispatch that needs the same model at a larger context is told it is busy. Canceling the answer in the editor stops the call at once and frees the model. A canceled request that was already sent counts toward its endpoint's budget.
+- **A dispatch that finds its model already loaded checks again after claiming it (#4042),** and loads it again if another darkmux process had just unloaded it.
+- **Editor threads (`darkmux acp`) get ids that never repeat (#4042).** A reopened thread and a new one could share a session and run commands in each other's project. Saved threads still open. If two older threads from different projects share an id, the second is refused while the first is open, and the message says how to free the id.
+- **The run page of a step that makes several calls covers all of them (#4042).** A failed item is no longer hidden by a later success. Turns, tokens and active time are totals, and each item is listed with its own result and error.
+- **The mission graph shows failed work inside a finished step (#4042):** degraded when some of it failed, an error when all of it did. Its task and phase show it too. `darkmux mission show` still prints such a step as complete.
+- **A step whose mission or session ended first reads abandoned or aborted at once (#4042),** not running for up to 20 minutes.
+
+[5.16.2]: https://github.com/kstrat2001/darkmux/releases/tag/v5.16.2
+
 ## [5.16.1] - 2026-12-30
 
 Three fixes for lost or misreported work. `darkmux mission abort` now stops the mission, compaction keeps tool results the model has not read, and a lab run no longer edits a project that its source folder links to. Scripts should note that a launch stopped by `mission abort` now exits 130; before, it exited 0.
