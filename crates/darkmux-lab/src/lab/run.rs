@@ -281,9 +281,7 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     paths::ensure(&paths)?;
     prepare_workload(&mut loaded_workload, opts.inject_context.as_deref())?;
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
-    if let Some(why) = unshareable_reason(&loaded_workload, &paths) {
-        warn(opts.quiet, &why);
-    }
+    unshareable_reason(&loaded_workload, &paths).into_iter().for_each(|why| warn(opts.quiet, &why));
     // Read once, before any model loads: every run of the batch uses this placement. Why: #3831, #3832.
     let placement = crate::providers::coding_task::RunPlacement::read();
     loaded_workload.image_runtimes = crate::lab::runtimes::preflight(&loaded_workload, &placement)?;

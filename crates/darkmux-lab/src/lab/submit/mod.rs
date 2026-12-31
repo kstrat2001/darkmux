@@ -899,15 +899,20 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     let served = machine.served_all(&inputs, stated)?;
     let Bundled { runs: mut bundled, mut notes, starts } = bundle_all(machine, &inputs, &served, stated, progress)?;
     let (repo, commit_sha, fixture_manifest) = fixture_at(&source, &starts, stated.commit.as_deref())?;
-    let workloads = eval_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?;
-    let eval_dir = fixture_manifest.get("eval_dir").and_then(Value::as_str).unwrap_or_default();
-    notes.extend(content::prove(&source, &commit_sha, eval_dir, &inputs)?);
+    let (workloads, proved) = proven_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?;
+    notes.extend(proved);
     name_eval_workloads(&mut bundled, &workloads);
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
     let bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
+}
+
+fn proven_workloads(source: &Path, commit_sha: &str, fixture_manifest: &Value, inputs: &[Input]) -> Result<(Vec<EvalWorkload>, Vec<String>)> {
+    let workloads = eval_workloads(source, commit_sha, fixture_manifest, inputs)?;
+    let eval_dir = fixture_manifest.get("eval_dir").and_then(Value::as_str).unwrap_or_default();
+    Ok((workloads, content::prove(source, commit_sha, eval_dir, inputs)?))
 }
 
 fn format_note(bundle: &Value) -> Option<String> {

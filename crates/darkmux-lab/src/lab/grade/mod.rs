@@ -1382,11 +1382,7 @@ fn grade_kept(
 ) -> Result<GradeRecord> {
     let loaded = graded_workload(run_dir, manifest)?;
     let spec = declared_grade(&loaded)?;
-    match (record, moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str()))) {
-        (true, Some(why)) => bail!("not recorded: {why}"),
-        (false, Some(why)) => eprintln!("darkmux lab grade: {why}"),
-        (_, None) => {}
-    }
+    refuse_moved_grader(manifest, &loaded, record)?;
     let fixture_dir = run_fixture(run_dir, manifest, fixture)?;
     let result = kept_result(run_dir, manifest)?;
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
@@ -1415,6 +1411,15 @@ pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
         }
     }
     code
+}
+
+fn refuse_moved_grader(manifest: &RunManifest, loaded: &crate::workloads::types::LoadedWorkload, record: bool) -> Result<()> {
+    match moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str())) {
+        Some(why) if record => bail!("not recorded: {why}"),
+        Some(why) => eprintln!("darkmux lab grade: {why}"),
+        None => {}
+    }
+    Ok(())
 }
 
 /// Says so when `now`, the installed eval document's hash, is not the run's. Why: #3776.
