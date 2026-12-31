@@ -378,9 +378,11 @@ impl RunManifest {
         Self::read(run_dir).ok()
     }
 
+    /// Replaced whole, so a crash or a full disk keeps the old one. Why: #945.
     pub fn write(&self, run_dir: &Path) -> Result<()> {
-        let path = run_dir.join(MANIFEST_FILE);
-        fs::write(&path, serde_json::to_string_pretty(self)?).with_context(|| format!("writing {}", path.display()))
+        let text = serde_json::to_string_pretty(self)?;
+        crate::lab::sandbox_write::write_file(run_dir, Path::new(MANIFEST_FILE), text.as_bytes())
+            .with_context(|| format!("writing {}", run_dir.join(MANIFEST_FILE).display()))
     }
 
     /// Never lowers it: a provider may have written a higher one.
@@ -418,6 +420,28 @@ mod tests {
         let typed: RunManifest = serde_json::from_value(raw.clone()).expect("reads");
         assert_eq!(serde_json::to_value(&typed).unwrap(), raw, "writes back the JSON it read");
         typed
+    }
+
+    /// Why: #945.
+    #[test]
+    fn a_rewrite_replaces_the_manifest_so_a_reader_or_a_failed_write_keeps_the_old_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let named = |id: &str| RunManifest { run_id: Some(id.into()), ..Default::default() };
+        named("first").write(tmp.path()).unwrap();
+        let mut held = fs::File::open(tmp.path().join(MANIFEST_FILE)).unwrap();
+        named("second").write(tmp.path()).unwrap();
+        let mut seen = String::new();
+        std::io::Read::read_to_string(&mut held, &mut seen).unwrap();
+        assert!(seen.contains("first"), "a reader holding the old manifest still reads it whole: {seen}");
+        assert_eq!(RunManifest::read(tmp.path()).unwrap().run_id.as_deref(), Some("second"));
+
+        let blocked = tmp.path().join("blocked");
+        fs::create_dir_all(blocked.join(MANIFEST_FILE)).unwrap();
+        assert!(named("x").write(&blocked).is_err(), "a folder is in the manifest's place");
+        for dir in [tmp.path(), blocked.as_path()] {
+            let left: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n != "blocked").collect();
+            assert_eq!(left, [MANIFEST_FILE], "no temp file is left behind");
+        }
     }
 
     #[test]
