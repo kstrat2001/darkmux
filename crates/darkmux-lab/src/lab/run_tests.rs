@@ -966,3 +966,116 @@ fn a_batch_on_a_linked_source_copies_it_and_a_dead_link_stops_before_the_provide
     assert!(err.contains("is a symlink"), "{err}");
     assert_eq!(SCRIPT_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0, "the provider ran");
 }
+
+/// A `docker` on `PATH` whose `run` is the model at work: `work`, a shell script, sees `$SANDBOX`.
+struct FakeDocker {
+    dir: TempDir,
+    prev: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl FakeDocker {
+    fn set(work: &str) -> Self {
+        let dir = TempDir::new().unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$1\" in\n\
+             version) echo 27.0.0 ;;\n\
+             image) echo 'sha256:fake|{version}' ;;\n\
+             run)\n\
+             for a; do case \"$a\" in *:/workspace|*:/workspace:*) SANDBOX=${{a%%:/workspace*}} ;; esac; done\n\
+             {work}\n\
+             echo '{{\"result\":\"stop\",\"final_assistant\":\"ack\"}}' ;;\n\
+             esac\n",
+            log = dir.path().join("log").display(),
+        );
+        darkmux_types::test_isolation::publish_executable(dir.path(), "docker", &script);
+        let path = std::env::var("PATH").unwrap_or_default();
+        let vars = [
+            ("PATH", format!("{}:{path}", dir.path().display())),
+            ("DARKMUX_SANDBOX", "docker".to_string()),
+            ("DARKMUX_TESTS_ON_HOST", "true".to_string()),
+        ];
+        let prev = vars.iter().map(|(k, _)| (*k, std::env::var_os(k))).collect();
+        // SAFETY: every caller holds `#[serial_test::serial]`.
+        vars.iter().for_each(|(k, v)| unsafe { std::env::set_var(k, v) });
+        Self { dir, prev }
+    }
+}
+
+impl Drop for FakeDocker {
+    fn drop(&mut self) {
+        // SAFETY: every caller holds `#[serial_test::serial]`.
+        self.prev.iter().for_each(|(k, v)| unsafe {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        });
+    }
+}
+
+/// One real `coding-task` run of an eval, with no model: `work` sees the run's `$SANDBOX` and the eval's `$EVAL`.
+fn coding_run_of_an_eval(work: &str) -> (RunOutcome, RunManifest) {
+    let root = TempDir::new().unwrap();
+    let eval = root.path().join("eval-fx");
+    let write = |at: &str, text: &str| {
+        fs::create_dir_all(eval.join(at).parent().unwrap()).unwrap();
+        fs::write(eval.join(at), text).unwrap();
+    };
+    write(".fixture.json", r#"{"schema_version":"1.2","name":"x","satisfies":"x@1","eval_dir":"eval"}"#);
+    write("a.txt", "one\n");
+    write("eval/roles/fixer.json", r#"{"id":"fixer","description":"d","skills":[],"tool_palette":{"allow":["edit"],"deny":[]},"escalation_contract":"bail-with-explanation"}"#);
+    write("eval/roles/fixer.md", "Fix it.");
+    write("eval/workloads/task.md", "Say ack.");
+    write("eval/workloads/start/seed.txt", "seeded");
+    write("eval/workloads/x.json", r#"{"workload":{"id":"x","provider":"coding-task","role":"fixer","promptFile":"task.md",
+        "sandboxSeed":"start","requires_fixture":"x@1","verify":{"grade":{"reply":{"asks":["Say ack."],"required":true}}}}}"#);
+    let port = ack_endpoint();
+    let lab = Lab::new(
+        &format!(
+            r#"{{"default_profile":"stub","profiles":{{"stub":{{"models":[{{"id":"stub-model","n_ctx":32000,"endpoint":"stub"}}]}}}},
+                "endpoints":{{"stub":{{"url":"http://127.0.0.1:{port}"}}}}}}"#
+        ),
+        &[],
+    );
+    let mut registry = crate::lab::registry::LabRegistry::default();
+    registry.register(&eval, Some("x".into()), false).unwrap();
+    registry.save(&crate::lab::registry::default_registry_path(&paths::resolve(ResolveScope::ForceUser))).unwrap();
+    let docker = FakeDocker::set(&format!("EVAL='{}'\n{work}", eval.display()));
+    let outcome = lab.run("x", 1).unwrap().remove(0);
+    let said = || format!("{:?}\n{}", outcome.notes, fs::read_to_string(docker.dir.path().join("log")).unwrap_or_default());
+    let manifest = RunManifest::read(&outcome.run_dir).unwrap_or_else(|e| panic!("{e:#}: {}", said()));
+    assert!(outcome.ok, "{}", said());
+    (outcome, manifest)
+}
+
+/// Why: #3775, #2833.
+#[test]
+#[serial_test::serial]
+fn a_real_coding_run_records_what_it_read_and_whether_the_model_changed_anything() {
+    use crate::lab::submit::sha256;
+    let (idle, manifest) = coding_run_of_an_eval("");
+    assert_eq!(idle.sandbox_changed, Some(false), "darkmux's own setup is not the model's work");
+    let inputs = manifest.fixture.unwrap().extras["eval_inputs"].clone();
+    let mut read: Vec<_> = inputs.as_object().unwrap().keys().cloned().collect();
+    read.sort();
+    assert_eq!(read, ["eval/roles/fixer.json", "eval/roles/fixer.md", "eval/workloads/start", "eval/workloads/task.md"]);
+    assert_eq!(inputs["eval/workloads/task.md"], sha256::hex(b"Say ack."));
+    assert_eq!(inputs["eval/roles/fixer.md"], sha256::hex(b"Fix it."));
+    assert!(inputs["eval/workloads/start"].as_str().unwrap().starts_with("blake3:"));
+
+    let (busy, _) = coding_run_of_an_eval("echo two > \"$SANDBOX/a.txt\"");
+    assert_eq!(busy.sandbox_changed, Some(true), "{:?}", busy.notes);
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn an_eval_edited_while_the_model_works_does_not_grade_the_run() {
+    let evidence = |m: &RunManifest| m.verify_report().unwrap().grade.as_ref().unwrap().checks.iter().map(|c| c.evidence.clone()).collect::<String>();
+    let (kept, manifest) = coding_run_of_an_eval("");
+    assert_eq!(kept.verify_passed, Some(true), "{:?}", evidence(&manifest));
+    let (edited, manifest) = coding_run_of_an_eval("echo edited > \"$EVAL/a.txt\"");
+    assert_eq!(edited.verify_passed, Some(false));
+    assert!(evidence(&manifest).contains("the eval's folder changed while the run went on"), "{}", evidence(&manifest));
+}

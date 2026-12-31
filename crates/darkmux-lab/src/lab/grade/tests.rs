@@ -889,6 +889,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         &loaded(None),
         Ok(None),
         None,
+        None,
     )
     .unwrap();
     assert!(untouched.is_none());
@@ -900,6 +901,7 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         None,
         &loaded(Some(&s)),
         Ok(None),
+        None,
         None,
     )
     .unwrap()
@@ -929,6 +931,32 @@ fn the_lab_run_step_grades_records_and_returns_the_verdict() {
         !run_dir.join(WORK_DIR).exists(),
         "the scratch copies are removed"
     );
+}
+
+/// Why: #3775.
+#[test]
+#[serial_test::serial]
+fn a_run_whose_fixture_changed_meanwhile_is_not_graded_against_it() {
+    let _host = TestsOnHost::set();
+    let tmp = TempDir::new().unwrap();
+    let _home = Home::set(&tmp.path().join("home"));
+    let (run_dir, f) = kept_run(tmp.path(), Some(&kept_spec()), |_| {});
+    let started = crate::lab::sandbox_hash::hash_fixture_dir(&f).unwrap();
+    let loaded = crate::workloads::load::load("w", Some(&tmp.path().join("home"))).unwrap();
+    let mut grade = || {
+        let sandbox = run_dir.join("sandbox");
+        apply(&run_dir, &f, &sandbox, &DispatchEnd::Completed, None, &loaded, Ok(None), None, Some(&started)).unwrap().unwrap()
+    };
+    assert!(grade().passed);
+    write(&f, "test/a.t", "value=2");
+    let got = grade();
+    assert!(!got.passed && got.details.contains("not graded: the eval's folder changed while the run went on"), "{}", got.details);
+    assert!(got.details.contains("--record --fixture"), "{}", got.details);
+    let m: serde_json::Value = serde_json::from_slice(&fs::read(run_dir.join("manifest.json")).unwrap()).unwrap();
+    let mut shared = m.clone();
+    shared["ok"] = true.into();
+    let refused = crate::lab::submit::refusal_for(&shared, &serde_json::json!({"model": "m"}));
+    assert_eq!(refused, Some("it was not graded: its grader did not finish"));
 }
 
 #[test]
@@ -975,6 +1003,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         &loaded,
         Err(anyhow!("boom")),
         None,
+        None,
     )
     .unwrap()
     .unwrap();
@@ -1009,6 +1038,7 @@ fn the_lab_run_step_records_a_fail_when_the_gate_errs() {
         Some(&raw),
         &loaded,
         Ok(None),
+        None,
         None,
     )
     .unwrap()
@@ -1078,6 +1108,7 @@ fn apply_with_spec(
         Some(&raw),
         &loaded,
         Ok(None),
+        None,
         None,
     );
     (run_dir, got)

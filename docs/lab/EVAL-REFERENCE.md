@@ -240,6 +240,10 @@ graded.
 Criteria are part of the workload, so adding them to an eval makes a new version of it. Runs shared before
 stay as they were graded; run the eval again for results that carry the criteria.
 
+The grader reads the eval's folder itself, so do not edit it while a run goes on. When the files the model was
+given changed in the meantime, the run is recorded as not graded, with the reason, and `lab submit` refuses it.
+The kept run can still be graded, from a checkout at its commit:
+
 ## Grading a kept run again
 
 `darkmux lab grade <run>...` grades kept runs again without re-running them, against the fixture content

@@ -1209,7 +1209,7 @@ pub(crate) fn suite_placed(placement: &crate::providers::coding_task::RunPlaceme
 }
 
 /// Every graded run is recorded, one whose gate or prompt failed included. `placement` is the run's own, so the
-/// suite runs where the run's tests did. Why: #3354, #3832.
+/// suite runs where the run's tests did. `fixture_hash` is the fixture's as the run started. Why: #3354, #3832.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply(
     run_dir: &Path,
@@ -1220,6 +1220,7 @@ pub(crate) fn apply(
     loaded: &crate::workloads::types::LoadedWorkload,
     gate: Result<Option<WorkGateResult>>,
     placement: Option<crate::providers::coding_task::RunPlacement>,
+    fixture_hash: Option<&str>,
 ) -> Result<Option<WorkGateResult>> {
     let Some(spec) = loaded
         .manifest
@@ -1240,6 +1241,7 @@ pub(crate) fn apply(
     let placement = placement.unwrap_or_else(crate::providers::coding_task::RunPlacement::read);
     let runner = Runner::for_workload(loaded, &placement);
     let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
+        _ if fixture_moved(fixture, fixture_hash) => (not_graded(FIXTURE_MOVED.into()), None),
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
         (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
         (_, Err(e)) => (cannot_grade(e), None),
@@ -1257,6 +1259,15 @@ pub(crate) fn apply(
         details,
         tests_added,
     }))
+}
+
+const FIXTURE_MOVED: &str = "not graded: the eval's folder changed while the run went on, so the grader would judge the run \
+     by other files than it started from. Check the eval out at the run's commit in a folder of its own, then grade the \
+     kept run with `darkmux lab grade <run> --record --fixture <that folder>`";
+
+/// The grader reads the fixture itself, not the run's clone of it. Why: #3775.
+fn fixture_moved(fixture: &Path, started: Option<&str>) -> bool {
+    started.is_some_and(|s| crate::lab::sandbox_hash::hash_fixture_dir(fixture).ok().as_deref() != Some(s))
 }
 
 /// Best effort: provenance never fails a run. Why: #489, #3861.
