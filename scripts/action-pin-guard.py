@@ -2,10 +2,18 @@
 # action-pin-guard.py (#3803): every action a workflow runs is named by commit,
 # never by a tag or branch its owner can move.
 #
-# Passes: `uses: owner/repo[/path]@<40-hex commit>  # <the version it is>`,
-# `uses: docker://image@sha256:<64-hex>  # <version>`, and this repo's own
-# `uses: ./path`. Anything else on a line with a `uses` key fails, including a
-# value this guard cannot read.
+# A `uses` key passes on a line of its own (after any `- `), in one of these shapes:
+#   uses: owner/repo[/path]@<40-hex commit>  # <the version it is>
+#   uses: docker://image@sha256:<64-hex>  # <version>
+#   uses: ./path
+# Any other `uses` key fails wherever it sits on a line: inside `{...}` or `[...]`,
+# after an anchor or a tag, or with a value this guard cannot read. Comments, a
+# `run:` line and the text of a `key: |` or `key: >` block are not keys, so not read.
+#
+# Reads lines, not YAML, and does not check:
+#   * that the version in the comment is the one the commit is;
+#   * `container:` and `services:` images, or what an action itself runs;
+#   * a key spelled with escapes (`"\x75ses"`).
 #
 # To bump one, resolve the new tag to its commit (an annotated tag names a tag
 # object first, so read the commit it points at) and change both halves:
@@ -18,23 +26,54 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KEY = re.compile(r"""^\s*(?:-\s*)?(?:\{.*?)?["']?\buses["']?\s*:(?:\s+(.*))?$""")
+KEY = re.compile(r"""(?<![\w.$/-])(?:["']?uses["']?\s*:|\?\s+["']?uses["']?\s*$)""")
+ALONE = re.compile(r"""^\s*(?:-\s+)*["']?uses["']?\s*:(?:\s+(.*))?$""")
+BLOCK = re.compile(r"""^(\s*(?:-\s+)*)["']?[\w.-]+["']?\s*:\s+[|>][-+0-9]*\s*(?:#.*)?$""")
+RUN = re.compile(r"""^\s*(?:-\s+)?["']?run["']?\s*:\s+(?![\[{&!*])\S""")
+COMMENT = re.compile(r"(?:^|\s)#")
 OWN = re.compile(r"""^["']?\./\S*["']?(?:\s+#.*)?$""")
 PINNED = re.compile(
     r"^(?:[\w.-]+/[\w.-]+(?:/[\w./-]+)?@[0-9a-f]{40}|docker://[^\s@]+@sha256:[0-9a-f]{64})\s+#\s*\S.*$"
 )
 
 
+def without_comment(line):
+    """The line up to its comment; whole when a quote or a backslash leaves a `#` in doubt."""
+    for m in COMMENT.finditer(line):
+        before = line[: m.start()]
+        if "\\" not in before and before.count('"') % 2 == 0 and before.count("'") % 2 == 0:
+            return before
+    return line
+
+
+def key_lines(text):
+    """(line number, line) of each line that is not the text of a block, a `run:` or a comment."""
+    block = None
+    for number, line in enumerate(text.splitlines(), 1):
+        if block is not None and (not line.strip() or len(line) - len(line.lstrip()) > block):
+            continue
+        opens = BLOCK.match(line)
+        block = len(opens.group(1)) if opens else None
+        if not RUN.match(line):
+            yield number, line
+
+
+def uses_in(text):
+    """(line number, its value, or None when it does not stand alone) of each `uses` key."""
+    for number, line in key_lines(text):
+        keys = KEY.findall(without_comment(line))
+        alone = ALONE.match(line) if len(keys) == 1 else None
+        for _ in keys:
+            yield number, (alone.group(1) or "").strip() if alone else None
+
+
 def unpinned(text):
     """(line number, value) of each `uses` that names no commit, or names one without its version."""
-    found = []
-    for number, line in enumerate(text.splitlines(), 1):
-        key = None if line.lstrip().startswith("#") else KEY.match(line)
-        if key:
-            value = (key.group(1) or "").strip()
-            if not (OWN.match(value) or PINNED.match(value)):
-                found.append((number, value))
-    return found
+    return [
+        (number, "(not on a line of its own)" if value is None else value)
+        for number, value in uses_in(text)
+        if value is None or not (OWN.match(value) or PINNED.match(value))
+    ]
 
 
 def workflow_files():
@@ -49,7 +88,7 @@ def scan():
     for path in files:
         with open(path, encoding="utf-8") as f:
             text = f.read()
-        uses += sum(1 for line in text.splitlines() if KEY.match(line))
+        uses += sum(1 for _ in uses_in(text))
         bad += [(os.path.relpath(path, ROOT), n, value) for n, value in unpinned(text)]
     if not uses:
         sys.exit("action-pin-guard: found no `uses:` at all, so it is reading the wrong place")
@@ -86,6 +125,25 @@ CASES = [
     ("- {name: x, uses: a/b@v1}", 1),
     ("uses: >-", 1),
     ("uses:", 1),
+    ("    steps: [{uses: evil/x@main}]", 1),
+    ("      - &s {uses: a/b@v1}", 1),
+    ("      - &s", 0),
+    ("  j: {runs-on: x, steps: [{uses: a/b@v1}, {uses: c/d@v2}]}", 2),
+    ("      - !!map {uses: a/b@v1}", 1),
+    ("      - ? uses\n        : a/b@v1", 1),
+    (f"    steps: [{{uses: a/b@{SHA}}}] # v1", 1),
+    ("      - run: |\n          echo uses: a/b@v1\n          uses: a/b@v1\n\n          more\n      - uses: a/b@v2", 1),
+    ("      - run: >-\n          uses: a/b@v1\n        env:\n          A: b\n        uses: a/b@v2", 1),
+    ("      - name: x # uses: a/b@v1", 0),
+    ("      - run: 'echo uses: a/b@v1'", 0),
+    ("      - {run: 'echo', uses: a/b@v1}", 1),
+    ("  reuses: a/b@v1", 0),
+    ("  run: {steps: [{uses: a/b@v1}]}", 1),
+    ('  - {"uses":"a/b@v1"}', 1),
+    ('  - {name: "a #b", uses: a/b@v1}', 1),
+    ('  - {name: "a\\" #b", uses: a/b@v1}', 1),
+    ("  - {name: 'it''s #b', uses: a/b@v1}", 1),
+    ("    env: |\n      x\n    steps:\n      - uses: a/b@v1", 1),
 ]
 
 
