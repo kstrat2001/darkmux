@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client_git::WorkCopy;
+use crate::client_preview::{CopyLock, NotYours};
 use crate::client_wire::*;
 use darkmux_types::client_capability::ClientCapability;
 use darkmux_types::client_code::ClientCode;
@@ -2719,19 +2720,24 @@ pub(crate) fn holder_of(works: &HashMap<String, WorkEntry>, holds: &CopyHolds, w
     holds.holder(w).map(|h| (h, None))
 }
 
+const PREVIEW_INSTALL: &str = "preview_install";
+
 fn held_by_words(holder: &str, work_id: Option<&str>) -> String {
     match (holder, work_id) {
         ("undo", Some(id)) => format!("run {id} is being undone in this work copy"),
         ("edit", Some(id)) => format!("hand edit {id} is changing this work copy"),
         (_, Some(id)) => format!("run {id} is already working in this work copy"),
-        ("preview_install", None) => "the preview is reinstalling in this work copy".to_string(),
+        (PREVIEW_INSTALL, None) => "the preview is reinstalling in this work copy".to_string(),
         (h, None) => format!("`{}` is going in this work copy", h.replace(':', " ")),
     }
 }
 
 fn busy_copy(works: &HashMap<String, WorkEntry>, holds: &CopyHolds, w: &Path) -> Option<Refused> {
-    let (holder, work_id) = holder_of(works, holds, w)?;
-    Some(Box::new(err_with(
+    holder_of(works, holds, w).map(|(holder, work_id)| copy_conflict(holder, work_id))
+}
+
+fn copy_conflict(holder: String, work_id: Option<String>) -> Refused {
+    Box::new(err_with(
         StatusCode::CONFLICT,
         ClientError {
             error: held_by_words(&holder, work_id.as_deref()),
@@ -2740,7 +2746,7 @@ fn busy_copy(works: &HashMap<String, WorkEntry>, holds: &CopyHolds, w: &Path) ->
             work_id,
             paths: None,
         },
-    )))
+    ))
 }
 
 pub(crate) fn work_copy_busy(holder: String, work_id: Option<String>) -> Response {
@@ -2777,13 +2783,25 @@ impl Drop for CopyHold {
     }
 }
 
+enum NotTaken {
+    Stopping,
+    HeldBy(String, Option<String>),
+}
+
 pub(crate) fn take_copy(state: &ClientServerState, w: &Path, holder: &str) -> Result<CopyHold, Refused> {
+    copy_for(state, w, holder).map_err(|not| match not {
+        NotTaken::Stopping => Box::new(stopping_refusal()),
+        NotTaken::HeldBy(h, id) => Box::new(work_copy_busy(h, id)),
+    })
+}
+
+fn copy_for(state: &ClientServerState, w: &Path, holder: &str) -> Result<CopyHold, NotTaken> {
     let works = state.works.lock().unwrap();
     if state.previews.stopping() {
-        return Err(Box::new(stopping_refusal()));
+        return Err(NotTaken::Stopping);
     }
     if let Some((h, id)) = holder_of(&works, &state.holds, w) {
-        return Err(Box::new(work_copy_busy(h, id)));
+        return Err(NotTaken::HeldBy(h, id));
     }
     state.holds.0.lock().unwrap().insert(w.to_path_buf(), holder.to_string());
     Ok(CopyHold { holds: state.holds.clone(), w: w.to_path_buf() })
@@ -3830,13 +3848,30 @@ fn start_preview(state: &ClientServerState, client: &ApprovedClient, name: &str,
         Ok(found) => found,
         Err(r) => return *r,
     };
-    // A clean start reinstalls in the work copy, so it takes the copy's lock. Why: #3681.
-    let holds = held_in_use(state, name)
-        .and_then(|held| Ok((held, clean.then(|| take_copy(state, &dir, "preview_install")).transpose()?)));
+    // A clean start reinstalls in the work copy, so it takes the copy's lock at once. Why: #3681.
+    let holds = held_in_use(state, name).and_then(|held| Ok((held, if clean { copy_for_clean(state, name, &dir)? } else { copy_when_due(state, &dir) })));
     match holds {
-        Ok((held, _installing)) => start_preview_held(state, name, (kind, &dir, &source), clean, held),
+        Ok(holds) => start_preview_held(state, name, (kind, &dir, &source), clean, holds),
         Err(r) => *r,
     }
+}
+
+/// An install of this preview's own is stopped for it, as a live preview is. Why: #3787.
+fn copy_for_clean(state: &ClientServerState, name: &str, dir: &Path) -> Result<CopyLock, Refused> {
+    state.previews.stop_installing(name);
+    Ok(CopyLock::Held(Box::new(take_copy(state, dir, PREVIEW_INSTALL)?)))
+}
+
+/// Asked for on the preview's own thread, once it knows an install is due. Why: #3787.
+fn copy_when_due(state: &ClientServerState, dir: &Path) -> CopyLock {
+    let (state, dir) = (state.clone(), dir.to_path_buf());
+    CopyLock::WhenDue(Box::new(move || match copy_for(&state, &dir, PREVIEW_INSTALL) {
+        Ok(held) => Ok(Box::new(held)),
+        Err(NotTaken::Stopping) => Err(NotYours { why: "darkmux client serve is stopping".to_string(), busy: None }),
+        Err(NotTaken::HeldBy(holder, work_id)) => {
+            Err(NotYours { why: held_by_words(&holder, work_id.as_deref()), busy: Some(GitBusy { holder, work_id }) })
+        }
+    }))
 }
 
 fn start_preview_held(
@@ -3844,10 +3879,10 @@ fn start_preview_held(
     name: &str,
     (kind, dir, source): (darkmux_sandbox::BackendKind, &Path, &crate::client_preview::RecipeSource),
     clean: bool,
-    held: crate::client_workspace::NameHold,
+    (held, copy): (crate::client_workspace::NameHold, CopyLock),
 ) -> Response {
     let started = if clean { state.previews.clean(name, dir, source) } else { Ok(()) }
-        .and_then(|()| state.previews.start_holding(kind, name, dir, source, held));
+        .and_then(|()| state.previews.start_holding(kind, name, dir, source, (held, copy)));
     match started {
         Ok((v, true)) => Json(v).into_response(),
         Ok((v, false)) => (StatusCode::ACCEPTED, Json(v)).into_response(),
@@ -4154,8 +4189,10 @@ fn try_remove(state: &ClientServerState, client: &ApprovedClient, name: &str, fo
     use crate::client_workspace as ws;
     let refused = |e: ws::Coded| refuse(status_of_code(e.code()), e.code(), e.message);
     let dir = owned_or_leftover(state, client, name)?;
-    if let Some(busy) = busy_copy(&state.works.lock().unwrap(), &state.holds, &dir) {
-        return Err(busy);
+    // Its own preview's install is stopped below, with the preview. Why: #3787.
+    let held = holder_of(&state.works.lock().unwrap(), &state.holds, &dir);
+    if let Some((holder, work_id)) = held.filter(|(h, _)| h != PREVIEW_INSTALL) {
+        return Err(copy_conflict(holder, work_id));
     }
     let base = (state.worktrees_base)().map_err(|e| internal(anyhow!(e)))?;
     // Refused before anything is stopped: a refused removal leaves its preview running. Why: #3536.

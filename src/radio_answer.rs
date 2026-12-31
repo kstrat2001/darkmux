@@ -1337,6 +1337,10 @@ fn with_local_fallback(
     let Some(unreachable) = e.chain().find_map(|c| c.downcast_ref::<SeatUnreachable>()) else {
         return Err(e);
     };
+    // A stop, not the peer, ended the wait. Why: #3732.
+    if darkmux_types::interrupt::is_set() {
+        return Err(e);
+    }
     let profile = match fallback() {
         Ok(profile) => profile,
         Err(why) => return Err(anyhow::anyhow!("{e:#}; no seat here could answer instead: {why}")),

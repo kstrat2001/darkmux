@@ -427,6 +427,11 @@ pub struct PreviewState {
     /// The end of its log, when it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_tail: Option<String>,
+    /// (#3787) It failed only because it had to install while something else
+    /// held the work copy, and this is what: start it again once that ends.
+    /// Absent on any other failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy: Option<GitBusy>,
     /// (#3561) What a starting preview is doing that an app may show;
     /// absent the rest of the time.
     #[serde(skip_serializing_if = "Option::is_none")]

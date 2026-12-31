@@ -100,7 +100,7 @@ jobs:
       msrv: ${{ steps.gate.outputs.msrv }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Decide whether this change touches anything that can affect the
       # PARENT WORKSPACE's build, tests, or lints. `templates/**` is included
@@ -109,7 +109,7 @@ jobs:
       # assert on it. The workflow file itself is included so CI changes
       # always self-test.
       - name: Which areas changed
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           # `rust` fails open: it matches ANY change except files proven inert
@@ -215,17 +215,18 @@ jobs:
     steps:
       - name: Checkout
         if: needs.changes.outputs.tests != 'false'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
         if: needs.changes.outputs.tests != 'false'
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
 
       - name: Cache cargo registry + build artifacts
         if: needs.changes.outputs.tests != 'false'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Format check intentionally NOT enforced yet — the codebase has
       # accumulated style drift that would mask the more important
@@ -244,7 +245,7 @@ jobs:
       # step after this one does.
       - name: Install cargo-nextest
         if: needs.changes.outputs.tests != 'false'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.140
 
@@ -293,7 +294,7 @@ jobs:
         run: python3 scripts/ci-tree-pass.py record --kind build-test-lint --out "$RUNNER_TEMP/tree-pass-tests"
       - name: Upload the tests + clippy record
         if: needs.changes.outputs.tests != 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.rec_tests.outputs.name }}
           path: ${{ runner.temp }}/tree-pass-tests/record.json
@@ -337,7 +338,7 @@ jobs:
     steps:
       - name: Checkout
         if: needs.changes.outputs.leak != 'false'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # As in quality.yml's `coverage` job (#3575): without it the Landlock
       # sandbox's tests return early, and what they write is never counted.
@@ -351,11 +352,13 @@ jobs:
 
       - name: Install Rust stable toolchain
         if: needs.changes.outputs.leak != 'false'
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: 1.97.1
 
       - name: Cache cargo registry + build artifacts
         if: needs.changes.outputs.leak != 'false'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Isolation leak check (each test unit under a sentinel tree)
         if: needs.changes.outputs.leak != 'false'
@@ -369,7 +372,7 @@ jobs:
         run: python3 scripts/ci-tree-pass.py record --kind leak-check --out "$RUNNER_TEMP/tree-pass-leak"
       - name: Upload the leak check record
         if: needs.changes.outputs.leak != 'false'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.rec_leak.outputs.name }}
           path: ${{ runner.temp }}/tree-pass-leak/record.json
@@ -413,10 +416,10 @@ jobs:
     # server on 6379.
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Detect Rust-relevant changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           # `every` + one brace list: see the filter in the `changes` job.
@@ -431,7 +434,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.filter.outputs.rust == 'true'
         with:
           key: fleet-e2e
@@ -558,7 +561,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The runner is one laptop that takes one job at a time, so a PR that
       # cannot change what Linux compiles skips the work (and reports green):
@@ -570,7 +573,7 @@ jobs:
       # always run it.
       - name: Detect Linux-relevant changes
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           # `every`: a file must match ALL patterns, so each `!` line excludes.
@@ -603,17 +606,18 @@ jobs:
     steps:
       - name: Checkout
         if: needs.changes.outputs.runtime != 'false'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust stable toolchain
         if: needs.changes.outputs.runtime != 'false'
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
 
       - name: Cache cargo registry + build artifacts
         if: needs.changes.outputs.runtime != 'false'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: runtime
 
@@ -628,7 +632,7 @@ jobs:
       # runtime tests spun for 9+ minutes when a remedy was ignored).
       - name: Install cargo-nextest
         if: needs.changes.outputs.runtime != 'false'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-nextest@0.9.140
 
@@ -685,17 +689,19 @@ jobs:
     steps:
       - name: Checkout
         if: needs.changes.outputs.msrv != 'false'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # The pinned DEV toolchain, only so `cargo metadata` can run under
       # rust-toolchain.toml. The MSRV toolchains are installed by the script.
       - name: Install Rust stable toolchain
         if: needs.changes.outputs.msrv != 'false'
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10
+        with:
+          toolchain: 1.97.1
 
       - name: Cache cargo registry + build artifacts
         if: needs.changes.outputs.msrv != 'false'
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
           workspaces: |
@@ -734,7 +740,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # On a PR, only do real work when the dependency set actually changes —
       # an advisory regression can't ride in on a docs/viewer-only PR, and those
@@ -743,7 +749,7 @@ jobs:
       # a freshly-disclosed advisory against an unchanged dep still surfaces.
       - name: Detect dependency changes
         if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: deps
         with:
           filters: |
@@ -764,7 +770,7 @@ jobs:
 
       - name: Install cargo-audit
         if: steps.gate.outputs.run == 'true'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-audit
 
@@ -784,13 +790,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # Only run when the viewer, its generated demo, the XSS fixture, or the e2e
       # harness itself changes — a Rust-only or docs-only PR doesn't pay the
       # browser-download cost.
       - name: Detect viewer-relevant changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           filters: |
@@ -807,7 +813,7 @@ jobs:
 
       - name: Setup Node
         if: steps.filter.outputs.viewer == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
 
@@ -852,7 +858,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The contract gate below diffs against the PR's merge-base and looks
           # for a `v5.*` tag, so it needs history and tags.
@@ -1109,13 +1115,17 @@ jobs:
         run: |
           python3 scripts/flow-reader-guard.py --self-test
           python3 scripts/flow-reader-guard.py
+      - name: Every action is named by its commit (#3803)
+        run: |
+          python3 scripts/action-pin-guard.py --self-test
+          python3 scripts/action-pin-guard.py
       # (4.0) No dependency a crate declares and never uses. cargo-machete
       # reads sources, not the build, so it runs on stable in seconds and
       # covers every manifest under the repo: the workspace, runtime/ and
       # plugins/. A false positive goes in the crate's
       # `[package.metadata.cargo-machete] ignored` list with a reason.
       - name: Install cargo-machete
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-machete@0.9.2
       - name: No unused Rust dependencies
@@ -1133,7 +1143,7 @@ jobs:
         run: python3 scripts/crap-report.py --self-test
       - name: Cache rust-code-analysis
         id: rca-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/rust-code-analysis-cli
           key: rust-code-analysis-cli-0.0.25-${{ runner.os }}
@@ -1259,10 +1269,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Detect UI-relevant changes
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           # `every` + one brace list: see the filter in the `changes` job.
@@ -1278,7 +1288,7 @@ jobs:
 
       - name: Install bun
         if: steps.filter.outputs.ui == 'true'
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.3.10
 
@@ -1398,7 +1408,7 @@ jobs:
       # carries no artifact cost.
       - name: Upload playwright traces on failure
         if: failure() && steps.filter.outputs.ui == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: playwright-traces
           path: |

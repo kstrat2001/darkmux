@@ -11,6 +11,7 @@ use darkmux_types::session_id::SessionId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 pub const SUBMISSION_PATH: &str = "/fleet/work";
@@ -938,7 +939,51 @@ pub fn send_submission(
 ) -> Result<(u16, SubmissionReply)> {
     let body = serde_json::to_string(submission).context("serializing the work submission")?;
     let where_ = format!("{}{SUBMISSION_PATH}", target.base());
-    read_reply(&where_, crate::peer::fleet_post_json(target, SUBMISSION_PATH, &body, read_timeout), on_progress)
+    darkmux_types::interrupt::bail_if_set(&format!("nothing was sent to {where_}"))?;
+    let (target, place) = (target.clone(), where_.clone());
+    answer_or_stop(&where_, on_progress, move |say| {
+        read_reply(&place, crate::peer::fleet_post_json(&target, SUBMISSION_PATH, &body, read_timeout), say)
+    })
+}
+
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+type Answer = Result<(u16, SubmissionReply)>;
+
+enum Heard {
+    Progress(SubmissionReply),
+    Answer(Answer),
+}
+
+/// A blocking read cannot be ended from here, so `send` waits on its own thread; a stop leaves that thread
+/// behind, and this process's exit closes its connection. Why: #3732.
+fn answer_or_stop(
+    where_: &str,
+    on_progress: &mut dyn FnMut(&SubmissionReply),
+    send: impl FnOnce(&mut dyn FnMut(&SubmissionReply)) -> Answer + Send + 'static,
+) -> Answer {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sending = move || {
+        let answer = send(&mut |r| drop(tx.send(Heard::Progress(r.clone()))));
+        let _ = tx.send(Heard::Answer(answer));
+    };
+    std::thread::Builder::new().name("darkmux-fleet-send".into()).spawn(sending).context("starting the send")?;
+    loop {
+        match rx.recv_timeout(STOP_POLL) {
+            Ok(Heard::Answer(answer)) => return answer,
+            Ok(Heard::Progress(r)) => on_progress(&r),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(AnswerLost { detail: format!("the send to {where_} ended early") }.into())
+            }
+        }
+        stopped_waiting(where_)?;
+    }
+}
+
+fn stopped_waiting(where_: &str) -> std::result::Result<(), AnswerLost> {
+    darkmux_types::interrupt::bail_if_set(&format!("stopped waiting for the answer from {where_}"))
+        .map_err(|stop| AnswerLost { detail: stop.to_string() })
 }
 
 /// Tests only: an explicit token, an unverified target.
@@ -1221,7 +1266,7 @@ fn deliver(
     send: SendSubmission<'_>,
 ) -> Result<(u16, SubmissionReply)> {
     let read_timeout = reply_wait(&job, wait);
-    let session_id = job.session_id.clone();
+    let (session_id, mode) = (job.session_id.clone(), job.mode);
     let submission = WorkSubmission::new(job, wait);
     // Without `wait`, the one `queued` reply is the answer, and the caller reports it.
     let mut on_progress = |r: &SubmissionReply| {
@@ -1232,6 +1277,8 @@ fn deliver(
         }
     };
     send(peer, &submission, read_timeout, &mut on_progress).map_err(|e| match e.downcast::<AnswerLost>() {
+        // A check starts nothing there.
+        Ok(lost) if mode == SubmissionMode::Check => lost.into(),
         Ok(lost) => {
             // The receiver names the run after its allow-list entry for this machine, normally this `machine_id`.
             let me = darkmux_flow::resolve_machine_id().unwrap_or_else(|| "<this machine>".into());
@@ -2439,5 +2486,83 @@ mod tests {
         let cut = ThenFails(std::io::Cursor::new("{\"status\":\"refused\""));
         let e = read_reply_lines("x", 401, cut, &mut |_| {}).unwrap_err();
         assert!(e.downcast_ref::<AnswerLost>().is_some() && e.to_string().contains("broke off"), "{e}");
+    }
+
+    /// Accepts the submission, writes `first`, and never answers.
+    fn silent_peer(first: &'static str) -> (crate::peer::SettledTarget, std::sync::mpsc::Receiver<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (got_it, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(first.as_bytes());
+            let _ = got_it.send(());
+            while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        (crate::peer::unverified_target_for_test(&base), heard)
+    }
+
+    fn submission_for_test() -> WorkSubmission {
+        let job = crate::build_work_job(
+            "studio".into(), "coder".into(), "hi".into(), crate::test_session("s"), None, None, None, 300, None,
+        );
+        WorkSubmission::new(job, true)
+    }
+
+    /// Why: #3732.
+    #[test]
+    #[serial_test::serial]
+    fn a_signal_ends_the_wait_for_a_peers_answer() {
+        darkmux_types::run_in_own_process!();
+        for first in ["", "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"queued\",\"reason\":\"busy\"}\n"] {
+            darkmux_types::interrupt::reset_for_test();
+            let (peer, heard) = silent_peer(first);
+            let raiser = std::thread::spawn(move || {
+                heard.recv_timeout(Duration::from_secs(5)).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+                darkmux_types::interrupt::simulate_sigint_for_test();
+            });
+            let mut queued = 0;
+            let started = std::time::Instant::now();
+            let e = send_submission(&peer, &submission_for_test(), Duration::from_secs(8), &mut |_| queued += 1).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(3), "waited {:?} after the signal: {e}", started.elapsed());
+            raiser.join().unwrap();
+            assert_eq!(queued, usize::from(!first.is_empty()), "a progress line still reaches the caller");
+            assert!(e.downcast_ref::<AnswerLost>().is_some(), "the job may be running there: {e}");
+            assert!(e.to_string().contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL), "{e}");
+        }
+        darkmux_types::interrupt::reset_for_test();
+    }
+
+    /// Why: #3732.
+    #[test]
+    #[serial_test::serial]
+    fn nothing_is_sent_once_a_signal_has_arrived() {
+        darkmux_types::run_in_own_process!();
+        darkmux_types::interrupt::reset_for_test();
+        darkmux_types::interrupt::raise_for_test();
+        let (peer, heard) = silent_peer("");
+        let e = send_submission(&peer, &submission_for_test(), Duration::from_secs(8), &mut |_| {}).unwrap_err();
+        assert!(e.downcast_ref::<AnswerLost>().is_none() && e.to_string().contains("nothing was sent"), "{e}");
+        assert!(heard.recv_timeout(Duration::from_millis(300)).is_err(), "the peer was contacted");
+        darkmux_types::interrupt::reset_for_test();
+    }
+
+    /// Why: #3732.
+    #[test]
+    fn a_lost_answer_names_the_run_to_follow_but_a_check_started_none() {
+        let peer = crate::peer::unverified_target_for_test("http://127.0.0.1:9");
+        let said = |mode: SubmissionMode| {
+            let mut job = submission_for_test().job;
+            job.mode = mode;
+            let lost: SendSubmission<'_> = &|_, _, _, _| Err(AnswerLost { detail: "no answer".into() }.into());
+            deliver(&peer, job, true, "studio", lost).unwrap_err().to_string()
+        };
+        assert!(said(SubmissionMode::Run).contains("may still be running on studio"));
+        assert_eq!(said(SubmissionMode::Check), "no answer");
     }
 }

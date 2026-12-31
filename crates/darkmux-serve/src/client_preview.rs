@@ -1,7 +1,7 @@
 //! Live previews from a `.darkmux/preview.json` recipe, in the selected sandbox. Design, trust and what a preview
 //! can reach: DESIGN.md, "Client previews run in their own container". Why: #3456, #3112, #3451.
 
-use crate::client_wire::{PreviewStage, PreviewState};
+use crate::client_wire::{GitBusy, PreviewStage, PreviewState};
 
 #[cfg(unix)]
 #[path = "client_preview_at.rs"]
@@ -471,6 +471,68 @@ struct Entry {
     last_asked: u64,
     /// Why: #3561.
     stage: Option<PreviewStage>,
+    /// Kept until the dev server starts or the preview ends. Why: #3787.
+    installing: Option<InstallHold>,
+    /// Why: #3787.
+    busy: Option<GitBusy>,
+}
+
+/// While it lives, nothing else changes the work copy. Why: #3787.
+pub type InstallHold = Box<dyn Send>;
+
+/// How a preview gets its work copy to itself for an install. Why: #3787.
+pub enum CopyLock {
+    /// A clean start has it from the moment it is asked for.
+    Held(InstallHold),
+    /// Asked once an install turns out to be due.
+    WhenDue(TakeCopy),
+}
+
+pub type TakeCopy = Box<dyn FnOnce() -> Result<InstallHold, NotYours> + Send>;
+
+/// `busy` is what holds the work copy, when something does. Why: #3787.
+pub struct NotYours {
+    pub why: String,
+    pub busy: Option<GitBusy>,
+}
+
+impl CopyLock {
+    fn split(self) -> (Option<InstallHold>, TakeCopy) {
+        match self {
+            CopyLock::Held(hold) => (Some(hold), Box::new(|| Err(NotYours { why: "its hold on this work copy is gone".to_string(), busy: None }))),
+            CopyLock::WhenDue(take) => (None, take),
+        }
+    }
+}
+
+/// What a stopped preview leaves to clear, the copy let go only once nothing runs in it. Why: #3787.
+struct Ended {
+    container: Option<String>,
+    containers: Arc<dyn PreviewContainers>,
+    installing: Option<InstallHold>,
+}
+
+impl Ended {
+    fn mark(e: &mut Entry) -> Ended {
+        e.status = Status::Stopped;
+        Ended { container: e.container.take(), containers: e.containers.clone(), installing: e.installing.take() }
+    }
+
+    fn clear(self) {
+        if let Some(container) = &self.container {
+            self.containers.remove(container);
+        }
+        drop(self.installing);
+    }
+}
+
+/// The copy is let go however the preview's thread ends, a panic included. Why: #3787.
+struct LetGo(Arc<Mutex<Entry>>);
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).installing = None;
+    }
 }
 
 /// Why: #3560.
@@ -1176,6 +1238,7 @@ impl Previews {
             port: e.port,
             hmr_port: e.hmr_port,
             log_tail: failed.as_ref().map(|_| tail(&e.log, 20)),
+            busy: e.busy.clone().filter(|_| failed.is_some()),
             error: failed,
             stage: e.stage.clone().filter(|_| e.status.live()),
         }
@@ -1200,7 +1263,7 @@ impl Previews {
         workdir: &Path,
         source: &RecipeSource,
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
-        self.start_holding(kind, name, workdir, source, ())
+        self.start_holding(kind, name, workdir, source, ((), CopyLock::WhenDue(Box::new(|| Ok(Box::new(()))))))
     }
 
     /// A start's reply when there is nothing to start: `client serve` is stopping, or the preview is live.
@@ -1223,7 +1286,7 @@ impl Previews {
         name: &str,
         workdir: &Path,
         source: &RecipeSource,
-        hold: impl Send + 'static,
+        (hold, copy): (impl Send + 'static, CopyLock),
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
         let loading = {
             let entries = self.entries.lock().unwrap();
@@ -1252,6 +1315,7 @@ impl Previews {
         let _ = std::fs::write(&log, "");
         let containers = self.containers_for(kind)?;
         let this_run = run_id();
+        let (installing, take) = copy.split();
         let entry = Arc::new(Mutex::new(Entry {
             run: this_run.clone(),
             port,
@@ -1263,6 +1327,8 @@ impl Previews {
             log: log.clone(),
             last_asked: (self.clock)(),
             stage: None,
+            installing,
+            busy: None,
         }));
         let snap = Self::snapshot(name, &entry.lock().unwrap());
         entries.insert(name.to_string(), entry.clone());
@@ -1282,7 +1348,7 @@ impl Previews {
         };
         std::thread::spawn(move || {
             let _held = hold;
-            run(entry, recipe, at)
+            run(entry, recipe, at, take)
         });
         Ok((snap, false))
     }
@@ -1394,6 +1460,8 @@ impl Previews {
             log: self.dir.join(format!("{name}.log")),
             last_asked: (self.clock)(),
             stage: None,
+            installing: None,
+            busy: None,
         };
         self.entries.lock().unwrap().insert(name.to_string(), Arc::new(Mutex::new(entry)));
         Serving { run, port }
@@ -1405,15 +1473,14 @@ impl Previews {
             (Loading::stop(&self.loading, name), entries.get(name).cloned())
         };
         let Some(entry) = entry else { return was_loading };
-        let (container, containers) = {
-            let mut e = entry.lock().unwrap();
-            e.status = Status::Stopped;
-            (e.container.take(), e.containers.clone())
-        };
-        if let Some(container) = container {
-            containers.remove(&container);
-        }
+        let ended = Ended::mark(&mut entry.lock().unwrap());
+        ended.clear();
         true
+    }
+
+    /// Why: #3787.
+    pub fn stop_installing(&self, name: &str) {
+        self.stop_where(|n, e| n == name && e.installing.is_some());
     }
 
     pub fn stop_all(&self) -> Vec<String> {
@@ -1436,24 +1503,21 @@ impl Previews {
     }
 
     fn stop_where(&self, pick: impl Fn(&str, &Entry) -> bool) -> Vec<String> {
-        let mut ended = Vec::new();
+        let (mut names, mut ended) = (Vec::new(), Vec::new());
         for (name, entry) in self.entries.lock().unwrap().iter() {
             let mut e = entry.lock().unwrap();
             if pick(name, &e) {
-                e.status = Status::Stopped;
-                ended.push((name.clone(), e.container.take(), e.containers.clone()));
+                ended.push(Ended::mark(&mut e));
+                names.push(name.clone());
             }
         }
         // All at once: each `docker stop` may wait out a TERM trap, and a shutdown has launchd's budget for all.
         // Why: #3496.
         std::thread::scope(|scope| {
-            for (_, container, containers) in &ended {
-                if let Some(container) = container {
-                    scope.spawn(move || containers.remove(container));
-                }
+            for one in ended {
+                scope.spawn(move || one.clear());
             }
         });
-        let mut names: Vec<String> = ended.into_iter().map(|(n, _, _)| n).collect();
         names.sort();
         names
     }
@@ -1556,10 +1620,11 @@ struct RunIn {
     look_every: Duration,
 }
 
-fn run(entry: Arc<Mutex<Entry>>, recipe: Recipe, at: RunIn) {
+fn run(entry: Arc<Mutex<Entry>>, recipe: Recipe, at: RunIn, take: TakeCopy) {
+    let _let_go = LetGo(entry.clone());
     let containers = entry.lock().unwrap().containers.clone();
     let containers = &*containers;
-    let ended = prepare(&recipe, &at).and_then(|()| serve(&entry, &recipe, &at, containers));
+    let ended = prepare(&recipe, &at).and_then(|()| serve(&entry, &recipe, &at, containers, take));
     // A stop is already recorded; `set` never overwrites it with a failure.
     if let Err(Halt::Failed(why)) = ended {
         set(&entry, Status::Failed(why));
@@ -1970,9 +2035,10 @@ fn serve(
     recipe: &Recipe,
     at: &RunIn,
     containers: &dyn PreviewContainers,
+    take: TakeCopy,
 ) -> Result<(), Halt> {
     let kind = containers.kind();
-    let (spec, installed) = planned_spec(entry, recipe, at, containers)?;
+    let (spec, installed) = planned_spec(entry, recipe, at, containers, take)?;
     fresh_heartbeat(entry, &spec.heartbeat)?;
     containers.create(&spec)?;
     adopt(entry, &spec.name, containers)?;
@@ -1995,6 +2061,7 @@ fn planned_spec(
     recipe: &Recipe,
     at: &RunIn,
     containers: &dyn PreviewContainers,
+    take: TakeCopy,
 ) -> Result<(ContainerSpec, Option<String>), Halt> {
     let kind = containers.kind();
     let resolved = containers
@@ -2006,15 +2073,29 @@ fn planned_spec(
     // On the host the toolchain stands in for the image an install counts.
     let image = if kind.on_host() { format!("{}|{}", resolved.0, toolchain.identity) } else { resolved.0.clone() };
     let plan = install_plan_in(kind, recipe, at, &image);
-    if let Some(made) = plan.switched_from {
-        reinstall_for(kind, made, recipe, at)?;
-    }
-    if plan.due {
-        advance(entry, Status::Installing)?;
-    }
+    let before_install = || plan.switched_from.map_or(Ok(()), |made| reinstall_for(kind, made, recipe, at));
+    settle_copy(entry, plan.due.then_some(take), before_install)?;
     // Recorded once the dev server line shows the install succeeded.
     let installed = plan.fingerprint.filter(|_| plan.due);
     Ok((spec_in(kind, recipe, at, plan.due, resolved, containers.host_labels(), &toolchain), installed))
+}
+
+/// `take` is given when an install is due; without one a clean start's hold is let go. Why: #3787.
+fn settle_copy(entry: &Arc<Mutex<Entry>>, take: Option<TakeCopy>, before_install: impl FnOnce() -> Result<(), Halt>) -> Result<(), Halt> {
+    let held = entry.lock().unwrap().installing.take();
+    let Some(take) = take else { return Ok(()) };
+    let hold = held.map_or_else(take, Ok).map_err(|not| {
+        entry.lock().unwrap().busy = not.busy;
+        format!("the preview has to install first, but {}; start it again when that ends", not.why)
+    })?;
+    // Out of a stop's reach until the copy is only the sandbox's to change.
+    before_install()?;
+    let mut e = entry.lock().unwrap();
+    if e.status == Status::Stopped {
+        return Err(Halt::Stopped);
+    }
+    (e.status, e.installing) = (Status::Installing, Some(hold));
+    Ok(())
 }
 
 /// Never the user's checkout. Why: #3112.
@@ -2229,6 +2310,7 @@ fn now_serving(entry: &Arc<Mutex<Entry>>, at: &RunIn, installed: Option<&str>) -
     if let Some(fingerprint) = installed {
         record_installed(at, fingerprint);
     }
+    entry.lock().unwrap().installing = None;
     advance(entry, Status::Starting)
 }
 
