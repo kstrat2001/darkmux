@@ -886,3 +886,85 @@ fn a_create_cut_short_is_cleaned_up() {
     assert!(err.starts_with("making the preview's sandbox did not finish"), "{err}");
     assert_eq!(std::fs::read_to_string(dir.path().join("calls")).unwrap(), "create\nstop\nremove\n");
 }
+
+/// A hold a test can look at: `held` is true while it lives.
+struct Holding(Arc<std::sync::atomic::AtomicBool>);
+
+impl Holding {
+    fn lock(held: &Arc<std::sync::atomic::AtomicBool>) -> CopyLock {
+        let held = held.clone();
+        CopyLock::WhenDue(Box::new(move || {
+            held.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(Holding(held)))
+        }))
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Why: #3787.
+#[test]
+fn a_backend_switch_deletes_nothing_under_whatever_holds_the_work_copy() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (previews, _docker, seatbelt) = two_backends(dir.path());
+    let recipe = serde_json::json!({"schema_version": "1.0", "command": "sleep 30", "install": {"command": "true", "unless_exists": "node_modules"}});
+    let wt = a_workspace(dir.path(), recipe);
+    std::fs::create_dir_all(wt.join("node_modules/built")).unwrap();
+    crate::client_workspace::record_install(&dir.path().join("base"), "w", &install_fingerprint(&wt, "true", "sha256:runtime")).unwrap();
+    let mine = dir.path().join("mine");
+    std::fs::create_dir_all(mine.join(".darkmux")).unwrap();
+    std::fs::copy(wt.join(".darkmux/preview.json"), mine.join(".darkmux/preview.json")).unwrap();
+    let busy = CopyLock::WhenDue(Box::new(|| Err("run w-1 is already working in this work copy".to_string())));
+    previews.start_holding(BackendKind::Seatbelt, "w", &wt, &RecipeSource::Checkout(mine), ((), busy)).unwrap();
+    let v = until_status(&previews, "w", &["failed"], Duration::from_secs(20));
+    assert!(v["error"].as_str().unwrap().contains("run w-1 is already working in this work copy"), "{v}");
+    assert!(wt.join("node_modules/built").exists(), "deleted under the run");
+    assert!(seatbelt.specs.lock().unwrap().is_empty());
+}
+
+/// Why: #3787.
+#[test]
+fn a_preview_thread_that_panics_lets_the_work_copy_go() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (previews, docker, _seatbelt) = two_backends(dir.path());
+    // Making its sandbox now panics, with the copy held.
+    let docker_in = docker.clone();
+    let _ = std::thread::spawn(move || {
+        let _held = docker_in.create_delay.lock().unwrap();
+        panic!("on purpose");
+    })
+    .join();
+    let wt = a_workspace(dir.path(), serde_json::json!({"schema_version": "1.0", "command": "sleep 30", "install": {"command": "true"}}));
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let name_held = Arc::new(());
+    let source = RecipeSource::Checkout(wt.clone());
+    previews.start_holding(BackendKind::Docker, "w", &wt, &source, (name_held.clone(), Holding::lock(&held))).unwrap();
+    // The name's hold goes last, as the thread ends.
+    let ended = (0..400).any(|_| {
+        std::thread::sleep(Duration::from_millis(25));
+        Arc::strong_count(&name_held) == 1
+    });
+    assert!(ended, "the preview's thread never ended");
+    assert_eq!(previews.status("w").unwrap().status, "installing", "it took the copy, then panicked");
+    assert!(!held.load(std::sync::atomic::Ordering::SeqCst), "still held");
+}
+
+/// A clean start holds the copy before the install does, so a stop lets that go too. Why: #3787.
+#[test]
+fn a_clean_start_asked_again_while_it_fetches_its_toolchain_frees_the_copy() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (previews, docker, _seatbelt) = two_backends(dir.path());
+    *docker.fetch.lock().unwrap() = Some((Duration::from_secs(3), None));
+    let wt = a_workspace(dir.path(), serde_json::json!({"schema_version": "1.0", "command": "sleep 30", "install": {"command": "true"}}));
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let copy = CopyLock::Held(Box::new(Holding(held.clone())));
+    previews.start_holding(BackendKind::Docker, "w", &wt, &RecipeSource::Checkout(wt.clone()), ((), copy)).unwrap();
+    assert!(held.load(std::sync::atomic::Ordering::SeqCst));
+    previews.stop_installing("w");
+    assert!(!held.load(std::sync::atomic::Ordering::SeqCst), "free at once, not when the fetch ends");
+    assert_eq!(previews.status("w").unwrap().status, "stopped");
+}

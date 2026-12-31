@@ -6558,6 +6558,142 @@ async fn a_clean_restart_deletes_node_modules_and_reinstalls() {
     assert_eq!(installs(&ws), 3);
 }
 
+/// Its install waits for a file named `go` and fails if a file named `break` is there. Why: #3787.
+async fn slow_installing_workspace(h: &Harness, token: &str) -> (String, PathBuf) {
+    let (mine, name, ws) = served_workspace(h, token).await;
+    let command = "echo ran >> installs.txt; until [ -e go ]; do sleep 0.05; done; [ ! -e break ] && mkdir -p node_modules";
+    let install = serde_json::json!({"command": command, "unless_exists": "node_modules"});
+    recipe(&mine, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}, "install": install}));
+    (name, ws)
+}
+
+/// Answers once the install is running.
+async fn start_installing(h: &Harness, token: &str, (name, ws): (&str, &Path), body: Value) {
+    let before = installs(ws);
+    let (code, v) = call(h, post(&format!("/client/workspaces/{name}/preview"), Some(token), body)).await;
+    assert_eq!(code, 202, "{v}");
+    for _ in 0..400 {
+        if installs(ws) > before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    preview_until(h, token, name, &["installing"]).await;
+}
+
+async fn run_there(h: &Harness, token: &str, name: &str) -> (u16, Value) {
+    call(h, post("/client/work", Some(token), serde_json::json!({"role": "coder", "message": "hello", "workspace": name}))).await
+}
+
+async fn refused_as_reinstalling(h: &Harness, token: &str, name: &str) {
+    let (code, v) = run_there(h, token, name).await;
+    assert_eq!((code, v["holder"].as_str()), (409, Some("preview_install")), "{v}");
+    assert_eq!(v["error"], "the preview is reinstalling in this work copy");
+}
+
+/// Whoever ends an install lets the copy go as its thread winds down.
+async fn free_soon(h: &Harness, ws: &Path) {
+    let dir = ws.canonicalize().unwrap();
+    for _ in 0..400 {
+        if take_copy(&h.state, &dir, "git:push").is_ok() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the install still holds the work copy");
+}
+
+/// Why: #3787.
+#[tokio::test]
+async fn no_run_starts_while_a_previews_install_rewrites_the_work_copy() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = slow_installing_workspace(&h, &token).await;
+    for body in [serde_json::json!({}), serde_json::json!({"clean": true})] {
+        start_installing(&h, &token, (&name, &ws), body.clone()).await;
+        refused_as_reinstalling(&h, &token, &name).await;
+        std::fs::write(ws.join("go"), "").unwrap();
+        preview_until(&h, &token, &name, &["ready"]).await;
+        free_soon(&h, &ws).await;
+        assert!(h.state.previews.serving(&name).is_some(), "{body}: a live server holds nothing");
+        h.state.previews.stop(&name);
+        std::fs::remove_file(ws.join("go")).unwrap();
+    }
+    assert_eq!(installs(&ws), 2);
+    let (code, v) = run_there(&h, &token, &name).await;
+    assert_eq!(code, 202, "{v}");
+}
+
+/// Why: #3787.
+#[tokio::test]
+async fn a_previews_install_lets_the_work_copy_go_however_it_ends() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = slow_installing_workspace(&h, &token).await;
+
+    start_installing(&h, &token, (&name, &ws), serde_json::json!({})).await;
+    std::fs::write(ws.join("break"), "").unwrap();
+    std::fs::write(ws.join("go"), "").unwrap();
+    preview_until(&h, &token, &name, &["failed"]).await;
+    free_soon(&h, &ws).await;
+    std::fs::remove_file(ws.join("break")).unwrap();
+    std::fs::remove_file(ws.join("go")).unwrap();
+
+    start_installing(&h, &token, (&name, &ws), serde_json::json!({})).await;
+    let stop = Request::builder().method("DELETE").uri(format!("/client/workspaces/{name}/preview"));
+    let (code, v) = call(&h, stop.header("authorization", bearer(&token)).body(Body::empty()).unwrap()).await;
+    assert_eq!(code, 200, "{v}");
+    let (code, v) = run_there(&h, &token, &name).await;
+    assert_eq!(code, 202, "free as soon as the stop answers: {v}");
+    let id = v["work_id"].as_str().unwrap().to_string();
+    wait_done(&h, &token, &id).await;
+
+    start_installing(&h, &token, (&name, &ws), serde_json::json!({})).await;
+    assert!(revoke(&h.store, FIRST_CLIENT).unwrap());
+    unpaired_tick(&h.state);
+    free_soon(&h, &ws).await;
+}
+
+/// Why: #3787.
+#[tokio::test]
+async fn a_due_install_is_not_run_under_a_run_in_the_same_work_copy() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = slow_installing_workspace(&h, &token).await;
+    std::fs::write(ws.join("go"), "").unwrap();
+    let held = take_copy(&h.state, &ws.canonicalize().unwrap(), "git:push").unwrap();
+    let path = format!("/client/workspaces/{name}/preview");
+    let (code, v) = call(&h, post(&path, Some(&token), serde_json::json!({}))).await;
+    assert_eq!(code, 202, "{v}");
+    let failed = preview_until(&h, &token, &name, &["ready", "failed"]).await;
+    let why = "the preview has to install first, but `git push` is going in this work copy; start it again when that ends";
+    assert_eq!((failed["status"].as_str(), failed["error"].as_str()), (Some("failed"), Some(why)), "{failed}");
+    assert_eq!(installs(&ws), 0);
+    drop(held);
+    assert_eq!(start_with(&h, &token, &name, None).await.0, 202);
+
+    let held = take_copy(&h.state, &ws.canonicalize().unwrap(), "git:push").unwrap();
+    assert_eq!(start_with(&h, &token, &name, None).await.0, 202, "nothing to install, so nothing to wait for");
+    drop(held);
+    assert_eq!(installs(&ws), 1);
+}
+
+/// Why: #3787.
+#[tokio::test]
+async fn an_installing_preview_can_still_be_restarted_clean_and_removed() {
+    let h = harness();
+    let token = paired(&h).await;
+    let (name, ws) = slow_installing_workspace(&h, &token).await;
+    start_installing(&h, &token, (&name, &ws), serde_json::json!({})).await;
+    start_installing(&h, &token, (&name, &ws), serde_json::json!({"clean": true})).await;
+    assert_eq!(installs(&ws), 2, "the first install was stopped and a new one started");
+    refused_as_reinstalling(&h, &token, &name).await;
+    let gone = Request::builder().method("DELETE").uri(format!("/client/workspaces/{name}"));
+    let (code, v) = call(&h, gone.header("authorization", bearer(&token)).body(Body::from(r#"{"force": true}"#)).unwrap()).await;
+    assert_eq!((code, v["preview_stopped"].as_bool()), (200, Some(true)), "{v}");
+    assert!(!ws.exists());
+}
+
 /// Why: #3484.
 #[cfg(unix)]
 #[tokio::test]
