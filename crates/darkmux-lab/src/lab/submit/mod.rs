@@ -2,6 +2,7 @@
 //! what it would, and leaves what it cannot vouch for as of the run null. Why: #3342.
 
 pub use darkmux_types::sha256;
+pub(crate) mod content;
 pub mod isolation;
 pub mod upload;
 
@@ -874,6 +875,8 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     let Bundled { runs: mut bundled, mut notes, starts } = bundle_all(machine, &inputs, &served, stated, progress)?;
     let (repo, commit_sha, fixture_manifest) = fixture_at(&source, &starts, stated.commit.as_deref())?;
     let workloads = eval_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?;
+    let eval_dir = fixture_manifest.get("eval_dir").and_then(Value::as_str).unwrap_or_default();
+    notes.extend(content::prove(&source, &commit_sha, eval_dir, &inputs)?);
     name_eval_workloads(&mut bundled, &workloads);
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
     let bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
@@ -1231,6 +1234,9 @@ fn refuse_unshareable(bundle: &Value) -> Result<()> {
 
 struct Input {
     run_id: String,
+    dir: PathBuf,
+    /// What its dispatches recorded of the role. Why: #3775.
+    roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
     manifest: Value,
     stats: Value,
 }
@@ -1268,28 +1274,24 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         return Ok(Err(format!("{run_id}: no manifest.json, so it ended before the eval ran")));
     };
     let manifest: Value = serde_json::from_str(&text).with_context(|| format!("{run_id}: reading manifest.json"))?;
-    let stats = match crate::lab::stats::compute_from_dir(&dir, flows_dir) {
-        Ok(s) => serde_json::to_value(s)?,
+    let (roles, stats) = match crate::lab::stats::compute_from_dir(&dir, flows_dir) {
+        Ok(s) => (s.roles.clone(), serde_json::to_value(s)?),
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
     // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
     let refused = refusal_for(&manifest, &stats).map(str::to_string).or_else(|| isolation::regrade_moved(&manifest));
     Ok(match refused {
         Some(why) => Err(format!("{run_id}: {why}")),
-        None => Ok(Input { run_id, manifest, stats }),
+        None => Ok(Input { run_id, dir, roles, manifest, stats }),
     })
 }
 
 fn one_fixture(inputs: &[Input]) -> Result<PathBuf> {
     let sources: BTreeSet<Option<String>> = inputs.iter().map(|i| fixture_field(&i.manifest, "source_path")).collect();
-    let baselines: BTreeSet<Option<String>> = inputs.iter().map(|i| fixture_field(&i.manifest, "baseline_hash")).collect();
     let source = match sources.iter().next() {
         Some(Some(s)) if sources.len() == 1 => PathBuf::from(s),
         _ => bail!("submit runs of one fixture checkout at a time (each run's manifest names it)"),
     };
-    if baselines.len() != 1 {
-        bail!("these runs started from different fixture contents; submit them separately");
-    }
     Ok(source)
 }
 

@@ -202,6 +202,7 @@ fn check_fixture_and_read_role(
     check_criteria_anchors(loaded, paths)?;
     let fixture = pin_fixture(loaded, paths)?;
     read_lab_inputs(loaded, fixture.as_ref())?;
+    pin_eval_inputs(loaded)?;
     Ok(fixture.map_or(Prune::Unbound, |f| Prune::Pinned(f.manifest.eval_dir)))
 }
 
@@ -231,6 +232,20 @@ fn read_lab_inputs(loaded: &mut crate::workloads::types::LoadedWorkload, fixture
     };
     loaded.lab_inputs = Some(inputs.with_context(|| format!("workload \"{}\"", loaded.manifest.workload.id))?);
     Ok(())
+}
+
+/// What the run reads from the eval's own folder, which no sandbox and no `baseline_hash` holds. Why: #3775.
+fn pin_eval_inputs(loaded: &mut crate::workloads::types::LoadedWorkload) -> Result<()> {
+    if let (Some(doc), Some(role)) = (&mut loaded.eval_document, &loaded.lab_inputs) {
+        doc.inputs.extend(role.role_files(&doc.eval_dir));
+    }
+    crate::providers::coding_task::pin_eval_prompt(loaded)
+}
+
+/// Said before any model loads, not when the runs are spent and `lab submit` refuses them. Why: #3775.
+fn unshareable_reason(loaded: &crate::workloads::types::LoadedWorkload, paths: &paths::DarkmuxPaths) -> Option<String> {
+    let doc = loaded.eval_document.as_ref()?;
+    crate::lab::submit::content::unshareable_checkout(&resolve_source_sandbox(loaded, paths).ok()?, &doc.eval_dir)
 }
 
 fn context_reads_the_run_copy(loaded: &crate::workloads::types::LoadedWorkload) -> bool {
@@ -266,6 +281,9 @@ pub fn lab_run(opts: RunOpts) -> Result<Vec<RunOutcome>> {
     paths::ensure(&paths)?;
     prepare_workload(&mut loaded_workload, opts.inject_context.as_deref())?;
     let prune = check_fixture_and_read_role(&mut loaded_workload, &paths)?;
+    if let Some(why) = unshareable_reason(&loaded_workload, &paths) {
+        warn(opts.quiet, &why);
+    }
     // Read once, before any model loads: every run of the batch uses this placement. Why: #3831, #3832.
     let placement = crate::providers::coding_task::RunPlacement::read();
     loaded_workload.image_runtimes = crate::lab::runtimes::preflight(&loaded_workload, &placement)?;
@@ -338,6 +356,7 @@ impl OneRun<'_> {
         let eval_dir = self.prune.eval_dir(&source_sandbox_dir);
         let baseline_hash =
             materialize_sandbox(&source_sandbox_dir, &per_run_sandbox_dir, eval_dir.as_deref(), self.opts.quiet)?;
+        let seed = crate::providers::coding_task::eval_seed(self.workload);
         let started = std::time::Instant::now();
         let run = RunId::lab(run_id.clone())?;
         let (mut result, lifecycle) = match self.run_provider(&run, &run_dir, &per_run_sandbox_dir, lifecycle)? {
@@ -349,7 +368,7 @@ impl OneRun<'_> {
         };
 
         let stopped =
-            self.record_fixture_and_gate(&run_dir, &source_sandbox_dir, &per_run_sandbox_dir, baseline_hash.as_deref(), &mut result);
+            self.record_fixture_and_gate(&run_dir, &source_sandbox_dir, &per_run_sandbox_dir, (baseline_hash.as_deref(), seed), &mut result);
         self.completed(run_id, run_dir, started, &result, lifecycle, stopped)
     }
 
@@ -389,7 +408,7 @@ impl OneRun<'_> {
         run_dir: &Path,
         source: &Path,
         sandbox: &Path,
-        baseline_hash: Option<&str>,
+        (baseline_hash, seed): (Option<&str>, Option<(String, String)>),
         result: &mut crate::workloads::types::RunResult,
     ) -> Option<anyhow::Error> {
         // Best-effort: provenance is observability, so a failure here never fails the run. Why: #489.
@@ -399,7 +418,7 @@ impl OneRun<'_> {
         if let Err(e) = record_model_hardware(run_dir, self.model_hardware) {
             warn(self.opts.quiet, &format!("recording which machine served the models skipped: {e}"));
         }
-        if let Err(e) = record_eval_workload(run_dir, self.workload) {
+        if let Err(e) = record_eval_workload(run_dir, self.workload, seed) {
             warn(self.opts.quiet, &format!("recording the eval's workload skipped: {e}"));
         }
         let coverage_min_pct = self.workload.manifest.workload.verify.as_ref().and_then(|v| v.coverage_min_pct);
@@ -767,13 +786,20 @@ fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::Model
 }
 
 /// Lets `lab submit` prove which eval document ran, at the fixture commit it names. Why: #3361, #3776.
-fn record_eval_workload(run_dir: &Path, loaded: &crate::workloads::types::LoadedWorkload) -> Result<()> {
+fn record_eval_workload(
+    run_dir: &Path,
+    loaded: &crate::workloads::types::LoadedWorkload,
+    seed: Option<(String, String)>,
+) -> Result<()> {
     let Some(doc) = &loaded.eval_document else { return Ok(()) };
+    let mut inputs = doc.inputs.clone();
+    inputs.extend(seed);
     let mut manifest = RunManifest::read(run_dir)?;
     let fixture = manifest.fixture.get_or_insert_with(Default::default);
     fixture.extras.insert("eval_dir".into(), serde_json::json!(doc.eval_dir));
     fixture.extras.insert("workload_path".into(), serde_json::json!(doc.workload_path));
     fixture.extras.insert("workload_sha256".into(), serde_json::json!(doc.workload_sha256));
+    fixture.extras.insert("eval_inputs".into(), serde_json::json!(inputs));
     manifest.write(run_dir)
 }
 
@@ -1724,7 +1750,8 @@ mod tests {
 
         let run_dir = tmp.path().join("run");
         std::fs::write(run_dir.join(MANIFEST_FILE), r#"{"run_id": "r", "fixture": {"baseline_hash": "h"}}"#).unwrap();
-        record_eval_workload(&run_dir, &load("pg", None).unwrap()).unwrap();
+        record_eval_workload(&run_dir, &load("pg", None).unwrap(), Some(("eval/workloads/sandbox".into(), "blake3:s".into()))).unwrap();
+        assert_eq!(RunManifest::read(&run_dir).unwrap().fixture.unwrap().extras["eval_inputs"], serde_json::json!({"eval/workloads/sandbox": "blake3:s"}));
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(run_dir.join(MANIFEST_FILE)).unwrap()).unwrap();
         let doc = std::fs::read(eval.join("eval/workloads/pg.json")).unwrap();
@@ -2479,6 +2506,24 @@ mod tests {
         );
     }
 
+    /// Why: #3775.
+    #[test]
+    #[serial_test::serial]
+    fn an_eval_whose_runs_could_not_be_shared_is_named_before_the_run() {
+        let tmp = TempDir::new().unwrap();
+        let _home_guard = HomeGuard::set(tmp.path());
+        let eval = tmp.path().join("eval-fx");
+        eval_fixture(&eval, "pg@2.1", "pg", None);
+        register_all(tmp.path(), &[("eval-fx", &eval)]);
+        let paths = paths::DarkmuxPaths::under_root(tmp.path().to_path_buf());
+        let mut loaded = load("pg", Some(tmp.path())).unwrap();
+        assert_eq!(unshareable_reason(&loaded, &paths), None, "not a git checkout");
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&eval).status().unwrap().success());
+        assert!(unshareable_reason(&loaded, &paths).unwrap().contains("uncommitted changes"));
+        loaded.eval_document = None;
+        assert_eq!(unshareable_reason(&loaded, &paths), None, "a workload of no eval is never shared");
+    }
+
     /// The provider edits the document while the run goes on, and the next run of the batch loads nothing again.
     /// Why: #3776.
     #[test]
@@ -2490,6 +2535,9 @@ mod tests {
         impl WorkloadProvider for EditsTheEval3776 {
             fn id(&self) -> &'static str {
                 "stub-3776-edits"
+            }
+            fn dispatch_role(&self, loaded: &LoadedWorkload) -> Option<String> {
+                loaded.manifest.workload.role.clone()
             }
             fn setup(&self, _: &LoadedWorkload, _: &Path, _: &Path) -> Result<()> {
                 Ok(())
@@ -2508,6 +2556,7 @@ mod tests {
             ) -> Result<RunResult> {
                 fs::write(run_dir.join(MANIFEST_FILE), r#"{"run_id": "r"}"#)?;
                 fs::write(loaded.base_dir.join("pg.json"), "edited while the run went on")?;
+                fs::write(loaded.base_dir.join("../roles/judge.md"), "edited while the run went on")?;
                 Ok(RunResult { escalation: None, ok: true, duration_ms: 1, verify: None, error: None, placement: None, sandbox_changed: None })
             }
             fn inspect(&self, _: &LoadedWorkload, _: &Path) -> Result<InspectionReport> {
@@ -2522,8 +2571,14 @@ mod tests {
         let eval = tmp.path().join("eval-fx");
         eval_fixture(&eval, "pg@2.1", "pg", None);
         let doc = eval.join("eval/workloads/pg.json");
-        let loaded = fs::read_to_string(&doc).unwrap().replace(r#""prompt","prompt""#, r#""stub-3776-edits","prompt""#);
+        let loaded = fs::read_to_string(&doc).unwrap().replace(r#""prompt","prompt""#, r#""stub-3776-edits","role":"judge","prompt""#);
         fs::write(&doc, &loaded).unwrap();
+        fs::write(eval.join(".fixture.json"), r#"{"schema_version":"1.2","name":"x","satisfies":"pg@2.1","eval_dir":"eval"}"#).unwrap();
+        let role = [("json", r#"{"id":"judge","description":"d","skills":[],"tool_palette":{"allow":[],"deny":[]},"escalation_contract":"bail-with-explanation"}"#), ("md", "Judge it.")];
+        fs::create_dir_all(eval.join("eval/roles")).unwrap();
+        for (ext, text) in role {
+            fs::write(eval.join(format!("eval/roles/judge.{ext}")), text).unwrap();
+        }
         register_all(tmp.path(), &[("eval-fx", &eval)]);
         let cfg = tmp.path().join("profiles.json");
         fs::write(&cfg, r#"{"default_profile":"fast","profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}}}"#).unwrap();
@@ -2536,6 +2591,11 @@ mod tests {
             let written = RunManifest::read(&o.run_dir).unwrap().fixture.unwrap().extras;
             assert_eq!(written["workload_sha256"], crate::lab::submit::sha256::hex(loaded.as_bytes()), "{}", o.run_id);
             assert_eq!(written["workload_path"], "eval/workloads/pg.json");
+            let read: serde_json::Map<_, _> = role
+                .iter()
+                .map(|(ext, text)| (format!("eval/roles/judge.{ext}"), crate::lab::submit::sha256::hex(text.as_bytes()).into()))
+                .collect();
+            assert_eq!(written["eval_inputs"], serde_json::Value::Object(read), "{}", o.run_id);
         }
     }
 

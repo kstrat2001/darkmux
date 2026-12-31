@@ -385,16 +385,16 @@ fn a_word_boundary_is_ascii_as_in_javascript() {
 
 use darkmux_profiles::engine::ModelProvenance;
 
-struct Bench {
-    root: tempfile::TempDir,
-    fixture: PathBuf,
-    flows: PathBuf,
+pub(super) struct Bench {
+    pub(super) root: tempfile::TempDir,
+    pub(super) fixture: PathBuf,
+    pub(super) flows: PathBuf,
     weights: PathBuf,
     /// A minute from now, so the fixture commit and the weights are older.
-    start: u64,
+    pub(super) start: u64,
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -408,11 +408,11 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
 
-fn bench() -> Bench {
+pub(super) fn bench() -> Bench {
     bench_with(&[])
 }
 
-fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
+pub(super) fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
     let root = tempfile::tempdir().unwrap();
     let fixture = root.path().join("fixture");
     std::fs::create_dir(&fixture).unwrap();
@@ -425,6 +425,7 @@ fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
     std::fs::create_dir_all(fixture.join("eval/workloads")).unwrap();
     std::fs::write(fixture.join("eval/workloads/pg.json"), WORKLOAD_DOC).unwrap();
     for (path, text) in docs {
+        std::fs::create_dir_all(fixture.join(path).parent().unwrap()).unwrap();
         std::fs::write(fixture.join(path), text).unwrap();
     }
     git(&fixture, &["add", "."]);
@@ -443,7 +444,14 @@ fn bench_with(docs: &[(&str, &[u8])]) -> Bench {
 }
 
 impl Bench {
-    fn run(&self, name: &str, model: &str, extra: Value) -> String {
+    /// What a run of `doc` at this checkout records.
+    pub(super) fn fixture_record(&self, path: &str, doc: &[u8]) -> Value {
+        json!({"source_path": self.fixture.display().to_string(),
+            "baseline_hash": crate::lab::sandbox_hash::hash_fixture_dir(&self.fixture).unwrap(),
+            "eval_dir": "eval", "workload_path": path, "workload_sha256": sha256::hex(doc), "eval_inputs": {}})
+    }
+
+    pub(super) fn run(&self, name: &str, model: &str, extra: Value) -> String {
         let dir = self.root.path().join("runs").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         let trajectory = [
@@ -455,8 +463,7 @@ impl Bench {
         let mut manifest = json!({
             "ok": true, "session_id": name, "profile": "p",
             "verify": {"passed": true, "details": "ok"},
-            "fixture": {"source_path": self.fixture.display().to_string(), "baseline_hash": "b",
-                "eval_dir": "eval", "workload_path": "eval/workloads/pg.json", "workload_sha256": sha256::hex(WORKLOAD_DOC)},
+            "fixture": self.fixture_record("eval/workloads/pg.json", WORKLOAD_DOC),
         });
         for (k, v) in extra.as_object().unwrap() {
             manifest[k] = v.clone();
@@ -465,7 +472,7 @@ impl Bench {
         dir.display().to_string()
     }
 
-    fn provenance(&self) -> ModelProvenance {
+    pub(super) fn provenance(&self) -> ModelProvenance {
         ModelProvenance {
             backend: Some("MLX".into()),
             quant: Some("4bit".into()),
@@ -476,7 +483,7 @@ impl Bench {
     }
 
     /// An Asahi machine where everything was in place before the runs.
-    fn machine(&self, provenance: Option<ModelProvenance>) -> Machine {
+    pub(super) fn machine(&self, provenance: Option<ModelProvenance>) -> Machine {
         Machine {
             chip: "Apple M2".into(),
             ram_gb: Some(8),
@@ -494,7 +501,7 @@ impl Bench {
         }
     }
 
-    fn gather(&self, machine: &Machine, runs: &[String], stated: &Stated) -> Result<(Built, Vec<String>)> {
+    pub(super) fn gather(&self, machine: &Machine, runs: &[String], stated: &Stated) -> Result<(Built, Vec<String>)> {
         let mut said = Vec::new();
         let built = gather_on(machine, runs, stated, &self.flows, &mut |s| said.push(s.to_string()))?;
         Ok((built, said))
@@ -671,8 +678,6 @@ fn gather_refuses_what_it_cannot_share() {
 
     let other = b.run("other", "darkmux:m1", json!({"fixture": {"source_path": "/elsewhere", "baseline_hash": "b"}}));
     assert!(err(&[r1.clone(), other], &Stated::default()).contains("one fixture checkout at a time"));
-    let rebased = b.run("rebased", "darkmux:m1", json!({"fixture": {"source_path": b.fixture.display().to_string(), "baseline_hash": "c"}}));
-    assert!(err(&[r1.clone(), rebased], &Stated::default()).contains("different fixture contents"));
     let m2 = b.run("m2", "darkmux:m2", json!({}));
     let e = err(&[r1.clone(), m2], &Stated { quant: Some("4bit".into()), ..Default::default() });
     assert!(e.contains("describe one model; these runs used m1, m2"), "{e}");
@@ -903,8 +908,7 @@ fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
     let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"reply":{"asks":["Say what you did."]}}}}}"#;
     let b = bench_with(&[("eval/workloads/graded.json", doc)]);
     let graded_doc = |verify: Value| {
-        json!({"verify": verify, "fixture": {"source_path": b.fixture.display().to_string(), "baseline_hash": "b",
-            "eval_dir": "eval", "workload_path": "eval/workloads/graded.json", "workload_sha256": sha256::hex(doc)}})
+        json!({"verify": verify, "fixture": b.fixture_record("eval/workloads/graded.json", doc)})
     };
     let ungraded = b.run("ungraded", "darkmux:m1", graded_doc(json!({"passed": true, "details": "raw ok"})));
     let err = b.gather(&b.machine(Some(b.provenance())), &[ungraded], &Stated::default()).unwrap_err().to_string();
@@ -1550,10 +1554,8 @@ const DOCKER_DOC: &[u8] = br#"{"workload":{"id":"pg-docker","image":"node:24@sha
 
 impl Bench {
     fn docker_run(&self, name: &str, extra: Value) -> String {
-        let fixture = json!({"source_path": self.fixture.display().to_string(), "baseline_hash": "b", "eval_dir": "eval",
-            "workload_path": "eval/workloads/pg-docker.json", "workload_sha256": sha256::hex(DOCKER_DOC)});
         let mut extra = extra;
-        extra["fixture"] = fixture;
+        extra["fixture"] = self.fixture_record("eval/workloads/pg-docker.json", DOCKER_DOC);
         self.run(name, "darkmux:m1", extra)
     }
 }

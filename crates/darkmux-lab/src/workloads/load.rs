@@ -178,6 +178,7 @@ fn eval_document(home: &EvalHome, doc: &Path, raw: &str) -> Result<EvalDocument>
         eval_dir: home.eval_dir.clone(),
         workload_path: parts.join("/"),
         workload_sha256: crate::lab::submit::sha256::hex(raw.as_bytes()),
+        inputs: Default::default(),
     })
 }
 

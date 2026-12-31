@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// The same lists the clone and the delta view use, so the three cannot drift. Why: #609.
-fn default_excludes() -> Vec<&'static str> {
+pub(crate) fn default_excludes() -> Vec<&'static str> {
     use crate::lab::artifact_dirs::{HASH_ONLY_EXCLUDES, RUN_ARTIFACT_DIRS};
     RUN_ARTIFACT_DIRS
         .iter()
@@ -27,6 +27,13 @@ pub(crate) fn hash_sandbox_dir_with_excludes(sandbox_dir: &Path, excludes: &[&st
 pub(crate) fn hash_fixture_dir(fixture_dir: &Path) -> Result<String> {
     let eval_dir = crate::lab::fixture::eval_dir_of(fixture_dir);
     hash_dir_skipping(fixture_dir, &default_excludes(), eval_dir.as_deref())
+}
+
+/// The files the hash covers, as `/`-separated paths. An unreadable name is left out.
+pub(crate) fn hashed_files(dir: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    collect_files(dir, dir, &default_excludes(), &mut files)?;
+    Ok(files.iter().filter_map(|(rel, _)| rel.to_str().map(str::to_string)).collect())
 }
 
 fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) -> Result<String> {

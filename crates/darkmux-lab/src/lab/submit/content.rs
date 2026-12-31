@@ -1,0 +1,307 @@
+//! Proves that each run started from the content of the commit its bundle names. Why: #3775.
+
+use super::{fixture_field, sha256, Input};
+use crate::lab::artifact_dirs::RUN_ARTIFACT_DIRS;
+use crate::lab::sandbox_hash;
+use anyhow::{bail, Context, Result};
+use darkmux_flow::payload::{DispatchRoleInputs, RoleInputSource};
+use darkmux_types::host_git::HostGit;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// The commit's files as git checks them out, so the checkout as it is now proves nothing and hides nothing.
+struct CommitCopy {
+    _tmp: Scratch,
+    dir: PathBuf,
+    hash: String,
+    short: String,
+    eval_dir: String,
+    /// Files the commit holds that reach a sandbox but that no content hash covers.
+    unhashed: Vec<String>,
+}
+
+/// Every refused run is named with its reason. Returns what the submitter should know.
+pub(super) fn prove(source: &Path, commit_sha: &str, eval_dir: &str, inputs: &[Input]) -> Result<Vec<String>> {
+    let copy = CommitCopy::of(source, commit_sha, eval_dir)?;
+    let ignored = ignored_files(source);
+    let mut notes: Vec<String> = unhashed_note(&ignored, eval_dir).into_iter().collect();
+    let mut refused = Vec::new();
+    for input in inputs {
+        let started = copy.start_of(input, source, &ignored);
+        let checked = started.and_then(|note| copy.eval_files_of(input).and_then(|()| copy.unhashed_of(input)).map(|()| note));
+        match checked {
+            Ok(note) => notes.extend(note.map(|n| format!("{}: {n}", input.run_id))),
+            Err(why) => refused.push(format!("{}: {why}", input.run_id)),
+        }
+    }
+    if !refused.is_empty() {
+        bail!("not submitted:\n  {}", refused.join("\n  "));
+    }
+    Ok(notes)
+}
+
+impl CommitCopy {
+    fn of(source: &Path, commit_sha: &str, eval_dir: &str) -> Result<Self> {
+        let tmp = Scratch::new().context("making a folder for the fixture's commit")?;
+        let dir = tmp.0.join("commit");
+        std::fs::create_dir(&dir)?;
+        let git = |args: &[&str]| -> Result<Vec<u8>> {
+            let out = HostGit::trusted(source)
+                .command(args)
+                .env("GIT_INDEX_FILE", tmp.0.join("index"))
+                .env("GIT_WORK_TREE", &dir)
+                .output()
+                .context("running git")?;
+            if !out.status.success() {
+                bail!("reading the fixture's commit from git: {}", String::from_utf8_lossy(&out.stderr).trim());
+            }
+            Ok(out.stdout)
+        };
+        git(&["read-tree", commit_sha])?;
+        git(&["checkout-index", "--all", "--force"])?;
+        let tracked = nul_separated(&git(&["ls-files", "-z"])?);
+        Ok(CommitCopy {
+            hash: sandbox_hash::hash_fixture_dir(&dir)?,
+            short: commit_sha[..7.min(commit_sha.len())].to_string(),
+            eval_dir: eval_dir.to_string(),
+            unhashed: tracked.into_iter().filter(|f| reaches_unhashed(f, eval_dir)).collect(),
+            dir,
+            _tmp: tmp,
+        })
+    }
+
+    /// `Ok(Some)` when the run's only extra files were the Finder's own.
+    fn start_of(&self, input: &Input, source: &Path, ignored: &[String]) -> std::result::Result<Option<String>, String> {
+        let short = &self.short;
+        let Some(baseline) = fixture_field(&input.manifest, "baseline_hash") else {
+            return Err(format!(
+                "it recorded no hash of the files it started from, so nothing shows it ran the eval at {short}. {AGAIN}"
+            ));
+        };
+        if baseline == self.hash {
+            return Ok(None);
+        }
+        let sandbox = input.dir.join("sandbox");
+        let kept = sandbox_hash::hashed_files(&sandbox).unwrap_or_default();
+        let held: Vec<String> = ignored.iter().filter(|f| is_hashed(f, &self.eval_dir)).cloned().collect();
+        for (from, files) in [(sandbox.as_path(), finder_files(&sandbox, &kept)), (source, finder_files(source, &held))] {
+            if self.hash_with(from, &files).as_deref() == Some(baseline.as_str()) {
+                return Ok(Some(format!("its folder also held the Finder's {}; the rest is the eval at {short}", listed(&files))));
+            }
+        }
+        if self.hash_with(source, &held).as_deref() == Some(baseline.as_str()) {
+            return Err(format!(
+                "the fixture folder also held files that git ignores ({}), and the model could read them, so it did not \
+                 run on only the eval at {short}. Move them out of the folder, then run it again and share that run",
+                listed(&held)
+            ));
+        }
+        Err(self.changed_text())
+    }
+
+    fn changed_text(&self) -> String {
+        let short = &self.short;
+        let submodules = match self.dir.join(".gitmodules").exists() {
+            true => " The eval uses git submodules, which this check cannot prove.",
+            false => "",
+        };
+        format!(
+            "the files it started from are not the eval's at {short}. The folder was edited before the run, or was on \
+             another commit (name it with --commit <sha>), or held files that git ignores (a log, a build, a .env) and \
+             that have changed since.{submodules} {AGAIN}"
+        )
+    }
+
+    /// The commit's hash with `files` of `from` added. `None` when one cannot be read.
+    fn hash_with(&self, from: &Path, files: &[String]) -> Option<String> {
+        let added: Vec<PathBuf> = files.iter().map(|f| self.dir.join(f)).filter(|at| !at.exists()).collect();
+        let copied = added.iter().all(|at| {
+            let rel = at.strip_prefix(&self.dir).unwrap_or(at);
+            at.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::copy(from.join(rel), at).is_ok()
+        });
+        let hash = copied.then(|| sandbox_hash::hash_fixture_dir(&self.dir).ok()).flatten();
+        added.iter().for_each(|at| drop(std::fs::remove_file(at)));
+        hash
+    }
+
+    /// The role, and whatever else the run read from the eval's folder, which `baseline_hash` leaves out. Why: #3363.
+    fn eval_files_of(&self, input: &Input) -> std::result::Result<(), String> {
+        let recorded = input.manifest.pointer("/fixture/eval_inputs").and_then(Value::as_object);
+        let files = match recorded {
+            Some(files) => files.iter().map(|(p, h)| (p.clone(), h.as_str().unwrap_or_default().to_string())).collect(),
+            None => self.role_files_from_flows(input)?,
+        };
+        match files.iter().find(|(path, hash)| self.hash_of(path).as_deref() != Some(hash)) {
+            None => Ok(()),
+            Some((path, _)) => Err(format!(
+                "it read {path}, and that was not the eval's at {} (it was changed, or is not in the commit). {AGAIN}",
+                self.short
+            )),
+        }
+    }
+
+    /// For a run made before darkmux recorded `eval_inputs`: its dispatch still says which role text it got.
+    fn role_files_from_flows(&self, input: &Input) -> std::result::Result<Vec<(String, String)>, String> {
+        let unnamed = |r: &DispatchRoleInputs| r.source == RoleInputSource::Unknown;
+        if input.roles.is_empty() || input.roles.iter().any(unnamed) {
+            return Err(format!(
+                "nothing says which role text the model got (an older darkmux made it, or its flow records are \
+                 gone), so it may not be the eval's. {AGAIN}"
+            ));
+        }
+        if let Some(path) = self.unrecorded_read(input) {
+            return Err(format!("it read {path}, and this darkmux recorded no hash of that. {AGAIN}"));
+        }
+        Ok(input.roles.iter().flat_map(|role| role_files(role, &self.eval_dir)).collect())
+    }
+
+    fn unrecorded_read(&self, input: &Input) -> Option<String> {
+        let path = fixture_field(&input.manifest, "workload_path")?;
+        let doc: Value = serde_json::from_slice(&std::fs::read(self.dir.join(&path)).ok()?).ok()?;
+        let named = |key: &str| doc.pointer(&format!("/workload/{key}")).and_then(Value::as_str);
+        if named("provider") != Some("coding-task") {
+            return None;
+        }
+        let beside = |rel: &str| format!("{}/{rel}", path.rsplit_once('/').map_or("", |(dir, _)| dir));
+        let seed = beside(named("sandboxSeed").unwrap_or("sandbox"));
+        named("promptFile").map(beside).or_else(|| self.dir.join(&seed).is_dir().then_some(seed))
+    }
+
+    /// As the run hashed it: a folder by its tree, a file by its SHA-256.
+    fn hash_of(&self, path: &str) -> Option<String> {
+        if path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return None;
+        }
+        let at = self.dir.join(path);
+        match at.is_dir() {
+            true => sandbox_hash::hash_sandbox_dir(&at).ok(),
+            false => std::fs::read(&at).ok().map(|bytes| sha256::hex(&bytes)),
+        }
+    }
+
+    /// No hash covers these, so the run's own kept copy has to be the commit's.
+    fn unhashed_of(&self, input: &Input) -> std::result::Result<(), String> {
+        let sandbox = input.dir.join("sandbox");
+        match self.unhashed.iter().find(|f| !same_file(&self.dir.join(f), &sandbox.join(f))) {
+            None => Ok(()),
+            Some(file) => Err(format!(
+                "{file} is in a folder the content hash leaves out, and the run's own copy of it is not the eval's at {}: \
+                 the folder was edited before the run, or the model changed it. {AGAIN}",
+                self.short
+            )),
+        }
+    }
+}
+
+/// Removed with its last holder.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> std::io::Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("darkmux-commit-{}-{nanos}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).map(|()| Scratch(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const AGAIN: &str = "Run it again from a clean clone of the eval and share that run";
+
+fn role_files(role: &DispatchRoleInputs, eval_dir: &str) -> Vec<(String, String)> {
+    let hashes = [role.json_sha256.clone(), role.md_sha256.clone()];
+    darkmux_crew::dispatch::role_file_paths(role.source, eval_dir, &role.id).into_iter().flatten().zip(hashes).collect()
+}
+
+/// What `lab run` says before it spends anything on runs that could not be shared.
+pub(crate) fn unshareable_checkout(source: &Path, eval_dir: &str) -> Option<String> {
+    let status = HostGit::trusted(source).stdout(&["status", "--porcelain", "--", "."])?;
+    if !status.is_empty() {
+        return Some("the eval's folder has uncommitted changes: runs from it cannot be shared with `darkmux lab submit`".into());
+    }
+    let ignored = ignored_files(source);
+    let finder = finder_files(source, &ignored);
+    let held: Vec<String> = ignored.into_iter().filter(|f| is_hashed(f, eval_dir) && !finder.contains(f)).collect();
+    (!held.is_empty()).then(|| {
+        format!(
+            "the eval's folder holds files that git ignores ({}), and the model can read them: runs from it cannot be \
+             shared with `darkmux lab submit` until they are moved out",
+            listed(&held)
+        )
+    })
+}
+
+fn ignored_files(source: &Path) -> Vec<String> {
+    let out = HostGit::trusted(source).output(&["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
+    out.ok().filter(|o| o.status.success()).map(|o| nul_separated(&o.stdout)).unwrap_or_default()
+}
+
+fn nul_separated(raw: &[u8]) -> Vec<String> {
+    raw.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect()
+}
+
+/// The part of `path` the content hash leaves out, by name at any depth.
+fn left_out(path: &str) -> Option<&str> {
+    let names = sandbox_hash::default_excludes();
+    path.split('/').find(|part| names.contains(part))
+}
+
+fn in_eval_dir(path: &str, eval_dir: &str) -> bool {
+    path.split('/').next() == Some(eval_dir)
+}
+
+fn is_hashed(path: &str, eval_dir: &str) -> bool {
+    !in_eval_dir(path, eval_dir) && left_out(path).is_none()
+}
+
+/// The clone drops run artifacts at the top of the fixture only; the hash leaves them out at any depth.
+fn reaches_unhashed(path: &str, eval_dir: &str) -> bool {
+    let top = path.split('/').next().unwrap_or_default();
+    !in_eval_dir(path, eval_dir) && !RUN_ARTIFACT_DIRS.contains(&top) && left_out(path).is_some()
+}
+
+fn unhashed_note(ignored: &[String], eval_dir: &str) -> Option<String> {
+    let names: BTreeSet<&str> = ignored.iter().filter(|f| reaches_unhashed(f, eval_dir)).filter_map(|f| left_out(f)).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "the eval's folder holds {}, which git ignores and the content check does not cover: check that nothing in it was edited",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+/// Only a real `.DS_Store`: a text file under that name could carry a hint to the model.
+fn finder_files(root: &Path, files: &[String]) -> Vec<String> {
+    const HEADER: &[u8] = b"\0\0\0\x01Bud1";
+    let is_finder = |f: &String| {
+        f.rsplit('/').next() == Some(".DS_Store") && std::fs::read(root.join(f)).is_ok_and(|raw| raw.starts_with(HEADER))
+    };
+    files.iter().filter(|f| is_finder(f)).cloned().collect()
+}
+
+fn listed(files: &[String]) -> String {
+    let shown = files.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    match files.len().saturating_sub(3) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::read_link(a), std::fs::read_link(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(_), Err(_)) => std::fs::read(a).ok().is_some_and(|x| std::fs::read(b).is_ok_and(|y| x == y)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[path = "content_tests.rs"]
+mod tests;

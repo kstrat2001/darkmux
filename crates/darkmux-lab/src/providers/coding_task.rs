@@ -483,6 +483,32 @@ pub(crate) fn resolve_prompt(loaded: &LoadedWorkload) -> Result<String> {
     ))
 }
 
+/// Makes the eval's `promptFile` part of the loaded workload, and hashes it: every run of the batch then gets the
+/// text that was recorded. Why: #3775.
+pub(crate) fn pin_eval_prompt(loaded: &mut LoadedWorkload) -> Result<()> {
+    let w = &loaded.manifest.workload;
+    let (Some(doc), None, Some(rel)) = (&mut loaded.eval_document, &w.prompt, &w.prompt_file) else { return Ok(()) };
+    if w.provider != "coding-task" {
+        return Ok(());
+    }
+    let path = loaded.base_dir.join(rel);
+    let text = fs::read_to_string(&path).with_context(|| format!("reading promptFile at {}", path.display()))?;
+    let hash = crate::lab::submit::sha256::hex(text.as_bytes());
+    doc.inputs.insert(doc.beside(rel), hash);
+    loaded.manifest.workload.prompt = Some(text);
+    loaded.manifest.workload.prompt_file = None;
+    Ok(())
+}
+
+/// The eval folder that setup copies into the sandbox, as `(path in the fixture, hash)`. Why: #3775.
+pub(crate) fn eval_seed(loaded: &LoadedWorkload) -> Option<(String, String)> {
+    let doc = loaded.eval_document.as_ref().filter(|_| loaded.manifest.workload.provider == "coding-task")?;
+    let seed = manifest_seed_path(loaded)?;
+    let dir = loaded.base_dir.join(&seed);
+    let hash = dir.is_dir().then(|| hash_or_warn(&dir, "the hash of the eval's sandboxSeed")).flatten()?;
+    Some((doc.beside(&seed), hash))
+}
+
 /// `coder` by default: a role that denies edit and write contradicts an editing task. Why: #341.
 fn pick_role(loaded: &LoadedWorkload) -> String {
     if let Some(r) = loaded.manifest.workload.role.as_deref() {
@@ -1739,6 +1765,46 @@ mod tests {
         spec.sandbox_seed = Some("custom-seed".into());
         let loaded = make_loaded(spec, tmp.path().to_path_buf());
         assert_eq!(manifest_seed_path(&loaded), Some("custom-seed".into()));
+    }
+
+    /// Why: #3775.
+    #[test]
+    fn what_a_run_reads_beside_the_evals_document_is_hashed_as_read() {
+        use crate::workloads::types::EvalDocument;
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("task.md"), "Fix the bug.").unwrap();
+        fs::create_dir(tmp.path().join("start")).unwrap();
+        fs::write(tmp.path().join("start/a.txt"), "seeded").unwrap();
+        let mut spec = basic_spec();
+        (spec.prompt, spec.prompt_file, spec.sandbox_seed) = (None, Some("task.md".into()), Some("start".into()));
+        let mut loaded = make_loaded(spec.clone(), tmp.path().to_path_buf());
+        pin_eval_prompt(&mut loaded).unwrap();
+        assert_eq!(eval_seed(&loaded), None);
+        assert!(loaded.manifest.workload.prompt_file.is_some(), "a workload of no eval is left as it is");
+
+        loaded.eval_document = Some(EvalDocument {
+            eval_dir: "eval".into(),
+            workload_path: "eval/workloads/w.json".into(),
+            workload_sha256: String::new(),
+            inputs: Default::default(),
+        });
+        pin_eval_prompt(&mut loaded).unwrap();
+        fs::write(tmp.path().join("task.md"), "edited during the batch").unwrap();
+        assert_eq!(resolve_prompt(&loaded).unwrap(), "Fix the bug.", "every run gets the text that was hashed");
+        let inputs = &loaded.eval_document.as_ref().unwrap().inputs;
+        assert_eq!(inputs["eval/workloads/task.md"], crate::lab::submit::sha256::hex(b"Fix the bug."));
+        let hash = crate::lab::sandbox_hash::hash_sandbox_dir(&tmp.path().join("start")).unwrap();
+        assert_eq!(eval_seed(&loaded), Some(("eval/workloads/start".into(), hash)));
+
+        let mut single = loaded.clone();
+        single.manifest.workload.provider = "prompt".into();
+        (single.manifest.workload.prompt, single.manifest.workload.prompt_file) = (None, Some("task.md".into()));
+        pin_eval_prompt(&mut single).unwrap();
+        assert!(single.manifest.workload.prompt_file.is_some(), "a one-call workload reads its prompt from the run's copy");
+        assert_eq!(eval_seed(&single), None);
+
+        fs::remove_dir_all(tmp.path().join("start")).unwrap();
+        assert_eq!(eval_seed(&loaded), None, "setup copies nothing when there is no folder");
     }
 
     /// Why: #341.

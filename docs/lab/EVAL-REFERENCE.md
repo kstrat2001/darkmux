@@ -281,6 +281,11 @@ and zfs) and falls back to a deep copy everywhere else.
   `final_hash` left bitwise-identical output. Do not compare it with `baseline_hash` to tell whether the
   model did anything: `verify.work_gate.sandbox_changed` says that.
 
+**What the run read from the eval's folder.** `baseline_hash` leaves the `eval_dir` out, so
+`fixture.eval_inputs` lists every other file the run read there, each with the hash of what was read: the
+role's `.json` and `.md`, a `coding-task` workload's `promptFile` and its `sandboxSeed` folder. The workload
+itself is `fixture.workload_sha256`. A run started by an older darkmux has no `eval_inputs`.
+
 **The role.** Each dispatch's `dispatch.start` record carries a `role` block:
 
 - the role's id;
@@ -294,6 +299,31 @@ stream, with no flag and no sidecar file (#557). Sources include `lms`, `host`, 
 `compaction`, `detector`, `thermal` and `battery`.
 
 **Derived numbers.** `darkmux run stats <run> --json` prints the full `RunStats` record.
+
+## What `lab submit` proves
+
+A result on the evals site names a commit of the eval. `lab submit` reads that commit from git, never from
+the checkout as it is now, and refuses each run that did not start from it, naming the run and the reason:
+
+- **The files the model was given.** The run's `baseline_hash` must be the hash of the commit's files. A run
+  with no `baseline_hash` is refused.
+- **The workload**, by `workload_sha256`.
+- **The role and whatever else the run read from the eval's folder**, by `eval_inputs`. For a run from before
+  `eval_inputs`, the role's hashes come from its `dispatch.start` record; a run with neither is refused.
+
+Files that git ignores are not in the commit, so what they do to a run depends on where they are:
+
+| In the eval's folder | What happens |
+|---|---|
+| `.DS_Store`, written by the Finder | Accepted, and `lab submit` says so. |
+| `node_modules`, and the other folders [the hash](#the-fixture-manifest-fixturejson) leaves out | Accepted, with a note: the hash does not cover them, so check that nothing in them was edited. |
+| Anything else (a log, a build, a `.env`) | Refused, naming the files: the model could read them. Move them out and run again. |
+
+`lab run` warns before the first model call when the eval's folder has uncommitted changes or such files, so
+a batch is not spent on runs that cannot be shared.
+
+Two limits. File modes are not hashed. And the check reads what the run recorded on this machine: it catches
+a mistake or an edit, not someone who forges a run's own records.
 
 ## The submit bundle
 
