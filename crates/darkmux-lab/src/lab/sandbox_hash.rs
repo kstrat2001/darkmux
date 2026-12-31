@@ -34,23 +34,25 @@ pub(crate) fn is_finder_file(name: &str, raw: &[u8]) -> bool {
     name == ".DS_Store" && raw.starts_with(b"\0\0\0\x01Bud1")
 }
 
+pub(crate) fn is_finder_at(root: &Path, rel: &Path) -> bool {
+    rel.file_name().and_then(|n| n.to_str()).filter(|n| *n == ".DS_Store").is_some_and(|name| {
+        std::fs::read(root.join(rel)).is_ok_and(|raw| is_finder_file(name, &raw))
+    })
+}
+
 /// Whether `fixture` is what hashed to `baseline`, apart from the Finder's files: as `kept`, the run's own sandbox,
 /// has them, or none. Why: #3775.
 pub(crate) fn is_same_start(fixture: &Path, kept: &Path, baseline: &str) -> Result<bool> {
+    if hash_fixture_dir(fixture)? == baseline {
+        return Ok(true);
+    }
     let eval_dir = crate::lab::fixture::eval_dir_of(fixture);
-    let of_finder = |f: &Hashed| {
-        f.rel.file_name() == Some(".DS_Store".as_ref()) && std::fs::read(f.at()).is_ok_and(|raw| is_finder_file(".DS_Store", &raw))
-    };
     let mut files = files_of(fixture, &default_excludes(), eval_dir.as_deref())?;
-    if hash_files(&mut files)? == baseline {
-        return Ok(true);
-    }
-    files.retain(|f| !of_finder(f));
-    if hash_files(&mut files)? == baseline {
-        return Ok(true);
-    }
-    files.extend(files_of(kept, &default_excludes(), None)?.into_iter().filter(of_finder));
-    Ok(hash_files(&mut files)? == baseline)
+    files.retain(|f| !f.is_finders());
+    let mut as_kept = files_of(kept, &default_excludes(), None)?;
+    as_kept.retain(Hashed::is_finders);
+    as_kept.extend(files.iter().cloned());
+    Ok(hash_files(&mut files)? == baseline || hash_files(&mut as_kept)? == baseline)
 }
 
 /// The files the hash covers, as `/`-separated paths. An unreadable name is left out.
@@ -78,7 +80,7 @@ fn hash_dir_skipping(sandbox_dir: &Path, excludes: &[&str], skip: Option<&str>) 
     hash_files(&mut files_of(sandbox_dir, excludes, skip)?)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Hashed<'a> {
     rel: PathBuf,
     kind: EntryKind,
@@ -88,6 +90,10 @@ struct Hashed<'a> {
 impl Hashed<'_> {
     fn at(&self) -> PathBuf {
         self.root.join(&self.rel)
+    }
+
+    fn is_finders(&self) -> bool {
+        is_finder_at(self.root, &self.rel)
     }
 }
 
@@ -145,7 +151,7 @@ fn os_path_bytes(p: &Path) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(p.to_string_lossy().into_owned().into_bytes())
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum EntryKind {
     File,
     Symlink,

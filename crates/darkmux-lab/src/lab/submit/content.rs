@@ -47,18 +47,7 @@ impl CommitCopy {
         let tmp = Scratch::new().context("making a folder for the fixture's commit")?;
         let dir = tmp.0.join("commit");
         std::fs::create_dir(&dir)?;
-        let git = |args: &[&str]| -> Result<Vec<u8>> {
-            let out = HostGit::trusted(source)
-                .command(args)
-                .env("GIT_INDEX_FILE", tmp.0.join("index"))
-                .env("GIT_WORK_TREE", &dir)
-                .output()
-                .context("running git")?;
-            if !out.status.success() {
-                bail!("reading the fixture's commit from git: {}", String::from_utf8_lossy(&out.stderr).trim());
-            }
-            Ok(out.stdout)
-        };
+        let git = |args: &[&str]| git_in_copy(source, &tmp.0.join("index"), &dir, args);
         git(&["read-tree", commit_sha])?;
         git(&["checkout-index", "--all", "--force"])?;
         let tracked = nul_separated(&git(&["ls-files", "-z"])?);
@@ -307,6 +296,16 @@ fn untracked_files(source: &Path) -> Vec<String> {
     out.ok().filter(|o| o.status.success()).map(|o| nul_separated(&o.stdout)).unwrap_or_default()
 }
 
+/// With its own index and work tree, so the operator's stay as they are.
+fn git_in_copy(source: &Path, index: &Path, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut git = HostGit::trusted(source).command(args);
+    let out = git.env("GIT_INDEX_FILE", index).env("GIT_WORK_TREE", dir).output().context("running git")?;
+    if !out.status.success() {
+        bail!("reading the fixture's commit from git: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
 /// From a line of `git ls-files -s`: a gitlink's mode is 160000.
 fn submodule_path(line: &str) -> Option<String> {
     line.strip_prefix("160000 ")?.split_once('\t').map(|(_, path)| path.to_string())
@@ -347,11 +346,7 @@ fn unhashed_note(ignored: &[String], eval_dir: &str) -> Option<String> {
 }
 
 fn finder_files(root: &Path, files: &[String]) -> Vec<String> {
-    let is_finder = |f: &String| {
-        f.rsplit('/').next() == Some(".DS_Store")
-            && std::fs::read(root.join(f)).is_ok_and(|raw| sandbox_hash::is_finder_file(".DS_Store", &raw))
-    };
-    files.iter().filter(|f| is_finder(f)).cloned().collect()
+    files.iter().filter(|f| sandbox_hash::is_finder_at(root, Path::new(f))).cloned().collect()
 }
 
 fn listed(files: &[String]) -> String {

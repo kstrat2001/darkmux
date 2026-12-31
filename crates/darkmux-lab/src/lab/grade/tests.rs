@@ -1835,9 +1835,13 @@ fn a_finder_file_that_changed_since_the_run_does_not_stop_a_regrade() {
     write(&f, ".DS_Store", "the bug is on line 3");
     assert!(regraded().unwrap_err().contains("no longer matches"));
 
-    let (run_dir, f) = kept_run(&tmp.path().join("b"), Some(&kept_spec()), |_| {});
+    let (run_dir, f) = kept_run(&tmp.path().join("b"), Some(&kept_spec()), |m| {
+        let sandbox = tmp.path().join("b/runs/r1/sandbox");
+        write(&sandbox, ".DS_Store", FINDER);
+        m["final_hash"] = crate::lab::sandbox_hash::hash_sandbox_dir(&sandbox).unwrap().into();
+    });
     write(&f, ".DS_Store", FINDER);
-    assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "browsed only after the run");
+    assert!(regrade_at(&run_dir, None, true).unwrap().passed(), "both browsed only after the start");
 }
 
 /// Why: #3776.
