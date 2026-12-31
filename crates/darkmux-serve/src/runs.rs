@@ -767,7 +767,7 @@ impl FlowMissionAgg {
         ) {
             return;
         }
-        if action == FlowAction::RunComplete && !names_an_outcome(v) {
+        if action == FlowAction::RunComplete && leaves_its_mission_active(v) {
             self.left_active = true;
             return;
         }
@@ -783,10 +783,11 @@ impl FlowMissionAgg {
     }
 }
 
-/// A launch that finalizes its mission has always named the outcome on its `run.complete`; a freeform launch, or
-/// one that stops at a sign-off gate, names none and leaves the mission Active. Why: #3760.
-fn names_an_outcome(run_complete: &serde_json::Value) -> bool {
-    matches!(darkmux_flow::reader::payload_of(run_complete), Some(darkmux_flow::Payload::RunComplete(p)) if p.status.is_some())
+/// Only two launches end and leave their mission Active: one at a sign-off gate, which it names, and a freeform one,
+/// which says nothing of how it ended. Any other `run.complete` ends the mission. Why: #3760.
+fn leaves_its_mission_active(run_complete: &serde_json::Value) -> bool {
+    let payload = darkmux_flow::reader::payload_of(run_complete);
+    matches!(payload, Some(darkmux_flow::Payload::RunComplete(p)) if p.gate.is_some() || p.result_class.is_none())
 }
 
 fn flow_mission_status(agg: &FlowMissionAgg, sessions: &[&SessionAgg], now_ms: u64) -> RunStatus {
@@ -6930,7 +6931,6 @@ mod tests {
             serde_json::json!({
                 "ts": darkmux_flow::ts_utc_now(),
                 "action": "run.complete",
-                "payload": {"result_class": "ok", "status": "Clean"},
                 "session_id": "mission-review-on-the-hub",
                 "mission_id": "review-on-the-hub",
                 "machine_id": "m1-max-32gb-studio",
@@ -7032,14 +7032,19 @@ mod tests {
         }
     }
 
-    /// A launch that decided its outcome ended its mission too, though the close was lost. Why: #3760.
+    /// Why: #3760.
     #[test]
     #[serial_test::serial]
-    fn a_run_that_names_its_outcome_ends_the_mission_on_a_peer_without_a_close() {
+    fn a_finished_run_ends_the_mission_on_a_peer_without_a_close() {
         let _g = CrewGuard::new();
-        for (outcome, want) in [("Clean", RunStatus::Complete), ("Degraded", RunStatus::Degraded)] {
-            let end = ("run.complete", serde_json::json!({"result_class": "ok", "status": outcome}));
-            let row = left_active_row(&launch_records(&darkmux_flow::ts_utc_now(), &[], end));
+        let cases = [
+            (serde_json::json!({"result_class": "ok", "status": "Clean"}), RunStatus::Complete),
+            (serde_json::json!({"result_class": "ok", "status": "Degraded"}), RunStatus::Degraded),
+            // A panel or radio command's run: it holds no mission, so no close ever follows.
+            (serde_json::json!({"result_class": "ok"}), RunStatus::Complete),
+        ];
+        for (payload, want) in cases {
+            let row = left_active_row(&launch_records(&darkmux_flow::ts_utc_now(), &[], ("run.complete", payload)));
             assert_eq!(row.status, want, "{row:?}");
             assert!(row.completed_ts.is_some());
         }

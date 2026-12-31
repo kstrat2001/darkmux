@@ -6091,7 +6091,8 @@ fn count_lms_ps_calls(argv_log: &std::path::Path) -> usize {
     fs::read_to_string(argv_log).unwrap_or_default().lines().filter(|l| l.trim().starts_with("ps")).count()
 }
 
-fn run_radio_machine_status(answer_yes_on_a_pty: bool) -> (Option<i32>, usize) {
+/// The exit code, the engine calls, and the run statuses another machine reads off the records it left.
+fn run_radio_machine_status(answer_yes_on_a_pty: bool) -> (Option<i32>, usize, Vec<String>) {
     let route_port = start_route_decision_stub("machine-status");
     let home = TempDir::new().unwrap();
     let flows = TempDir::new().unwrap();
@@ -6114,21 +6115,28 @@ fn run_radio_machine_status(answer_yes_on_a_pty: bool) -> (Option<i32>, usize) {
     } else {
         cmd.output().expect("running darkmux radio").status.code()
     };
-    (code, count_lms_ps_calls(&argv_log))
+    let mut peer = darkmux_std_cmd();
+    peer.env("DARKMUX_HOME", os_home.path()).env("DARKMUX_FLOWS_DIR", flows.path()).env("DARKMUX_MACHINE_ID", "laptop");
+    let out = peer.args(["run", "list", "--json", "--all"]).output().unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let seen = list["runs"].as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap().to_string()).collect();
+    (code, count_lms_ps_calls(&argv_log), seen)
 }
 
 /// An approved run makes strictly more calls: the router's own preflight makes the same one in both.
 #[cfg(unix)]
 #[test]
 fn radio_runs_an_approved_ephemeral_pick() {
-    let (unanswered_code, unanswered_ps) = run_radio_machine_status(false);
-    let (approved_code, approved_ps) = run_radio_machine_status(true);
+    let (unanswered_code, unanswered_ps, _) = run_radio_machine_status(false);
+    let (approved_code, approved_ps, seen_by_a_peer) = run_radio_machine_status(true);
     assert_eq!(unanswered_code, Some(1), "no terminal: not run, exit 1");
     assert_eq!(approved_code, Some(0), "an approved run of machine-status exits 0");
     assert!(
         approved_ps > unanswered_ps,
         "the approved run must have run `machine status` (lms ps calls: approved {approved_ps}, unanswered {unanswered_ps})"
     );
+    // Why: #3760.
+    assert_eq!(seen_by_a_peer, ["complete"], "a finished command reads finished on another machine");
 }
 
 fn two_commit_repo() -> TempDir {
