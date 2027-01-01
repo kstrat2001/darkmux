@@ -83,6 +83,11 @@ dialed by darkmux itself: the runtime reaches a port here, and darkmux carries t
 own commands cannot use that port. An endpoint on this machine is different: it is a service of this machine,
 so the model's commands can reach it, as they can in any run.
 
+Services already listening on this Mac when the run starts are closed to the model's commands, apart from that
+endpoint. One that starts listening during the run is not, because the model's own servers start that way too. So
+do not start a proxy, a tunnel or anything else that forwards to other machines while an eval runs: the model's
+commands could reach the network through it.
+
 Every eval run starts with an empty package cache of its own, in every sandbox. Nothing one run downloads or
 writes there is seen by the next.
 
