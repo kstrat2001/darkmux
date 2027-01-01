@@ -120,7 +120,8 @@ fn degeneracy_json(policy: &Knob, why: &mut Vec<String>) -> Value {
     if said.is_some() && known.is_none() { Value::Null } else { knob_json(policy) }
 }
 
-/// A `null` entry was not recorded; a `null` value inside one means no limit.
+/// A `null` entry was not recorded; a `null` value inside one means no limit, which darkmux writes as 0 for these
+/// three alone: the reply cap, the inactivity budget and one call's seconds. Why: #3074, #3866.
 fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, asked_by_workload: bool, why: &mut Vec<String>) -> Value {
     let whole = |pick: fn(&RuntimeBounds) -> Option<&Knob>| bounds.and_then(pick).map_or(Value::Null, knob_json);
     json!({
@@ -133,11 +134,14 @@ fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, as
             bounds.and_then(|b| b.generation_checkpoint_interval_tokens.as_ref()),
             request.and_then(|r| r.generation_checkpoint_interval),
         ),
-        "stallRecoveries": stall_recoveries_json(bounds, request),
+        "stallRecoveries": sent_or(
+            bounds.and_then(|b| b.max_stall_recoveries.as_ref()),
+            request.and_then(|r| r.max_stall_recoveries),
+        ),
         "turns": whole(|b| Some(&b.max_turns)),
         "totalTokens": whole(|b| Some(&b.max_tokens)),
-        "inactivitySeconds": whole(|b| Some(&b.inactivity_timeout_seconds)),
-        "callSeconds": request.and_then(|r| r.timeout_seconds).map(|s| limit(json!(s), json!("built-in"))),
+        "inactivitySeconds": zero_is_no_limit(whole(|b| Some(&b.inactivity_timeout_seconds))),
+        "callSeconds": request.and_then(|r| r.timeout_seconds).map(|s| zero_is_no_limit(limit(json!(s), json!("built-in")))),
         "turnDelayMs": whole(|b| b.turn_delay_ms.as_ref()),
         "feedbackInjection": whole(|b| b.feedback_injection.as_ref()),
         "degeneracyPolicy": bounds.and_then(|b| b.detection_degeneracy_policy.as_ref()).map(|p| degeneracy_json(p, why)),
@@ -147,6 +151,13 @@ fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, as
 
 fn limit(value: Value, from: Value) -> Value {
     json!({ "value": value, "from": from })
+}
+
+fn zero_is_no_limit(mut limit: Value) -> Value {
+    if limit["value"] == 0 {
+        limit["value"] = Value::Null;
+    }
+    limit
 }
 
 fn knob_json(k: &Knob) -> Value {
@@ -162,21 +173,11 @@ fn memory_json(k: &Knob) -> Value {
     if k.value.is_some() && bytes.is_none() { Value::Null } else { limit(json!(bytes), word(k.source)) }
 }
 
-/// Zero is a budget of none, unlike the other limits' zero.
-fn stall_recoveries_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>) -> Value {
-    let setting = bounds.and_then(|b| b.max_stall_recoveries.as_ref());
-    match request.and_then(|r| r.max_stall_recoveries) {
-        Some(n) => limit(json!(n), word(setting.map_or(KnobSource::BuiltIn, |k| k.source))),
-        None => setting.filter(|k| k.value.is_some()).map_or(Value::Null, knob_json),
-    }
-}
-
 /// The value is the one in the request; the setting only says who chose it. A setting with no value is the
 /// runtime's own default, which only the request can say.
 fn sent_or(setting: Option<&Knob>, sent: Option<u64>) -> Value {
     let Some(sent) = sent else { return setting.filter(|k| k.value.is_some()).map_or(Value::Null, knob_json) };
-    // The runtime writes no limit as 0.
-    limit(json!(Some(sent).filter(|n| *n > 0)), word(setting.map_or(KnobSource::BuiltIn, |k| k.source)))
+    limit(json!(sent), word(setting.map_or(KnobSource::BuiltIn, |k| k.source)))
 }
 
 fn reply_cap_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, asked_by_workload: bool) -> Value {
@@ -185,7 +186,7 @@ fn reply_cap_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>,
         (Some(n), true) => limit(json!(n), json!("workload")),
         // A setting with no value in it is no limit only when nothing was sent either.
         (None, _) if request.is_none() => Value::Null,
-        _ => sent_or(bounds.map(|b| &b.max_tokens_per_call), sent),
+        _ => zero_is_no_limit(sent_or(bounds.map(|b| &b.max_tokens_per_call), sent)),
     }
 }
 

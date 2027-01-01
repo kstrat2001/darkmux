@@ -459,7 +459,7 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 
 | Key | Value |
 |---|---|
-| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`, and so is a number after a flag for a password, an account or an address. A value darkmux itself never writes is null; for `reasoningEffort`, where null means none was sent, it is `(withheld)`. |
+| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit, a 0 meaning 0), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`, and so is a number after a flag for a password, an account or an address. A value darkmux itself never writes is null; for `reasoningEffort`, where null means none was sent, it is `(withheld)`. |
 | `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model`, and `passed` is false, or `limit`, and `passed` is the grader's verdict. |
 | `graderSha256` | The SHA-256 of the eval document that graded. `lab submit` refuses a run that another document than its own graded, so it is always `workloadSha256`. |
 | `servedModels` | Every model the replies named, null for one whose name is withheld. With more than one, `stack.servedModel` is null. |

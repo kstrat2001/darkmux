@@ -100,6 +100,32 @@ fn a_limit_sent_as_zero_is_no_limit() {
     assert_eq!(limit_of(&got, "replyTokens"), (Value::Null, json!("config")));
 }
 
+/// Why: #3074 (an inactivity budget of 0 never runs out), #3866 (nor does a reply cap of 0), #1257.
+#[test]
+fn zero_is_no_limit_only_where_the_run_reads_it_so() {
+    let mut ran = with_tools();
+    for key in ["max_tokens_per_call", "inactivity_timeout_seconds", "max_turns", "max_tokens", "turn_delay_ms",
+        "reasoning_checkpoint_interval_tokens", "generation_checkpoint_interval_tokens", "max_stall_recoveries"] {
+        ran["limits"][key] = knob(json!(0), "env");
+    }
+    let sent = json!({ "max_tokens": 0, "reasoning_checkpoint_interval": 0, "generation_checkpoint_interval": 0,
+        "max_stall_recoveries": 0, "timeout_seconds": 0 });
+    for request in [sent, Value::Null] {
+        let was_sent = request.is_object();
+        ran["request"] = request;
+        let got = ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new());
+        assert_eq!(limit_of(&got, "inactivitySeconds"), (Value::Null, json!("env")));
+        if was_sent {
+            assert_eq!(limit_of(&got, "replyTokens"), (Value::Null, json!("env")));
+            assert_eq!(limit_of(&got, "callSeconds"), (Value::Null, json!("built-in")), "curl reads 0 as no limit");
+        }
+        // A turn or token budget of 0 stops before the first call, and a check-in every 0 tokens reads every piece.
+        for key in ["turns", "totalTokens", "turnDelayMs", "reasoningCheckpointTokens", "generationCheckpointTokens", "stallRecoveries"] {
+            assert_eq!(limit_of(&got, key), (json!(0), json!("env")), "{key}");
+        }
+    }
+}
+
 #[test]
 fn a_reply_cap_nobody_recorded_is_null_never_no_limit() {
     let mut ran = with_tools();
