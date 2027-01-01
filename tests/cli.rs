@@ -6411,6 +6411,37 @@ fn write_fake_lms_ps(dir: &std::path::Path, ps_json: &str) -> std::path::PathBuf
     fake
 }
 
+/// Without the flag the same text reaches the answering seat, so its second request is what the flag withholds.
+/// Why: #3733.
+#[test]
+fn radio_dry_run_names_the_answering_seat_and_sends_it_nothing() {
+    let asked = |flags: &[&str]| {
+        let (port, connections) = start_counting_refusal_stub();
+        let home = TempDir::new().unwrap();
+        let profiles_path = home.path().join("profiles.json");
+        fs::write(&profiles_path, utility_binding_profiles_json()).unwrap();
+        let output = darkmux_std_cmd()
+            .env("HOME", home.path())
+            .env("DARKMUX_HOME", home.path())
+            .env("DARKMUX_FLOWS_DIR", home.path().join("flows"))
+            .env("DARKMUX_PROFILES", &profiles_path)
+            .env("DARKMUX_LMSTUDIO_URL", format!("http://127.0.0.1:{port}"))
+            .env("DARKMUX_LMS_BIN", "/usr/bin/true")
+            .env("DARKMUX_RADIO_ANSWERER_PROFILE", "work")
+            .arg("radio")
+            .args(flags)
+            .arg("what's the weather like on mars?")
+            .output()
+            .expect("running darkmux radio");
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        (connections.load(std::sync::atomic::Ordering::SeqCst), output.status.code(), said)
+    };
+    let (requests, code, said) = asked(&["--dry-run"]);
+    assert_eq!((requests, code), (1, Some(0)), "only the router is asked:\n{said}");
+    assert!(said.contains("--dry-run") && said.contains("would send it to the answering seat (work, "), "{said}");
+    assert!(asked(&[]).0 > 1, "the fixture must reach the answering seat without the flag");
+}
+
 /// Only the `answerer_profile` instance is busy; the default profile's is idle. Why: #2917.
 #[test]
 fn the_busy_check_reads_the_instance_radio_answerer_profile_points_at() {

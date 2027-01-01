@@ -48,6 +48,11 @@ pub fn run(text: &str, dry_run: bool) -> Result<i32> {
     };
 
     match decision {
+        RouteDecision::Refuse { .. } if dry_run => {
+            let seat = crate::radio_answer::answering_seat_provenance(&Default::default());
+            println!("{}", shown(&dry_run_answer_line(seat, darkmux_flow::presence::now_ms())));
+            Ok(0)
+        }
         // A refusal goes to the answering seat first; the bare reason and listing print only when that seat fails.
         // The CLI has no session, so it answers against an empty shelf. Why: #1698.
         RouteDecision::Refuse { .. } => {
@@ -86,6 +91,15 @@ pub fn run(text: &str, dry_run: bool) -> Result<i32> {
             execute(&command, &args)
         }
     }
+}
+
+/// Names a fleet peer's seat too: the question would go there. Why: #3733.
+fn dry_run_answer_line(seat: Result<crate::radio_answer::SeatProvenance, String>, now_ms: u64) -> String {
+    let would = match seat {
+        Ok(seat) => format!("would send it to the answering seat ({})", seat.describe(now_ms)),
+        Err(why) => format!("would ask the answering seat, which does not resolve: {why}"),
+    };
+    format!("radio: --dry-run — your text names no mission config to launch; {would}")
 }
 
 struct AnswerFailureOutput {
@@ -448,6 +462,13 @@ mod tests {
         );
     }
 
+
+    /// Why: #3733.
+    #[test]
+    fn a_dry_run_names_an_answering_seat_that_does_not_resolve() {
+        let line = dry_run_answer_line(Err("no profile `deep`".into()), 0);
+        assert!(line.contains("does not resolve: no profile `deep`"), "{line}");
+    }
 
     struct NoRead;
     impl std::io::Read for NoRead {
