@@ -96,8 +96,8 @@ frame:
     room is shared with every other process of yours. Its memory limit
     (`sandbox.memory`, default `4g`) is a once-a-second watch on its resident
     memory that stops its largest processes once it is over, and the run
-    itself when that does not help, not a ceiling the kernel holds; a process that starts a session of its own (`setsid`) is neither
-    counted nor stopped.
+    itself when that does not help, not a ceiling the kernel holds; a process
+    that starts a session of its own (`setsid`) is neither counted nor stopped.
   - On a Linux whose kernel supports it (Landlock ABI 6, Linux 6.12, and
     unprivileged user namespaces), Landlock: user, mount and pid namespaces
     (and a network namespace when the run has no network) with Landlock on
