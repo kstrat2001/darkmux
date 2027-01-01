@@ -786,24 +786,6 @@ impl ModelEndpoint {
         }
     }
 
-    /// Why: #3793.
-    pub fn credential_in_url(&self) -> Option<&'static str> {
-        self.url.as_deref().is_some_and(url_has_userinfo).then_some(CREDENTIAL_IN_URL)
-    }
-
-    fn url_can_be_sent_to(&self) -> Result<(), String> {
-        match &self.url {
-            Some(u) if !(u.starts_with("http://") || u.starts_with("https://")) => {
-                Err(format!("endpoint.url must start with http:// or https:// (got {:?})", crate::url_authority::redact_url(u)))
-            }
-            _ => self.url_has_no_credential(),
-        }
-    }
-
-    fn url_has_no_credential(&self) -> Result<(), String> {
-        self.credential_in_url().map_or(Ok(()), |why| Err(format!("endpoint.url cannot be used: {why}")))
-    }
-
     pub fn hardware_basis(&self) -> HardwareBasis {
         match self.kind() {
             Err(_) => HardwareBasis::Unusable,
@@ -817,6 +799,13 @@ impl ModelEndpoint {
         }
     }
 
+    /// The `Authorization` value for the user name and password in this endpoint's URL, which [`Self::chat_url`]
+    /// leaves out: a URL goes on a command line and in errors. Why: #3793.
+    pub fn url_basic_auth(&self) -> Option<String> {
+        let url = self.url.as_deref().filter(|_| self.kind() == Ok(EndpointKind::Unmanaged))?;
+        split_userinfo(url).map(|(_, userinfo, _)| darkmux_trajectory::auth_key::basic_auth(userinfo))
+    }
+
     /// THE chat-completions URL builder. Why: #3162.
     pub fn chat_url(&self) -> Result<String, EndpointError> {
         match self.kind()? {
@@ -828,8 +817,8 @@ impl ModelEndpoint {
                 Ok(lmstudio_chat_url(&format!("http://127.0.0.1:{}", self.port.unwrap_or_default())))
             }
             EndpointKind::Unmanaged => {
-                self.url_has_no_credential().map_err(EndpointError)?;
-                let base = self.url.as_deref().unwrap_or_default().trim_end_matches('/');
+                let url = without_userinfo(self.url.as_deref().unwrap_or_default());
+                let base = url.trim_end_matches('/');
                 if self.resolved_dialect()? == Dialect::Messages {
                     return Ok(format!("{base}/messages"));
                 }
@@ -897,7 +886,11 @@ impl ModelEndpoint {
     fn validate_filled(&self) -> Result<(), String> {
         let kind = self.kind().map_err(|e| e.0)?;
         let dialect = self.resolved_dialect().map_err(|e| e.0)?;
-        self.url_can_be_sent_to()?;
+        if let Some(u) = &self.url {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return Err(format!("endpoint.url must start with http:// or https:// (got {:?})", crate::url_authority::redact_url(u)));
+            }
+        }
         if self.api_version.is_some() && kind.is_managed() {
             return Err("`api_version` applies to an unmanaged endpoint's URL; a managed endpoint never sends it".to_string());
         }
@@ -1009,14 +1002,16 @@ fn scheme_port(scheme: &str) -> Option<u16> {
     }
 }
 
-/// What is wrong with a URL that carries a user name or a password, never quoting it. Why: #3793.
-pub const CREDENTIAL_IN_URL: &str =
-    "it has a user name or password before its `@`, and a URL is shown in command lines and errors";
+/// `scheme://`, the user name and password, and what follows their `@`; `None` for a URL without them.
+fn split_userinfo(url: &str) -> Option<(&str, &str, &str)> {
+    let start = url.find("://")? + 3;
+    let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |at| start + at);
+    let at = start + url[start..end].rfind('@')?;
+    Some((&url[..start], &url[start..at], &url[at + 1..]))
+}
 
-/// Whether the authority of `url`, which ends at the first `/`, `?` or `#`, holds a user name or a password.
-pub fn url_has_userinfo(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else { return false };
-    rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())].contains('@')
+fn without_userinfo(url: &str) -> String {
+    split_userinfo(url).map_or_else(|| url.to_string(), |(scheme, _, rest)| format!("{scheme}{rest}"))
 }
 
 /// The authority of `url` without userinfo (`https://tok@h:1/p` gives `h:1`).
@@ -1441,17 +1436,20 @@ mod tests {
 
     /// Why: #3793.
     #[test]
-    fn a_url_that_carries_a_credential_is_refused_and_never_built_into_a_chat_url() {
+    fn a_urls_user_name_and_password_leave_it_for_the_auth_header() {
         let ep = |url: &str| ModelEndpoint { url: Some(url.into()), ..Default::default() };
-        for url in ["https://s3cret@h.example/v1", "http://kain:s3cret@127.0.0.1:8080/v1", "https://@h.example/v1"] {
-            for why in [ep(url).validate().unwrap_err(), ep(url).chat_url().unwrap_err().0] {
-                assert!(why.contains("before its `@`") && !why.contains("s3cret") && !why.contains("h.example"), "{url}: {why}");
-            }
-        }
-        for url in ["https://h.example/v1", "https://h.example/models@latest/v1", "https://h.example/v1?to=a@b"] {
+        for (url, chat, basic) in [
+            ("http://kain:p%21@127.0.0.1:8080/v1/", "http://127.0.0.1:8080/v1/chat/completions", Some("Basic a2FpbjpwIQ==")),
+            ("https://tok@h.example", "https://h.example/chat/completions", Some("Basic dG9rOg==")),
+            ("https://a@b:p@h.example/v1", "https://h.example/v1/chat/completions", Some("Basic YUBiOnA=")),
+            ("https://h.example/m@latest/v1", "https://h.example/m@latest/v1/chat/completions", None),
+            ("https://h.example/v1", "https://h.example/v1/chat/completions", None),
+        ] {
             assert_eq!(ep(url).validate(), Ok(()), "{url}");
-            assert!(ep(url).chat_url().is_ok(), "{url}");
+            assert_eq!((ep(url).chat_url().unwrap().as_str(), ep(url).url_basic_auth().as_deref()), (chat, basic), "{url}");
         }
+        let managed = ModelEndpoint { url: Some("http://kain:pw@h/v1".into()), ..ModelEndpoint::managed_lmstudio() };
+        assert_eq!(managed.url_basic_auth(), None, "a managed endpoint's `url` is never sent to");
     }
 
     #[test]

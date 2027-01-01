@@ -184,7 +184,7 @@ impl KeychainAsker {
     }
 }
 
-/// Never reads the value. Matches `remote_auth_header`'s lookup, which names no account. Why: #1182.
+/// Never reads the value. Matches `remote_auth_headers`'s lookup, which names no account. Why: #1182.
 fn keychain_item_presence(item: &str, timeout: Duration) -> KeychainPresence {
     let mut cmd = Command::new("security");
     cmd.args(["find-generic-password", "-s", item]);

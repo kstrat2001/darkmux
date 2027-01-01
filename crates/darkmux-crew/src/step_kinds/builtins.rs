@@ -6214,6 +6214,50 @@ mod tests {
         });
     }
 
+    /// Why: #3793.
+    #[test]
+    #[serial_test::serial]
+    fn a_password_in_a_steps_own_endpoint_url_is_sent_as_basic_and_is_in_no_record_or_error() {
+        use httpmock::prelude::*;
+        for (status, kind) in [(200, "dispatch.single_shot"), (401, "dispatch.single_shot"), (200, "dispatch.map"), (401, "dispatch.map")] {
+            let server = MockServer::start();
+            let mock = server.mock(|when, then| {
+                when.method(POST).path("/v1/chat/completions").header("authorization", "Basic a2FpbjpzM2NyZXQhcGFzcw==");
+                then.status(status).header("content-type", "application/json").json_body(json!({
+                    "id": "mock-1", "object": "chat.completion", "created": 0, "model": "gpt-5.1",
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 },
+                }));
+            });
+            let url = format!("{}/v1", server.base_url().replace("http://", "http://kain:s3cret%21pass@"));
+            let map = kind == "dispatch.map";
+            let config = if map {
+                json!({ "model": "gpt-5.1", "endpoint": { "url": url }, "user_template": "check {item}", "collection": ["a"] })
+            } else {
+                json!({ "model": "gpt-5.1", "endpoint": { "url": url }, "user": "hello" })
+            };
+            let s = step("s1", kind, config);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = StepRunCtx::new(crate::test_run(), Some(tx), None, Arc::new(crate::step_kinds::ArtifactBus::new()));
+            let done = if map {
+                DispatchMapStepKind.run(&s, &empty_task(), &BTreeMap::new(), &ctx)
+            } else {
+                DispatchSingleShotStepKind.run(&s, &empty_task(), &BTreeMap::new(), &ctx)
+            };
+            drop(ctx);
+            mock.assert();
+            let records = rx.into_iter().filter_map(|sig| match sig {
+                crate::step_kinds::WaveSignal::Record(r) => serde_json::to_string(&r).ok(),
+                _ => None,
+            });
+            let said = format!("{done:?} {}", records.collect::<String>());
+            assert!(said.contains("dispatch.start"), "{said}");
+            for secret in ["s3cret", "a2FpbjpzM2", "kain"] {
+                assert!(!said.contains(secret), "{kind} {status}: {secret} in {said}");
+            }
+        }
+    }
+
     #[test]
     #[serial_test::serial] // mutates the DARKMUX_REDIS_URL env var
     fn dispatch_map_writes_and_releases_a_session_presence_beat() {

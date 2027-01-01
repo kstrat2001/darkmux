@@ -69,6 +69,12 @@ pub(crate) fn percent_decoded(text: &str) -> String {
 
 /// `None` when `text` holds no `%XX`. Each pass is shorter, so decoding to the end terminates.
 fn decode_once(text: &str) -> Option<String> {
+    let out = decoded_bytes(text);
+    (out.len() < text.len()).then(|| String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Each `%XX` decoded once; a `%` that starts none stays.
+pub(crate) fn decoded_bytes(text: &str) -> Vec<u8> {
     let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
     let (bytes, mut out, mut at) = (text.as_bytes(), Vec::new(), 0);
     while at < bytes.len() {
@@ -83,7 +89,7 @@ fn decode_once(text: &str) -> Option<String> {
             }
         }
     }
-    (out.len() < bytes.len()).then(|| String::from_utf8_lossy(&out).into_owned())
+    out
 }
 
 fn names_a_secret(key: &str) -> bool {

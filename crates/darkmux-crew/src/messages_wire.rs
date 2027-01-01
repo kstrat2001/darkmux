@@ -177,7 +177,7 @@ mod tests {
         );
         let mut seen = 0u64;
         let mut on = |p: &crate::direct_stream::SseProgress| seen = seen.max(p.content_chars);
-        let reply = crate::dispatch_internal::remote_chat_completion(&server.url("/v1/messages"), None, &req, 30, Some(&mut on)).unwrap();
+        let reply = crate::dispatch_internal::remote_chat_completion(&server.url("/v1/messages"), &[], &req, 30, Some(&mut on)).unwrap();
         mock.assert();
         let r = crate::single_shot::extract_reply(&reply);
         assert_eq!(r.content, "verdict");
@@ -200,7 +200,7 @@ mod tests {
             }));
         });
         let req = body("claude-sonnet-5-5", &crate::single_shot::chat_messages("PERSONA", "judge"), 64);
-        let reply = crate::dispatch_internal::remote_chat_completion(&server.url("/v1/messages"), None, &req, 30, None).unwrap();
+        let reply = crate::dispatch_internal::remote_chat_completion(&server.url("/v1/messages"), &[], &req, 30, None).unwrap();
         mock.assert();
         let r = crate::single_shot::extract_reply(&reply);
         assert_eq!(r.content, "verdict");
@@ -218,7 +218,7 @@ mod tests {
             when.method(httpmock::Method::POST).path("/v1/chat/completions");
             then.status(200).json_body(json!({"choices": [{"message": {"content": "ok"}}]}));
         });
-        let reply = crate::dispatch_internal::remote_chat_completion(&server.url("/v1/chat/completions"), None, &json!({}), 30, None).unwrap();
+        let reply = crate::dispatch_internal::remote_chat_completion(&server.url("/v1/chat/completions"), &[], &json!({}), 30, None).unwrap();
         assert_eq!(crate::single_shot::extract_reply(&reply).content, "ok");
         with_version.assert_hits(0);
         plain.assert();

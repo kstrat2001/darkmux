@@ -1,7 +1,7 @@
 //! (#1222) Container-free single-turn chat calls, local and hosted (#1260), on `dispatch_internal`'s curl machinery.
 //! Local and hosted differ only in the transport dialect; [`chat_messages`] is the one assembly (contract 6).
 
-use crate::dispatch_internal::{remote_auth_header, remote_chat_completion};
+use crate::dispatch_internal::{remote_auth_headers, remote_chat_completion};
 use anyhow::Result;
 
 /// `base_url` `None` uses `config_access::lmstudio_url()`, the precedence every other LMStudio caller uses.
@@ -174,7 +174,7 @@ pub fn single_shot_chat(req: &SingleShotRequest) -> Result<SingleShotReply> {
         req.temperature,
         req.max_tokens,
     );
-    let resp = remote_chat_completion(&url, None, &body, req.timeout_seconds, None)?;
+    let resp = remote_chat_completion(&url, &[], &body, req.timeout_seconds, None)?;
     Ok(extract_reply(&resp))
 }
 
@@ -209,9 +209,9 @@ impl HostedSingleShotRequest<'_> {
 /// can block one call for minutes.
 pub fn single_shot_chat_hosted(req: &HostedSingleShotRequest) -> Result<SingleShotReply> {
     let url = req.endpoint.chat_url()?;
-    let auth = remote_auth_header(req.endpoint)?;
+    let auth = remote_auth_headers(req.endpoint)?;
     let body = req.body()?;
-    let resp = remote_chat_completion(&url, auth.as_ref(), &body, req.timeout_seconds, None)?;
+    let resp = remote_chat_completion(&url, &auth, &body, req.timeout_seconds, None)?;
     let reply = extract_reply(&resp);
     Ok(reply)
 }

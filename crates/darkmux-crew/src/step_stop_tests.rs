@@ -158,7 +158,7 @@ fn a_failed_execution_names_the_abort_and_a_finished_one_does_not() {
 fn no_hosted_request_is_sent_for_an_aborted_phase() {
     let _state = IsolatedState::new();
     abort_phase(&run(), "p1");
-    let send = || crate::dispatch_internal::remote_chat_completion("http://127.0.0.1:1/v1", None, &serde_json::json!({}), 5, None);
+    let send = || crate::dispatch_internal::remote_chat_completion("http://127.0.0.1:1/v1", &[], &serde_json::json!({}), 5, None);
     let refused = |phase| within(&run(), phase, send).unwrap_err().to_string();
     assert!(refused("p1").contains("was not sent"), "{}", refused("p1"));
     assert!(!refused("p2").contains("was not sent"), "another phase's request goes out, and this one finds no server");

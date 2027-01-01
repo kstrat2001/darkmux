@@ -42,7 +42,7 @@ pub(super) fn answer(status: u16, body: &str) -> String {
 
 fn call(url: &str, header: &str, value: &str) -> anyhow::Error {
     let body = serde_json::json!({"model": "m", "messages": []});
-    remote_chat_completion(url, Some(&(header.to_string(), value.to_string())), &body, 10, None).unwrap_err()
+    remote_chat_completion(url, &[(header.to_string(), value.to_string())], &body, 10, None).unwrap_err()
 }
 
 /// The header line carrying the key, as the server received it.
@@ -79,6 +79,77 @@ fn an_endpoint_that_echoes_the_request_never_puts_the_urls_credentials_in_the_er
         let text = format!("{:#}", call(&url, "X-Other", "x"));
         assert!(text.contains("?a=1&[redacted key]") && text.contains("Basic [redacted key]"), "{status}: {text}");
     }
+}
+
+/// `server` as an endpoint whose URL holds a user name and password, with this `auth`. Why: #3793.
+fn endpoint_with_url_credentials(server: &str, auth: serde_json::Value) -> darkmux_types::ModelEndpoint {
+    let url = server.replace("http://", "http://kain:s3cret%21pass@").replace("/chat/completions", "");
+    serde_json::from_value(serde_json::json!({"url": url, "auth": auth})).unwrap()
+}
+
+const URL_BASIC: &str = "Basic a2FpbjpzM2NyZXQhcGFzcw==";
+
+/// As curl 8.7.1 answers the same URL beside each `auth`: `Authorization` is sent once, `api-key` beside it. Why: #3793.
+#[test]
+#[serial_test::serial]
+fn a_urls_credentials_are_sent_as_basic_and_keep_their_place_behind_the_auth_key() {
+    darkmux_types::run_in_own_process!();
+    unsafe { std::env::set_var("DARKMUX_TEST_3793_KEY", KEY) };
+    let keyed = |kind: &str| serde_json::json!({"type": kind, "key_env": "DARKMUX_TEST_3793_KEY"});
+    let (bearer, api_key) = (format!("Authorization: Bearer {KEY}"), format!("api-key: {KEY}"));
+    let basic = format!("Authorization: {URL_BASIC}");
+    for (auth, sent) in [
+        (serde_json::Value::Null, vec![basic.as_str()]),
+        (keyed("bearer"), vec![bearer.as_str()]),
+        (keyed("api-key"), vec![api_key.as_str(), basic.as_str()]),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let url = serve(move |r| {
+            let named = |l: &&str| l.starts_with("Authorization") || l.starts_with("api-key") || l.starts_with("Host");
+            tx.send(r.lines().filter(named).map(str::to_string).collect::<Vec<_>>()).unwrap();
+            answer(401, &serde_json::json!({"error": {"message": r.replace("\r\n", " "), "code": 401}}).to_string())
+        });
+        let ep = endpoint_with_url_credentials(&url, auth);
+        let (to, headers) = (ep.chat_url().unwrap(), remote_auth_headers(&ep).unwrap());
+        assert_eq!(to, url, "the URL itself holds no credential");
+        let err = remote_chat_completion(&to, &headers, &serde_json::json!({"model": "m"}), 10, None).unwrap_err();
+        let host = format!("Host: {}", origin(&url).trim_start_matches("http://"));
+        let want: Vec<&str> = [host.as_str()].into_iter().chain(sent).collect();
+        assert_eq!(rx.recv().unwrap(), want);
+        let text = format!("{err:#} {err:?}");
+        assert!(text.contains("[redacted key]"), "{text}");
+        for secret in [KEY, "s3cret", "a2FpbjpzM2"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+    }
+}
+
+/// The program's arguments are in `ps`; its stdin is not. Why: #3793.
+#[test]
+fn a_urls_credentials_reach_the_runtime_only_over_stdin() {
+    let mut registry: darkmux_types::ProfileRegistry = serde_json::from_value(serde_json::json!({
+        "profiles": {"p": {"models": [{"id": "m", "endpoint": "proxy"}]}},
+        "endpoints": {"proxy": {"url": "http://kain:s3cret%21pass@127.0.0.1:8080/v1"}},
+        "internal": {"utility": {"id": "u", "n_ctx": 16384, "endpoint": "proxy"}},
+    }))
+    .unwrap();
+    registry.materialize_endpoints();
+    let profile = registry.profiles["p"].clone();
+    let model = profile.models[0].clone();
+    let brain = crate::target::target_for("p".into(), profile, model).unwrap();
+    let utility = crate::target::utility_target_in(&registry).unwrap().unwrap();
+    for kind in [darkmux_sandbox::BackendKind::Docker, darkmux_sandbox::BackendKind::Seatbelt] {
+        let (chat_url, _) = agentic_brain_flags(Some(&brain), kind);
+        let host = if kind.on_host() { "127.0.0.1" } else { "host.docker.internal" };
+        let want = format!("http://{host}:8080/v1/chat/completions");
+        assert_eq!((chat_url.as_deref(), url_for(&utility.chat_url, kind)), (Some(want.as_str()), want.clone()));
+    }
+    let brain = remote_auth_headers(&brain.endpoint).unwrap();
+    let compactor = remote_auth_headers(&utility.endpoint).unwrap();
+    let both = [("api-key".to_string(), "k".to_string()), brain[0].clone()];
+    let blob: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(&both, &compactor)).unwrap();
+    let basic = serde_json::json!({"header": "Authorization", "value": URL_BASIC});
+    assert_eq!(blob, serde_json::json!({"header": "api-key", "value": "k", "also": basic, "compactor": basic}));
 }
 
 /// The body quote is cut at 200 characters: a cut key must not leave its first half behind.
@@ -128,7 +199,7 @@ fn a_retryable_failure_is_redacted_and_stays_retryable() {
 fn a_good_reply_is_returned_as_it_came() {
     let url = serve(|_| answer(200, &serde_json::json!({"choices": [{"message": {"content": KEY}}]}).to_string()));
     let body = serde_json::json!({"model": "m", "messages": []});
-    let reply = remote_chat_completion(&url, Some(&("api-key".into(), KEY.into())), &body, 10, None).unwrap();
+    let reply = remote_chat_completion(&url, &[("api-key".into(), KEY.into())], &body, 10, None).unwrap();
     assert_eq!(reply.pointer("/choices/0/message/content").and_then(|c| c.as_str()), Some(KEY));
 }
 
@@ -201,7 +272,7 @@ fn named_server(who: &'static str) -> (String, std::sync::mpsc::Receiver<String>
 
 fn answered_by(url: &str, auth: Option<&(String, String)>) -> String {
     let body = serde_json::json!({"model": "m", "messages": []});
-    let reply = remote_chat_completion(url, auth, &body, 10, None).unwrap();
+    let reply = remote_chat_completion(url, auth.map(std::slice::from_ref).unwrap_or_default(), &body, 10, None).unwrap();
     reply.pointer("/choices/0/message/content").and_then(|c| c.as_str()).unwrap().to_string()
 }
 

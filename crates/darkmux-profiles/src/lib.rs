@@ -35,7 +35,6 @@ pub fn preflight_with(
                 refusal.bad.extend(config_enum::bad_endpoint_assistant_prefill(&loaded.registry));
                 refusal.invalid.extend(config_enum::invalid_endpoint_limits(&loaded.registry));
                 refusal.invalid.extend(config_enum::invalid_endpoint_hosts(&loaded.registry));
-                refusal.invalid.extend(config_enum::credentials_in_endpoint_urls(&loaded.registry));
                 refusal.invalid.extend(config_enum::misplaced_endpoint_hardware(&loaded.registry));
                 refusal.invalid.extend(config_enum::invalid_engine_args(&loaded.registry));
                 refusal.invalid.extend(config_enum::colliding_identifiers(&loaded.registry));
@@ -220,23 +219,6 @@ mod user_file_tests {
                 "endpoints": {"studio": {"url": "http://studio.local:8080/v1", "hardware": "unknown"}}}"#,
         );
         assert_eq!(crate::preflight_with(Scope::LabRun, Some(&clean)), Ok(()));
-    }
-
-    /// The credential itself is never quoted. Why: #3793.
-    #[test]
-    #[serial_test::serial] // the preflight reads DARKMUX_DEFAULT_ENGINE, which a sibling test sets
-    fn a_credential_in_an_endpoint_url_is_refused_by_every_dispatching_preflight_naming_the_fix() {
-        let (_d, path) = write(
-            r#"{"profiles": {"p": {"models": [{"id": "g", "endpoint": "proxy"}]}},
-                "endpoints": {"proxy": {"url": "https://kain:s3cret@proxy.example/v1"}}}"#,
-        );
-        crate::profiles::load_registry_quiet(Some(&path)).unwrap();
-        for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun] {
-            let msg = crate::preflight_with(scope, Some(&path)).expect_err("refused").to_string();
-            assert!(msg.contains("profiles.json key `endpoints.proxy.url`") && msg.contains("before its `@`"), "{msg}");
-            assert!(msg.contains(r#""auth": {"type": "bearer", "keychain": "<item>"}"#) && msg.contains("-s <item> -w`"), "{msg}");
-            assert!(!msg.contains("s3cret") && !msg.contains("kain"), "{msg}");
-        }
     }
 
     /// Why: the operator's own load of a model is named by its key; a variant id cannot tell quants apart.

@@ -3291,7 +3291,6 @@ fn endpoints_status(
     let limits = darkmux_types::config_enum::invalid_endpoint_limits(registry);
     let mut invalid = limits.clone();
     invalid.extend(darkmux_types::config_enum::invalid_endpoint_hosts(registry));
-    invalid.extend(darkmux_types::config_enum::credentials_in_endpoint_urls(registry));
     invalid.extend(darkmux_types::config_enum::misplaced_endpoint_hardware(registry));
     invalid.extend(darkmux_types::config_enum::invalid_engine_args(registry));
     // An `identifier` that is LM Studio's name for a load made without one.
@@ -3338,18 +3337,28 @@ fn endpoint_line(
     }
     let kind = endpoint_kind_label(ep);
     let dialect = ep.resolved_dialect().map(|d| d.as_str()).unwrap_or("?");
-    let credential = match ep.auth.as_ref().map(|a| a.credential_source()) {
-        None | Some(darkmux_types::CredentialSource::NoHeader) => "no auth header".to_string(),
-        Some(darkmux_types::CredentialSource::Env(v)) => format!("credential from env `{v}`"),
-        Some(darkmux_types::CredentialSource::Keychain(k)) => format!("credential from Keychain `{k}`"),
-        Some(darkmux_types::CredentialSource::Missing { .. }) => "credential unresolved".to_string(),
-    };
+    let credential = credential_label(ep);
     let limits = Some(ep.limits_summary())
         .filter(|s| !s.is_empty())
         .map(|s| format!("; limits {s}"))
         .unwrap_or_default();
     let budget = endpoint_budget_note(id, ep, spend);
     format!("`{id}`: {kind}, {dialect}, {credential}{limits}{budget}")
+}
+
+fn credential_label(ep: &darkmux_types::ModelEndpoint) -> String {
+    let in_url = ep.url_basic_auth().is_some();
+    let sent = match ep.auth.as_ref().map(|a| a.credential_source()) {
+        None | Some(darkmux_types::CredentialSource::NoHeader) if in_url => "HTTP Basic from its URL".to_string(),
+        None | Some(darkmux_types::CredentialSource::NoHeader) => "no auth header".to_string(),
+        Some(darkmux_types::CredentialSource::Env(v)) => format!("credential from env `{v}`"),
+        Some(darkmux_types::CredentialSource::Keychain(k)) => format!("credential from Keychain `{k}`"),
+        Some(darkmux_types::CredentialSource::Missing { .. }) => "credential unresolved".to_string(),
+    };
+    // Why no warning: a server that takes only Basic leaves nothing to change: #3793.
+    let plain = " (the user name and password in its URL are plain text in the file; if the server also takes a bearer \
+                 token or an api-key, name a Keychain item in the endpoint's `auth` instead)";
+    format!("{sent}{}", if in_url { plain } else { "" })
 }
 
 fn endpoint_kind_label(ep: &darkmux_types::ModelEndpoint) -> String {
@@ -10487,15 +10496,19 @@ mod tests {
 
     /// Why: #3793.
     #[test]
-    fn a_credential_in_an_endpoint_url_fails_and_is_not_shown() {
-        let r = materialized(
-            r#"{"profiles":{"p":{"models":[{"id":"g","endpoint":"proxy"}]}},
-                "endpoints":{"proxy":{"url":"https://kain:s3cret@proxy.example/v1"}}}"#,
-        );
-        let c = endpoints_status(&r, &[], &mut no_spend, REGISTRY);
-        let shown = format!("{} {}", c.message, c.hint.unwrap_or_default());
-        assert!(c.status == Status::Fail && shown.contains("endpoints.proxy.url") && shown.contains("\"auth\""), "{shown}");
-        assert!(!shown.contains("s3cret") && !shown.contains("kain"), "{shown}");
+    fn a_password_in_an_endpoint_url_is_named_with_the_safer_place_and_never_shown() {
+        let endpoints = |url: &str| {
+            materialized(&format!(
+                r#"{{"profiles":{{"p":{{"models":[{{"id":"g","endpoint":"proxy"}}]}}}},
+                    "endpoints":{{"proxy":{{"url":"{url}","hardware":"unknown"}}}}}}"#
+            ))
+        };
+        let c = endpoints_status(&endpoints("https://kain:s3cret@proxy.example/v1"), &[], &mut no_spend, REGISTRY);
+        assert_eq!(c.status, Status::Pass, "{}", c.message);
+        assert!(c.message.contains("HTTP Basic") && c.message.contains("plain text") && c.message.contains("`auth`"), "{}", c.message);
+        assert!(!c.message.contains("s3cret") && !c.message.contains("kain"), "{}", c.message);
+        let c = endpoints_status(&endpoints("https://proxy.example/v1"), &[], &mut no_spend, REGISTRY);
+        assert!(c.message.contains("no auth header") && !c.message.contains("plain text"), "{}", c.message);
     }
 
     /// That layer neither caches nor reports caching, so every turn pays full input price. Why: #3173.
@@ -10670,7 +10683,7 @@ mod tests {
         let r = materialized(
             r#"{"profiles":{"p":{"models":[{"id":"gpt-4o","endpoint":"azure"}]}},
                 "endpoints":{
-                    "azure":{"url":"https://r.example/openai/deployments/d","api_version":"v1",
+                    "azure":{"url":"https://tok@r.example/openai/deployments/d","api_version":"v1",
                         "auth":{"type":"api-key","keychain":"darkmux-azure"},"hardware":"unknown",
                         "limits":{"tokens_per_dispatch":500000,"window":{"period":"1d","tokens":2000000}}},
                     "lms":{"managed":"lmstudio"}}}"#,
@@ -10681,8 +10694,8 @@ mod tests {
             vec![(1, darkmux_crew::budget::Spend::full(1_200_000)), (2, darkmux_crew::budget::Spend::full(300_000))]
         }, REGISTRY);
         assert_eq!(c.status, Status::Pass, "{}", c.message);
-        assert!(c.message.contains("`azure`: unmanaged, r.example"), "host only: {}", c.message);
-        assert!(!c.message.contains("deployments"), "{}", c.message);
+        assert!(c.message.contains("`azure`: unmanaged, r.example"), "host only, userinfo stripped: {}", c.message);
+        assert!(!c.message.contains("tok@") && !c.message.contains("deployments"), "{}", c.message);
         assert!(c.message.contains("credential from Keychain `darkmux-azure`"), "{}", c.message);
         assert!(c.message.contains("limits 500000 tokens/dispatch · 2000000 tokens per 1d"), "{}", c.message);
         assert!(

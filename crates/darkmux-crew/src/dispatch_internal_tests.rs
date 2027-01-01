@@ -2123,9 +2123,9 @@
                 None => std::env::remove_var("DARKMUX_TEST_3207_UTIL_KEY"),
             }
         }
-        assert_eq!(header.unwrap(), Some(("Authorization".to_string(), "Bearer util-secret".to_string())));
+        assert_eq!(header.unwrap(), [("Authorization".to_string(), "Bearer util-secret".to_string())]);
         assert_eq!(on.compactor_chat_url.as_deref(), Some("http://host.docker.internal:8080/v1/chat/completions"));
-        assert_eq!(refused.unwrap(), None, "no compaction, no credential read");
+        assert_eq!(refused.unwrap(), [], "no compaction, no credential read");
     }
 
     #[test]
@@ -3629,11 +3629,11 @@ S(("127.0.0.1", port), H).serve_forever()
         let (chat_url, _) = agentic_brain_flags(Some(brain), darkmux_sandbox::BackendKind::Docker);
         assert!(chat_url.as_deref().is_some_and(|u| u.contains(":11500/v1/chat/completions")), "{chat_url:?}");
         assert!(brain.route_label().unwrap().contains("127.0.0.1:11500"), "{:?}", brain.route_label());
-        assert_eq!(auth, Some(("Authorization".to_string(), "Bearer placeholder-key-for-tests".to_string())), "rec's key is handed on");
+        assert_eq!(auth, [("Authorization".to_string(), "Bearer placeholder-key-for-tests".to_string())], "rec's key is handed on");
         assert!(matches!(mine_own, crate::engine_dispatch::OwnRoute::Free), "{mine_own:?}");
         let (chat_url, _) = agentic_brain_flags(mine.agentic_pm.as_ref(), darkmux_sandbox::BackendKind::Docker);
         assert!(chat_url.as_deref().is_some_and(|u| u.contains(":8092/v1/chat/completions")), "{chat_url:?}");
-        assert_eq!(mine_auth, None, "darkmux's own server takes no key");
+        assert_eq!(mine_auth, [], "darkmux's own server takes no key");
     }
 
     #[test]
@@ -4248,7 +4248,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let (url, taken) = rate_limited_http_mock();
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(remote_chat_completion(&url, None, &serde_json::json!({"model": "m", "messages": []}), 30, None));
+            let _ = done.send(remote_chat_completion(&url, &[], &serde_json::json!({"model": "m", "messages": []}), 30, None));
         });
         let first = Instant::now();
         while taken.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -4278,7 +4278,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let url = slow_prefill_http_mock(Duration::from_millis(1800));
         let req = crate::direct_stream::stream_body(&serde_json::json!({"model": "m", "messages": []}), crate::direct_stream::Shape::Chat);
         let mut on = |_: &crate::direct_stream::SseProgress| {};
-        let reply = remote_chat_completion(&url, None, &req, 30, Some(&mut on)).expect("a slow prefill keeps its reply");
+        let reply = remote_chat_completion(&url, &[], &req, 30, Some(&mut on)).expect("a slow prefill keeps its reply");
         assert_eq!(crate::single_shot::extract_reply(&reply).content, "Hello");
     }
 
@@ -8405,7 +8405,7 @@ S(("127.0.0.1", port), H).serve_forever()
             .expect("spawning cat");
         let mut stdin = child.stdin.take().expect("stdin piped");
         let brain = ("api-key".to_string(), "super-secret-do-not-log".to_string());
-        write_auth_headers_stdin(&mut stdin, Some(&brain), None).unwrap();
+        write_auth_headers_stdin(&mut stdin, &[brain], &[]).unwrap();
         drop(stdin); // EOF — cat exits once its input closes
 
         let mut out = String::new();
@@ -8419,17 +8419,17 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn the_stdin_auth_blob_carries_the_compactor_header_beside_the_brains() {
-        let brain = ("api-key".to_string(), "b".to_string());
-        let compactor = ("Authorization".to_string(), "Bearer c".to_string());
+        let brain = [("api-key".to_string(), "b".to_string())];
+        let compactor = [("Authorization".to_string(), "Bearer c".to_string())];
         assert_eq!(
-            auth_headers_stdin_body(Some(&brain), None),
+            auth_headers_stdin_body(&brain, &[]),
             serde_json::json!({ "header": "api-key", "value": "b" }).to_string(),
             "a dispatch with no compactor auth writes exactly what it did before"
         );
-        let both: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(Some(&brain), Some(&compactor))).unwrap();
+        let both: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(&brain, &compactor)).unwrap();
         assert_eq!((both["header"].as_str(), both["value"].as_str()), (Some("api-key"), Some("b")));
         assert_eq!((both["compactor"]["header"].as_str(), both["compactor"]["value"].as_str()), (Some("Authorization"), Some("Bearer c")));
-        let only: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(None, Some(&compactor))).unwrap();
+        let only: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(&[], &compactor)).unwrap();
         assert!(only.get("header").is_none(), "{only}");
         assert_eq!(only["compactor"]["value"], "Bearer c");
     }

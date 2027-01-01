@@ -3,7 +3,7 @@
 /// A proxy reads a plain-http request whole; over https it sees only `CONNECT`.
 pub(crate) fn sends_key_in_clear(url: &str, has_auth_header: bool) -> bool {
     let https = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
-    !https && (has_auth_header || darkmux_types::endpoint::url_has_userinfo(url))
+    !https && (has_auth_header || has_userinfo(url))
 }
 
 pub(crate) fn noproxy_line(key_in_clear: bool) -> &'static str {
@@ -21,6 +21,11 @@ pub(crate) fn skipped_note(key_in_clear: bool, exit: i32, stderr: &str, env: &dy
              `https://` URL uses the proxy (`https_proxy` or `ALL_PROXY`)."
         )
     })
+}
+
+fn has_userinfo(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else { return false };
+    rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())].contains('@')
 }
 
 /// curl exits 28 for a timeout at any stage; only its message says which.
