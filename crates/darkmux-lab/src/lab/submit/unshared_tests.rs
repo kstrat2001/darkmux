@@ -34,20 +34,21 @@ fn the_runs_left_out_are_counted_by_how_they_ended() {
     b.run("b-passed", "darkmux:m1", with(json!({})));
     b.run("c-failed", "darkmux:m1", with(failed()));
     b.run("d-looped", "darkmux:m1", with(json!({ "ok": false, "escalation": "escalation_cycle_unbroken" })));
+    b.run("d-tokens", "darkmux:m1", with(json!({ "ok": false, "escalation": "escalation_cumulative_tokens_exceeded" })));
     b.run("e-server", "darkmux:m1", with(json!({ "ok": false, "verify": null })));
     let bare = b.root.path().join("runs/f-stopped");
     std::fs::create_dir(&bare).unwrap();
     life(&bare, "interrupted", b.start + 1);
 
     let built = gathered(&b, &[shared]);
-    assert_eq!(counts(&built, 0), [1, 2, 2]);
+    assert_eq!(counts(&built, 0), [2, 2, 2]);
     let unshared = &built.bundle["unshared"];
     assert_eq!(unshared["reportedBy"], "submitter");
     assert_eq!(unshared["setups"][0]["runs"], json!([sha256::hex(b"a-shared")]));
     let listed = unshared["setups"][0]["listed"].as_array().unwrap();
-    assert_eq!((listed.len(), &listed[0]), (5, &json!({ "key": sha256::hex(b"b-passed"), "outcome": "passed" })));
+    assert_eq!((listed.len(), &listed[0]), (6, &json!({ "key": sha256::hex(b"b-passed"), "outcome": "passed" })));
     let note = built.notes.iter().find(|n| n.starts_with("a-shared (1 in this bundle): ")).unwrap();
-    assert!(note.contains("5 more of this setup and eval that you did not share: 1 passed, 2 failed, 2 that cannot be shared"), "{note}");
+    assert!(note.contains("6 more of this setup and eval that you did not share: 2 passed, 2 failed, 2 that cannot be shared"), "{note}");
     assert_eq!(site_refusals(&built.bundle), Vec::<String>::new());
 }
 

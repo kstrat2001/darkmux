@@ -164,12 +164,11 @@ fn end_refusal(ending: &Ending, manifest: &Value, stats: &Value) -> Option<Strin
     if stats.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
         return Some("it never reached a model".to_string());
     }
-    match ending {
-        // It is a fail whatever a verify or a grader says, so it needs no verdict of theirs.
-        Ending::Broke { .. } => None,
-        Ending::Finished => refusal_for(manifest, stats).map(str::to_string),
-        _ => ending.refusal(),
+    // What the model broke is a fail whatever a verify or a grader says, so it needs no verdict of theirs.
+    if ending.is_graded() {
+        return refusal_for(manifest, stats).map(str::to_string);
     }
+    ending.refusal()
 }
 
 /// Only a gated verdict is shared. Why: #3342.
@@ -221,7 +220,7 @@ pub fn ungraded_refusal(doc: &[u8], manifest: &Value, ending: &Ending) -> Option
     let doc: Value = serde_json::from_slice(doc).ok()?;
     let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
     let graded = manifest.pointer("/verify/grade").is_some_and(|g| !g.is_null());
-    if declares && !graded && *ending == Ending::Finished {
+    if declares && !graded && ending.is_graded() {
         return Some("declares a grader, but it was not graded");
     }
     let recorded = criterion_ids(manifest, "/verify/grade/criteria");
@@ -1312,9 +1311,9 @@ struct Input {
 }
 
 impl Input {
-    /// A run the model or a limit broke is never a pass. Why: #3999.
+    /// Why: #3999.
     fn passed(&self) -> bool {
-        self.ending == Ending::Finished && passed_from(&self.manifest)
+        self.ending.is_graded() && passed_from(&self.manifest)
     }
 
     /// Every model its replies named; `None` when none did. Why: #3397.
@@ -1770,10 +1769,10 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
 }
 
 fn how_it_ended(input: &Input) -> String {
+    let verdict = if input.passed() { "passed" } else { "failed" };
     match &input.ending {
-        Ending::Broke { says, .. } => format!("failed ({says})"),
-        _ if input.passed() => "passed".to_string(),
-        _ => "failed".to_string(),
+        Ending::Broke { says, .. } => format!("{verdict} ({says})"),
+        _ => verdict.to_string(),
     }
 }
 

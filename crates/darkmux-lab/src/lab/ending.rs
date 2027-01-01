@@ -15,7 +15,8 @@ pub enum CausedBy {
 pub enum Ending {
     /// The model stopped by itself; the grade decides.
     Finished,
-    /// Never a pass, and shared with its reason.
+    /// Shared with its reason. The model's own break is never a pass; at a limit the grade decides, as the work may
+    /// have been done.
     Broke { reason: &'static str, by: CausedBy, says: &'static str },
     /// No result of the model's: never shared.
     Infrastructure(String),
@@ -134,6 +135,11 @@ impl Ending {
             Some((_, Verdict::Infrastructure(cause))) => Self::Infrastructure((*cause).to_string()),
             None => Self::Unknown(format!("it ended with `{word}`, which this darkmux does not know")),
         }
+    }
+
+    /// Whether the grade says pass or fail, and not the ending.
+    pub fn is_graded(&self) -> bool {
+        matches!(self, Self::Finished | Self::Broke { by: CausedBy::Limit, .. })
     }
 
     /// Why `lab submit` does not share it.

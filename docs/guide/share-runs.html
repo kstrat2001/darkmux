@@ -46,7 +46,7 @@
       <li><strong>One model at a time.</strong> Anything else on the GPU or in memory during the run ends up in its numbers, so leave the Mac to it.</li>
       <li><strong>The eval's limits, not lower ones.</strong> Don't shorten the context length or the reply length to make a model fit. Each run records both, so a shortened run shows as one, and it no longer measures the eval as written.</li>
     </ul>
-    <p>A failed run is a result too. Share it as it is; don't re-run to get a pass. A run the model itself broke counts as a fail and can be shared, with the reason: it kept sending bad or empty tool calls, got stuck in a loop, used up its turns or tokens, was cut off at the cap of its one reply, or ran a command that went over the memory limit (macOS's own sandbox only: Docker does not say when it was memory). A run something else broke (the model server went away, went silent or closed the last reply halfway, an HTTP error, you stopped it) says nothing about the model, so <code>submit</code> refuses it and names the cause.</p>
+    <p>A failed run is a result too. Share it as it is; don't re-run to get a pass. A run the model itself broke counts as a fail and can be shared, with the reason: it kept sending bad or empty tool calls, got stuck in a loop, or ran commands that went over the memory limit (macOS's own sandbox only: Docker does not say when it was memory). A run that used up its turns or tokens, or was cut off at the cap of its one reply, keeps its grade, and the limit is sent beside it. A run something else broke (the model server went away, went silent or closed the last reply halfway, an HTTP error, you stopped it) says nothing about the model, so <code>submit</code> refuses it and names the cause.</p>
   </div>
 </section>
 

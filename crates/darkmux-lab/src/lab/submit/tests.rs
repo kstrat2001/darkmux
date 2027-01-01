@@ -632,7 +632,7 @@ fn an_old_run_is_shared_in_an_old_format_and_the_submitter_is_told_what_it_canno
     assert!(b.gather(&linux, &[run], &Stated::default()).unwrap_err().to_string().contains("Apple Silicon results only"));
 }
 
-/// Why: #3999. The released darkmux shares one that only reached its turn limit, so this one does too, as a fail.
+/// Why: #3999. The released darkmux shares one that only reached its turn limit, so this one does too, with its verdict.
 #[test]
 fn an_old_run_that_reached_its_turn_limit_keeps_its_format() {
     let b = bench();
@@ -640,8 +640,8 @@ fn an_old_run_that_reached_its_turn_limit_keeps_its_format() {
     let path = Path::new(&run).join("trajectory.jsonl");
     std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\"stop\"", "\"max_turns\"")).unwrap();
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
-    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["passed"]), (&json!(5), &json!(false)));
-    assert!(built.notes[0].contains("failed (it used all its turns)"), "{}", built.notes[0]);
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["passed"]), (&json!(5), &json!(true)));
+    assert!(built.notes[0].contains("passed (it used all its turns)"), "{}", built.notes[0]);
 }
 
 #[test]
@@ -1018,6 +1018,32 @@ fn a_run_the_model_broke_is_shared_as_a_fail_with_its_reason() {
     .unwrap();
     let e = b.gather(&machine, &[server], &Stated::default()).unwrap_err().to_string();
     assert!(e.contains("server: it broke before the model could finish") && e.contains("dispatch failed: HTTP 503"), "{e}");
+}
+
+/// Why: #3999. Out of turns or tokens, the work may still be done: the grader says.
+#[test]
+fn a_run_a_limit_ended_keeps_its_graders_verdict() {
+    let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"raw-body"}]}}}}"#;
+    let b = bench_with(&[("eval/workloads/graded.json", doc)]);
+    let machine = b.machine(Some(b.provenance()));
+    let of = |name: &str, end: &str, verify: Value| {
+        b.run(name, "darkmux:m1", json!({"ok": false, "escalation": end, "verify": verify, "fixture": b.fixture_record("eval/workloads/graded.json", doc)}))
+    };
+    let graded = |passed: bool| json!({"passed": passed, "details": "d", "grade": {"passed": passed, "checks": [], "criteria": [{"id": "raw-body", "passed": passed}]}});
+    let tokens = "escalation_cumulative_tokens_exceeded";
+    let runs = [of("out", tokens, graded(true)), of("missed", tokens, graded(false)), of("looped", "escalation_cycle_unbroken", graded(true))];
+    let (built, _) = b.gather(&machine, &runs, &Stated::default()).unwrap();
+    assert_eq!(built.bundle["formatVersion"], 10);
+    let shared = |n: usize| (&built.bundle["runs"][n]["passed"], &built.bundle["runs"][n]["ending"]["causedBy"]);
+    assert_eq!((shared(0), shared(1)), ((&json!(true), &json!("limit")), (&json!(false), &json!("limit"))));
+    assert_eq!(shared(2), (&json!(false), &json!("model")), "it broke its own run");
+    assert!(built.notes.iter().any(|n| n.starts_with("out: passed (it used all its tokens), ")), "{:?}", built.notes);
+
+    let ungraded = of("ungraded", tokens, json!({"passed": true, "details": "raw ok"}));
+    let e = b.gather(&machine, &[ungraded], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("declares a grader, but it was not graded"), "{e}");
+    let limit = Ending::of(&EndRecord { result: Some(tokens.into()), ..Default::default() });
+    assert_eq!(end_refusal(&limit, &json!({}), &stats()).as_deref(), Some("it has no verdict to share"));
 }
 
 /// Why: #3774.
