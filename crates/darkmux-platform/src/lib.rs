@@ -68,6 +68,7 @@ pub trait Platform: Send + Sync {
     /// reused. Never for order, since on macOS it is wall-clock time, which steps: #2917, #3200.
     fn process_start_stamp(&self, pid: u32) -> Option<u64>;
     /// In bytes. macOS's physical footprint counts a Metal model's GPU allocations, which RSS does not: #1821.
+    /// Linux's leaves out what a GPU driver allocates outside the process's own pages: #3767.
     fn process_footprint(&self, pid: u32) -> Option<u64>;
 
     /// Processes whose answers differ cannot judge each other's pids. A caller treats `None` as foreign: #3200.

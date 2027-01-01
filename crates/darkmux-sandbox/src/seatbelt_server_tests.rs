@@ -262,7 +262,9 @@ fn only_a_local_server_profile_grants_system_v_ipc_and_unix_sockets_in_its_tmp()
         );
         let grant = format!(
             "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata (literal \"/tmp\") (literal \"{shared}\") (literal \"{link}\"))\n\
-             (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n"
+             (allow file-write-data (literal {}))\n\
+             (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n",
+            quote(&canonical(&dir.join(OWN)).to_string_lossy())
         );
         // Why: #3865 (PostgreSQL runs with mmap dynamic shared memory instead).
         assert!(
@@ -273,7 +275,7 @@ fn only_a_local_server_profile_grants_system_v_ipc_and_unix_sockets_in_its_tmp()
         p.local_server = false;
         let plain = SeatbeltBackend::profile_with(&p, dir, || Some(Vec::new()));
         assert!(
-            !plain.contains("ipc-sysv") && !plain.contains("local unix-socket"),
+            !plain.contains("ipc-sysv") && !plain.contains("local unix-socket") && !plain.contains("file-write-data"),
             "{plain}"
         );
     }
@@ -413,6 +415,73 @@ fn a_postgres_in_a_session_of_its_own_ends_with_its_sandbox() {
     }
 }
 
+/// Why: #3979. In a mounted workspace the sandbox's own server is told from every other one there by the kernel:
+/// one of the user's, and one of another sandbox's, run the same program in the same folder and live on.
+#[test]
+#[serial_test::serial]
+fn a_postgres_in_the_workspace_ends_with_its_own_sandbox_only() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _one = SystemVLock::take();
+    let _state = StateDir::new();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let data = canonical(workspace.path()).join("pgdata");
+    std::fs::create_dir(&data).unwrap();
+    let program = canonical(&daemon_named(workspace.path(), "postgres"));
+    let in_sandbox = |name: &str, local_server: bool, deaf: &str| {
+        let mut p = server(name, local_server);
+        p.mounts.push(crate::Mount { host: workspace.path().into(), at: "/workspace".into(), access: crate::Access::ReadWrite });
+        p.entrypoint = Some(program.to_string_lossy().into_owned());
+        p.command = vec![data.to_string_lossy().into_owned(), deaf.into()];
+        daemon_in(&ran(&p))
+    };
+    let the_users = Daemon::outside(&program, &data);
+    let anothers = in_sandbox("darkmux-server-another", false, "0");
+    assert!(anothers.alive(), "a sandbox with no local server of its own ends none");
+    for (case, deaf) in [("asked", "0"), ("deaf", "1")] {
+        let own = in_sandbox(&format!("darkmux-server-workspace-{case}"), true, deaf);
+        assert!(!own.alive(), "{case}: PostgreSQL outlived its sandbox");
+        assert!(the_users.alive(), "{case}: the user's own server was ended");
+        assert!(anothers.alive(), "{case}: another sandbox's server was ended");
+    }
+}
+
+/// Why: #3979. Each half of [`HELD!`] is needed: a process in no sandbox may write both files, one in another
+/// sandbox neither. It only asks: nothing here sends a signal to a process it judges.
+#[test]
+#[serial_test::serial]
+fn a_process_is_the_sandboxs_only_when_the_kernel_says_both_halves() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    let sleeper = |name: &str| {
+        let mut p = server(name, true);
+        p.entrypoint = Some("/bin/sh".into());
+        p.command = vec!["-c".into(), "echo \"daemon $$\"; exec /bin/sleep 20".into()];
+        let (mut create, handle) = SeatbeltBackend.create(&p);
+        assert!(create.status().unwrap().success());
+        let mut run = SeatbeltBackend.start(&handle).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut said = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(run.stdout.take().unwrap()), &mut said).unwrap();
+        (handle, run, said.trim().trim_start_matches("daemon ").to_string())
+    };
+    let (own, mut own_run, own_pid) = sleeper("darkmux-server-held-own");
+    let (other, mut other_run, other_pid) = sleeper("darkmux-server-held-other");
+    let asks = format!("my ($d, @p) = @ARGV; {} print join(q( ), may($_, qq($d/own)), may($_, qq($d/profile.sb)), held($_) ? 1 : 0), qq(\n) for @p;", HELD!());
+    let dir = dir_of(&own.id).unwrap();
+    let out = Command::new("/usr/bin/perl").args(["-e", &asks]).arg(&dir).args([&own_pid, &std::process::id().to_string(), &other_pid]).output().unwrap();
+    for (handle, run) in [(&own, &mut own_run), (&other, &mut other_run)] {
+        assert!(SeatbeltBackend.kill(handle).status().unwrap().success());
+        let _ = run.wait();
+    }
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "0 1 1\n0 0 0\n1 1 0\n", "own, in no sandbox, in another: {out:?}");
+    // With its directory gone the kernel has no answer, and no answer is never "ours".
+    let gone = Command::new("/usr/bin/perl").args(["-e", &asks]).arg(&dir).arg(std::process::id().to_string()).output().unwrap();
+    assert!(String::from_utf8_lossy(&gone.stdout).trim().ends_with(" 0"), "{gone:?}");
+}
+
 /// (#3977) darkmux ending a running sandbox asks a server in its own process group too, before killing the group.
 #[test]
 #[serial_test::serial]
@@ -486,8 +555,8 @@ fn a_local_server_over_its_memory_limit_is_cleaned_up() {
         let _state = StateDir::new();
         let mut p = server(&format!("darkmux-server-over-memory-{round}"), true);
         p.limits.memory = Some("60m".into());
-        let hog = "if (!fork) { my $x = q(x) x 300_000_000; sleep 30; exit }";
-        p.command = vec!["-e".into(), FAKE_POSTGRES.replace("else { sleep 30 }", &format!("else {{ {hog} sleep 30 }}")), "serve".into()];
+        let hog = "else { my $x = q(x) x 300_000_000; sleep 30 }";
+        p.command = vec!["-e".into(), FAKE_POSTGRES.replace("else { sleep 30 }", hog), "serve".into()];
         let (mut cmd, _) = SeatbeltBackend.run(&p);
         let out = cmd.output().unwrap();
         let fixture = fixture_in(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|| panic!("{out:?}"));
@@ -608,6 +677,35 @@ fn a_real_postgres_runs_in_a_local_server_sandbox() {
         "a SIGKILLed PostgreSQL left segments beyond its postmaster.pid's: {leaked:?}"
     );
     assert!(said.lines().any(|l| l == "mmap"), "{said}");
+}
+
+/// Why: #3979. A real one (Homebrew) left running with its data folder in the workspace: a throwaway cluster on no port.
+#[test]
+#[ignore = "needs Homebrew postgresql@16 at /opt/homebrew/opt/postgresql@16"]
+#[serial_test::serial]
+fn a_real_postgres_in_the_workspace_ends_with_its_sandbox_and_frees_what_it_made() {
+    let bin = "/opt/homebrew/opt/postgresql@16/bin";
+    assert!(Path::new(bin).join("postgres").exists(), "no {bin}/postgres");
+    let _one = SystemVLock::take();
+    let _state = StateDir::new();
+    let workspace = tempfile::TempDir::new().unwrap();
+    let data = canonical(workspace.path()).join("pgdata");
+    let script = format!(
+        "export PATH={bin}:/usr/bin:/bin LC_ALL=C D='{}'; initdb -D \"$D\" -U postgres --auth=trust --locale=C -c shared_memory_type=mmap {DSM} >/dev/null && \
+         pg_ctl -D \"$D\" -l \"$TMPDIR/log\" -w -o \"-c listen_addresses='' -c unix_socket_directories='$TMPDIR'\" start >/dev/null && \
+         psql -X -h \"$TMPDIR\" -U postgres -d postgres -Atc 'select 40 + 2'; pm=$(head -1 \"$D/postmaster.pid\"); \
+         echo daemon $pm; echo fixture $(/usr/bin/stat -f %i \"$D\") $pm",
+        data.display()
+    );
+    let mut p = server("darkmux-server-real-postgres-in-the-workspace", true);
+    p.mounts.push(crate::Mount { host: workspace.path().into(), at: "/workspace".into(), access: crate::Access::ReadWrite });
+    p.entrypoint = Some("/bin/sh".into());
+    p.command = vec!["-c".into(), script];
+    let said = ran(&p);
+    let (postmaster, fixture) = (daemon_in(&said), fixture_in(&said));
+    assert!(said.lines().any(|l| l == "42"), "{said}");
+    assert!(!postmaster.alive(), "PostgreSQL outlived its sandbox: {said}");
+    assert!(fixture.is_some_and(|f| freed(&[f])), "its System V objects were left: {said}");
 }
 
 /// (#3865) PostgreSQL's dynamic shared memory in files under its data folder, not System V.

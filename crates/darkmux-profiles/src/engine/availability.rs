@@ -319,6 +319,9 @@ impl EngineAnswer for LmStudioAnswer {
             Ok(l) => l,
             Err(e) => return Availability::unknown(format!("LM Studio did not answer: {e}")),
         };
+        if let super::LmStudioServer::OnPort(port) = self.server {
+            return Availability::refused(ClientCode::EngineUnavailable, crate::lms::on_port_reason(port));
+        }
         let key = darkmux_gestalt::bare_model_key(&model.id).to_string();
         if reuses_darkmuxs_instance(loaded, model, &key, n_ctx) {
             // Why: #3578.
@@ -463,7 +466,7 @@ impl EngineAnswer for TensorfoldAnswer {
         if let Some(problem) = self.model_problem(model) {
             return problem;
         }
-        if live.is_none() && foreign_on_port(&self.dirs, id, port) {
+        if server::start_finds_port_taken(&self.dirs, id, port, live.as_ref()) {
             return foreign_port(port, id);
         }
         Availability::startable()
@@ -476,12 +479,6 @@ fn foreign_port(port: u16, id: &str) -> Availability {
         format!("something darkmux did not start answers on 127.0.0.1:{port}, the port of endpoint `{id}`"),
     )
 }
-
-/// Workers darkmux's exited server left on the port are darkmux's: #3497.
-fn foreign_on_port(dirs: &Dirs, id: &str, port: u16) -> bool {
-    server::port_taken(port) && server::left_behind(dirs, id).is_none()
-}
-
 
 #[derive(Debug, Clone)]
 pub struct FlintAnswer {
@@ -630,7 +627,7 @@ impl EngineAnswer for FlintAnswer {
         {
             return Availability::resident();
         }
-        if live.is_none() && foreign_on_port(&self.dirs, id, port) {
+        if server::start_finds_port_taken(&self.dirs, id, port, live.as_ref()) {
             return foreign_port(port, id);
         }
         Availability::startable()

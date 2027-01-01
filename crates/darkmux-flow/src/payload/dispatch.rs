@@ -31,6 +31,24 @@ impl ResultClass {
     }
 }
 
+/// What ended an execution that was killed, where darkmux knows it: an exit code cannot say, since a time limit, a
+/// memory limit and an outside `kill -9` all read 137. Why: #3772.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts-export", ts(export, export_to = "../../../ui/src/types/generated/"))]
+pub enum KilledBy {
+    /// darkmux's watchdog: nothing happened for the inactivity budget.
+    InactivityTimeout,
+    /// darkmux's memory watch: the sandbox went over `sandbox.memory`. Docker's own limit says nothing, so a
+    /// container it ended has no cause here.
+    MemoryLimit,
+    /// A value this build does not name, read from an archive written by another version.
+    /// Never written.
+    #[serde(other)]
+    Unknown,
+}
+
 /// How a tool call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -592,6 +610,11 @@ pub struct DispatchEndPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(type = "number", optional))]
     pub exit_code: Option<i64>,
+    /// (#3772, flow 2.11.0) On a `dispatch.error` only. Absent means darkmux did not end it or does not know what
+    /// did, never that it was not killed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub killed_by: Option<KilledBy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub result_class: Option<ResultClass>,
@@ -1478,6 +1501,7 @@ impl DispatchEndPayload {
             stderr_chars: None,
             stderr_excerpt: None,
             exit_code: None,
+            killed_by: None,
             result_class: None,
             error: None,
             stop_reason: None,

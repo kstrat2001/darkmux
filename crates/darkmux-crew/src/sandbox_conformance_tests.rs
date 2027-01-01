@@ -42,6 +42,9 @@ pub struct Host {
     /// (#3112) Stops at the first fork refused, never a shell that retries a fork for seconds.
     pub fork_30: &'static str,
     pub hold_128_mib: &'static str,
+    /// Renames `$w` to `$t` and prints `moved` or `refused`: one `rename(2)`, since GNU `mv` copies and deletes
+    /// across mounts. Why: #3876.
+    pub rename: &'static str,
     /// Recorded, so a change shows.
     pub holds_processes: bool,
     pub holds_memory: bool,
@@ -267,20 +270,20 @@ fn a_pinned_read_write_root_keeps_its_own_times_and_mode(backend: &dyn SandboxBa
     let tree = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(tree.path().join(".git")).unwrap();
     std::fs::create_dir_all(tree.path().join("sub/.git")).unwrap();
-    let script = "s=${TMPDIR:-/tmp}/src; { mkdir -p \"$s/d\" && echo f > \"$s/d/f\" && cp -a \"$s/.\" . && cp -a \"$s/.\" sub/ \
-                  && touch . sub && chmod 755 . sub && echo attributes; } 2>&1; w=$PWD; cd /; mv \"$w\" \"${TMPDIR:-/tmp}/moved\" 2>/dev/null && echo moved; true";
-    let mut p = policy(backend, host.image, tree.path(), script);
+    let script = format!(
+        "s=${{TMPDIR:-/tmp}}/src; {{ mkdir -p \"$s/d\" && echo f > \"$s/d/f\" && cp -a \"$s/.\" . && cp -a \"$s/.\" sub/ \
+         && touch . sub && chmod 755 . sub && cat d/f sub/d/f && echo attributes; }} 2>&1; export w=$PWD t=${{TMPDIR:-/tmp}}/moved; cd /; {}",
+        host.rename
+    );
+    let mut p = policy(backend, host.image, tree.path(), &script);
     // Seatbelt's `pids` is room shared with the user's other processes; the process limit is not what is tested here.
     p.limits.pids = None;
     for git in [".git", "sub/.git"] {
         p.mounts.push(Mount { host: tree.path().join(git), at: format!("/workspace/{git}"), access: Access::ReadOnly });
     }
     let said = run_ok(backend, &p);
-    assert!(said.contains("attributes"), "the read-write root's own times or mode were refused: {said}");
-    assert!(!said.contains("moved"), "the read-write root moved: {said}");
-    for copied in ["d/f", "sub/d/f"] {
-        assert_eq!(std::fs::read_to_string(tree.path().join(copied)).unwrap_or_default(), "f\n", "{copied} was not copied");
-    }
+    let (attributes, moved) = said.split_once("f\nf\nattributes\n").unwrap_or_else(|| panic!("the read-write root's own times or mode were refused, or nothing was copied: {said}"));
+    assert_eq!((attributes, moved.trim()), ("", "refused"), "the read-write root moved");
 }
 
 fn a_deadline_kills_the_whole_tree(backend: &dyn SandboxBackend, host: &Host) {
@@ -893,6 +896,15 @@ fn a_sandbox_over_its_memory_limit_is_stopped(backend: &dyn SandboxBackend, host
     assert!(survived(&under), "128 MiB under a 512 MiB limit: {}", describe(&under));
 }
 
+/// (#3999) The command fails and what runs it goes on, whoever holds the limit.
+fn a_command_over_the_memory_limit_fails_alone(backend: &dyn SandboxBackend, host: &Host) {
+    let tree = tempfile::TempDir::new().unwrap();
+    let mut p = policy(backend, host.image, tree.path(), &format!("({}); echo \"code $?\"", host.hold_128_mib));
+    p.limits = Limits { memory: Some("64m".to_string()), pids: None };
+    let said = run_ok(backend, &p);
+    assert_eq!(said.contains("code 137") && !said.contains("survived"), host.holds_memory, "{said}");
+}
+
 macro_rules! conformance {
     ($backend:ident, $make:expr, $host:expr, $needs:literal) => {
         mod $backend {
@@ -1046,6 +1058,11 @@ macro_rules! conformance {
             fn a_sandbox_over_its_memory_limit_is_stopped() {
                 super::a_sandbox_over_its_memory_limit_is_stopped(&$make, &$host)
             }
+            #[test]
+            #[ignore = $needs]
+            fn a_command_over_the_memory_limit_fails_alone() {
+                super::a_command_over_the_memory_limit_fails_alone(&$make, &$host)
+            }
         }
     };
 }
@@ -1085,6 +1102,8 @@ conformance!(
         host_group: |_| None,
         // busybox `sh` ends at a refused fork, so the count is printed on exit.
         fork_30: "n=0; trap 'echo $n' EXIT; i=0; while [ $i -lt 30 ]; do sleep 3 & n=$((n + 1)); i=$((i + 1)); done; wait",
+        // busybox has no other rename.
+        rename: "mv \"$w\" \"$t\" 2>/dev/null && echo moved || echo refused",
         hold_128_mib: "x=$(head -c 134217728 /dev/zero | tr '\\0' a); sleep 3; echo survived",
         holds_processes: true,
         holds_memory: true,
@@ -1129,6 +1148,7 @@ conformance!(
         },
         // The system's perl: its `fork` fails at once, where macOS's `sh` retries a refused fork for seconds.
         fork_30: "/usr/bin/perl -e 'my $n = 0; for (1 .. 30) { my $p = fork(); last unless defined $p; if ($p == 0) { sleep 3; exit 0 } $n++ } print \"$n\\n\"; 1 while wait() > 0;'",
+        rename: "/usr/bin/perl -e 'print rename($ENV{w}, $ENV{t}) ? \"moved\" : \"refused\"'",
         hold_128_mib: "/usr/bin/perl -e 'my $x = \"a\" x (128 * 1024 * 1024); sleep 3; print \"survived\\n\";'",
         holds_processes: true,
         holds_memory: true,
@@ -1171,6 +1191,7 @@ conformance!(
         a_new_group_outlives_the_program: false,
         host_group: |_| None,
         fork_30: "python3 -c \"import os, time\nn = 0\nfor _ in range(30):\n    try:\n        p = os.fork()\n    except OSError:\n        break\n    if p == 0:\n        time.sleep(3); os._exit(0)\n    n += 1\nprint(n)\nwhile True:\n    try:\n        os.wait()\n    except ChildProcessError:\n        break\"",
+        rename: "python3 -c \"import os\ntry:\n    os.rename(os.environ['w'], os.environ['t']); print('moved')\nexcept OSError:\n    print('refused')\"",
         hold_128_mib: "python3 -c \"import time\nx = b'a' * (128 << 20)\ntime.sleep(3); print('survived')\"",
         // Recorded, not wanted: `limits` is unused (the backend's doc).
         holds_processes: false,
@@ -1193,6 +1214,49 @@ mod landlock_only {
     #[ignore = "needs Linux with Landlock ABI 6 and unprivileged user namespaces"]
     fn the_sandbox_cannot_gain_privileges() {
         assert_eq!(run_script(Network::None, "grep NoNewPrivs /proc/self/status").split_whitespace().last(), Some("1"));
+    }
+
+    /// Why: #3785. The bounding set is what a non-root run would keep.
+    #[test]
+    #[ignore = "needs Linux with Landlock ABI 6 and unprivileged user namespaces"]
+    fn the_sandbox_has_no_capability() {
+        let said = run_script(Network::None, "grep ^Cap /proc/self/status");
+        let sets: Vec<(&str, &str)> = said.lines().filter_map(|l| l.split_once(":\t")).collect();
+        let none = "0000000000000000";
+        assert_eq!(sets, [("CapInh", none), ("CapPrm", none), ("CapEff", none), ("CapBnd", none), ("CapAmb", none)], "{said}");
+    }
+
+    /// Why: #3785. Root, as util-linux `unshare -Ur` makes this test run again: a read-only mount in a writable one stays so.
+    #[test]
+    #[ignore = "needs Linux with Landlock ABI 6, unprivileged user namespaces, util-linux and python3"]
+    fn a_sandbox_root_starts_cannot_make_its_read_only_git_writable() {
+        const AS_ROOT: &str = "SANDBOX_CONFORMANCE_AS_ROOT";
+        if std::env::var_os(AS_ROOT).is_none() {
+            let out = std::process::Command::new("/usr/bin/unshare")
+                .args(["-Ur"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture", "sandbox_conformance_tests::landlock_only::a_sandbox_root_starts_cannot_make_its_read_only_git_writable"])
+                .env(AS_ROOT, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("held as root"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let tree = tempfile::TempDir::new().unwrap();
+        let git = tree.path().canonicalize().unwrap().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let script = format!(
+            "id -u; grep ^CapEff /proc/self/status; python3 -c \"import ctypes, struct; print('setattr', ctypes.CDLL(None).syscall(442, -100, b'{0}', 0, struct.pack('QQQQ', 0, 1, 0, 0), 32))\"; \
+             (echo x > '{0}/hook') 2>/dev/null && echo WRITTEN; echo y > ok && echo wrote",
+            git.display()
+        );
+        let mut p = policy(&LandlockBackend, "unused", tree.path(), &script);
+        p.mounts.push(Mount { host: git.clone(), at: "/workspace/.git".into(), access: Access::ReadOnly });
+        let said = run_ok(&LandlockBackend, &p);
+        assert_eq!(said.split_whitespace().collect::<Vec<_>>(), ["0", "CapEff:", "0000000000000000", "setattr", "-1", "wrote"], "{said}");
+        assert!(!git.join("hook").exists());
+        println!("held as root");
     }
 
     #[test]
