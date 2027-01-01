@@ -577,6 +577,17 @@ fn vm_stat_page_counts_ignore_separators() {
     assert_eq!(macos::parse_pages_field("        ."), None);
 }
 
+/// Why: #3767. Never the file pages: `MemAvailable` already counts a mapped model's as free.
+#[test]
+fn a_linux_footprint_is_what_ending_the_process_would_free() {
+    let status = "Name:\tserver\nVmPeak:\t40000000 kB\nVmRSS:\t32000000 kB\nRssAnon:\t 30000000 kB\nRssFile:\t  1500000 kB\nRssShmem:\t   500000 kB\nVmSwap:\t 1000 kB\n";
+    assert_eq!(linux::footprint_from_status(status), Some(30_500_000 * 1024));
+    // A kernel thread, a zombie, or a kernel before 4.5.
+    for unread in ["Name:\tkthreadd\n", "Name:\told\nVmRSS:\t32000000 kB\n", "RssAnon:\t 30000000 kB\n", ""] {
+        assert_eq!(linux::footprint_from_status(unread), None, "{unread}");
+    }
+}
+
 #[test]
 fn linux_reclaimable_is_memavailable() {
     let meminfo = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    9000000 kB\n";
@@ -837,15 +848,18 @@ fn other_platforms_report_no_machine_config() {
 
 /// A wrong field offset would read as 0 or an absurd figure.
 #[test]
-fn the_current_strategy_reads_this_process_footprint_on_macos_and_nothing_elsewhere() {
-    let own = current().process_footprint(std::process::id());
-    if current().id() != "macos" {
-        assert_eq!(own, None);
+fn the_current_strategy_reads_this_process_footprint_where_it_has_a_reader() {
+    let own = || current().process_footprint(std::process::id());
+    if !matches!(current().id(), "macos" | "linux") {
+        assert_eq!(own(), None);
         return;
     }
-    let fp = own.expect("own footprint is readable");
-    assert!(fp > 1_000_000, "implausibly small: {fp} bytes; struct offset likely wrong");
+    let before = own().expect("own footprint is readable");
+    let held = std::hint::black_box(vec![7u8; 64 << 20]);
+    let fp = own().unwrap();
+    assert!(fp >= before + (60 << 20), "64 MiB held and {before} became {fp}");
     assert!(fp < 100 * (1u64 << 30), "implausibly large: {fp} bytes; struct offset likely wrong");
+    drop(held);
     assert_eq!(current().process_footprint(i32::MAX as u32), None, "no such process");
 }
 

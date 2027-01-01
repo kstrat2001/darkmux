@@ -86,9 +86,8 @@ impl Platform for LinuxPlatform {
         start_ticks_from_proc_stat(&read_to_string(&format!("/proc/{pid}/stat"))?)
     }
 
-    /// No reader yet: the residency ledger falls back to RSS here.
-    fn process_footprint(&self, _pid: u32) -> Option<u64> {
-        None
+    fn process_footprint(&self, pid: u32) -> Option<u64> {
+        footprint_from_status(&read_to_string(&format!("/proc/{pid}/status"))?)
     }
 
     /// Two processes see each other's pids only when this matches.
@@ -885,6 +884,13 @@ pub(crate) fn pressure_from_meminfo(meminfo: &str) -> Option<crate::MemoryPressu
         compressor_pct: None,
         compressor_segments_pct: None,
     })
+}
+
+/// Anonymous and shared memory: what ending the process adds to `MemAvailable`, which counts its file pages (a
+/// mapped model) already: #3767.
+pub(crate) fn footprint_from_status(status: &str) -> Option<u64> {
+    let kb = |key: &str| status.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse::<u64>().ok();
+    Some((kb("RssAnon:")? + kb("RssShmem:")?) * 1024)
 }
 
 /// `None` on a kernel that does not report it: `MemFree` would understate it.
