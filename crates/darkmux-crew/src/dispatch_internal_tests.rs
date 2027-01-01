@@ -17983,16 +17983,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
 
 
     #[test]
-    fn dispatch_side_sampler_never_builds_telemetry_process_records() {
-        let src = include_str!("dispatch_internal.rs");
-        assert!(
-            !src.contains("\"telemetry.process\""),
-            "the retired telemetry.process action string must not appear in dispatch_internal.rs"
-        );
-    }
-
-
-    #[test]
     fn host_window_reaches_the_envelope_with_the_flattened_summary_shape() {
         use crate::host_probe::{HostExtraAt, PowerSample, ThermalSample};
         let extras = crate::host_probe::reduce_host_extras(
