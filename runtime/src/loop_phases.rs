@@ -178,6 +178,7 @@ impl<'a> AgentLoop<'a> {
         if let Some(w) = &turn_delay_warning {
             eprintln!("{w}");
         }
+        let tool_defs: Vec<_> = w.tools.iter().map(|t| t.to_tool_def()).collect();
         let limits = Limits::resolve(knobs, inactivity_budget_secs, turn_delay_ms, streaming);
         turn.note_tail_bytes = limits.one_call_bytes();
         Self {
@@ -190,7 +191,8 @@ impl<'a> AgentLoop<'a> {
             out_dir: w.out_dir,
             role_id: w.role_id,
             sleeper: w.sleeper,
-            tool_defs: w.tools.iter().map(|t| t.to_tool_def()).collect(),
+            unproductive_compactions: crate::unproductive_compactions::UnproductiveCompactions::new(schema_chars(&tool_defs)),
+            tool_defs,
             // A promoted plain-text call naming any other tool is rejected: #406.
             allowed_tool_names: w.tools.iter().map(|t| t.name().to_string()).collect(),
             limits,
@@ -213,7 +215,6 @@ impl<'a> AgentLoop<'a> {
             // templates: #457.
             feedback_injector: FeedbackInjector::with_templates(w.feedback_templates),
             // Why no latch: #2793, #2805.
-            unproductive_compactions: crate::unproductive_compactions::UnproductiveCompactions::new(),
             compaction_repeat: crate::compaction_repeat::CompactionRepeat::new(),
             // Read on demand, since the pace file changes mid-dispatch: #2114.
             pace_reader: pace::PaceReader::new(),
@@ -598,7 +599,7 @@ impl<'a> AgentLoop<'a> {
         // Why a pre-send bound, and why it counts the tool schemas: #2792.
         let window = self.cfg.context_window?;
         // Serialized only when a window is declared: #2792.
-        let tools_bytes = serde_json::to_string(&self.tool_defs).map(|t| t.len()).unwrap_or(0);
+        let tools_bytes = schema_chars(&self.tool_defs);
         let sent = self.turn.sent_chars(&self.messages);
         // Why the endpoint's own count, carried forward: #2792.
         let before_tokens = estimate_prompt_tokens(sent, tools_bytes, self.state.prompt_anchor);
@@ -1807,6 +1808,10 @@ fn stall_recovered_line(empty: bool, turns: u32, budget: &str, hit: &str) -> Str
         "darkmux-runtime: ⏸ intra-turn stall recovered — turn {turns} hit \
          the boundary {what}; budget {budget} used, hit {hit}. (#1123/#1221)"
     )
+}
+
+fn schema_chars(tool_defs: &[crate::lmstudio::ToolDef]) -> usize {
+    serde_json::to_string(tool_defs).map_or(0, |schemas| schemas.len())
 }
 
 fn cycle_line(tool_name: &str, count: usize, window_size: usize, effect: &str) -> String {

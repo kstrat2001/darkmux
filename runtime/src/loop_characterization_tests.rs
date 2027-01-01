@@ -1889,15 +1889,15 @@ fn tokens_of(text: &str) -> usize {
     dense + (text.chars().count() - dense) / 4
 }
 
-/// What an endpoint counts for `request`, whose tool schemas are `schemas` tokens.
-fn honest_count(request: &str, schemas: usize) -> u32 {
+/// What an endpoint counts for `request`, whose chat template adds `template` tokens.
+fn honest_count(request: &str, template: usize) -> u32 {
     let request: serde_json::Value = serde_json::from_str(request).unwrap();
     let of_message = |m: &serde_json::Value| {
         let args = m["tool_calls"].as_array().into_iter().flatten().map(|c| tokens_of(c["function"]["arguments"].as_str().unwrap()));
         tokens_of(m["content"].as_str().unwrap_or("")) + args.sum::<usize>()
     };
     let messages: usize = request["messages"].as_array().unwrap().iter().map(of_message).sum();
-    (schemas + messages) as u32
+    (template + request["tools"].to_string().len() / 4 + messages) as u32
 }
 
 fn csv_rows(rows: usize) -> String {
@@ -1906,6 +1906,28 @@ fn csv_rows(rows: usize) -> String {
 
 fn word_rows(rows: usize) -> String {
     (0..rows).map(|r| format!("the row {r} of the file holds words\n")).collect()
+}
+
+fn after_two_turns(result: &str) -> checkpoint::RunCheckpoint {
+    let mut messages = vec![Message::system("test system"), Message::user("do the task")];
+    for _ in 0..2 {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(serde_json::from_value(read_x()).unwrap());
+        messages.extend([assistant, Message::tool_result("call_0", "read", result)]);
+    }
+    checkpoint::RunCheckpoint {
+        schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+        role_id: "test-role".into(),
+        messages,
+        turns: 2,
+        total_completion_tokens: 100,
+        compactions: 0,
+        pending_hand_back: None,
+        pending_tool_calls: None,
+        pending_tool_calls_seq_base: 0,
+        pending_head_started: false,
+        written_at_unix_ms: 0,
+    }
 }
 
 /// The endpoint's own count decides, with the tool schemas the estimate never sees, and only a
@@ -1919,25 +1941,31 @@ fn a_compaction_is_judged_by_the_count_the_next_trigger_uses() {
         file: fn(usize) -> String,
         rows: usize,
         trigger: u32,
-        schemas: usize,
+        template: usize,
         /// The count of every call from this one on, whatever it was sent.
         frozen: Option<(usize, u32)>,
+        /// Every file the same size, so every request is too.
+        level: bool,
+        resumed: bool,
         escalates: bool,
     }
-    let row = |name, file, rows, trigger, schemas| Row { name, file, rows, trigger, schemas, frozen: None, escalates: false };
+    let row = |name, file, rows, trigger, template| Row { name, file, rows, trigger, template, frozen: None, level: false, resumed: false, escalates: false };
     let rows = [
-        row("digits, trigger 16k", csv_rows, 950, 16_000, 1_500),
-        row("digits, trigger 11.2k", csv_rows, 600, 11_200, 1_500),
-        row("words, over only with the new turn", word_rows, 600, 11_200, 4_000),
-        row("the schemas leave room", word_rows, 200, 11_200, 9_000),
-        Row { escalates: true, ..row("the schemas and the summary are over", word_rows, 200, 11_200, 11_200) },
-        Row { frozen: Some((2, 9_000)), ..row("frozen after two turns", word_rows, 200, 5_000, 1_500) },
-        Row { frozen: Some((0, 9_000)), ..row("frozen from the start", word_rows, 200, 5_000, 1_500) },
+        row("digits, trigger 16k", csv_rows, 950, 16_000, 0),
+        row("digits, trigger 11.2k", csv_rows, 600, 11_200, 0),
+        row("words, over only with the new turn", word_rows, 600, 11_200, 1_000),
+        row("the schemas and the template leave room", word_rows, 200, 11_200, 6_000),
+        Row { escalates: true, ..row("over without the new turn", word_rows, 200, 11_200, 9_500) },
+        Row { level: true, escalates: true, ..row("over, and every turn the same size", word_rows, 200, 11_200, 9_500) },
+        Row { resumed: true, escalates: true, ..row("over after a resume", word_rows, 150, 2_100, 0) },
+        Row { resumed: true, ..row("digits after a resume", csv_rows, 600, 11_200, 0) },
+        Row { frozen: Some((2, 9_000)), ..row("frozen after two turns", word_rows, 200, 5_000, 0) },
+        Row { frozen: Some((0, 9_000)), ..row("frozen from the start", word_rows, 200, 5_000, 0) },
     ];
-    for Row { name, file, rows, trigger, schemas, frozen, escalates } in rows {
+    for Row { name, file, rows, trigger, template, frozen, level, resumed, escalates } in rows {
         let files = Files::new(TURNS, 0);
         for i in 0..TURNS {
-            std::fs::write(files.dir.path().join(format!("f{i}.txt")), file(rows + i)).unwrap();
+            std::fs::write(files.dir.path().join(format!("f{i}.txt")), file(if level { rows } else { rows + i })).unwrap();
         }
         let reads: Vec<serde_json::Value> = (0..TURNS).map(|i| files.read(i..i + 1)).collect();
         let mut turn = 0;
@@ -1945,7 +1973,7 @@ fn a_compaction_is_judged_by_the_count_the_next_trigger_uses() {
             if is_compactor(request) {
                 return Some(compactor_reply(compaction::CompactionStrategy::Narrative));
             }
-            let counted = frozen.filter(|(from, _)| turn >= *from).map_or_else(|| honest_count(request, schemas), |(_, count)| count);
+            let counted = frozen.filter(|(from, _)| turn >= *from).map_or_else(|| honest_count(request, template), |(_, count)| count);
             turn += 1;
             Some(match reads.get(turn - 1) {
                 Some(read) => reply(None, Some(read.clone()), "tool_calls", counted, 50),
@@ -1954,6 +1982,8 @@ fn a_compaction_is_judged_by_the_count_the_next_trigger_uses() {
         });
         let mut s = Scenario::new("counted_above_the_estimate", vec![]);
         s.cfg = compaction::CompactionConfig { threshold_tokens: trigger, context_window: Some(trigger * 2), ..compaction_cfg(None) };
+        s.tools = vec![Tool::Bash, Tool::Read, Tool::Edit, Tool::Write, Tool::Search];
+        s.resume_from = resumed.then(|| after_two_turns(&file(rows)));
         let ran = run_against(server, s, || {});
         let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{name}: {e}"));
         let compactions = events_of(&ran, "compaction");
