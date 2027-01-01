@@ -412,14 +412,10 @@ pub(super) fn stale_count_crossed(s: &LoopState) -> bool {
 /// The turn the model has not answered is not the compactor's to shrink: #2805.
 pub(super) fn compacted(messages: &[Message], tokens: u32) -> crate::unproductive_compactions::Compacted<'_> {
     let (answered, unanswered) = messages.split_at(compaction::unanswered_turn_start(messages));
-    let chars = |part: &[Message]| {
-        let (sys_chars, prompt_chars) = measure_request_context(part);
-        sys_chars + prompt_chars
-    };
+    let (sys_chars, prompt_chars) = measure_request_context(answered);
     crate::unproductive_compactions::Compacted {
         tokens,
-        answered_tokens: (chars(answered) / 4) as u32,
-        unanswered_tokens: (chars(unanswered) as f64 / UNCOUNTED_CHARS_PER_TOKEN) as u32,
+        answered_chars: sys_chars + prompt_chars,
         unanswered_calls: unanswered.first().and_then(|m| m.tool_calls.as_deref()).unwrap_or_default(),
     }
 }

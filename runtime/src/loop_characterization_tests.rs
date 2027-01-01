@@ -221,7 +221,12 @@ fn run_scenario(s: Scenario) -> Ran {
     run_scenario_with(s, || {})
 }
 
-fn run_scenario_with(s: Scenario, set_env: impl Fn()) -> Ran {
+fn run_scenario_with(mut s: Scenario, set_env: impl Fn()) -> Ran {
+    let server = crate::test_support::json_server_sequenced(std::mem::take(&mut s.replies));
+    run_against(server, s, set_env)
+}
+
+fn run_against((base, requests): (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>), s: Scenario, set_env: impl Fn()) -> Ran {
     clear_env();
     set_env();
     if let Some(ms) = s.turn_delay_ms {
@@ -230,7 +235,6 @@ fn run_scenario_with(s: Scenario, set_env: impl Fn()) -> Ran {
     if let Some(secs) = s.inactivity_secs {
         std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", secs);
     }
-    let (base, requests) = crate::test_support::json_server_sequenced(s.replies);
     let client = LmStudioClient::with_base_url(base).with_assistant_prefill(s.assistant_prefill);
     let tmp = tempfile::Builder::new().prefix("loop-char").tempdir().unwrap();
     if let Some(body) = s.pace {
@@ -1359,19 +1363,16 @@ fn a_resume_dispatches_only_the_pending_calls_then_continues() {
 
 // An escalation on a salvaged tool turn hands over the turn's banked answer: #3610.
 
-/// Under the 5,000 trigger right after a compaction, and over it once the turn's results join: #3764.
-const UNDER_5_000: u32 = 4_985;
-
 const BANKED: &str = "the first part of a long answer that ";
 
 fn banked_turn_after(lead: u32, summary: &str) -> Vec<Reply> {
     let mut replies = Vec::new();
     for i in 0..lead {
-        replies.push(reply(None, Some(read_x()), "tool_calls", UNDER_5_000 + i, 50));
+        replies.push(reply(None, Some(read_x()), "tool_calls", 9_000 + i, 50));
         replies.push(reply(Some(summary), None, "stop", 500, 30));
     }
-    replies.push(reply(Some(BANKED), None, "length", UNDER_5_000 + lead, 500));
-    replies.push(reply(Some("cut mid-sentence while calling"), Some(read_x()), "length", UNDER_5_000 + lead, 500));
+    replies.push(reply(Some(BANKED), None, "length", 9_000, 500));
+    replies.push(reply(Some("cut mid-sentence while calling"), Some(read_x()), "length", 9_000, 500));
     replies.push(reply(Some(summary), None, "stop", 500, 30));
     replies
 }
@@ -1880,34 +1881,93 @@ fn an_unanswered_turn_over_the_window_is_trimmed_to_fit_before_it_is_sent() {
     }
 }
 
-/// The endpoint's own count decides, with the tool schemas the estimate never sees: #3764.
+const ONE_EACH: [char; 5] = [',', '.', '-', ':', '\n'];
+
+/// A digit or a mark is a token, and so is every four other characters: #3764.
+fn tokens_of(text: &str) -> usize {
+    let dense = text.chars().filter(|c| c.is_ascii_digit() || ONE_EACH.contains(c)).count();
+    dense + (text.chars().count() - dense) / 4
+}
+
+/// What an endpoint counts for `request`, whose tool schemas are `schemas` tokens.
+fn honest_count(request: &str, schemas: usize) -> u32 {
+    let request: serde_json::Value = serde_json::from_str(request).unwrap();
+    let of_message = |m: &serde_json::Value| {
+        let args = m["tool_calls"].as_array().into_iter().flatten().map(|c| tokens_of(c["function"]["arguments"].as_str().unwrap()));
+        tokens_of(m["content"].as_str().unwrap_or("")) + args.sum::<usize>()
+    };
+    let messages: usize = request["messages"].as_array().unwrap().iter().map(of_message).sum();
+    (schemas + messages) as u32
+}
+
+fn csv_rows(rows: usize) -> String {
+    (0..rows).map(|r| format!("{},{}.{:02},{}\n", 1000 + r * 7, r * 13 % 977, r % 100, 20_261_200 + r % 28)).collect()
+}
+
+fn word_rows(rows: usize) -> String {
+    (0..rows).map(|r| format!("the row {r} of the file holds words\n")).collect()
+}
+
+/// The endpoint's own count decides, with the tool schemas the estimate never sees, and only a
+/// compaction that frees too little counts against the run: #3764.
 #[test]
 #[serial_test::serial]
 fn a_compaction_is_judged_by_the_count_the_next_trigger_uses() {
-    const TURNS: usize = 11;
-    // What the endpoint counts for each request, and whether five compactions in a row end the run.
-    for (counted, escalates) in [(9_800, false), (11_900, false), (14_000, true)] {
-        let files = Files::new(TURNS, 6_000);
-        let mut replies = Vec::new();
-        for turn in 0..TURNS {
-            replies.push(reply(None, Some(files.read(turn..turn + 1)), "tool_calls", counted, 50));
-            if turn > 1 {
-                replies.push(compactor_reply(compaction::CompactionStrategy::Narrative));
-            }
+    const TURNS: usize = 12;
+    struct Row {
+        name: &'static str,
+        file: fn(usize) -> String,
+        rows: usize,
+        trigger: u32,
+        schemas: usize,
+        /// The count of every call from this one on, whatever it was sent.
+        frozen: Option<(usize, u32)>,
+        escalates: bool,
+    }
+    let row = |name, file, rows, trigger, schemas| Row { name, file, rows, trigger, schemas, frozen: None, escalates: false };
+    let rows = [
+        row("digits, trigger 16k", csv_rows, 950, 16_000, 1_500),
+        row("digits, trigger 11.2k", csv_rows, 600, 11_200, 1_500),
+        row("words, over only with the new turn", word_rows, 600, 11_200, 4_000),
+        row("the schemas leave room", word_rows, 200, 11_200, 9_000),
+        Row { escalates: true, ..row("the schemas and the summary are over", word_rows, 200, 11_200, 11_200) },
+        Row { frozen: Some((2, 9_000)), ..row("frozen after two turns", word_rows, 200, 5_000, 1_500) },
+        Row { frozen: Some((0, 9_000)), ..row("frozen from the start", word_rows, 200, 5_000, 1_500) },
+    ];
+    for Row { name, file, rows, trigger, schemas, frozen, escalates } in rows {
+        let files = Files::new(TURNS, 0);
+        for i in 0..TURNS {
+            std::fs::write(files.dir.path().join(format!("f{i}.txt")), file(rows + i)).unwrap();
         }
-        replies.push(reply(Some("done"), None, "stop", counted, 5));
-        let mut s = Scenario::new("counted_above_the_estimate", replies);
-        s.cfg = compaction::CompactionConfig { threshold_tokens: 11_200, ..compaction_cfg(None) };
-        let ran = run_scenario(s);
-        let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{counted}: {e}"));
-        let (expected, compactions) = if escalates {
-            (TerminalReason::EscalationTriggered(EscalationReason::CompactionUnproductive), UNPRODUCTIVE_COMPACTION_TURNS as usize)
+        let reads: Vec<serde_json::Value> = (0..TURNS).map(|i| files.read(i..i + 1)).collect();
+        let mut turn = 0;
+        let server = crate::test_support::json_server(move |request| {
+            if is_compactor(request) {
+                return Some(compactor_reply(compaction::CompactionStrategy::Narrative));
+            }
+            let counted = frozen.filter(|(from, _)| turn >= *from).map_or_else(|| honest_count(request, schemas), |(_, count)| count);
+            turn += 1;
+            Some(match reads.get(turn - 1) {
+                Some(read) => reply(None, Some(read.clone()), "tool_calls", counted, 50),
+                None => reply(Some("done"), None, "stop", counted, 5),
+            })
+        });
+        let mut s = Scenario::new("counted_above_the_estimate", vec![]);
+        s.cfg = compaction::CompactionConfig { threshold_tokens: trigger, context_window: Some(trigger * 2), ..compaction_cfg(None) };
+        let ran = run_against(server, s, || {});
+        let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let compactions = events_of(&ran, "compaction");
+        assert!(compactions >= UNPRODUCTIVE_COMPACTION_TURNS as usize, "{name}: {compactions} compactions show nothing");
+        let expected = if escalates {
+            TerminalReason::EscalationTriggered(EscalationReason::CompactionUnproductive)
         } else {
-            (TerminalReason::Stop, TURNS - 2)
+            TerminalReason::Stop
         };
-        assert_eq!(outcome.terminal_reason, expected, "counted {counted}");
-        assert_eq!(events_of(&ran, "compaction"), compactions, "counted {counted}");
-        assert_eq!(events_of(&ran, "compaction.unproductive"), usize::from(escalates), "counted {counted}");
+        assert_eq!(outcome.terminal_reason, expected, "{name}, after {compactions} compactions");
+        assert_eq!(events_of(&ran, "compaction.unproductive"), usize::from(escalates), "{name}");
+        if escalates {
+            assert_eq!(compactions, UNPRODUCTIVE_COMPACTION_TURNS as usize, "{name}: it stops before a sixth");
+        }
     }
 }
 

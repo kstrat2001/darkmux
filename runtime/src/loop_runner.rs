@@ -9656,7 +9656,7 @@ mod tests {
         }
         let tools = [Tool::Echo];
 
-        let outcome = run(&client, &client, "test-primary", initial, &tools, &mut traj, false, &cfg, Some(UNPRODUCTIVE_COMPACTION_TURNS - 1), None, None, None, std::collections::BTreeMap::new(), None)
+        let outcome = run(&client, &client, "test-primary", initial, &tools, &mut traj, false, &cfg, Some(BELOW_UNBROKEN_REPEAT), None, None, None, std::collections::BTreeMap::new(), None)
             .expect("loop should hit MAX_TURNS, not error");
 
         assert_eq!(
@@ -9669,9 +9669,6 @@ mod tests {
             "compaction still fires; bail just doesn't kick in"
         );
     }
-
-    /// What a healthy endpoint counts right after a compaction; the turn's results pass 5,000: #3764.
-    const UNDER_THE_TRIGGER: u32 = 4_990;
 
     fn productive_compaction_cfg() -> compaction::CompactionConfig {
         compaction::CompactionConfig {
@@ -9724,7 +9721,7 @@ mod tests {
         })));
         let _primary = server.mock(move |when, then| {
             when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-primary\"");
-            then.status(200).json_body(chat_response_json(None, Some(four_reads.clone()), "tool_calls", UNDER_THE_TRIGGER, 50));
+            then.status(200).json_body(chat_response_json(None, Some(four_reads.clone()), "tool_calls", 9_000, 50));
         });
         let compactor = server.mock(|when, then| {
             when.method(POST).path("/v1/chat/completions").body_contains("\"model\":\"test-compactor\"");
@@ -9771,9 +9768,9 @@ mod tests {
                     w.body_contains(&needle);
                 }
                 if last {
-                    then.status(200).json_body(chat_response_json(Some("done"), None, "stop", UNDER_THE_TRIGGER, 5));
+                    then.status(200).json_body(chat_response_json(Some("done"), None, "stop", 9_000, 5));
                 } else {
-                    then.status(200).json_body(chat_response_json(None, Some(reply.clone()), "tool_calls", UNDER_THE_TRIGGER, 50));
+                    then.status(200).json_body(chat_response_json(None, Some(reply.clone()), "tool_calls", 9_000, 50));
                 }
             }));
         }

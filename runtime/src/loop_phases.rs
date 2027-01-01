@@ -822,7 +822,8 @@ impl<'a> AgentLoop<'a> {
         // the two apart: #3018.
         self.state.fold_completion(this_turn_completion_tokens, spent_estimate);
         let prompt_tokens = usage.and_then(|u| u.prompt).map(saturating_u32);
-        self.unproductive_compactions.first_reply(prompt_tokens, self.cfg.effective_trigger_tokens());
+        let counted = prompt_tokens.map(|tokens| PromptAnchor { chars: request_message_chars, tokens });
+        self.unproductive_compactions.replied(counted, self.cfg.effective_trigger_tokens());
         if let Some(prompt_tokens) = prompt_tokens {
             // Why a usage-less turn neither counts nor resets the staleness run: #854. Why
             // the reported count anchors the next estimate: #2792.
