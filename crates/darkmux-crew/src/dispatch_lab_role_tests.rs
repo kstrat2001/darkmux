@@ -430,7 +430,7 @@ fn the_container_start_payload_carries_the_hash_beside_system_chars() {
     let o = opts(&home, ROLE, Some(eval_inputs(&eval)));
     let (_, prompt, _, prov) = container_role(&o, false, &[], darkmux_sandbox::BackendKind::Docker).unwrap();
     let payload =
-        dispatch_start_payload("img", "msg", &prompt, std::path::Path::new("/ws"), false, None, None, None, &[], &prov)
+        dispatch_start_payload("img", "msg", &prompt, std::path::Path::new("/ws"), false, None, None, None, &[], &prov, darkmux_sandbox::BackendKind::Docker)
             .unwrap();
     assert_eq!(payload.system_chars, Some(prompt.chars().count() as u64));
     assert_eq!(payload.system_sha256, Some(darkmux_flow::sha256_hex(prompt.as_bytes())));

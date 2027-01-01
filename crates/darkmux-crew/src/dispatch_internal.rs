@@ -6102,6 +6102,7 @@ fn container_dispatch_start_payload(
         run.allowed_tools.as_deref(),
         &opts.brief_refs,
         &run.provenance,
+        run.image.kind,
     )?;
     let mut dispatch_start_payload = dispatch_start_payload;
     stamp_workdir_git(&mut dispatch_start_payload, opts);
@@ -6799,7 +6800,7 @@ fn close_container_run(
     let model = &run.model;
     let host_out = &run.host_out;
     // (#1955) The envelope is the orchestrator's only surface; reduced after the tailer's observations are final.
-    let bounds = resolved_runtime_bounds(run.brain.agentic_pm.is_some(), opts.max_turns_override, opts.timeout_override_seconds)?;
+    let bounds = resolved_runtime_bounds(run.brain.agentic_pm.is_some(), opts.max_turns_override, opts.timeout_override_seconds, run.image.kind)?;
     warn_on_channel_markup(&container_reply(opts.json, &stdout), model);
     let stdout = runtime_stdout_for_caller(opts.json, stdout, |stdout| {
         enrich_envelope_with_summary(
@@ -6937,6 +6938,7 @@ fn dispatch_start_payload(
     tools_requested: Option<&[String]>,
     brief_refs: &[crate::brief_refs::BriefRef],
     provenance: &crate::role_inputs::PromptProvenance,
+    sandbox: darkmux_sandbox::BackendKind,
 ) -> Result<DispatchStartPayload, darkmux_types::config_enum::BadEnumValue> {
     let mut payload = DispatchStartPayload {
         // (#1126) The runtime image the coder ran in; the viewer reads `payload.image`.
@@ -6956,7 +6958,7 @@ fn dispatch_start_payload(
             is_agentic_remote,
         )),
         // (#2165) The same block rides the envelope: one producer, so the stream and the envelope cannot disagree.
-        bounds: Some(resolved_runtime_bounds(is_agentic_remote, max_turns_override, timeout_override_seconds)?),
+        bounds: Some(resolved_runtime_bounds(is_agentic_remote, max_turns_override, timeout_override_seconds, sandbox)?),
         // (#2887) Stamped so a consumer can tell "records predate a forwarder fix" from "no findings".
         flow_schema: Some(darkmux_flow::FLOW_SCHEMA_VERSION.to_string()),
         ..Default::default()
@@ -6973,6 +6975,7 @@ fn resolved_runtime_bounds(
     is_agentic_remote: bool,
     max_turns_override: Option<u32>,
     timeout_override_seconds: Option<u32>,
+    sandbox: darkmux_sandbox::BackendKind,
 ) -> Result<RuntimeBounds, darkmux_types::config_enum::BadEnumValue> {
     let vs = |value: Option<KnobValue>, source: darkmux_types::config_access::Source| {
         Knob::new(value, source.into())
@@ -7035,15 +7038,14 @@ fn resolved_runtime_bounds(
         battery_pause_floor_pct: Some(vs(Some(battery_pause_floor_pct.into()), s_batt_floor)),
         generation_checkpoint_interval_tokens: Some(vs(generation_interval.map(Into::into), s_gci)),
         max_stall_recoveries: Some(vs(max_stall_recoveries.map(Into::into), s_stalls)),
-        sandbox_memory: Some(sandbox_memory_bound(darkmux_sandbox::selection().ok().map(|s| s.kind))),
+        sandbox_memory: Some(sandbox_memory_bound(sandbox)),
     })
 }
 
 /// Why: #3395.
-fn sandbox_memory_bound(sandbox: Option<darkmux_sandbox::BackendKind>) -> Knob {
+fn sandbox_memory_bound(sandbox: darkmux_sandbox::BackendKind) -> Knob {
     let (memory, source) = darkmux_types::config_access::sandbox_memory_with_source();
-    let held = sandbox.is_none_or(darkmux_sandbox::BackendKind::holds_memory);
-    Knob::new(held.then(|| memory.into()), source.into())
+    Knob::new(sandbox.holds_memory().then(|| memory.into()), source.into())
 }
 
 /// (#2947) One `warn`-policy degeneracy finding: the stderr line and the

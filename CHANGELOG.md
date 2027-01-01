@@ -16,6 +16,8 @@ darkmux release.
 
 ### Added
 
+- **A lab run records what it really ran with, and `lab submit` sends that (#3395, #3999, #1257).** The run keeps each model's real context window, every limit, the engine and its arguments, hashes of the role and the prompt, and the machine. A run its model broke is shared as a fail with the reason; one broken by the server, the GPU or the network is refused. New runs are sent as bundle format 10; older runs keep their formats. In `dispatch --json`, `bounds` gains `generation_checkpoint_interval_tokens`, `max_stall_recoveries` and `sandbox_memory` (flow schema 2.12.0); nothing to migrate.
+- **`lab grade --record --regrade "<REASON>"` records a verdict by a changed workload (#3776).** The record says so, and such a run is not shared.
 - **A built-in `advisor` role answers from the message alone (#4051).** It has no tools, so a paired app can ask for advice with no workspace, and the run is recorded like any other.
 
 ## [5.16.2] - 2026-12-31

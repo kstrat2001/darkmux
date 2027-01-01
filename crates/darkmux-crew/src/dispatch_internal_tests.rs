@@ -1305,6 +1305,7 @@
             None,
             &[],
             &Default::default(),
+            darkmux_sandbox::BackendKind::Docker,
         ).unwrap()).unwrap();
 
         assert!(payload.get("bounds").is_some(), "dispatch_start_payload must carry a bounds key: {payload}");
@@ -1345,6 +1346,7 @@
             None,
             &[],
             &Default::default(),
+            darkmux_sandbox::BackendKind::Docker,
         ).unwrap()).unwrap();
         assert_eq!(payload["bounds"]["turn_delay_ms"]["source"], serde_json::json!("forced-agentic-remote"));
         assert_eq!(payload["turn_delay_ms"], serde_json::json!(0), "the top-level stamp is also forced");
@@ -1366,7 +1368,7 @@
         ] {
             unsafe { std::env::remove_var(k) };
         }
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["max_tokens_per_call"],
             serde_json::json!({"value": null, "source": "built-in"}),
@@ -1396,12 +1398,13 @@
             std::env::set_var("DARKMUX_RUNTIME_MAX_STALL_RECOVERIES", "7");
             std::env::set_var("DARKMUX_SANDBOX_MEMORY", "16g");
         }
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(bounds["max_stall_recoveries"], serde_json::json!({"value": 7, "source": "env"}));
         assert_eq!(bounds["generation_checkpoint_interval_tokens"], serde_json::json!({"value": null, "source": "built-in"}));
         assert_eq!(bounds["sandbox_memory"], serde_json::json!({"value": "16g", "source": "env"}));
         for (kind, held) in [(Docker, true), (Seatbelt, true), (Landlock, false)] {
-            assert_eq!(sandbox_memory_bound(Some(kind)).value.is_some(), held, "{kind:?}");
+            let bounds = resolved_runtime_bounds(false, None, None, kind).unwrap();
+            assert_eq!(bounds.sandbox_memory.unwrap().value.is_some(), held, "{kind:?}");
         }
         unsafe {
             std::env::remove_var("DARKMUX_RUNTIME_MAX_STALL_RECOVERIES");
@@ -1419,7 +1422,7 @@
         ] {
             unsafe { std::env::remove_var(k) };
         }
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["thermal_pacing_enabled"],
             serde_json::json!({"value": true, "source": "built-in"}),
@@ -1450,7 +1453,7 @@
         unsafe { std::env::set_var("DARKMUX_THERMAL_ENABLED", "false") };
         unsafe { std::env::set_var("DARKMUX_POWER_PAUSE_RUNNING_BELOW_MIN", "off") };
         unsafe { std::env::set_var("DARKMUX_POWER_MIN_BATTERY_PCT", "35") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(bounds["thermal_pacing_enabled"], serde_json::json!({"value": false, "source": "env"}));
         assert_eq!(bounds["battery_pause_enabled"], serde_json::json!({"value": false, "source": "env"}));
         assert_eq!(bounds["battery_pause_floor_pct"], serde_json::json!({"value": 35, "source": "env"}));
@@ -1476,7 +1479,7 @@
         unsafe { std::env::set_var("DARKMUX_RUNTIME_MAX_TOKENS_PER_CALL", "4000") };
         unsafe { std::env::set_var("DARKMUX_RUNTIME_REASONING_CHECKPOINT_INTERVAL", "500") };
         unsafe { std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "120") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(bounds["max_tokens_per_call"], serde_json::json!({"value": 4000, "source": "env"}));
         assert_eq!(
             bounds["reasoning_checkpoint_interval_tokens"],
@@ -1516,7 +1519,7 @@
     #[serial]
     fn resolved_runtime_bounds_max_turns_names_launcher_when_the_override_wins() {
         unsafe { std::env::remove_var("DARKMUX_RUNTIME_MAX_TURNS") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, Some(15), None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, Some(15), None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(bounds["max_turns"], serde_json::json!({"value": 15, "source": "launcher"}));
     }
 
@@ -1524,7 +1527,7 @@
     #[serial]
     fn resolved_runtime_bounds_max_turns_names_env_when_the_operator_set_one() {
         unsafe { std::env::set_var("DARKMUX_RUNTIME_MAX_TURNS", "5") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, Some(15), None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, Some(15), None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["max_turns"],
             serde_json::json!({"value": 5, "source": "env"}),
@@ -1603,7 +1606,7 @@
     fn resolved_runtime_bounds_inactivity_timeout_names_cli_when_the_override_wins() {
         let prev = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe { std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "1200") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, Some(30)).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, Some(30), darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["inactivity_timeout_seconds"],
             serde_json::json!({"value": 30, "source": "cli"}),
@@ -1623,7 +1626,7 @@
     fn resolved_runtime_bounds_inactivity_timeout_passes_through_with_no_override() {
         let prev = std::env::var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS").ok();
         unsafe { std::env::remove_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["inactivity_timeout_seconds"],
             serde_json::json!({"value": 600, "source": "built-in"})
@@ -1638,7 +1641,7 @@
     fn resolved_runtime_bounds_turn_delay_ms_passes_through_for_a_local_dispatch() {
         let prev = std::env::var("DARKMUX_TURN_DELAY_MS").ok();
         unsafe { std::env::set_var("DARKMUX_TURN_DELAY_MS", "3000") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["turn_delay_ms"],
             serde_json::json!({"value": 3000, "source": "env"}),
@@ -1658,7 +1661,7 @@
     fn resolved_runtime_bounds_turn_delay_ms_is_self_explaining_when_forced_agentic_remote() {
         let prev = std::env::var("DARKMUX_TURN_DELAY_MS").ok();
         unsafe { std::env::set_var("DARKMUX_TURN_DELAY_MS", "5000") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(true, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(true, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["turn_delay_ms"],
             serde_json::json!({
@@ -1682,7 +1685,7 @@
     fn resolved_runtime_bounds_turn_delay_ms_forced_shape_holds_even_at_the_default() {
         let prev = std::env::var("DARKMUX_TURN_DELAY_MS").ok();
         unsafe { std::env::remove_var("DARKMUX_TURN_DELAY_MS") };
-        let bounds = serde_json::to_value(resolved_runtime_bounds(true, None, None).unwrap()).unwrap();
+        let bounds = serde_json::to_value(resolved_runtime_bounds(true, None, None, darkmux_sandbox::BackendKind::Docker).unwrap()).unwrap();
         assert_eq!(
             bounds["turn_delay_ms"],
             serde_json::json!({
@@ -11235,6 +11238,7 @@ S(("127.0.0.1", port), H).serve_forever()
         ];
         let with = serde_json::to_value(dispatch_start_payload(
             "img", "msg", "sys", std::path::Path::new("/ws"), false, None, None, None, &refs, &Default::default(),
+            darkmux_sandbox::BackendKind::Docker,
         ).unwrap()).unwrap();
         assert_eq!(
             with["brief_refs"],
@@ -11245,6 +11249,7 @@ S(("127.0.0.1", port), H).serve_forever()
         );
         let without = serde_json::to_value(dispatch_start_payload(
             "img", "msg", "sys", std::path::Path::new("/ws"), false, None, None, None, &[], &Default::default(),
+            darkmux_sandbox::BackendKind::Docker,
         ).unwrap()).unwrap();
         assert_eq!(without["brief_refs"], serde_json::json!([]));
     }
@@ -18466,6 +18471,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             None,
             &[],
             &Default::default(),
+            darkmux_sandbox::BackendKind::Docker,
         ).unwrap()).unwrap();
         assert!(none["tools_requested"].is_null(), "{}", none);
         let names = vec!["read".to_string(), "search".to_string(), "bash".to_string(), "create_finding".to_string()];
@@ -18480,6 +18486,7 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             Some(&names),
             &[],
             &Default::default(),
+            darkmux_sandbox::BackendKind::Docker,
         ).unwrap()).unwrap();
         assert_eq!(some["tools_requested"], serde_json::json!(["read", "search", "bash", "create_finding"]));
     }

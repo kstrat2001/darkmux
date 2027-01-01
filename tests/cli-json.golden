@@ -1149,6 +1149,9 @@ RuntimeBounds
   thermal_pacing_enabled?: Knob | null
   battery_pause_enabled?: Knob | null
   battery_pause_floor_pct?: Knob | null
+  generation_checkpoint_interval_tokens?: Knob | null
+  max_stall_recoveries?: Knob | null
+  sandbox_memory?: Knob | null
 RuntimeCompactionConfig
   strategy?: CompactionStrategy | null
   threshold_tokens?: uint64 | null
