@@ -5414,50 +5414,10 @@ fn undo_run(st: &ClientServerState, headers: &HeaderMap, work_id: &str) -> Respo
 }
 
 fn changed_later(st: &ClientServerState, wd: &WorkCopy, commit: &str, files: &[String]) -> Option<String> {
-    let mut log = vec![
-        "--literal-pathspecs".to_string(),
-        "log".to_string(),
-        "--format=%H".to_string(),
-        format!("{commit}..HEAD"),
-        "--".to_string(),
-    ];
-    log.extend(files.iter().cloned());
-    let later = git(
-        wd,
-        None,
-        &log.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
-    .map(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    // A later run that was itself undone leaves the files as they were. Why: #3916.
-    let settled: std::collections::HashSet<String> = st
-        .works
-        .lock()
-        .unwrap()
-        .values()
-        .filter_map(|e| {
-            Some((
-                e.commit.clone()?,
-                e.decided.as_ref()?.strip_prefix("undone by ")?.to_string(),
-            ))
-        })
-        .flat_map(|(c, r)| [c, r])
-        .collect();
-    let sha = later.into_iter().rfind(|sha| !settled.contains(sha))?;
-    let by = st
-        .works
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(_, e)| e.commit.as_deref() == Some(sha.as_str()))
-        .map(|(id, _)| format!("run {id}"))
-        .unwrap_or_else(|| format!("commit {}", short(&sha)));
-    Some(by)
+    let sha = crate::client_git_route::changed_later(wd, commit, files)?;
+    let works = st.works.lock().unwrap();
+    let run = works.iter().find(|(_, e)| e.commit.as_deref() == Some(sha.as_str()));
+    Some(run.map_or_else(|| format!("commit {}", short(&sha)), |(id, _)| format!("run {id}")))
 }
 
 pub(crate) async fn keep_handler(

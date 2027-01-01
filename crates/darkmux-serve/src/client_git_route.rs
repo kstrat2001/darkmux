@@ -1,6 +1,7 @@
 //! Plain git on a paired app's workspace from a short list of verbs with fixed argument shapes: no free-form git. Why: #3681, #3597.
 //! A token reaches git only through `GIT_ASKPASS` for `https://github.com`, no helper runs, and it is never stored or logged.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -445,7 +446,8 @@ fn fetch(st: &ClientServerState, name: &str, wc: &WorkCopy, dir: &Path, args: Fe
     let sent = sent_now(wc);
     net_ok(st, wc, ("fetched", ClientCode::FetchFailed), args.token.as_ref(), (&origin, false), &args_list)?;
     note_remote(&(st.worktrees_base)().map_err(internal)?, name, wc, sent);
-    Ok(status(st, name, wc, dir))
+    // The only hold on the copy is this verb's own, which ends with the reply. Why: #3721.
+    Ok(GitStatus { busy: None, ..status(st, name, wc, dir) })
 }
 
 fn sent_head(wc: &WorkCopy, branch: &str) -> Option<String> {
@@ -743,21 +745,51 @@ fn names(id: &str, sha: &str) -> bool {
     sha.starts_with(id) || id.starts_with(sha)
 }
 
-/// A later change that was itself undone leaves the files as they were: it does not count.
-fn check_undoable(wc: &WorkCopy, full: &str, files: &[String]) -> Result<(), Refused> {
-    let later = format!("{full}..HEAD");
-    let reverts = reverts_in(wc, &later);
-    if reverts.iter().any(|(_, x)| names(x, full)) {
-        return Err(conflict("already undone"));
+/// The undos after `full`, and which of them still stand: an undo that was itself undone does not. Why: #3721.
+struct Undos {
+    reverts: Vec<(String, String)>,
+    undone: Vec<String>,
+}
+
+impl Undos {
+    fn since(wc: &WorkCopy, full: &str) -> Self {
+        let reverts = reverts_in(wc, &format!("{full}..HEAD"));
+        let mut undone: Vec<String> = Vec::new();
+        // Newest first, so whether an undo stands is known before what it undid is read.
+        for (revert, of) in &reverts {
+            if !undone.iter().any(|x| names(x, revert)) {
+                undone.push(of.clone());
+            }
+        }
+        Self { reverts, undone }
     }
+
+    fn undid(&self, sha: &str) -> bool {
+        self.undone.iter().any(|x| names(x, sha))
+    }
+
+    /// An undo, or a change one undid: together they leave the files as they were.
+    fn settled(&self, sha: &str) -> bool {
+        self.undid(sha) || self.reverts.iter().any(|(r, _)| r == sha)
+    }
+}
+
+/// The first later commit that changed `files` and still counts.
+pub(crate) fn changed_later(wc: &WorkCopy, full: &str, files: &[String]) -> Option<String> {
     if files.is_empty() {
-        return Ok(());
+        return None;
     }
-    let settled = |sha: &str| reverts.iter().any(|(r, x)| r == sha || names(x, sha));
+    let (undos, later) = (Undos::since(wc, full), format!("{full}..HEAD"));
     let mut log = vec!["--literal-pathspecs", "log", "--format=%H", later.as_str(), "--"];
     log.extend(files.iter().map(String::as_str));
-    let touching = line(wc, &log).unwrap_or_default();
-    match touching.lines().rfind(|sha| !settled(sha)) {
+    line(wc, &log)?.lines().rfind(|sha| !undos.settled(sha)).map(str::to_string)
+}
+
+fn check_undoable(wc: &WorkCopy, full: &str, files: &[String]) -> Result<(), Refused> {
+    if Undos::since(wc, full).undid(full) {
+        return Err(conflict("already undone"));
+    }
+    match changed_later(wc, full, files) {
         Some(by) => Err(conflict(format!("commit {} changed the same files later; undo that first", &by[..by.len().min(7)]))),
         None => Ok(()),
     }
@@ -775,13 +807,22 @@ fn revert(st: &ClientServerState, name: &str, wc: &WorkCopy, commit: &str) -> Re
         return Err(conflict(format!("couldn't undo it: {e}")));
     }
     let revert = line(wc, &["rev-parse", "HEAD"]).unwrap_or_default();
-    // A run darkmux still knows whose commit this was reads as undone too.
-    for e in st.works.lock().unwrap().values_mut().filter(|e| e.commit.as_deref() == Some(full.as_str())) {
-        e.decided.get_or_insert_with(|| format!("undone by {revert}"));
-    }
+    note_reverted(&mut st.works.lock().unwrap(), &full, &revert);
     Ok(GitReverted { commit: full, revert, files })
 }
 
+
+/// A run darkmux still knows whose commit this was reads as undone too; one this commit had undone, as done again.
+/// Why: #3721.
+fn note_reverted(works: &mut HashMap<String, cp::WorkEntry>, full: &str, revert: &str) {
+    for e in works.values_mut() {
+        if undone_by(e) == Some(full) {
+            e.decided = None;
+        } else if e.commit.as_deref() == Some(full) {
+            e.decided.get_or_insert_with(|| format!("undone by {revert}"));
+        }
+    }
+}
 
 fn full_id(c: &str) -> bool {
     c.len() == 40 && valid_commit(c)
@@ -891,7 +932,9 @@ fn move_on(st: &ClientServerState, name: &str, wc: &WorkCopy, a: &NewTaskArgs, (
     let (later, all) = to_carry(wc, &a.merged_head, main)?;
     let left = line(wc, &["rev-parse", "HEAD"]).filter(|_| all && was_reviewed(wc, task, &a.merged_head));
     let new = start_next(st, name, wc, main)?;
-    let carried = carry(wc, &later, &task.branch, &new)?;
+    let copies = carry(wc, &later, &task.branch, &new)?;
+    note_carried(&mut st.works.lock().unwrap(), wc, (&new, &copies));
+    let carried = copies.len() as u64;
     // An empty pick is no proof that main holds the change: a merge driver can empty one too. Why: #3718.
     note_left(st, name, left.filter(|_| carried == later.len() as u64))?;
     Ok(GitNewTask { moved: true, branch: new, head: line(wc, &["rev-parse", "HEAD"]), carried })
@@ -981,12 +1024,31 @@ fn next_branch(st: &ClientServerState, name: &str) -> Result<String, Refused> {
     cp::new_bot_branch(&cp::bot_slug(crate::client_workspace::bot_of(&base, name).as_deref()))
 }
 
-/// How many landed. On the first that does not apply, everything is put back ([`back_to`]).
-fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<u64, Refused> {
-    let mut landed = 0;
+/// A run's commit, and the undo of one, is its carried copy from then on. Why: #3721.
+fn note_carried(works: &mut HashMap<String, cp::WorkEntry>, wc: &WorkCopy, (branch, copies): (&str, &[(String, String)])) {
+    let here = |e: &&mut cp::WorkEntry| e.git.as_ref().is_some_and(|g| g.git_dir == wc.git_dir);
+    for e in works.values_mut().filter(here) {
+        for (old, copy) in copies {
+            if e.commit.as_ref() == Some(old) {
+                (e.commit, e.branch) = (Some(copy.clone()), Some(branch.to_string()));
+            }
+            if undone_by(e) == Some(old) {
+                e.decided = Some(format!("undone by {copy}"));
+            }
+        }
+    }
+}
+
+fn undone_by(e: &cp::WorkEntry) -> Option<&str> {
+    e.decided.as_deref()?.strip_prefix("undone by ")
+}
+
+/// Each commit that landed, with its copy's id. On the first that does not apply, everything is put back ([`back_to`]).
+fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<Vec<(String, String)>, Refused> {
+    let mut landed = Vec::new();
     for commit in later {
         match pick(wc, commit) {
-            Ok(true) => landed += 1,
+            Ok(true) => landed.extend(line(wc, &["rev-parse", "HEAD"]).map(|copy| (commit.clone(), copy))),
             Ok(false) => {}
             Err(e) => {
                 let paths: Vec<String> = line(wc, &["diff", "--name-only", "--diff-filter=U"]).map(|l| l.lines().map(str::to_string).collect()).unwrap_or_default();
