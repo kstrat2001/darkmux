@@ -1829,7 +1829,12 @@ fn the_brew_wrapper_passes_the_redis_password_as_it_was_stored() {
         ("#!/bin/sh\necho 'security: not found' >&2\nexit 44\n".to_string(), String::new()),
     ] {
         let out = brew_wrapper_given(tmp.path(), &security);
+        let changed = url.contains('\u{e9}');
         assert_eq!((out.status.code(), String::from_utf8(out.stdout).unwrap()), (Some(0), url), "{security}");
+        // An older setup step wrote such a password to redis.conf as the hex that `-w` prints.
+        let says = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(says.contains("WRONGPASS") && says.contains("requirepass") && says.contains("openssl rand"), changed, "{says}");
+        assert!(!says.contains("caf") && !says.contains("636166"), "{says}");
     }
     let broken = brew_wrapper_given(tmp.path(), &stored("610a62", "0x610A62  \"a\\012b\""));
     assert_eq!(broken.status.code(), Some(78), "a line break cannot go in a URL");
