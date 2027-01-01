@@ -203,3 +203,32 @@ fn a_keychain_that_never_answers_delays_a_command_once_loses_no_record_and_leave
     }
     assert!(!alive(), "`security` outlived the command that started it");
 }
+
+/// Not a check of its own: what the next test runs. Why: #4026.
+#[test]
+fn a_command_that_wants_the_redis_password() {
+    if std::env::var_os("DARKMUX_TEST_4026_READ").is_some() {
+        assert!(!darkmux_flow::redis_keychain_password_present());
+    }
+}
+
+#[test]
+fn a_secret_that_is_not_text_is_named_and_not_used() {
+    if !Path::new(SECURITY).exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (wrote, warned) in [(r#"password: 0x73FF  "s\\377""#, true), ("password: ", false)] {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["a_command_that_wants_the_redis_password", "--exact", "--nocapture"])
+            .env("PATH", path_with_security(dir.path(), &format!("echo '{wrote}' >&2")))
+            .env("USER", "nobody")
+            .env("DARKMUX_TEST_4026_READ", "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        let warning = "WARNING: Keychain item `darkmux-redis` holds bytes that are not UTF-8 text";
+        assert_eq!(said.contains(warning), warned, "{wrote}: {said}");
+    }
+}
