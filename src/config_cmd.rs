@@ -1328,7 +1328,7 @@ mod tests {
         let err = set_at(f.path(), "redis.password", "leaked").unwrap_err().to_string();
         assert!(err.contains("secret"), "{err}");
         assert!(err.contains("security add-generic-password"), "points at the keychain form: {err}");
-        assert!(err.ends_with("-s darkmux-redis -w"), "`security` asks for the value, never on the command line: {err}");
+        assert!(err.contains("-s darkmux-redis -w\n") && err.contains("128 characters"), "`security` asks for the value, never on the command line: {err}");
         // And nothing was written.
         assert!(std::fs::read_to_string(f.path()).unwrap_or_default().trim().is_empty());
     }
