@@ -457,7 +457,7 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 | `graderSha256` | The SHA-256 of the eval document that graded. |
 | `servedModels` | Every model the replies named. With more than one, `stack.servedModel` is null. |
 | `stated` | The keys whose value the submitter typed: `darkmuxVersion`, `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
-| `network` | `model-endpoint` when the run's sandbox could reach nothing but the model's endpoint and itself, `open` when nothing held it to that. |
+| `network` | `model-endpoint` when the run's sandbox could reach no machine but the one it ran on and the model's endpoint, `open` when nothing held it to that. |
 | `brokenReplies` | How many replies the server broke off before the last one: closed with no end, or gone silent. |
 | `readAtSubmit` | What the run did not record and was read from the submitting machine: `machine`, or nothing. |
 
