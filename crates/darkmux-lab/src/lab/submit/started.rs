@@ -5,7 +5,7 @@ use super::{model_files, names_engine, ran, read_or_unknown, stack_string, Cache
 use crate::lab::manifest::{snapshot_matches, ModelHardware};
 use anyhow::Result;
 use darkmux_profiles::engine::flint::Rec;
-use darkmux_profiles::engine::model_folder::{quant_in, ModelFolder, ServedModel};
+use darkmux_profiles::engine::model_folder::{list, quant_in, ModelFolder, ServedModel};
 use darkmux_types::{EndpointKind, ManagedBackend, ProfileModel};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -166,9 +166,12 @@ fn recorded_weights(
     why: &mut Vec<String>,
     progress: &mut dyn FnMut(&str),
 ) -> (Option<PathBuf>, Option<String>) {
-    let read = folder.is_unchanged().then(|| caches.hashed(&folder.path, &input.run_id, name, progress).ok()).flatten();
-    let hash = read.and_then(|(hash, _)| hash).filter(|_| folder.is_unchanged());
+    let hash = folder.kept().and_then(|before| {
+        let (hash, _) = caches.hashed(&folder.path, &input.run_id, name, progress).ok()?;
+        hash.filter(|_| list(&folder.path) == Some(before))
+    });
     if hash.is_none() {
+        caches.weights.remove(&folder.path);
         why.push("the files in the model's folder are not the ones the run was served from (pass --weights-dir <a folder that has them>)".to_string());
     }
     (Some(folder.path.clone()), hash)

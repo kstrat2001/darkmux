@@ -121,6 +121,31 @@ fn a_server_says_its_version_its_models_quantization_and_which_files_it_read() {
     assert!(!folder.is_unchanged());
 }
 
+/// Why: #1257.
+#[test]
+fn a_running_servers_files_are_compared_whole_and_a_past_runs_without_what_a_restart_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("model.safetensors"), "tensors");
+    let today = server(Some(dir.path()));
+    let listed = today.model_files.clone().unwrap();
+    let after = |change: &dyn Fn(&mut ModelFile)| {
+        let mut files = listed.clone();
+        change(&mut files[0]);
+        let running = EngineRecord { model_files: Some(files.clone()), ..today.clone() };
+        let past = ModelFolder { path: dir.path().to_path_buf(), files };
+        let kept = past.kept();
+        assert!(kept.is_none() || kept.as_ref() == Some(&listed), "what is kept is today's list");
+        (ServedModel::of(&running).folder.is_some(), kept.is_some())
+    };
+    assert_eq!(after(&|_| {}), (true, true));
+    assert_eq!(after(&|f| f.device += 1), (false, true), "a restart gives the disk another number");
+    assert_eq!(after(&|f| f.changed_ns += 1), (false, true));
+    assert_eq!(after(&|f| f.modified_ns += 1), (false, false));
+    assert_eq!(after(&|f| f.inode += 1), (false, false));
+    assert_eq!(after(&|f| f.bytes += 1), (false, false));
+    assert_eq!(after(&|f| f.name.push('x')), (false, false));
+}
+
 /// Same names, sizes and times each time, as `rsync -a` leaves them. Why: #1257.
 #[test]
 fn files_that_only_look_like_the_loaded_ones_are_not_them() {
@@ -191,6 +216,13 @@ fn names(dir: &Path) -> Option<Vec<String>> {
     Some(model_files(dir)?.iter().map(|f| rel_path(dir, f)).collect())
 }
 
+/// A reader that waits on a pipe fails its test instead of holding it.
+fn in_time<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(read()));
+    answer.recv_timeout(std::time::Duration::from_secs(20)).expect("read in time")
+}
+
 /// Two links back into the folder doubled the walk at each level. Why: #1257.
 #[test]
 fn a_walk_ends_whatever_the_folder_holds() {
@@ -201,7 +233,8 @@ fn a_walk_ends_whatever_the_folder_holds() {
     for (to, at) in [(&model, "sub/back"), (&model, "again"), (&model.join("sub"), "a-sub"), (&dir.path().join("nowhere"), "gone")] {
         std::os::unix::fs::symlink(to, model.join(at)).unwrap();
     }
-    assert_eq!(names(&model).unwrap(), ["a-sub/model.safetensors", "config.json"], "each real folder once, always by the same name");
+    let of = model.clone();
+    assert_eq!(in_time(move || names(&of)).unwrap(), ["a-sub/model.safetensors", "config.json"], "each real folder once, always by the same name");
 
     let pipe = |at: &Path| assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success());
     std::os::unix::fs::symlink("nowhere", model.join("more.safetensors")).unwrap();
@@ -209,12 +242,13 @@ fn a_walk_ends_whatever_the_folder_holds() {
     std::fs::remove_file(model.join("more.safetensors")).unwrap();
     std::fs::remove_file(model.join("config.json")).unwrap();
     pipe(&model.join("config.json"));
-    assert_eq!((names(&model), quant_in(&model)), (None, None), "a pipe never ends");
+    let of = model.clone();
+    assert_eq!(in_time(move || (names(&of), quant_in(&of))), (None, None), "a pipe never ends");
     let hub = hub(dir.path());
     let main = hub.join("models--mlx-community--Qwen-4bit/refs/main");
     std::fs::remove_file(&main).unwrap();
     pipe(&main);
-    assert_eq!(huggingface_folder("mlx-community/Qwen-4bit", Some(&hub)), None);
+    assert_eq!(in_time(move || huggingface_folder("mlx-community/Qwen-4bit", Some(&hub))), None);
 
     let deep = |levels: usize| {
         let root = dir.path().join(format!("deep{levels}"));

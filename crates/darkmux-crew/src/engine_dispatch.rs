@@ -786,10 +786,14 @@ impl Start<'_> {
     /// (#3509) Decided under the residency lock then the endpoint's ([`Self::locks`]), so a start made in
     /// between is reused or refused `busy`. The residency lock is never held across a wait or past the spawn.
     fn server(&self, note: &mut dyn FnMut(Note, DispatchModelPayload)) -> Result<(EngineRecord, bool), NotResident> {
+        self.refuse_another_commands_held_server()?;
+        let files = server::files_to_load(self.spec);
         loop {
             let (machine_lock, endpoint_lock) = self.locks(note)?;
-            if let Some(done) = self.under(machine_lock, &endpoint_lock, note)? {
-                return Ok(done);
+            match self.under(machine_lock, &endpoint_lock, note)? {
+                Some((record, true)) => return Ok((server::with_loaded_files(self.dirs, record, files), true)),
+                Some(reused) => return Ok(reused),
+                None => {}
             }
         }
     }

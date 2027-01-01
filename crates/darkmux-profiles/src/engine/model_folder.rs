@@ -41,8 +41,15 @@ impl ServedModel {
 }
 
 impl ModelFolder {
-    pub fn is_unchanged(&self) -> bool {
+    /// Only while the Mac runs: a restart gives its disk another device number. Why: #1257.
+    fn is_unchanged(&self) -> bool {
         list(&self.path).as_ref() == Some(&self.files)
+    }
+
+    /// The folder's list now, when its files are the recorded ones by what outlasts a restart.
+    pub fn kept(&self) -> Option<Vec<ModelFile>> {
+        let lasting = |files: &[ModelFile]| files.iter().map(|f| ModelFile { device: 0, changed_ns: 0, ..f.clone() }).collect::<Vec<_>>();
+        list(&self.path).filter(|now| lasting(now) == lasting(&self.files))
     }
 
     /// The same names and sizes: a copy is other files.

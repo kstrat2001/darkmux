@@ -265,6 +265,37 @@ fn a_dispatch_starts_the_server_once_and_reuses_it_after() {
     assert!(again.is_empty(), "a resident model writes no model record: {again:?}");
 }
 
+/// Listed before the locks, so a slow folder holds up no other start; what changes in the wait is still seen. Why: #1257.
+#[test]
+#[serial_test::serial]
+fn files_changed_while_a_start_waits_for_its_lock_are_not_recorded_as_loaded() {
+    let r = rig();
+    let tf = Tensorfold::at(fake_tensorfold(r.dir.path(), "1.2.4", 2.0).to_string_lossy().into_owned());
+    let machine = FakeMachine { reclaimable: RefCell::new(Some(64 * GIB)), ..Default::default() };
+    let config = r.dir.path().join("model").join("config.json");
+    std::fs::create_dir(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "{}").unwrap();
+    let loaded_after = |in_the_wait: &dyn Fn()| {
+        let held = RefCell::new(server::try_endpoint_lock(&r.dirs, "tf").unwrap());
+        assert!(held.borrow().is_some());
+        let sleep = |span: Duration| {
+            in_the_wait();
+            held.borrow_mut().take();
+            real_sleep(span)
+        };
+        let t = target(config.parent().unwrap().to_str().unwrap(), free_port());
+        let ready = prepare_with(&t, &r.dirs, &tf, quick(), &machine, &Patience::new(&sleep, &never_stopped, None), &mut |_, _| {});
+        let ready = ready.unwrap_or_else(|_| panic!("started"));
+        assert!(ready.started && held.borrow().is_none());
+        assert_eq!(server::running(&r.dirs, "tf").as_ref(), Some(&ready.record), "what a later dispatch reads");
+        ready.record.model_files.clone()
+    };
+    let before = darkmux_profiles::engine::model_folder::list(config.parent().unwrap());
+    assert!(before.is_some());
+    assert_eq!(loaded_after(&|| {}), before);
+    assert_eq!(loaded_after(&|| std::fs::write(&config, "{ }").unwrap()), None);
+}
+
 #[test]
 #[serial_test::serial]
 fn an_unverified_release_is_engine_unavailable() {

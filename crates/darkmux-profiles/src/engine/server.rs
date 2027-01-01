@@ -363,8 +363,17 @@ pub fn ensure(
     held: Held<'_>,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Ensured, ServerError> {
+    let files = files_to_load(spec);
     let lock = endpoint_lock(dirs, &spec.endpoint)?;
-    ensure_locked(spec, dirs, bounds, held, progress, &lock)
+    Ok(match ensure_locked(spec, dirs, bounds, held, progress, &lock)? {
+        Ensured::Started(rec) => Ensured::Started(with_loaded_files(dirs, rec, files)),
+        reused => reused,
+    })
+}
+
+/// Asked before any lock is taken: a slow folder would hold up every other model's start. Why: #1257.
+pub fn files_to_load(spec: &ServerSpec) -> Option<Vec<ModelFile>> {
+    spec.model_dir.as_deref().and_then(model_folder::list)
 }
 
 /// Why `<stem>.server.lock` (flock locks per open file): #3458. Why a dispatch never waits on it: #3509.
@@ -423,7 +432,6 @@ pub fn ensure_watched(
         return Err(before_start(spec));
     }
     progress(Progress::Starting);
-    let files = spec.model_dir.as_deref().and_then(model_folder::list);
     let rec = spawn_and_record(spec, dirs).map_err(start_failed)?;
     progress(Progress::Spawned);
     wait_ready(spec, dirs, &rec, bounds, progress, watch).map_err(|fail| match fail {
@@ -437,12 +445,12 @@ pub fn ensure_watched(
             start_failed(detail)
         }
     })?;
-    Ok(Ensured::Started(with_loaded_files(dirs, rec, files)))
+    Ok(Ensured::Started(rec))
 }
 
-/// Recorded only when the folder is, now that the server answers, what it was before the start: what changed in
-/// between may or may not have been read. Why: #1257.
-fn with_loaded_files(dirs: &Dirs, rec: EngineRecord, before: Option<Vec<ModelFile>>) -> EngineRecord {
+/// Asked under the endpoint's lock, once the server answers. Recorded only when the folder is what it was `before` the
+/// start: what changed in between may or may not have been read. Why: #1257.
+pub fn with_loaded_files(dirs: &Dirs, rec: EngineRecord, before: Option<Vec<ModelFile>>) -> EngineRecord {
     let now = || rec.model_dir.as_deref().and_then(model_folder::list);
     let Some(files) = before.filter(|b| now().as_ref() == Some(b)) else { return rec };
     let listed = EngineRecord { model_files: Some(files), ..rec.clone() };

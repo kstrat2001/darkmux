@@ -492,7 +492,7 @@ of its id) and outcome, at most 200, so the site can leave out the ones it has. 
 | The run | Where the facts come from |
 |---|---|
 | On LM Studio | LM Studio's listing, read at the submit: version, quantization and the folder to hash. A version installed after the run, and a folder changed after it, are null. |
-| On Tensorfold or Flint | What the run recorded (`ran_with.served`). The weights hash is taken at the submit, from the recorded folder, when its files are still the recorded ones, down to the inode and the time it last changed; otherwise it is null. A server an older darkmux started gives only its version, until it is started again. |
+| On Tensorfold or Flint | What the run recorded (`ran_with.served`). The weights hash is taken at the submit, from the recorded folder, when its files still have the recorded names, sizes, inodes and modification times; otherwise it is null. A file written over in place after the run, with the same size and its old modification time put back to the nanosecond, is not noticed. A server an older darkmux started gives only its version, until it is started again. |
 | On Tensorfold or Flint, from a darkmux that recorded no engine | The engine and the model folder today's profile names, if no file in it is newer than the run. The version is null. With no such folder, the quantization and the weights are null. |
 | On an endpoint the run names that today's profiles don't have, or that is not a managed engine now | Nothing but what you type. |
 | On a `url` endpoint | Nothing but what you type: darkmux does not know its folder. |

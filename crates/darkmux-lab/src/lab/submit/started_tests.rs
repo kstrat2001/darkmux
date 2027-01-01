@@ -2,7 +2,7 @@ use super::super::ran::{READ_AT_SUBMIT, STATED};
 use super::super::tests::{bench, registry_of, Bench};
 use super::super::*;
 use darkmux_profiles::engine::flint::Rec;
-use darkmux_profiles::engine::model_folder::ModelFolder;
+use darkmux_profiles::engine::model_folder::{ModelFile, ModelFolder};
 use darkmux_types::ManagedBackend::{Flint, Lmstudio, Tensorfold};
 
 const VERSION: &str = "tensorfold-native 1.2.5";
@@ -26,7 +26,13 @@ const FOUR_BIT: &str = r#"{"quantization": {"bits": 4, "group_size": 64}}"#;
 const UNNAMED: &str = r#"{"quantization_config": {"quant_method": "modelopt"}}"#;
 
 fn recorded(dir: &Path, quant: Option<&str>) -> Value {
-    let folder = ModelFolder { path: dir.to_path_buf(), files: darkmux_profiles::engine::model_folder::list(dir).unwrap() };
+    recorded_as(dir, quant, |_| {})
+}
+
+/// As `dir` was at the run: today's files, each changed by `then`.
+fn recorded_as(dir: &Path, quant: Option<&str>, then: impl FnMut(&mut ModelFile)) -> Value {
+    let mut folder = ModelFolder { path: dir.to_path_buf(), files: darkmux_profiles::engine::model_folder::list(dir).unwrap() };
+    folder.files.iter_mut().for_each(then);
     json!({ "ran_with": { "engine": "tensorfold", "served": { "engine_version": VERSION, "quant": quant, "folder": folder } } })
 }
 
@@ -116,19 +122,40 @@ fn todays_folder_is_read_only_for_a_run_that_recorded_no_server() {
 }
 
 /// A hash takes a minute, and the files can change under it. Why: #1257.
+/// The disk's number is another one after each start of the Mac. Why: #1257.
+#[test]
+fn a_restart_of_the_mac_costs_a_run_no_hash() {
+    let b = bench();
+    let dir = folder(&b, "tf", FOUR_BIT);
+    let hash = |then: fn(&mut ModelFile)| {
+        let (run, _) = submit(&b, &b.machine(None), b.run("r", "darkmux:m1", recorded_as(&dir, None, then)), &Stated::default());
+        run["stack"]["weightsHash"].clone()
+    };
+    assert_eq!(hash(|f| f.device += 1), hash_of(&dir));
+    assert_eq!(hash(|f| f.changed_ns += 1), hash_of(&dir));
+    assert_eq!(hash(|f| f.modified_ns += 1), Value::Null);
+    assert_eq!(hash(|f| f.inode += 1), Value::Null);
+}
+
+/// The second run's files are hashed again, not given what was read while they changed. Why: #1257.
 #[test]
 fn files_changed_while_they_are_hashed_have_no_hash() {
     let b = bench();
     let dir = folder(&b, "tf", FOUR_BIT);
-    let run = b.run("r", "darkmux:m1", recorded(&dir, Some("4bit")));
-    let mut touched = false;
+    let runs = [b.run("r", "darkmux:m1", recorded(&dir, Some("4bit"))), b.run("s", "darkmux:m1", recorded(&dir, Some("4bit")))];
+    let weights = dir.join("model.safetensors");
+    let old = std::fs::metadata(&weights).unwrap().modified().unwrap();
+    let mut hashings = 0;
     let mut on_hashing = |said: &str| {
-        touched |= said.starts_with("Hashing");
-        std::fs::write(dir.join("model.safetensors"), "tf").unwrap();
+        hashings += usize::from(said.starts_with("Hashing"));
+        if hashings == 1 {
+            std::fs::write(&weights, "tf").unwrap();
+            std::fs::File::options().append(true).open(&weights).unwrap().set_modified(old).unwrap();
+        }
     };
-    let built = gather_on(&b.machine(None), &[run], &Stated::default(), &b.flows, &mut on_hashing).unwrap();
-    assert!(touched);
-    assert_eq!(facts(&built.bundle["runs"][0]), json!(["Tensorfold", VERSION, "4bit", false]));
+    let built = gather_on(&b.machine(None), &runs, &Stated::default(), &b.flows, &mut on_hashing).unwrap();
+    assert_eq!(facts(&built.bundle["runs"][0]), json!(["Tensorfold", VERSION, "4bit", false]), "only the change time tells");
+    assert_eq!((hashings, &built.bundle["runs"][1]["stack"]["weightsHash"]), (2, &hash_of(&dir)));
 }
 
 /// One run's weights never cost the others their submit. Why: #1257.
