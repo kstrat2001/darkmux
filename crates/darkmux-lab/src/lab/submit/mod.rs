@@ -1589,6 +1589,15 @@ impl Machine {
         Ok(served)
     }
 
+    /// With the facts of it that the submit read itself.
+    fn hardware_of(&self, input: &Input, stated: &Stated) -> (RunHardware, &'static [&'static str]) {
+        match ran::recorded_hardware(&input.manifest) {
+            Some(recorded) => (recorded, &[]),
+            None if stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine) => (self.here.clone(), &[]),
+            None => (self.here.clone(), &["machine"]),
+        }
+    }
+
     fn bundle_one(
         &self,
         input: &Input,
@@ -1600,9 +1609,7 @@ impl Machine {
         let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
-        let recorded = ran::recorded_hardware(&input.manifest);
-        let read_here = recorded.is_none() && stated.hardware != Some(darkmux_types::Hardware::SubmittingMachine);
-        let hardware = recorded.unwrap_or_else(|| self.here.clone());
+        let (hardware, read_at_submit) = self.hardware_of(input, stated);
         refuse_other_chip(&input.run_id, hardware.chip.as_deref())?;
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
@@ -1651,13 +1658,11 @@ impl Machine {
         run["passed"] = json!(input.passed());
         run[ran::ENDING] = ran::ending_json(&input.ending, !ran_with.is_null(), input.completed());
         run[ran::BROKEN_REPLIES] = json!((!ran_with.is_null()).then_some(input.broken_replies));
-        if input.broken_replies > 0 {
-            why.push(format!("the model server broke off {} of its replies, and the run went on", input.broken_replies));
-        }
+        why.extend((input.broken_replies > 0).then(|| format!("the model server broke off {} of its replies, and the run went on", input.broken_replies)));
         run[ran::RAN_WITH] = ran_with;
         run[ran::SERVED_MODELS] = json!(answered);
         run[ran::STATED] = json!(said_by_the_user(input, served, stated));
-        run[ran::READ_AT_SUBMIT] = json!(if read_here { vec!["machine"] } else { Vec::new() });
+        run[ran::READ_AT_SUBMIT] = json!(read_at_submit);
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
