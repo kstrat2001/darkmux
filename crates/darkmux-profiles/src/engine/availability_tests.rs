@@ -1037,6 +1037,23 @@ fn darkmuxs_flint_server_beside_recs_own_is_unavailable_not_resident() {
     assert!(a.reason.unwrap().contains("rec stop"));
 }
 
+/// Why: #3731. A dispatch is refused there, with darkmux's server still up on the old port.
+#[test]
+fn an_endpoint_moved_to_a_port_something_else_holds_is_port_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    rec_install(&dir.path().join("rec"), 1, &["flint-int4"]);
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let tf = tf_answer(facts("tensorfold-native 1.2.4", &[TF_MODEL]), &dir);
+    record_for(&tf.dirs, "tf", "tensorfold", serving("old"), vec!["old".into()]);
+    let flint = flint_answer(&dir, Ok("0.1.0"), Ok(None));
+    record_for(&flint.dirs, "fl", "flint", serving("old"), vec!["old".into()]);
+    for a in [tf.judge(&tf_model(port, "[]")), flint.judge(&flint_model(port))] {
+        assert_eq!((state(&a), code(&a)), (AvailabilityState::Unavailable, Some("port_in_use")), "{a:?}");
+    }
+    assert_eq!(tf.judge(&tf_model(free_port(), "[]")), Availability::startable(), "a free port is only a restart");
+}
+
 /// Why: #3453.
 #[test]
 fn darkmuxs_own_flint_server_is_not_recs() {
