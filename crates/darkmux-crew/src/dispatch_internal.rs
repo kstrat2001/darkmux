@@ -6504,9 +6504,9 @@ fn stop_session_emitter(session_emitter: Option<darkmux_flow::session_presence::
 }
 
 /// Why: #3772.
-fn killed_by(exit_code: i32, timed_out: bool, over_memory: bool) -> Option<darkmux_flow::payload::KilledBy> {
+fn killed_by(exit_code: i32, watchdog: Option<KillDisposition>, over_memory: bool) -> Option<darkmux_flow::payload::KilledBy> {
     use darkmux_flow::payload::KilledBy;
-    match (exit_code, timed_out, over_memory) {
+    match (exit_code, watchdog == Some(KillDisposition::Confirmed), over_memory) {
         (0, _, _) | (_, false, false) => None,
         (_, true, _) => Some(KilledBy::InactivityTimeout),
         (_, false, true) => Some(KilledBy::MemoryLimit),
@@ -6562,16 +6562,17 @@ fn collect_container_outcome(
     let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
     let timed_out = timeout_fired.load(Ordering::SeqCst);
-    let killed_by = killed_by(exit_code, timed_out, darkmux_sandbox::ended_for_memory(sandbox, &output.status, &stderr));
+    // (#2232) The watchdog is joined, so its answer is final and decides whether this may claim a kill.
+    let watchdog = timed_out.then(|| KillDisposition::from_code(kill_disposition.load(Ordering::SeqCst)));
+    let killed_by = killed_by(exit_code, watchdog, darkmux_sandbox::ended_for_memory(sandbox, &output.status, &stderr));
     // (#363) A structured timeout marker, so the harness can tell a watchdog kill from any non-zero exit.
-    if timed_out {
-        // (#2232) The watchdog is joined, so `kill_disposition` is final and decides whether this may claim a kill.
+    if let Some(kill) = watchdog {
         stderr = inactivity_timeout_stderr(
             sandbox,
             inactivity_secs,
             // (#2480) The same resolved pair the watchdog ran on, so the remedy names the knob that set it.
             inactivity_timeout_seconds_source,
-            KillDisposition::from_code(kill_disposition.load(Ordering::SeqCst)),
+            kill,
             &stderr,
         );
     }

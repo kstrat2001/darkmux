@@ -696,6 +696,24 @@ mod tests {
         assert!(says_name_taken(&handle, conflict), "a `docker create` says it with another exit code (#3971)");
     }
 
+    /// Why: #3772, #3999. A program can print the same words, or end with 137 by itself.
+    #[test]
+    fn a_sandbox_ended_for_its_memory_is_known_by_its_exit_and_last_words() {
+        use std::os::unix::process::ExitStatusExt;
+        let said = format!("out\n{}1 GiB of memory\n", seatbelt::STOPPED_FOR_MEMORY);
+        for (backend, code, stderr, want) in [
+            (BackendKind::Seatbelt, 137, said.clone(), true),
+            (BackendKind::Seatbelt, 1, said.clone(), false),
+            (BackendKind::Seatbelt, 137, format!("{said}more\n"), false),
+            (BackendKind::Seatbelt, 137, String::new(), false),
+            (BackendKind::Docker, 137, said.clone(), false),
+            (BackendKind::Landlock, 137, said.clone(), false),
+        ] {
+            let handle = SandboxHandle { backend, id: "s".into() };
+            assert_eq!(ended_for_memory(&handle, &std::process::ExitStatus::from_raw(code << 8), &stderr), want, "{backend:?} {code} {stderr:?}");
+        }
+    }
+
     /// Why: #3786. Neither a folder that cannot be made nor one that cannot be written is called a taken name.
     #[test]
     #[serial_test::serial]
