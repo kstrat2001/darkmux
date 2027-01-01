@@ -93,6 +93,10 @@ impl StepKind for ModsGateStepKind {
                 None => (None, no_command_reason.clone()),
                 Some(cmd) => gate_one_mod(m, cmd, workdir, &placement, kind),
             };
+            // A recorded skip is never gated again, so a gate a stop cut records nothing. Why: #3744.
+            if outcome.is_none() {
+                crate::step_stop::bail_if_stopped(&format!("step `{}`: mod `{}` was not gated", step.id, m.key))?;
+            }
             let res = mods::record_gate_with_source_root(&root, &m.key, outcome, skip_reason.as_deref(), resolved_source.as_deref(), tree_seen.as_deref())
                 .with_context(|| format!("step `{}`: recording the gate for mod `{}`", step.id, m.key))?;
             if res == mods::Materialized::Created {
@@ -1319,6 +1323,23 @@ mod tests {
         let rec = mods::load_at(mods_dir.path(), "mod-hang").unwrap().unwrap();
         assert!(rec.gate.is_none(), "a hung command says nothing about the kit: {rec:?}");
         assert_eq!(rec.gate_skipped_reason.as_deref(), Some("test_command exceeded 2s"));
+    }
+
+    /// Why: #3744.
+    #[test]
+    fn a_gate_a_stop_cut_ends_its_step_interrupted_and_leaves_the_mod_to_be_gated() {
+        darkmux_types::run_in_own_process!();
+        let mods_dir = TempDir::new().unwrap();
+        let _guard = ModsDirGuard::set(mods_dir.path());
+        let (_fixture, tree_root) = fixture_tree("wrong\n");
+        mods::materialize(mods_dir.path(), &a_mod_kit("mod-cut", "sess-a/1", &one_line_kit("wrong", "right"), Some("unified-diff"))).unwrap();
+        let config = json!({ "for_key": "sess-a/1", "gate_on_host": true, "test_command": "true", "workdir": tree_root.to_string_lossy() });
+        darkmux_types::interrupt::raise_for_test();
+        let run = ModsGateStepKind.run(&step(config), &task(), &BTreeMap::new(), &crate::step_kinds::StepRunCtx::for_test());
+        let said = run.unwrap_err().to_string();
+        assert!(said.contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL) && said.contains("mod `mod-cut` was not gated"), "{said}");
+        let rec = mods::load_at(mods_dir.path(), "mod-cut").unwrap().unwrap();
+        assert!(rec.gate.is_none() && rec.gate_skipped_reason.is_none(), "{rec:?}");
     }
 
     #[test]

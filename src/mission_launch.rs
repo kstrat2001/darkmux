@@ -814,6 +814,8 @@ pub fn launch(
     wait_for_late_signal_probe();
     graph_result = fail_if_interrupted(&mission_id, graph_result);
     if let Err(e) = graph_result {
+        // The steps of the phases it never entered. Why: #3744.
+        steps.append(&mut declared);
         // Explicit close with the real error text, which also disarms the finalize guard. Why: #1877, #2131.
         guard.close(|| {
             reconcile_and_finalize_on_error_with_loss(
@@ -2473,6 +2475,58 @@ fn not_measured_remedy(tool_ignore_lines: &[String], workdir: &str, mission_id: 
     out
 }
 
+/// Why `what` was cut off before it started, in a run no operator stopped. Why: #3744.
+fn never_reached(what: &str) -> String {
+    if !crate::launch_guard::wall_clock_exceeded() {
+        return format!("{what} did not run");
+    }
+    let bound = darkmux_types::config_access::mission_wall_clock_timeout_seconds();
+    format!("the run reached its wall-clock bound of {bound}s before {what} ran")
+}
+
+fn why_no_review(verify: &crew::types::Step, result: Option<Result<crate::phase_review::PhaseReviewOutput, String>>) -> String {
+    match result {
+        Some(Err(msg)) => msg,
+        _ if verify.status == NodeStatus::Error => "QA dispatch failed".to_string(),
+        _ => never_reached("the review"),
+    }
+}
+
+/// The coder finished and no review did: the gate holds for a person to review by hand.
+fn hold_without_a_review(
+    mission_id: &str,
+    handles: &CoderPhaseHandles,
+    verify: &crew::types::Step,
+    tokens_total: u64,
+    failed_verifiers: &[darkmux_trajectory::FailedExec],
+) {
+    let result = handles.verify_slot.lock().expect("mission.verify result mutex poisoned").take();
+    let why = why_no_review(verify, result);
+    println!("\n{}", style::header("▶ gate — QA unavailable, manual review required"));
+    println!("  {} {}", style::dim("why:     "), darkmux_types::user_files::escape_text(&why));
+    coder_phase::emit_step_result(
+        flow::Level::Warn,
+        &handles.session,
+        &handles.real_phase_id,
+        StepResultPayload {
+            error: Some(why),
+            total_tokens: Some(tokens_total),
+            ..StepResultPayload::new(&verify.id, "mission.verify")
+        },
+    );
+    coder_phase::print_unverified_banner(failed_verifiers);
+    println!("  {} {}", style::dim("worktree:"), handles.workdir.display());
+    println!("  {} {}", style::dim("branch:  "), style::accent(&handles.branch));
+    println!(
+        "\n{}",
+        style::warn(&format!(
+            "review the diff manually, ship the git work by hand (commit/push/PR), then \
+             finalize:  darkmux mission finalize {mission_id}   (or tear it down: \
+             darkmux mission abort {mission_id})"
+        ))
+    );
+}
+
 fn coder_phase_gate_outcome(
     mission_id: &str,
     handles: &CoderPhaseHandles,
@@ -2521,6 +2575,9 @@ fn coder_phase_gate_outcome(
     if steps[&coder_step_id].status == NodeStatus::Error {
         return Ok(1);
     }
+    if steps[&coder_step_id].status != NodeStatus::Complete {
+        bail!("{}", never_reached("the coder"));
+    }
 
     let coder_result = handles
         .coder_slot
@@ -2533,38 +2590,8 @@ fn coder_phase_gate_outcome(
         .unwrap_or_default();
     let tokens_total = coder_result.map(|r| r.tokens_total).unwrap_or(0);
 
-    if steps[&verify_step_id].status == NodeStatus::Error {
-        let verify_err = handles
-            .verify_slot
-            .lock()
-            .expect("mission.verify result mutex poisoned")
-            .take();
-        let err_text = match verify_err {
-            Some(Err(msg)) => msg,
-            _ => "QA dispatch failed".to_string(),
-        };
-        coder_phase::emit_step_result(
-            flow::Level::Warn,
-            session_id,
-            phase_id,
-            StepResultPayload {
-                error: Some(err_text.clone()),
-                total_tokens: Some(tokens_total),
-                ..StepResultPayload::new(&verify_step_id, "mission.verify")
-            },
-        );
-        println!("\n{}", style::header("▶ gate — QA unavailable, manual review required"));
-        coder_phase::print_unverified_banner(&failed_verifiers);
-        println!("  {} {}", style::dim("worktree:"), handles.workdir.display());
-        println!("  {} {}", style::dim("branch:  "), style::accent(&handles.branch));
-        println!(
-            "\n{}",
-            style::warn(&format!(
-                "review the diff manually, ship the git work by hand (commit/push/PR), then \
-                 finalize:  darkmux mission finalize {mission_id}   (or tear it down: \
-                 darkmux mission abort {mission_id})"
-            ))
-        );
+    if steps[&verify_step_id].status != NodeStatus::Complete {
+        hold_without_a_review(mission_id, handles, &steps[&verify_step_id], tokens_total, &failed_verifiers);
         return Ok(3);
     }
 
@@ -5235,6 +5262,31 @@ mod tests {
         let exit = coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).unwrap();
         assert_eq!(exit, 3, "QA-unavailable must exit 3, mirroring `mission run`"); // drift-guard:allow mission run — test names the retired verb whose exit code this preserves (#1469)
         assert_eq!(phase_status_on_disk("gate-test-mission", phase_id), PhaseStatus::Running);
+    }
+
+    /// Why: #3744.
+    #[test]
+    #[serial_test::serial]
+    fn a_coder_phase_the_bound_cut_names_the_bound_and_holds_at_the_gate_once_the_coder_finished() {
+        let _guard = LaunchTestGuard::new();
+        let _bound = BoundFired::new();
+        let phase_id = "gate-test-mission-build";
+        seed_running_instance("gate-test-mission", phase_id);
+        use NodeStatus::{Abandoned, Complete};
+        let outcome = |worktree, coder, verify| {
+            let (handles, steps) = scripted_gate_fixture(phase_id, worktree, coder, verify);
+            let registry = crew::step_kinds::StepKindRegistry::new();
+            coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).map_err(|e| e.to_string())
+        };
+        assert_eq!(outcome(Complete, Complete, Abandoned), Ok(3), "the coder's finished work waits for a person");
+        let bound = darkmux_types::config_access::mission_wall_clock_timeout_seconds();
+        for unstarted in [outcome(Complete, Abandoned, Abandoned), outcome(Abandoned, Abandoned, Abandoned)] {
+            assert_eq!(unstarted, Err(format!("the run reached its wall-clock bound of {bound}s before the coder ran")));
+        }
+        assert_eq!(why_no_review(&scripted_step("v", Abandoned), None), format!("the run reached its wall-clock bound of {bound}s before the review ran"));
+        assert_eq!(why_no_review(&scripted_step("v", NodeStatus::Error), None), "QA dispatch failed");
+        drop(_bound);
+        assert_eq!(why_no_review(&scripted_step("v", Abandoned), None), "the review did not run");
     }
 
     #[test]
