@@ -710,7 +710,6 @@ struct FlowMissionAgg {
     /// Its launch ended and left it Active, for a person to work or sign off. Why: #3760.
     left_active: bool,
     close: crate::run_lifecycle::CloseFold,
-    /// Any record but the asker's `dispatch.route`, which decides where a run goes and is none. Why: #4049.
     ran: bool,
     session_ids: Vec<String>,
     last_key: Option<u64>,
@@ -722,7 +721,7 @@ impl FlowMissionAgg {
     fn fold_record(&mut self, v: &serde_json::Value) {
         let ts = v.get("ts").and_then(|t| t.as_str()).unwrap_or("");
         self.last_key = self.last_key.max(record_receive_key(v));
-        self.ran |= darkmux_flow::reader::action_of(v) != Some(FlowAction::DispatchRoute);
+        self.ran |= is_of_a_run(v);
         if self.machine.is_none() {
             if let Some(m) = v.get("machine_id").and_then(|m| m.as_str()) {
                 if !m.is_empty() {
@@ -816,6 +815,11 @@ fn build_flow_mission_index(
     let window = ScanWindow::within_days(window_days);
     let local = LocalRecords::Walk { dir: flows_dir, cutoff: &window.cutoff_date };
     build_flow_indexes_in(&local, fleet, &window, None, &PeerClocks::default()).1
+}
+
+/// The asker's `dispatch.route` decides where a run goes: alone, it makes no mission. Why: #4049.
+pub(crate) fn is_of_a_run(v: &serde_json::Value) -> bool {
+    darkmux_flow::reader::action_of(v) != Some(FlowAction::DispatchRoute)
 }
 
 fn fold_mission_record(idx: &mut HashMap<String, FlowMissionAgg>, v: &serde_json::Value) {
