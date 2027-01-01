@@ -327,7 +327,7 @@ fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
 
     let b = bench();
     let run = b.run("r", "studio:8080", json!({ "served_model": "sk-ant-x", "ran_with": with_tools() }));
-    let (built, _) = b.gather(&b.machine(None), &[run], &Stated { engine: Some("rec".into()), ..Default::default() }).unwrap();
+    let (built, _) = b.gather(&b.machine(None), &[run], &Stated { engine: Some("rec".into()), hardware: Some(darkmux_types::Hardware::SubmittingMachine), ..Default::default() }).unwrap();
     let run = &built.bundle["runs"][0];
     assert_eq!((&run["stack"]["model"], &run["stack"]["servedModel"], &run["servedModels"]), (&Value::Null, &Value::Null, &Value::Null));
     assert!(!built.bundle.to_string().contains("studio:8080") && !built.bundle.to_string().contains("sk-ant"), "{}", built.bundle);

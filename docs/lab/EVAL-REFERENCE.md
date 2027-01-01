@@ -490,7 +490,8 @@ A run on an endpoint says which machine served it, so its numbers are read again
 
 `lab submit --hardware` corrects a run recorded before darkmux kept the value, or one that recorded the
 wrong one. It never overrides an LM Studio model or a provider's host, it never turns a run recorded as
-`unknown` into the submitting machine's, and it applies to every run of the submit.
+`unknown` into the submitting machine's, and it applies to every run of the submit. A run from before darkmux kept
+the value is refused without it when its profile no longer lists the model: nothing then says which machine served it.
 
 Every `dispatch`, `mission launch` and `lab run` refuses an endpoint whose host darkmux cannot read
 unambiguously (a percent-encoded host, a backslash, whitespace, or a non-ASCII character other than IDNA's
