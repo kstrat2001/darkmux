@@ -144,7 +144,8 @@ fn opens_a_quotation(line: &str, quote: char) -> bool {
 fn ends_a_quotation(line: &str) -> bool {
     let quoted = line.trim_end_matches('"');
     let after_text = quoted.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '!' | '?'));
-    after_text && line.matches('"').count() % 2 == 0
+    let open = line.matches('"').count() % 2 == 1;
+    after_text && !open
 }
 
 /// Whether `content` ends a thought whose opener never reached us: #3965.
