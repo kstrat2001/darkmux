@@ -114,9 +114,9 @@ const WATCH: &str = concat!(
     r#"sub over { my ($until, %gone) = (time + 3); while (1) { my %h = mine(); delete @h{keys %gone}; my $sum = 0; $sum += $_->[0] for values %h; return if $sum <= $cap; "#,
     r#"my $over = human($sum) . " of memory, over the $limit sandbox memory limit"; "#,
     r#"my @others = sort { $h{$b}[0] <=> $h{$a}[0] } grep { !$h{$_}[1] } keys %h; "#,
-    r#"if (!@others || time >= $until || grep { $_->[1] && $_->[0] > $cap } values %h) { note("stopped", "seatbelt: the job was stopped: its processes used $over (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g"); "#,
+    r#"if (!@others || time >= $until + 2 || grep { $_->[1] && $_->[0] > $cap } values %h) { note("stopped", "seatbelt: the job was stopped: its processes used $over (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g"); "#,
     r#"for (1 .. 200) { my %p = mine(); last unless %p; kill("KILL", keys %p); select(undef, undef, undef, 0.01) } exit 0 } "#,
-    r#"my $left = $sum; while ($left > $cap && @others) { my $p = shift @others; $left -= $h{$p}[0]; $gone{$p} = 1; "#,
+    r#"my ($left, $all) = ($sum, time >= $until); while (($all || $left > $cap) && @others) { my $p = shift @others; $left -= $h{$p}[0]; $gone{$p} = 1; "#,
     r#"note("limit", "$h{$p}[2] was stopped while it held " . human($h{$p}[0]) . ": all processes together used $over"); kill("KILL", $p) } select(undef, undef, undef, 0.02) } } "#,
     r#"while (getppid() == $l) { over(); select(undef, undef, undef, 1); }'"#
 );

@@ -132,7 +132,6 @@ pub(crate) fn layered(policy: &SandboxPolicy) -> Vec<(PathBuf, Access)> {
     mounts
 }
 
-/// 125, Docker's "could not make it".
 /// This host's sandboxes that may still run but whose launcher darkmux cannot show is its own: #3645, #3873.
 pub fn undecided_sandboxes() -> Vec<seatbelt::Undecided> {
     let seatbelt = SeatbeltBackend::available().then(seatbelt::undecided_sandboxes);
@@ -146,6 +145,7 @@ pub(crate) fn with_state_root<T>(root: &std::path::Path, plan: T) -> Result<T, B
     std::fs::create_dir_all(root).map_err(why).map(|()| plan)
 }
 
+/// 125, Docker's "could not make it".
 pub(crate) fn failing(message: &str) -> Command {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(r#"echo "$1" >&2; exit 125"#).arg("sh").arg(message);

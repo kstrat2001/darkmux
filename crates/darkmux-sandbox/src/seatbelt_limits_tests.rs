@@ -440,3 +440,50 @@ fn a_mount_through_links_is_given_each_link_and_nothing_else() {
         format!("(allow file-read-metadata {} {} {} {})\n", lit("dotfiles"), lit("local-bin"), lit("loop-a"), lit("loop-b")),
     );
 }
+
+/// Keeps ten children of 16 MiB each, forking another for each one stopped, for 12 seconds at most. Its size is a
+/// variable, or Perl builds the string once in the parent.
+const REFORK: &str = "my ($end, $mib, %kids) = (time + 12, 16); while (time < $end) { while (keys %kids < 10) { my $p = fork() // last; if (!$p) { my $x = q(a) x ($mib << 20); sleep 12; exit 0 } $kids{$p} = 1 } delete $kids{wait()} } print qq(outlived\\n);";
+
+/// Why: #3999. Stopping the largest never helps here, as the one that forks is small.
+#[test]
+#[serial_test::serial]
+fn a_command_that_starts_its_memory_again_is_stopped_and_its_sandbox_goes_on() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    let out = shell("darkmux-limits-refork", "64m", &format!("/usr/bin/perl -e '{REFORK}'; echo code $?"));
+    assert!(out.status.success(), "the sandbox ended with the command: {out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "code 137\n", "{out:?}");
+}
+
+/// Why: #3999. Stopping the others cannot help when the program itself keeps starting them.
+#[test]
+#[serial_test::serial]
+fn a_program_that_starts_its_memory_again_ends_with_its_sandbox() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    let (mut cmd, _) = SeatbeltBackend.run(&perl("darkmux-limits-program", Limits { memory: Some("64m".into()), pids: None }, REFORK));
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(137), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).trim_end().lines().last().unwrap_or_default().starts_with(STOPPED_FOR_MEMORY), "{out:?}");
+}
+
+/// Why: #3999. A program over the limit alone is ended at once, and no other process is blamed for it.
+#[test]
+#[serial_test::serial]
+fn a_program_over_the_limit_alone_is_not_blamed_on_its_children() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    let script = format!("if (!fork()) {{ sleep 6; exit 0 }} {HOLD_128_MIB}");
+    let (mut cmd, _) = SeatbeltBackend.run(&perl("darkmux-limits-alone", Limits { memory: Some("64m".into()), pids: None }, &script));
+    let out = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(137), "{out:?}");
+    assert!(stderr.contains(STOPPED_FOR_MEMORY) && !stderr.contains("was stopped while it held"), "{stderr}");
+}
