@@ -29,9 +29,11 @@
 # read-only scratch tree — this reaches PUBLIC repositories only, and no
 # token is read, injected, or inferred. What actually leaves this machine,
 # and where it goes: the diff (`diff_file`), the PR title/body as intent text
-# (`intent_file`), and that read-only materialized tree — all read as data,
-# NEVER EXECUTED (the runner configures no `test_command`, so `create-mods`'s
-# gate never runs a command against it either), and dispatched to the
+# (`intent_file`), and that read-only materialized tree. darkmux itself never
+# runs that tree: the job refuses to start when the runner's `review` config
+# sets a `test_command`, the setting that would (#3804). The reviewer model
+# has an `exec` tool, so a command it chooses can run there, inside the
+# sandbox `runtime.sandbox` names. All of it is dispatched to the
 # reviewer seat named by the runner's own `role_profiles.reviewer`. When that
 # seat is a hosted endpoint, the diff, intent text and the source excerpts
 # the reviewer reads go to that provider. `mod_seat_profile`, only when
@@ -94,9 +96,8 @@ jobs:
           # dispatch ref on every run.
           clean: false
         # Brings the review/posting script from this repo at the dispatch ref
-        # (main). The reviewed PR's code is never checked out — only its diff
-        # (and, inside the review dispatch, individual file contents via the
-        # API) are read — so untrusted PR code never lands on the runner.
+        # (main). The reviewed PR's code never lands in THIS tree. The dispatch
+        # below clones it into darkmux's own workspace, read-only (see the header).
 
       # (#2100 CONSIDER 5) Moved ABOVE the build step, deliberately: this
       # fetch needs only `gh`, no built binary, so it no longer has to wait
@@ -114,7 +115,7 @@ jobs:
       # is still silent — see the module doc on
       # `ci-review-cancellation-notice.py` and the runner-shutdown caveat
       # below for what remains genuinely uncovered.
-      - name: Fetch PR diff + head SHA (API only — no PR checkout, no code execution)
+      - name: Fetch PR diff + head SHA (API only)
         id: diff
         run: |
           set -euo pipefail
@@ -191,6 +192,21 @@ jobs:
           cargo build --release --locked
           echo "DARKMUX_BIN=$PWD/target/release/darkmux" >> "$GITHUB_ENV"
           "$PWD/target/release/darkmux" --version
+
+      # Why: #3804. `--param test_command` is never passed below, so only the runner's own config can set one.
+      - name: Refuse a review config that would run the PR's code
+        if: steps.diff.outputs.has_diff == 'true'
+        run: |
+          set -euo pipefail
+          CONFIG=$("$DARKMUX_BIN" mission config show review --json \
+            | jq -er 'if .source == "embedded" then "templates/builtin/mission-configs/review.json" else .manifest_path end')
+          SET=$(jq -r '[(.. | objects | .test_command? // empty),
+            (.inputs[]? | select(.name == "test_command") | .default // empty)]
+            | map(tostring | select(test("^\\s*(\\{\\{\\s*test_command\\s*\\}\\})?\\s*$") | not)) | join(", ")' "$CONFIG")
+          if [ -n "$SET" ]; then
+            echo "::error::$CONFIG sets test_command ($SET), which would run the reviewed PR's code on this machine. Remove test_command from that file, then run this workflow again."
+            exit 1
+          fi
 
       - name: Write PR intent (title + description — prompt assembly lives in the binary)
         if: steps.diff.outputs.has_diff == 'true'

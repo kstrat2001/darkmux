@@ -2,6 +2,6 @@
 
 /**
  * Marks that the run wrote a readable `scores.json`; it carries no fields
- * (its `role`/`mode`/`profile` were set only by the removed `lab eval`, #3036).
+ * (its `role`/`mode`/`profile` were set only by a verb removed in #3036).
  */
 export type LabScoresSummary = Record<string, never>;

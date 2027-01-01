@@ -9,8 +9,8 @@ Tracking: [#618](https://github.com/kstrat2001/darkmux/issues/618).
 
 ## Files
 
-- **`darkmux.rb`** — the formula. Pinned to the latest stable `1.x` release (url + sha256)
-  with a `head` block for `--HEAD` installs from main. `brew style`-clean.
+- **`darkmux.rb`** — the formula. Pinned to the latest stable release (url, sha256 and
+  `DARKMUX_COMMIT`) with a `head` block for `--HEAD` installs from main. `brew style`-clean.
 - **`darkmux-serve-wrapped`** — keychain-aware wrapper for
   `brew services start darkmux`. Reads `DARKMUX_REDIS_URL` from macOS
   Keychain at process-start so the password never lives in the launchd
@@ -38,36 +38,33 @@ gets pushed into the tap repo) live at `tap-bootstrap/` in this directory.
 ## Keeping the tap in sync with the main repo
 
 The source-of-truth formula is here at `packaging/homebrew/darkmux.rb`; the
-tap is downstream. Two paths:
+tap is downstream and PULLS it. Nothing in this repo writes to the tap, and the
+pull needs no stored credential: it reads a public file, and the tap's own
+`GITHUB_TOKEN` opens the PR.
 
-**A. Automated sync — the tap PULLS this file (`sync-from-upstream.yml` in `kstrat2001/homebrew-tap`)**
-(default; runs on every push to main that touches the formula):
-The workflow opens a PR in the tap repo with the updated formula. Requires
-a repository secret named `HOMEBREW_TAP_TOKEN`:
+**A. The tap's own workflow** (default): `sync-from-upstream.yml` in
+`kstrat2001/homebrew-tap` compares its formula with the one on this repo's
+`main` every 6 hours and opens a PR in the tap when they differ. To sync now
+instead of at the next poll, start it by hand, then merge the PR it opens:
 
-1. Create a fine-grained personal access token at
-   https://github.com/settings/personal-access-tokens — Resource owner:
-   your user; Repository access: `kstrat2001/homebrew-tap` only;
-   Permissions: `Contents: Read and write` + `Pull requests: Read and write`.
-2. Add it to this repo's secrets at
-   `Settings → Secrets and variables → Actions → New repository secret`
-   with name `HOMEBREW_TAP_TOKEN`.
-3. The workflow checks the secret on every run; if missing it logs a notice
-   and skips the sync. This means the workflow lands safely before the
-   secret is configured.
+```bash
+gh workflow run sync-from-upstream.yml --repo kstrat2001/homebrew-tap
+gh pr list --repo kstrat2001/homebrew-tap
+```
 
-Once configured, every change to `packaging/homebrew/darkmux.rb` on main
-auto-opens a PR in the tap repo. Review + merge there; operators pick up
-the new formula on their next `brew upgrade --HEAD darkmux`.
+After the merge, `brew upgrade darkmux` installs the new release. Check what the
+tap serves with `python3 scripts/verify-tap-pin.py --tag v<version>`.
 
-**B. Manual fallback** (when CI is down or the workflow is being edited):
+**B. Manual fallback** (when the workflow fails): copy the file and open a PR in
+the tap repo.
+
 ```bash
 cd /path/to/homebrew-tap           # or wherever you've cloned the tap
+git checkout -b sync-formula
 cp /path/to/darkmux-public/packaging/homebrew/darkmux.rb Formula/darkmux.rb
 git diff Formula/darkmux.rb            # sanity check
-git add Formula/darkmux.rb
-git commit -m "sync: formula pulled from darkmux@<sha>"
-git push
+git commit -am "sync: formula pulled from darkmux@<sha>"
+git push -u origin sync-formula && gh pr create --fill
 ```
 
 ## Future: bottling per release
@@ -107,8 +104,8 @@ caveat updates, etc.):
    brew services info darkmux         # confirm plist generated correctly
    /opt/homebrew/bin/darkmux --version
    ```
-3. Once verified, commit + push to the main repo. Then propagate to the tap
-   repo per the sync approach (manual or automated) chosen above.
+3. Once verified, merge the change to `main` in this repo. The tap picks it up as
+   described above.
 
 ## What this DOESN'T solve
 

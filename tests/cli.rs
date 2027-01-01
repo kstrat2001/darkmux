@@ -2518,7 +2518,7 @@ fn lab_doctor_warns_when_no_registry() {
     assert!(!output.status.success(), "doctor should exit non-zero on warnings");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("no registry found"), "got: {stdout}");
-    assert!(stdout.contains("lab-init.sh") || stdout.contains("dm lab fixture register"), "got: {stdout}");
+    assert!(stdout.contains("`darkmux lab fixture register "), "got: {stdout}");
 }
 
 #[test]
@@ -2567,7 +2567,7 @@ fn lab_doctor_warns_on_hash_drift() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("content drift"), "got: {stdout}");
     assert!(
-        stdout.contains("dm lab fixture register --force"),
+        stdout.contains("`darkmux lab fixture register --force"),
         "expected recovery hint: {stdout}"
     );
 }

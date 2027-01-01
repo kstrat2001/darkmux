@@ -11011,7 +11011,7 @@ fn load_error(e: darkmux_gestalt::HostError, model_key: &str, n_ctx: u32) -> any
         HostError::InsufficientResources { detail } => anyhow!(
             "darkmux: model `{model_key}` could not load at n_ctx={n_ctx} — insufficient RAM \
              ({detail}). Free resources, lower the profile's n_ctx, or evict a resident \
-             darkmux model (`darkmux machine eject`), then retry. (#1139)"
+             model darkmux loaded (`darkmux machine eject`), then retry. (#1139)"
         ),
         HostError::Timeout { phase, waited } => anyhow!(
             "darkmux: model `{model_key}` load did not finish within the bounded {phase} \

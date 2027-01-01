@@ -27,7 +27,7 @@ Usage:
 """
 import argparse, json, pathlib, random, shutil, subprocess, sys, tempfile, zlib
 from datetime import datetime, timedelta, timezone
-from lib_demo_env import without_retired_env
+from lib_demo_env import add_binary_flag, demo_binary, flow_schema, without_retired_env
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -619,7 +619,7 @@ def panel_env(home):
 DOCTOR_COLS = (40, 48, 64, 80, 100, 140, 200)
 
 
-def canned_doctor(home, cols=120):
+def canned_doctor(darkmux, home, cols=120):
     """`darkmux doctor` against the demo home, scrubbed.
 
     Run rather than written: doctor's output is dense, colored and changes
@@ -632,7 +632,7 @@ def canned_doctor(home, cols=120):
     try:
         env = panel_env(home)
         env["COLUMNS"] = str(cols)
-        p = subprocess.run(["darkmux", "doctor"], env=env,
+        p = subprocess.run([darkmux, "doctor"], env=env,
                            capture_output=True, text=True, timeout=120)
         text = p.stdout or ""
     except Exception as exc:                       # noqa: BLE001 - advisory
@@ -695,6 +695,30 @@ def clear_previous_world(home):
             shutil.rmtree(d)
 
 
+def binary_self_test():
+    """The demo is built by this checkout's version, and its schema is that binary's. Why: #3807."""
+    def fake(folder, version):
+        f = folder / "darkmux"
+        f.write_text('#!/bin/sh\ncase "$1" in --version) echo "darkmux %s (release abc1234)";; '
+                     '*) echo \'{"schema_version": "9.8.7"}\';; esac\n' % version)
+        f.chmod(0o755)
+        return str(f)
+
+    with tempfile.TemporaryDirectory() as t:
+        t = pathlib.Path(t)
+        (t / "Cargo.toml").write_text('[workspace]\nx = 1\n[package]\nname = "darkmux"\nversion = "1.2.3"\n')
+        right, want = fake(t, "1.2.3"), str(t / "target/release/darkmux")
+        assert demo_binary(right, t) == (right, "1.2.3")
+        assert flow_schema(right, {}) == "9.8.7"
+        for bad in (fake(t, "1.2.2"), str(t / "missing")):
+            try:
+                demo_binary(bad, t)
+            except SystemExit as e:
+                assert f"--darkmux {want}" in str(e), e
+            else:
+                raise AssertionError(f"{bad} is not this checkout's darkmux and must be refused")
+
+
 def self_test():
     """A rebuild clears its own world, and never one a link points at."""
     def world(home):
@@ -729,6 +753,7 @@ def self_test():
             other = "missions" if name == "flows" else "flows"
             assert (home / other / "old").exists(), f"nothing is deleted before {name} is refused"
         assert (t / "real" / "flows" / "old").exists() and (t / "real" / "missions" / "old").exists()
+    binary_self_test()
     print("build.py self-test: all checks passed")
 
 
@@ -739,7 +764,9 @@ def main():
     ap.add_argument("--now", help="anchor instant, e.g. 2026-08-26T14:30:00Z (default: real now)")
     ap.add_argument("--out", default=str(ROOT / "screenshots"))
     ap.add_argument("--seed", type=int, default=7, help="jitter seed; fixed so rebuilds are stable")
+    add_binary_flag(ap)
     a = ap.parse_args()
+    darkmux, version = demo_binary(a.darkmux, ROOT)
     random.seed(a.seed)
 
     now = (datetime.strptime(a.now, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -764,10 +791,6 @@ def main():
     clear_previous_world(home)
     for d in (home / "flows", home / "missions", fx / "machine", fx / "panel"):
         d.mkdir(parents=True, exist_ok=True)
-
-    version = subprocess.run(["darkmux", "--version"], capture_output=True, text=True
-                             ).stdout.split()[1] if True else "2.12.0"
-    schema = "1.20.0"
 
     # ---- flow records -----------------------------------------------------
     records, minted = [], []
@@ -852,6 +875,7 @@ def main():
         "internal": {"utility": {"id": "qwen3-4b-instruct-2507", "n_ctx": 32768}},
     }, indent=2) + "\n")
     (home / "audit").mkdir(exist_ok=True)
+    schema = flow_schema(darkmux, panel_env(home))
 
     # ---- demo lab-fixture registry -----------------------------------------
     # `lab fixture list` is a PASSTHROUGH panel (unlike `doctor`/`machine
@@ -860,14 +884,14 @@ def main():
     # registry at ..." (#2032). Run the real `register` verb rather than
     # hand-writing the registry file: it computes a real content hash via
     # `hash_sandbox_dir`, so this fixture's registry entry is exactly what an
-    # operator's own `dm lab fixture register` would produce, not a shape
+    # operator's own `darkmux lab fixture register` would produce, not a shape
     # this code merely believes is right. `demo-tiny-py` is a repo-owned
     # built-in fixture (`templates/builtin/lab-fixtures/demo-tiny-py`) —
     # public darkmux content, already used by `scripts/lab-init.sh` for the
     # SAME purpose on a real machine.
     demo_fixture_dir = ROOT / "templates" / "builtin" / "lab-fixtures" / "demo-tiny-py"
     reg = subprocess.run(
-        ["darkmux", "lab", "fixture", "register", str(demo_fixture_dir)],
+        [darkmux, "lab", "fixture", "register", str(demo_fixture_dir)],
         env=panel_env(home), capture_output=True, text=True)
     if reg.returncode != 0:
         print(f"  ! lab fixture register failed ({reg.stderr.strip()}); "
@@ -895,7 +919,7 @@ def main():
         panel_payload("machine-status", ["machine", "status"], ms, now_ms), indent=2))
     captured = []
     for cols in DOCTOR_COLS:
-        doc = canned_doctor(home, cols)
+        doc = canned_doctor(darkmux, home, cols)
         if doc:
             (fx / "panel" / f"doctor.{cols}.json").write_text(json.dumps(
                 panel_payload("doctor", ["doctor"], doc, now_ms, cols), indent=2))
@@ -944,7 +968,7 @@ def main():
     else:
         print(f"  missions   none imported yet — run ./import_mission.py <mission-id> "
               f"first")
-    print(f"\nnext:  ./serve.py")
+    print(f"\nnext:  ./serve.py --darkmux {darkmux}")
 
 
 if __name__ == "__main__":

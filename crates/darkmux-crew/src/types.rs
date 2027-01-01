@@ -247,7 +247,7 @@ pub struct Mission {
     pub finalized_ts: Option<u64>,
     /// (#815) The operator's VERBATIM intent (a config's `source_input` key) — the
     /// unabridged prose that was summarized into the
-    /// description + phase descriptions. `mission run` dispatches this
+    /// description + phase descriptions. The coder dispatch carries this
     /// alongside each phase's compiled description so exact strings and
     /// constraints survive the compiler's compression (the lost-in-
     /// translation seam from the 2026-06-12 dogfood). None on

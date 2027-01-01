@@ -899,6 +899,7 @@ pub(crate) fn read_reply_lines(
     use std::io::BufRead;
     let not_a_listener = |text: &str| {
         anyhow!(
+            // drift-guard:allow fleet — the noun "fleet listener", not a verb
             "{where_} answered HTTP {code} but not as a darkmux fleet listener (is `fleet.listener` \
              enabled on that machine, on the same port as here?): {}",
             sanitize_remote_text(&text.chars().take(200).collect::<String>())

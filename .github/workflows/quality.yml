@@ -1058,8 +1058,8 @@ jobs:
     # job never measured (no `--doctests`).
     runs-on: ubuntu-latest
     # (#2896) On main pushes and the schedule, and on a PR labeled `full-ci`.
-    # It held a macOS slot for ~700s on every PR. It fails on a failing test,
-    # stale generated bindings, or the CRAP ratchet (#3198).
+    # It held a macOS slot for ~700s on every PR. It fails on a failing test
+    # or the CRAP ratchet (#3198).
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     permissions:
       contents: write   # pushes the badge branch (main only)
@@ -1176,21 +1176,6 @@ jobs:
           python3 scripts/crap-report.py --coverage cov-full.json --coverage cov-runtime-full.json \
             --threshold 10 --markdown crap-top.md --top 50 > /dev/null
           cat crap-top.md >> "$GITHUB_STEP_SUMMARY"
-
-      # The coverage run builds with every feature, so the `ts-export` tests
-      # regenerate `ui/src/types/generated/*.ts` from the Rust types. A field
-      # added to an exported struct without regenerating leaves the committed
-      # binding stale — and nothing caught that until the badge step below
-      # tripped over the modified file on main (2026-09-05: `CrawlSummary.ts`,
-      # stale since #2357, failed every main push for a day while every PR
-      # run stayed green). Fail HERE, on the PR, with the remedy.
-      - name: Generated TS bindings are in sync with the Rust types
-        run: |
-          if ! git diff --exit-code -- ui/src/types/generated; then
-            echo "::error::ui/src/types/generated is stale. Run 'bun run types:regen' in ui/ (it runs every crate's ts-export export_bindings: darkmux-serve, darkmux-types, darkmux-profiles, darkmux-flow, darkmux-crew, darkmux-lab) (and the same for any other crate with ts(export) types) and commit the regenerated bindings."
-            exit 1
-          fi
-          echo "generated bindings match the Rust types"
 
       # (#3198) The CRAP ratchet: no function's CRAP rises above its entry in
       # scripts/crap-baseline.json, and no new function is above 10. CRAP

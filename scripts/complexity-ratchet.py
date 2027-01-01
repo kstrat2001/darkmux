@@ -35,17 +35,20 @@
 #   scripts/complexity-allowlist.json  deliberate exceptions, by hand:
 #       {"<key>": {"max": <= 25, "reason": "..."}}.
 #
-# It fails only when a function in neither file is above the limit, or one is above
-# its baseline or allowlist max. A gain never fails: a baseline entry whose
-# function fell, or is gone (split, renamed, deleted), passes with a notice
-# naming `--prune`, which lowers or drops it so the gain is kept.
+# It fails when a function in neither file is above the limit, when one is above
+# its baseline or allowlist max, and when a baseline entry is beaten: its function
+# fell, or is gone (split, renamed, deleted). A beaten entry would let the function
+# grow back to it, so the change that beat it lowers or drops it. The message names
+# `--prune`, which does that, and each line to edit by hand. Why: #3804.
 #
 # CRAP (`--crap <crap.json>`, Rust only, #3198): the same ratchet on
 #   CRAP = complexity^2 * (1 - line coverage)^3 + complexity,
 # read from the `crap-report.py --json` export of CI's coverage run (the
 # `crap-report` artifact of quality.yml's coverage job), never measured here.
 # No new function above CRAP 10, and no function's CRAP rises above its entry
-# in scripts/crap-baseline.json; `--prune` and `--init` work as above. A
+# in scripts/crap-baseline.json; `--prune` and `--init` work as above. A beaten
+# entry is a notice here, not a failure: coverage runs after the merge, so a
+# failure would turn main red for a change that made a function better. A
 # complexity-allowlist max applies to CRAP too (that function, fully tested).
 # A function with no coverage data (not built on the measuring platform) is
 # held at its baseline: never judged, never a gain, kept by prune. Keys carry
@@ -280,15 +283,33 @@ def judge(measured, baseline, allowlist, limit=LIMIT, metric="complexity"):
 
 def gains(measured, baseline, limit=LIMIT):
     """Every baseline entry its function has beaten (fell, or is gone), as
-    lines to print. A notice, never a failure: a PR that simplifies or splits
-    a function must not go red for it."""
+    lines to print, each with the edit that keeps the gain."""
     notes = []
     for key, was in sorted(baseline.items()):
         now = measured.get(key, 0)
         if now < was:
-            state = "is gone or at most the limit" if now <= limit else f"fell to {now}"
-            notes.append(f"{key}: baseline {was}, the function {state}")
+            fix = "the function is gone or at most the limit: remove its line" if now <= limit else f"now {now}: set it to {now}"
+            notes.append(f"{key}: baseline {was}, {fix}")
     return notes
+
+
+def verdict(lang, measured, baseline, allowlist):
+    """(passed, the lines to print) for the complexity ratchet."""
+    out = []
+    notes = gains(measured, baseline)
+    if notes:
+        out.append(f"complexity-ratchet ({lang}): {len(notes)} baseline entr{'y' if len(notes) == 1 else 'ies'} beaten. "
+                   "The code got simpler; keep it that way: run "
+                   f"`python3 scripts/complexity-ratchet.py --lang {lang} --prune` and commit scripts/complexity-baseline.json, "
+                   "or edit these lines in it:")
+        out += [f"  {n}" for n in notes]
+    problems = judge(measured, baseline, allowlist)
+    if problems:
+        out.append(f"complexity-ratchet ({lang}): {len(problems)} problem(s). Split a function by responsibility rather than raise a limit.")
+        out += [f"  {p}" for p in problems]
+    if not out:
+        out.append(f"complexity-ratchet ({lang}) passed: {len(measured)} functions measured, {len(baseline)} in the baseline")
+    return not (notes or problems), out
 
 
 def pruned(measured, baseline, limit=LIMIT):
@@ -501,14 +522,21 @@ def self_test():
     assert judge({"a::f": LIMIT + 1}, {}, {}), "a new function above the limit fails"
     assert not judge({"a::f": LIMIT}, {}, {}), "a new function at the limit passes"
     assert judge({"a::g": 21}, {"a::g": 20}, {}), "a rise above the baseline fails"
-    assert not judge({"a::g": 19}, {"a::g": 20}, {}), "a fall passes"
-    assert not judge({}, {"a::g": 20}, {}), "a gone function passes"
-    assert gains({"a::g": 19}, {"a::g": 20}) and gains({}, {"a::g": 20}), "a fall or a gone function is noted"
+    assert not judge({"a::g": 19}, {"a::g": 20}, {}), "a fall is no rise"
+    assert not judge({}, {"a::g": 20}, {}), "a gone function is no rise"
+    assert gains({"a::g": 19}, {"a::g": 20}) and gains({}, {"a::g": 20}), "a fall or a gone function is found"
     assert not gains({"a::g": 20}, {"a::g": 20}), "no gain, no note"
     assert not judge({"a::h": 22}, {}, {"a::h": {"max": 22, "reason": "a dispatch table"}}), "an allowlisted max passes"
     assert judge({"a::h": 23}, {}, {"a::h": {"max": 22, "reason": "x"}}), "above an allowlisted max fails"
     assert judge({}, {}, {"a::h": {"max": 30, "reason": "x"}}), "an allowlist max above the ceiling fails"
     assert judge({}, {}, {"a::h": {"max": 20}}), "an allowlist entry without a reason fails"
+    ok, out = verdict("rust", {"a::g": 19}, {"a::g": 20, "a::x": 30}, {})
+    said = "\n".join(out)
+    assert not ok, "a beaten baseline fails, so the function cannot grow back to it"
+    assert "--lang rust --prune" in said and "a::g: baseline 20, now 19: set it to 19" in said, said
+    assert "a::x: baseline 30, the function is gone or at most the limit: remove its line" in said, said
+    assert verdict("rust", {"a::g": 20}, {"a::g": 20}, {})[0], "a function at its baseline passes"
+    assert not verdict("rust", {"a::g": 21}, {"a::g": 20}, {})[0], "a rise fails"
     assert pruned({"a::g": 18, "a::k": LIMIT}, {"a::g": 20, "a::k": 30, "a::x": 40}) == {"a::g": 18}
     assert pruned({"a::g": 25}, {"a::g": 20}) == {"a::g": 20}, "prune never raises"
 
@@ -605,19 +633,10 @@ def main():
     if "--prune" in args:
         store(BASELINE, lang, pruned(measured, baseline))
         baseline = load(BASELINE, lang)
-    notes = gains(measured, baseline)
-    if notes:
-        print(f"complexity-ratchet ({lang}): {len(notes)} baseline entr{'y' if len(notes) == 1 else 'ies'} beaten; "
-              f"keep the gain with `python3 scripts/complexity-ratchet.py --lang {lang} --prune` and commit the baseline:")
-        for n in notes:
-            print(f"  {n}")
-    problems = judge(measured, baseline, allowlist)
-    if problems:
-        print(f"complexity-ratchet ({lang}): {len(problems)} problem(s). Split a function by responsibility rather than raise a limit.")
-        for p in problems:
-            print(f"  {p}")
+    passed, out = verdict(lang, measured, baseline, allowlist)
+    print("\n".join(out))
+    if not passed:
         sys.exit(1)
-    print(f"complexity-ratchet ({lang}) passed: {len(measured)} functions measured, {len(baseline)} in the baseline")
 
 
 if __name__ == "__main__":

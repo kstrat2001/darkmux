@@ -207,9 +207,26 @@ pub(crate) fn resolve_inputs(
     let mut collected = collect_inputs(input_file, params)?;
     refuse_undeclared_inputs(config, &collected)?;
     let operator_supplied: std::collections::BTreeSet<String> = collected.keys().cloned().collect();
+    for warning in launcher_owned_warnings(config, &operator_supplied) {
+        eprintln!("{}", style::warn(&warning));
+    }
+    collected.retain(|name, _| !launcher_owns(config, name));
     apply_input_defaults(config, &mut collected);
     refuse_bad_inputs(config, &collected)?;
     Ok(ResolvedInputs { collected, operator_supplied })
+}
+
+fn launcher_owns(config: &MissionConfig, name: &str) -> bool {
+    config.inputs.iter().any(|i| i.is_launcher_supplied() && i.name == name)
+}
+
+/// The launcher fills these whatever the operator passes. Why: #3809.
+fn launcher_owned_warnings(config: &MissionConfig, supplied: &std::collections::BTreeSet<String>) -> Vec<String> {
+    supplied
+        .iter()
+        .filter(|name| launcher_owns(config, name))
+        .map(|name| format!("input `{name}` is ignored: darkmux gives every launch its own id. Drop it from this command."))
+        .collect()
 }
 
 pub fn launch(
@@ -1370,8 +1387,7 @@ fn dry_run_inputs_section(config: &MissionConfig, collected: &BTreeMap<String, s
             serde_json::Value::String(s) => darkmux_types::user_files::escape_text(s),
             other => other.to_string(),
         };
-        let launcher_supplied = config.inputs.iter().any(|i| i.is_launcher_supplied() && i.name == *k);
-        let note = if launcher_supplied { " (example id: a real launch mints a fresh one)" } else { "" };
+        let note = if launcher_owns(config, k) { " (example id: a real launch mints a fresh one)" } else { "" };
         out.push_str(&format!("  {k} = {rendered}{note}\n"));
     }
     out
