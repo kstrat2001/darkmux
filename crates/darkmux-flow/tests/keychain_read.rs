@@ -133,6 +133,7 @@ fn run_short_command(dir: &Path, url: &str, records: usize, security: &str) {
         .env(COMMAND_URL, url)
         .env("DARKMUX_TEST_4022_RECORDS", records.to_string())
         .env("DARKMUX_FLOWS_DIR", dir.join("flows"))
+        .env("DARKMUX_HOME", dir.join("state"))
         .status()
         .unwrap();
     assert!(ended.success());
