@@ -5687,17 +5687,22 @@ S(("127.0.0.1", port), H).serve_forever()
         let env = |cfg: &DockerRunConfig| dispatch_policy_for(cfg, &SeatbeltBackend).env.into_iter().find(|(k, _)| k == "DARKMUX_RUNTIME_ENDPOINT_RELAYS").map(|(_, v)| v);
         let mut cfg = argv_config_with_base_url(Some("http://localhost:1234/v1".to_string()));
         for (wanted, kind) in [(false, BackendKind::Seatbelt), (true, BackendKind::Docker), (true, BackendKind::Landlock)] {
-            assert!(open_relays(&mut cfg, wanted, kind).unwrap().is_empty());
+            assert_eq!(open_relays(&mut cfg, wanted, kind).unwrap().given(), Default::default());
             assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).network, Network::Default, "{wanted} {kind:?}");
         }
-        assert!(open_relays(&mut cfg, true, BackendKind::Seatbelt).unwrap().is_empty(), "a server on this machine is dialed as it is");
+        assert_eq!(open_relays(&mut cfg, true, BackendKind::Seatbelt).unwrap().given(), Default::default(), "a server on this machine is dialed as it is");
         assert_eq!((dispatch_policy_for(&cfg, &SeatbeltBackend).network, env(&cfg)), (Network::ThisHost, None));
 
         cfg.remote_chat_url = Some("https://api.example.com/v1/chat/completions".to_string());
         let relays = open_relays(&mut cfg, true, BackendKind::Seatbelt).unwrap();
-        let [relay] = relays.as_slice() else { panic!("one endpoint, one relay") };
-        assert_eq!(env(&cfg), Some(format!("api.example.com:443={}", relay.port)));
-        assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).host_services, [relay.port]);
+        let given = relays.given();
+        let [(_, port)] = given.ports.as_slice() else { panic!("one endpoint, one relay") };
+        assert_eq!(env(&cfg), Some(format!("api.example.com:443={port}")));
+        let policy = dispatch_policy_for(&cfg, &SeatbeltBackend);
+        assert_eq!(policy.host_services, [*port]);
+        let notices = policy.mounts.iter().find(|m| Some(&m.host) == given.notices.as_ref()).expect("the runtime reads why an endpoint is down");
+        assert_eq!(notices.access, darkmux_sandbox::Access::ReadOnly);
+        assert!(policy.env.iter().any(|(k, v)| k == "DARKMUX_RUNTIME_ENDPOINT_NOTICES" && *v == darkmux_sandbox::SandboxBackend::place(&SeatbeltBackend, notices)));
 
         cfg.remote_chat_url = Some("https://api%2eexample.com/v1".to_string());
         let refused = open_relays(&mut cfg, true, BackendKind::Seatbelt).err().expect("a host darkmux cannot read").to_string();

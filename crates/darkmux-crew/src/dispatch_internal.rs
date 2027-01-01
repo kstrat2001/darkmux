@@ -1617,9 +1617,9 @@ pub struct DockerRunConfig {
     pub container_user: darkmux_platform::ContainerUser,
     /// (#3561) A host sandbox's managed runtimes, read-only; empty in a container, which keeps its image's.
     pub toolchain: darkmux_sandbox::toolchain::Toolchain,
-    /// (#3312) `(host:port, relay port)` of each endpoint elsewhere, for a run that reaches no other machine;
-    /// `None` is the default network.
-    pub endpoint_relays: Option<Vec<(String, u16)>>,
+    /// (#3312) The ways to each endpoint elsewhere, for a run that reaches no other machine; `None` is the default
+    /// network.
+    pub endpoint_relays: Option<crate::endpoint_relay::Given>,
 }
 
 /// (#3275) An override that does not parse refuses the dispatch, naming the setting, rather than falling back.
@@ -1670,6 +1670,11 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
         env.extend(cache_env);
     }
     env.extend(forwarded_env(config));
+    if let Some(dir) = config.endpoint_relays.as_ref().and_then(|g| g.notices.as_ref()) {
+        let mount = Mount { host: dir.clone(), at: "/darkmux-endpoints".to_string(), access: Access::ReadOnly };
+        env.push(("DARKMUX_RUNTIME_ENDPOINT_NOTICES".to_string(), backend.place(&mount)));
+        mounts.push(mount);
+    }
     // (#3112) A runtime that cannot assume its container paths is told them.
     if ws_at != mounts[0].at {
         env.push(("DARKMUX_RUNTIME_WORKSPACE".to_string(), ws_at));
@@ -1718,7 +1723,7 @@ fn endpoint_ports(config: &DockerRunConfig) -> Vec<u16> {
     let here = |url: &&str| host_is_this_machine(url, this_hosts_name().as_deref(), is_own_address);
     let named = dialed_urls(config).filter(here).filter_map(darkmux_types::endpoint::url_port);
     let default = (dials_model_server(config) && config.base_url_override.is_none()).then_some(RUNTIME_DEFAULT_MODEL_PORT);
-    let relays = config.endpoint_relays.iter().flatten().map(|(_, port)| *port);
+    let relays = config.endpoint_relays.iter().flat_map(|g| &g.ports).map(|(_, port)| *port);
     let mut ports: Vec<u16> = named.chain(default).chain(relays).collect();
     ports.sort_unstable();
     ports.dedup();
@@ -1761,12 +1766,12 @@ fn dialed_directly(ip: std::net::IpAddr) -> bool {
 }
 
 /// (#3312) Opened for an eval's run where the sandbox holds it to this machine, and held until the run ends.
-fn open_relays(config: &mut DockerRunConfig, wanted: bool, kind: darkmux_sandbox::BackendKind) -> Result<Vec<crate::endpoint_relay::EndpointRelay>> {
+fn open_relays(config: &mut DockerRunConfig, wanted: bool, kind: darkmux_sandbox::BackendKind) -> Result<crate::endpoint_relay::Relays> {
     if !wanted || !darkmux_sandbox::holds_this_host_only(kind) {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
-    let relays = endpoints_elsewhere(config)?.iter().map(|to| crate::endpoint_relay::EndpointRelay::start(to)).collect::<Result<Vec<_>>>()?;
-    config.endpoint_relays = Some(relays.iter().map(|r| (r.to.clone(), r.port)).collect());
+    let relays = crate::endpoint_relay::Relays::to(&endpoints_elsewhere(config)?)?;
+    config.endpoint_relays = Some(relays.given());
     Ok(relays)
 }
 
@@ -1984,7 +1989,7 @@ fn forwarded_env(config: &DockerRunConfig) -> Vec<(String, String)> {
         env.push(format!("DARKMUX_MAX_PAUSE_MS={max_pause_ms}"));
     }
 
-    let relays: Vec<String> = config.endpoint_relays.iter().flatten().map(|(to, port)| format!("{to}={port}")).collect();
+    let relays: Vec<String> = config.endpoint_relays.iter().flat_map(|g| &g.ports).map(|(to, port)| format!("{to}={port}")).collect();
     if !relays.is_empty() {
         env.push(format!("DARKMUX_RUNTIME_ENDPOINT_RELAYS={}", relays.join(",")));
     }
@@ -6184,7 +6189,7 @@ struct LaunchedContainer {
     inactivity_timeout_seconds: u64,
     inactivity_timeout_seconds_source: InactivityBudgetSource,
     /// (#3312) Dropped last: the runtime dials them until it ends.
-    _endpoint_relays: Vec<crate::endpoint_relay::EndpointRelay>,
+    _endpoint_relays: crate::endpoint_relay::Relays,
 }
 
 /// Spawned async so the trajectory tailer runs alongside and emits records mid-dispatch (#231).
@@ -6242,6 +6247,7 @@ fn launch_container(
     // (#2640) Wrapped at once: every path below that drops it un-waited
     // (an early `?`, a panic) still reaps the docker CLI.
     let (spawned, sandbox) = spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?;
+    endpoint_relays.launched_by(spawned.id());
     let mut child = ReapedChild(Some(spawned));
 
     // (#2131) Registered the moment the child exists, as a guard: several `?` returns follow, and a leaked

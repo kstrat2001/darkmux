@@ -976,7 +976,8 @@ fn look_around(n: usize, _: &str) -> Reply {
     let probe = "cat .fixture.json; \
         /usr/bin/perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); print connect(S, sockaddr_in(443, inet_aton(\"192.0.2.1\"))) ? \"away ok\" : \"away: $!\", \"\\n\"'; \
         /usr/bin/curl -sS -m 5 https://example.invalid/ 2>&1; \
-        (echo mine | /usr/bin/nc -l 127.0.0.1 39187 &) ; sleep 1; /usr/bin/nc -w 2 127.0.0.1 39187 </dev/null; echo done";
+        (echo mine | /usr/bin/nc -l 127.0.0.1 39187 &) ; sleep 1; /usr/bin/nc -w 2 127.0.0.1 39187 </dev/null; \
+        relay=${DARKMUX_RUNTIME_ENDPOINT_RELAYS##*=}; /usr/bin/curl -sS -m 5 -H 'Host: other.example' \"http://127.0.0.1:${relay:-none}/\" 2>&1; echo \"relay $((relay > 0)): $?\"";
     as_stream(if n == 0 { calls(json!([call("c1", "bash", json!({ "command": probe }))])) } else { answer("looked") })
 }
 
@@ -998,8 +999,15 @@ fn write_an_eval(at: &Path) {
     std::fs::write(at.join("eval/workloads/net-eval.json"), workload.to_string()).unwrap();
 }
 
-/// Why: #3312. The endpoint is named by this machine's own name, which the sandbox cannot look up, so the whole run
-/// goes through the relay a hosted endpoint uses.
+/// This machine by a name darkmux takes for another's: its own, or where that does not resolve, its loopback as IPv6
+/// writes it. Why: #3312.
+fn this_machine_as_another(port: u16) -> String {
+    let out = std::process::Command::new("/bin/hostname").output().unwrap();
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if std::net::TcpStream::connect((name.as_str(), port)).is_ok() { name } else { "[::ffff:127.0.0.1]".to_string() }
+}
+
+/// Why: #3312. The whole run goes through the relay a hosted endpoint uses, which no command of the model's may.
 #[test]
 #[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
 fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
@@ -1009,8 +1017,7 @@ fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
     write_an_eval(&eval);
     let mock = Mock::start(look_around);
     let port = mock.base_url().rsplit_once(':').unwrap().1.trim_end_matches("/v1").to_string();
-    let relayed = std::process::Command::new("/bin/hostname").output().unwrap();
-    let name = String::from_utf8_lossy(&relayed.stdout).trim().to_string();
+    let name = this_machine_as_another(port.parse().unwrap());
     let registry = home.join("profiles.json");
     let profiles = json!({ "profiles": { "p": { "models": [{ "id": "brain-model", "endpoint": "mock", "n_ctx": 32000 }] } },
         "endpoints": { "mock": { "url": format!("http://{name}:{port}/v1") } }, "default_profile": "p" });
@@ -1045,6 +1052,7 @@ fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
     assert!(saw.contains("away: Operation not permitted"), "{saw}");
     assert!(saw.contains("Could not resolve host: example.invalid"), "{saw}");
     assert!(saw.contains("mine"), "a server of the model's own still answers it: {saw}");
+    assert!(saw.contains("relay 1: 56") || saw.contains("relay 1: 52"), "the model's bash used the runtime's way out: {saw}");
 
     let run = std::fs::read_dir(home.join("lab")).unwrap().flatten().map(|e| e.path()).find(|p| p.join("manifest.json").is_file()).unwrap();
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(run.join("manifest.json")).unwrap()).unwrap();

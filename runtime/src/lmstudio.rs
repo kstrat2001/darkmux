@@ -495,8 +495,8 @@ fn send_capturing_error(
             ))
         }
         // ureq names the whole URL, credentials included: #3726.
-        Err(e) => {
-            let error = redact_urls_in(&e.to_string());
+        Err(ureq::Error::Transport(e)) => {
+            let error = crate::endpoint_relays::why_unreachable(&e).unwrap_or_else(|| redact_urls_in(&e.to_string()));
             Err(anyhow!("{phase} request transport failure: {error}"))
         }
     }
@@ -1251,7 +1251,7 @@ impl Iterator for TickingStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
 
@@ -2385,7 +2385,7 @@ mod tests {
     }
 
 
-    fn one_line_req() -> ChatRequest {
+    pub(crate) fn one_line_req() -> ChatRequest {
         ChatRequest {
             model: "m".into(),
             messages: vec![Message::user("hi")],
