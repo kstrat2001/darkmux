@@ -1369,20 +1369,19 @@ impl Input {
         self.ending.is_graded() && passed_from(&self.manifest)
     }
 
-    /// Every model its replies named; `None` when none did. Why: #3397.
-    fn answered(&self, why: &mut Vec<String>) -> Option<Vec<String>> {
+    /// Every model its replies named, a withheld one as `None`; nothing when none did. Why: #3397.
+    fn answered(&self, why: &mut Vec<String>) -> Option<Vec<Option<String>>> {
         let trajectory = std::fs::read_to_string(self.dir.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap_or_default();
         let mut names = crate::lab::manifest::served_models_in(&trajectory);
         names.extend(self.manifest.get("served_model").and_then(Value::as_str).map(str::to_string));
-        let names: BTreeSet<String> = names
-            .into_iter()
-            .filter_map(|n| model_name("servedModel", model_id_from(Some(&n)), why))
-            .collect();
+        let ids: BTreeSet<String> = names.iter().filter_map(|n| model_id_from(Some(n))).collect();
+        let mut names: Vec<Option<String>> = ids.into_iter().map(|n| model_name("servedModel", Some(n), why)).collect();
+        names.sort();
         if names.len() > 1 {
-            let list = names.iter().cloned().collect::<Vec<_>>().join(", ");
+            let list = names.iter().map(|n| n.as_deref().unwrap_or(ran::WITHHELD)).collect::<Vec<_>>().join(", ");
             why.push(format!("MORE THAN ONE MODEL answered this run: {list}"));
         }
-        (!names.is_empty()).then(|| names.into_iter().collect())
+        (!names.is_empty()).then_some(names)
     }
 
     fn completed(&self) -> bool {
@@ -1711,7 +1710,7 @@ impl Machine {
             gpu_cores: hardware.gpu_cores,
             model_id: hardware.model_id,
             hardware: served.hardware,
-            served_model: answered.as_ref().filter(|names| names.len() == 1).map(|names| names[0].clone()),
+            served_model: answered.as_ref().filter(|names| names.len() == 1).and_then(|names| names[0].clone()),
             effort: stack_string(
                 "effort",
                 input.manifest.get("effort").and_then(Value::as_str).map(str::to_string),

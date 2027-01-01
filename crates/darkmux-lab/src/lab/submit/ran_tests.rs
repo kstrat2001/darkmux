@@ -228,6 +228,15 @@ fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
     assert_eq!((&built.bundle["formatVersion"], &run["servedModels"]), (&json!(10), &json!(["m1", "other"])));
     assert_eq!(run["stack"]["servedModel"], Value::Null, "one name for it would be a guess");
     assert!(built.notes[0].contains("MORE THAN ONE MODEL answered this run: m1, other"), "{}", built.notes[0]);
+
+    let hidden = b.run("hidden", "darkmux:m1", json!({ "ran_with": with_tools() }));
+    for m in ["darkmux:m1", "studio:8080", "10.0.0.2"] {
+        b.records(&hidden, json!({"type": "model.completed", "seq": 1, "ts": b.start + 1, "finish_reason": "stop", "reported_model": m}));
+    }
+    let (built, _) = b.gather(&machine, &[hidden], &Stated::default()).unwrap();
+    let run = &built.bundle["runs"][0];
+    assert_eq!((&run["servedModels"], &run["stack"]["servedModel"]), (&json!([null, null, "m1"]), &Value::Null), "a withheld name is still a model that answered");
+    assert!(built.notes[0].contains("MORE THAN ONE MODEL answered this run: (withheld), (withheld), m1"), "{}", built.notes[0]);
 }
 
 /// Why: #3312.
@@ -329,7 +338,7 @@ fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
     let run = b.run("r", "studio:8080", json!({ "served_model": "sk-ant-x", "ran_with": with_tools() }));
     let (built, _) = b.gather(&b.machine(None), &[run], &Stated { engine: Some("rec".into()), hardware: Some(darkmux_types::Hardware::SubmittingMachine), ..Default::default() }).unwrap();
     let run = &built.bundle["runs"][0];
-    assert_eq!((&run["stack"]["model"], &run["stack"]["servedModel"], &run["servedModels"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert_eq!((&run["stack"]["model"], &run["stack"]["servedModel"], &run["servedModels"]), (&Value::Null, &Value::Null, &json!([null])));
     assert!(!built.bundle.to_string().contains("studio:8080") && !built.bundle.to_string().contains("sk-ant"), "{}", built.bundle);
     assert!(built.notes[0].contains("model withheld") && built.notes[0].contains("servedModel withheld"), "{}", built.notes[0]);
 }
