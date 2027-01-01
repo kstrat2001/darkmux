@@ -367,11 +367,53 @@ describe("useLiveTail", () => {
         unmount();
       });
 
+      // `sse.ts` opens a new stream when the tab shows again, and the old one reports no error.
+      it("a stream reopened without an error has a gap too", async () => {
+        const { es, reopensAt, unmount } = start(fails);
+        expect(await reopensAt("2026-08-09T12:00:00Z")).toBe("2026-08-09T10:30:00Z");
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:00:00Z", execution_id: "exec-5" })));
+        expect(await reopensAt("2026-08-09T12:05:00Z")).toBe("2026-08-09T10:30:00Z");
+        unmount();
+      });
+
+      it("an answer asked for before the drop closes nothing after it", async () => {
+        let held: (() => void)[] | null = [];
+        const respond = () => (held ? new Promise((done) => held!.push(() => done(answers()))) : fails());
+        const { es, reopensAt, unmount } = start(respond as unknown as Parameters<typeof makeFetchImpl>[0]);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20_000); // the backstop asks for the first of its two days
+        });
+        const [first] = held!;
+        expect(first).toBeDefined();
+        act(() => es.error());
+        // The second day is asked for and answered later still, after the stream is back and its own catch-up failed.
+        vi.setSystemTime(new Date("2026-08-09T12:00:00Z"));
+        await act(async () => {
+          first();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        const second = held![1];
+        held = null;
+        await reopensAt("2026-08-09T12:00:00Z");
+        await act(async () => {
+          second();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:00:00Z", execution_id: "exec-6" })));
+        expect(await reopensAt("2026-08-09T12:05:00Z")).toBe("2026-08-09T10:30:20Z");
+        unmount();
+      });
+
       it("one that was answered closes it", async () => {
         const { es, reopensAt, unmount } = start(answers);
         act(() => es.error());
         await reopensAt("2026-08-09T12:00:00Z");
-        expect(await reopensAt("2026-08-09T12:10:00Z")).toBe("2026-08-09T11:25:00Z");
+        vi.setSystemTime(new Date("2026-08-09T12:20:00Z"));
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:20:00Z", execution_id: "exec-7" })));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(await reopensAt("2026-08-09T12:25:00Z")).toBe("2026-08-09T11:50:00Z");
         unmount();
       });
     });

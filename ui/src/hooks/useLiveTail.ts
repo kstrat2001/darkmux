@@ -182,7 +182,6 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
 
     let cancelled = false;
     let tailDate = todayUTC();
-    let everOpened = false;
     let handle: FlowTailHandle | null = null;
     // (#2683) The silence watchdog's two pieces of state.
     //
@@ -206,16 +205,20 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
     // Nothing before `heardMs` is missing here; the stream moves it only while no gap is open. Why: #3773.
     let heardMs = Date.now();
     let gapOpen = false;
+    let opens = 0;
     const markHeard = () => {
       markContact();
       if (!gapOpen) heardMs = lastContactMs;
     };
     const runReconcile = (date: string, overlapMs: number) => {
-      const askedMs = Date.now();
+      const [askedMs, askedIn] = [Date.now(), opens];
       void reconcile(queryClient, date, doFetch, overlapMs, heardMs).then(({ contacted, complete }) => {
         if (cancelled) return;
         if (contacted) markContact();
-        if (complete) [heardMs, gapOpen] = [askedMs, !liveNow];
+        if (!complete) return;
+        heardMs = askedMs;
+        // Only an answer asked for on the stream now open reaches past its start.
+        if (askedIn === opens) gapOpen = false;
       });
     };
 
@@ -229,15 +232,18 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
           // (#1480 part 1) Self-heal on RECONNECT (not the initial connect)
           // — a reconnected EventSource tails from NOW, silently dropping
           // whatever was emitted during the gap. Reconcile pulls it back in.
-          if (everOpened) runReconcile(date, RECONCILE_OVERLAP_MS);
-          everOpened = true;
+          // A reopened tab reports no error for the stream it replaces. Why: #3773.
+          opens += 1;
+          if (opens === 1) return;
+          gapOpen = true;
+          runReconcile(date, RECONCILE_OVERLAP_MS);
         },
         onError: () => {
           if (cancelled) return;
           // (#1480 part 2) A drop is visible — never silently keep showing
           // stale "live" state over a dead stream.
           setStatus("reconnecting");
-          [liveNow, gapOpen] = [false, true];
+          liveNow = false;
         },
         // A message — even one that fails to parse — proves the stream is
         // carrying bytes right now.
@@ -282,7 +288,7 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
       // reconnect and forcing a second one on top of it would fight it.
       if (liveNow && Date.now() - lastContactMs >= LIVE_CONTACT_TIMEOUT_MS) {
         setStatus("reconnecting");
-        [liveNow, gapOpen] = [false, true];
+        liveNow = false;
         // Say it and MEAN it: `reconnecting` is a false label of its own if
         // nothing is actually reconnecting, and a half-open EventSource
         // never retries on its own. Tear it down and open a fresh one — a
