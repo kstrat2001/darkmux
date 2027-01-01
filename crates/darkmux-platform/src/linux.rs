@@ -86,9 +86,9 @@ impl Platform for LinuxPlatform {
         start_ticks_from_proc_stat(&read_to_string(&format!("/proc/{pid}/stat"))?)
     }
 
-    /// No reader yet: the residency ledger falls back to RSS here.
-    fn process_footprint(&self, _pid: u32) -> Option<u64> {
-        None
+    fn process_footprint(&self, pid: u32) -> Option<u64> {
+        let read = |file: &str| read_to_string(&format!("/proc/{pid}/{file}"));
+        footprint_from(read("smaps_rollup").as_deref(), read("status").as_deref())
     }
 
     /// Two processes see each other's pids only when this matches.
@@ -885,6 +885,14 @@ pub(crate) fn pressure_from_meminfo(meminfo: &str) -> Option<crate::MemoryPressu
         compressor_pct: None,
         compressor_segments_pct: None,
     })
+}
+
+/// Anonymous and shared memory: what ending the process adds to `MemAvailable`, which counts its file pages (a
+/// mapped model) already. `smaps_rollup` divides a page by the processes that share it; `status` does not: #3767.
+pub(crate) fn footprint_from(smaps_rollup: Option<&str>, status: Option<&str>) -> Option<u64> {
+    let kb = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse::<u64>().ok();
+    let held = |text: Option<&str>, anon: &str, shared: &str| Some((kb(text?, anon)? + kb(text?, shared)?) * 1024);
+    held(smaps_rollup, "Pss_Anon:", "Pss_Shmem:").or_else(|| held(status, "RssAnon:", "RssShmem:"))
 }
 
 /// `None` on a kernel that does not report it: `MemFree` would understate it.

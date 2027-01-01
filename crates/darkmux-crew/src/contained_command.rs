@@ -440,6 +440,29 @@ mod tests {
         }
     }
 
+    /// Why: #3999. A grader's suite keeps its report when one of its test processes goes over the limit.
+    #[test]
+    #[serial_test::serial]
+    fn a_suite_goes_on_after_one_of_its_tests_goes_over_the_memory_limit() {
+        if !darkmux_sandbox::SeatbeltBackend::available() {
+            return;
+        }
+        let (tree, state) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+        let vars = [(darkmux_types::config_access::SANDBOX_MEMORY_ENV, "64m".into()), (darkmux_sandbox::seatbelt::STATE_DIR_ENV, state.path().as_os_str().to_owned())];
+        let prev = vars.each_ref().map(|(k, v)| (*k, std::env::var_os(k), unsafe { std::env::set_var(k, v) }));
+        let command = "/usr/bin/perl -e 'my $x = q(a) x (128 * 1024 * 1024); sleep 20' && echo 'test 1 passed' > report || echo \"test 1 failed ($?)\" > report; echo 'test 2 passed' >> report; exit 1";
+        let suite = Run { runtimes: &crate::managed_toolchain::NONE_DECLARED, command, tree: tree.path(), workdir: "", mounts: &[], user: None, name_prefix: "darkmux-test", env: &[] };
+        let ran = run(&Placement::Container("unused".into(), darkmux_sandbox::BackendKind::Seatbelt), &suite, Duration::from_secs(30));
+        for (k, was, ()) in prev {
+            unsafe { was.map_or_else(|| std::env::remove_var(k), |v| std::env::set_var(k, v)) };
+        }
+        let Ok(Bounded::Finished { code, stderr, .. }) = ran else { panic!("{ran:?}") };
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, Some(1), "the suite's own exit: {stderr}");
+        assert_eq!(std::fs::read_to_string(tree.path().join("report")).unwrap(), "test 1 failed (137)\ntest 2 passed\n");
+        assert!(stderr.contains("perl was stopped while it held ") && stderr.contains("over the 64 MiB sandbox memory limit"), "{stderr}");
+    }
+
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| s.to_string()).collect()
     }

@@ -178,13 +178,15 @@ pub fn endpoint_port(address: &str) -> Option<u16> {
     authority.rsplit_once(':')?.1.parse().ok()
 }
 
+/// `None` when any part cannot be measured. Links are followed: #3731.
 pub fn weights_bytes(model_dir: &Path) -> Option<u64> {
     let total: u64 = std::fs::read_dir(model_dir)
         .ok()?
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
-        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
-        .sum();
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "safetensors"))
+        .map(|path| std::fs::metadata(path).ok().map(|m| m.len()))
+        .sum::<Option<u64>>()?;
     (total > 0).then_some(total)
 }
 
@@ -449,6 +451,19 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         Rec::at(bin.to_string_lossy().into_owned(), Some(data))
+    }
+
+    /// Why: #3731. The Hugging Face cache keeps weights as links.
+    #[test]
+    fn weights_kept_as_links_are_measured_as_what_they_link_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let (blob, model) = (dir.path().join("blob"), dir.path().join("model"));
+        std::fs::create_dir(&model).unwrap();
+        std::fs::File::create(&blob).unwrap().set_len(3_000_000_000).unwrap();
+        std::os::unix::fs::symlink(&blob, model.join("model.safetensors")).unwrap();
+        assert_eq!(weights_bytes(&model), Some(3_000_000_000));
+        std::os::unix::fs::symlink(dir.path().join("gone"), model.join("b.safetensors")).unwrap();
+        assert_eq!(weights_bytes(&model), None, "a part that cannot be measured is no figure, never a smaller one");
     }
 
     /// Why: #1135.

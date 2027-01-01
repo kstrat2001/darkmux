@@ -3120,7 +3120,7 @@ mod tests {
     fn flow_schema_version_is_pinned_so_a_bump_is_deliberate() {
         // Pins the schema version: a bump is a deliberate change here. History: CHANGELOG.md and
         // each bump's issue.
-        assert_eq!(FLOW_SCHEMA_VERSION, "2.10.0");
+        assert_eq!(FLOW_SCHEMA_VERSION, "2.11.0");
     }
 
     #[test]

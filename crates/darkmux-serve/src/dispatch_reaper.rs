@@ -67,13 +67,6 @@ pub(crate) fn undecided_lines(found: &[Undecided], said: &mut BTreeSet<String>) 
     found.iter().filter(|u| said.insert(u.name.clone())).map(|u| format!("darkmux serve: {}", u.remedy())).collect()
 }
 
-fn this_host_undecided_lines(said: &mut BTreeSet<String>) -> Vec<String> {
-    if !darkmux_sandbox::SeatbeltBackend::available() {
-        return Vec::new();
-    }
-    undecided_lines(&darkmux_sandbox::seatbelt::undecided_sandboxes(), said)
-}
-
 pub(crate) fn spawn(interval: Duration, stop_flag: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut docker_warned = false;
@@ -82,7 +75,7 @@ pub(crate) fn spawn(interval: Duration, stop_flag: Arc<AtomicBool>) -> std::thre
             for line in this_host_tick_lines(&mut docker_warned) {
                 eprintln!("{line}");
             }
-            for line in this_host_undecided_lines(&mut undecided_said) {
+            for line in undecided_lines(&darkmux_sandbox::undecided_sandboxes(), &mut undecided_said) {
                 eprintln!("{line}");
             }
             let mut slept = Duration::ZERO;
@@ -265,7 +258,7 @@ mod tests {
 
     #[test]
     fn an_undecided_sandbox_is_named_once_not_every_tick() {
-        let u = |name: &str| Undecided { name: name.into(), dir: std::path::PathBuf::from(format!("/s/{name}")), pid: Some(7) };
+        let u = |name: &str| Undecided { backend: darkmux_sandbox::BackendKind::Seatbelt, name: name.into(), dir: std::path::PathBuf::from(format!("/s/{name}")), pid: Some(7) };
         let mut said = BTreeSet::new();
         let first = undecided_lines(&[u("a")], &mut said);
         assert_eq!(first.len(), 1);

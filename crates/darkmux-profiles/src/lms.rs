@@ -372,8 +372,23 @@ fn runtime_installed_at(runtime: &str, backends_dir: &std::path::Path) -> Option
     })
 }
 
+/// Whether `name` is a variant whose size `ls --json`'s row does not state: the row's is the selected one's: #3729.
+fn is_unselected_variant(row: &serde_json::Value, name: &str) -> bool {
+    variant_keys(row).any(|v| v == name) && row.get("selectedVariant").and_then(|v| v.as_str()) != Some(name)
+}
+
+pub(crate) fn names_an_unselected_variant(rows: &[serde_json::Value], name: &str) -> bool {
+    find_row(rows, name).is_some_and(|row| is_unselected_variant(row, name))
+}
+
+/// The weights `lms load <name>` reads, for a `name` of `row`'s: #3729.
+pub(crate) fn size_as(row: &serde_json::Value, variants: &[serde_json::Value], name: &str) -> Option<u64> {
+    let stating = if is_unselected_variant(row, name) { variant_row(variants, Some(name))? } else { row };
+    stating.get("sizeBytes")?.as_u64()
+}
+
 /// Why: #3466.
-fn load_names_of(v: &serde_json::Value) -> Vec<String> {
+pub(crate) fn load_names_of(v: &serde_json::Value) -> Vec<String> {
     let path = v.get("path").and_then(|s| s.as_str()).map(str::to_string);
     let variants = v.get("variants").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string));
     path.into_iter().chain(variants).collect()
@@ -424,27 +439,36 @@ pub(crate) fn meta_from_json(v: &serde_json::Value) -> Option<ModelMeta> {
 pub enum LmStudioServer {
     Running,
     Off,
+    /// It runs on this port, and nothing listens on `lmstudio_url`'s: #3731.
+    OnPort(u16),
     /// No report: `lmstudio_url` is not this machine's, or `lms` gave no readable answer.
     Unknown,
 }
 
-pub(crate) fn parse_server_status(stdout: &str) -> LmStudioServer {
-    let running = serde_json::from_str::<serde_json::Value>(stdout.trim())
-        .ok()
-        .and_then(|v| v.get("running").and_then(serde_json::Value::as_bool));
-    match running {
-        Some(true) => LmStudioServer::Running,
-        Some(false) => LmStudioServer::Off,
-        None => LmStudioServer::Unknown,
+/// `unheard` says whether nothing listens on a port: something may forward `lmstudio_url`'s to LM Studio: #3731.
+pub(crate) fn parse_server_status(stdout: &str, url: &str, unheard: &dyn Fn(u16) -> bool) -> LmStudioServer {
+    let report = serde_json::from_str::<serde_json::Value>(stdout.trim()).unwrap_or_default();
+    let port = report.get("port").and_then(serde_json::Value::as_u64).and_then(|p| u16::try_from(p).ok());
+    let wanted = darkmux_types::endpoint::url_port(url);
+    match (report.get("running").and_then(serde_json::Value::as_bool), port) {
+        (Some(true), Some(on)) if wanted.is_some_and(|w| w != on && unheard(w)) => LmStudioServer::OnPort(on),
+        (Some(true), _) => LmStudioServer::Running,
+        (Some(false), _) => LmStudioServer::Off,
+        (None, _) => LmStudioServer::Unknown,
     }
 }
 
+/// Read from the machine's socket table, not by connecting; `false` when it cannot be read.
+fn nothing_listens_on(port: u16) -> bool {
+    darkmux_platform::current().tcp_port_listeners(port).is_some_and(|on| on.is_empty())
+}
+
 /// Never a connection to the server itself: a test's stand-in counts every connection.
-fn server_status() -> LmStudioServer {
+fn server_status(url: &str) -> LmStudioServer {
     let mut cmd = Command::new(lms_bin());
     cmd.args(["server", "status", "--json"]);
     match run_bounded(cmd, "server status", Deadline(DEFAULT_LIST_BOUND), StdoutMode::Capture) {
-        Ok(out) if out.status.success() => parse_server_status(&out.stdout),
+        Ok(out) if out.status.success() => parse_server_status(&out.stdout, url, &nothing_listens_on),
         _ => LmStudioServer::Unknown,
     }
 }
@@ -459,7 +483,8 @@ pub(crate) fn server_state_at(url: &str, status: &dyn Fn() -> LmStudioServer) ->
 }
 
 pub fn server_state() -> LmStudioServer {
-    server_state_at(&darkmux_types::config_access::lmstudio_url(), &server_status)
+    let url = darkmux_types::config_access::lmstudio_url();
+    server_state_at(&url, &|| server_status(&url))
 }
 
 pub(crate) fn server_start_args(url: &str) -> Vec<String> {
@@ -497,6 +522,41 @@ impl std::fmt::Display for ServerStartFailed {
 
 impl std::error::Error for ServerStartFailed {}
 
+/// Why a dispatch cannot reach LM Studio's server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerNotReady {
+    StartFailed(ServerStartFailed),
+    /// Never restarted on another port, which would cut off whoever uses it there: #3731.
+    OnPort(u16),
+}
+
+impl std::fmt::Display for ServerNotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerNotReady::StartFailed(failed) => failed.fmt(f),
+            ServerNotReady::OnPort(port) => f.write_str(&on_port_reason(*port)),
+        }
+    }
+}
+
+/// Why: #3731.
+pub(crate) fn on_port_reason(port: u16) -> String {
+    let (url, source) = darkmux_types::config_access::lmstudio_url_with_source();
+    on_port_text(&url, source, port)
+}
+
+fn on_port_text(url: &str, source: darkmux_types::config_access::Source, port: u16) -> String {
+    let set = if source == darkmux_types::config_access::Source::Env {
+        format!("Set {}=http://localhost:{port}", darkmux_types::config_access::LMSTUDIO_URL_ENV)
+    } else {
+        format!("Run `darkmux config set lmstudio_url http://localhost:{port}`")
+    };
+    format!(
+        "LM Studio's server runs on port {port}, and nothing listens at `lmstudio_url`, {url}. {set} \
+         (or change the server's port in LM Studio's Developer tab), then retry."
+    )
+}
+
 fn start_command(args: &[String]) -> String {
     format!("lms {}", args.join(" "))
 }
@@ -510,14 +570,15 @@ pub(crate) fn ensure_server_running_with(
     status: &dyn Fn() -> LmStudioServer,
     start: &dyn Fn(&[String]) -> Result<()>,
     failed: &std::sync::Mutex<Option<(String, ServerStartFailed)>>,
-) -> std::result::Result<ServerStart, ServerStartFailed> {
+) -> std::result::Result<ServerStart, ServerNotReady> {
     let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
-    if server_state_at(url, status) != LmStudioServer::Off {
+    let state = server_state_at(url, status);
+    if state != LmStudioServer::Off {
         *failed = None;
-        return Ok(ServerStart::NotNeeded);
+        return if let LmStudioServer::OnPort(port) = state { Err(ServerNotReady::OnPort(port)) } else { Ok(ServerStart::NotNeeded) };
     }
     if let Some((_, earlier)) = failed.as_ref().filter(|(at, _)| at == url) {
-        return Err(earlier.clone());
+        return Err(ServerNotReady::StartFailed(earlier.clone()));
     }
     let args = server_start_args(url);
     let command = start_command(&args);
@@ -532,7 +593,7 @@ pub(crate) fn ensure_server_running_with(
         Err(detail) => {
             let why = ServerStartFailed { command, detail };
             *failed = Some((url.to_string(), why.clone()));
-            Err(why)
+            Err(ServerNotReady::StartFailed(why))
         }
     }
 }
@@ -549,13 +610,9 @@ fn start_server(args: &[String]) -> Result<()> {
 }
 
 /// Why: #3578. Callers in one process are serialized.
-pub fn ensure_server_running() -> std::result::Result<ServerStart, ServerStartFailed> {
-    ensure_server_running_with(
-        &darkmux_types::config_access::lmstudio_url(),
-        &server_status,
-        &start_server,
-        &FAILED_START,
-    )
+pub fn ensure_server_running() -> std::result::Result<ServerStart, ServerNotReady> {
+    let url = darkmux_types::config_access::lmstudio_url();
+    ensure_server_running_with(&url, &|| server_status(&url), &start_server, &FAILED_START)
 }
 
 pub fn unload(identifier: &str) -> Result<()> {
@@ -1061,8 +1118,15 @@ mod tests {
     /// Why: #3578.
     #[test]
     fn server_status_reads_lms_json_and_nothing_else() {
-        use super::{parse_server_status, LmStudioServer::*};
-        assert_eq!(parse_server_status("{\"running\":true,\"port\":1234}\n"), Running);
+        use super::LmStudioServer::*;
+        let at = |url: &str, heard: bool| super::parse_server_status("{\"running\":true,\"port\":1234}\n", url, &|_| !heard);
+        let parse_server_status = |out: &str| super::parse_server_status(out, "http://localhost:5678", &|_| true);
+        for url in ["http://localhost:1234", "http://localhost"] {
+            assert_eq!(at(url, url.ends_with("host")), Running, "{url}");
+        }
+        assert_eq!(at("http://localhost:5678", false), OnPort(1234), "#3731: nothing answers where a request goes");
+        assert_eq!(at("http://localhost:5678", true), Running, "something there may forward to LM Studio");
+        assert_eq!(parse_server_status("{\"running\":true}"), Running, "no port stated");
         assert_eq!(parse_server_status("{\"running\":false}"), Off);
         for other in ["", "The server is not running.", "{\"port\":1234}", "{\"running\":\"no\"}", "[]"] {
             assert_eq!(parse_server_status(other), Unknown, "{other:?}");
@@ -1086,7 +1150,7 @@ mod tests {
             }
         }
 
-        fn run(&self, url: &str, start: anyhow::Result<()>) -> Result<super::ServerStart, super::ServerStartFailed> {
+        fn run(&self, url: &str, start: anyhow::Result<()>) -> Result<super::ServerStart, super::ServerNotReady> {
             let start = std::cell::RefCell::new(Some(start));
             super::ensure_server_running_with(
                 url,
@@ -1116,6 +1180,11 @@ mod tests {
             assert_eq!(here.run("http://localhost:1234", Ok(())), Ok(ServerStart::NotNeeded));
             assert!(here.started.borrow().is_empty(), "{report:?} starts nothing");
         }
+        let text = super::on_port_text("http://localhost:5678", darkmux_types::config_access::Source::Config, 1234);
+        assert!(text.contains("Run `darkmux config set lmstudio_url http://localhost:1234`"), "{text}");
+        let moved = Starts::new(&[OnPort(1234)]);
+        assert_eq!(moved.run("http://localhost:5678", Ok(())), Err(super::ServerNotReady::OnPort(1234)), "#3731");
+        assert!(moved.started.borrow().is_empty(), "the user's server is left where it is");
         let off = Starts::new(&[Off, Running]);
         let started = off.run("http://127.0.0.1:1234", Ok(())).unwrap();
         assert!(matches!(&started, ServerStart::Started { command, .. } if command == "lms server start --port 1234"), "{started:?}");
@@ -1126,16 +1195,17 @@ mod tests {
     /// Why: #3578.
     #[test]
     fn a_start_that_fails_names_the_command_and_is_not_repeated() {
-        use super::{LmStudioServer::*, ServerStart};
+        use super::{LmStudioServer::*, ServerNotReady, ServerStart};
         let refused = Starts::new(&[Off]);
         let e = refused.run("http://localhost:1234", Err(anyhow::anyhow!("`lms server start` failed: no"))).unwrap_err();
-        assert_eq!((e.command.as_str(), e.detail.as_str()), ("lms server start --port 1234", "`lms server start` failed: no"));
+        assert!(matches!(&e, ServerNotReady::StartFailed(f) if (f.command.as_str(), f.detail.as_str())
+            == ("lms server start --port 1234", "`lms server start` failed: no")), "{e:?}");
         assert!(e.to_string().contains("Run `lms server start --port 1234`"), "{e}");
         assert_eq!(refused.run("http://localhost:1234", Ok(())), Err(e.clone()), "the same failure, at once");
         assert_eq!(refused.started.borrow().len(), 1, "not started again");
         let never = Starts::new(&[Off]);
         let e = never.run("http://localhost:1234", Ok(())).unwrap_err();
-        assert!(e.detail.contains("still reports it off"), "{e}");
+        assert!(e.to_string().contains("still reports it off"), "{e}");
         assert_eq!(never.asked.get(), 2, "one check after the command returned, no polling");
         *never.reports.borrow_mut() = vec![Running];
         assert_eq!(never.run("http://localhost:1234", Ok(())), Ok(ServerStart::NotNeeded));

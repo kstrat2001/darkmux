@@ -5555,6 +5555,8 @@ S(("127.0.0.1", port), H).serve_forever()
         let seatbelt = dispatch_policy_for(&cfg, &SeatbeltBackend);
         assert_eq!(env(&seatbelt, "DARKMUX_RUNTIME_WORKSPACE"), Some(at("ws")));
         assert_eq!(env(&seatbelt, "DARKMUX_RUNTIME_OUT_DIR"), Some(at("out")));
+        let notice = env(&seatbelt, "DARKMUX_RUNTIME_MEMORY_NOTICE").expect("where the sandbox says what it stopped");
+        assert!(notice.ends_with(&format!("/{}/limit", cfg.container_name)), "{notice}");
         assert_eq!(env(&seatbelt, "CARGO_HOME"), Some(at("cache/cargo")));
         assert_eq!(seatbelt.entrypoint, Some(at("darkmux-runtime")));
         assert_eq!(prompt(&seatbelt), Some(at("out/.prompt.txt")));
@@ -5562,6 +5564,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let docker = dispatch_policy_for(&cfg, &DockerBackend);
         assert_eq!(env(&docker, "DARKMUX_RUNTIME_WORKSPACE"), None);
         assert_eq!(env(&docker, "DARKMUX_RUNTIME_OUT_DIR"), None);
+        assert_eq!(env(&docker, "DARKMUX_RUNTIME_MEMORY_NOTICE"), None, "the kernel says nothing");
         assert_eq!(env(&docker, "CARGO_HOME"), Some("/darkmux-cache/cargo".to_string()));
         assert_eq!(docker.entrypoint.as_deref(), Some("/darkmux-runtime"));
         assert_eq!(prompt(&docker).as_deref(), Some("/darkmux-out/.prompt.txt"));
@@ -21718,3 +21721,22 @@ mod hosted_key_tests;
 
 #[path = "single_shot_lease_tests.rs"]
 mod single_shot_lease_tests;
+
+/// Why: #3772. Only a confirmed kill is claimed (#2232), and nothing for a run that ended well.
+#[test]
+fn what_killed_a_run_is_named_only_when_darkmux_did_it() {
+    use darkmux_flow::payload::KilledBy::{InactivityTimeout, MemoryLimit};
+    for (exit, watchdog, over_memory, want) in [
+        (137, Some(KillDisposition::Confirmed), false, Some(InactivityTimeout)),
+        (137, Some(KillDisposition::Confirmed), true, Some(InactivityTimeout)),
+        (137, None, true, Some(MemoryLimit)),
+        (137, None, false, None),
+        (137, Some(KillDisposition::Absent), false, None),
+        (137, Some(KillDisposition::Unconfirmed), false, None),
+        (137, Some(KillDisposition::Absent), true, Some(MemoryLimit)),
+        (1, None, false, None),
+        (0, Some(KillDisposition::Confirmed), true, None),
+    ] {
+        assert_eq!(killed_by(exit, watchdog, over_memory), want, "{exit} {watchdog:?} {over_memory}");
+    }
+}

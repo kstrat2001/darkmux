@@ -1137,16 +1137,7 @@ pub fn gather_with_bin(lms_bin: &str) -> ModelLedger {
     let resident_keys: Vec<&str> = residents.iter().map(|r| r.model_key.as_str()).collect();
     let ls_rows = catalog_rows(lms_bin, &resident_keys, &mut messages);
 
-    let catalog: Vec<CatalogFact> = ls_rows
-        .iter()
-        .filter_map(|v| {
-            let model_key = v.get("modelKey").and_then(|s| s.as_str())?.to_string();
-            Some(CatalogFact {
-                model_key,
-                size_bytes: v.get("sizeBytes").and_then(|n| n.as_u64()),
-            })
-        })
-        .collect();
+    let catalog = crate::gestalt_host::catalog_facts(&ls_rows, &[]);
 
     // Arch facts: `config.json`, then the GGUF header, then the size estimate: #1820, #1819.
     let arch_reader = ArchFactsReader::from_ls_entries(&ls_rows);

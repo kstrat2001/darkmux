@@ -1699,6 +1699,29 @@ fn evicting_a_server_still_paging_in_ends_what_it_reserved() {
     assert!(ready.started && !server::alive(&o_rec), "evicted, and its 30 GiB no longer reserved against the 50 GiB free");
 }
 
+/// Why: #3731. First with no server on the endpoint, then with one on the port it declared before.
+#[test]
+#[serial_test::serial]
+fn a_start_whose_port_is_taken_evicts_nothing() {
+    let r = rig();
+    let tf = Tensorfold::at(fake_tensorfold(r.dir.path(), "1.2.4", 30.0).to_string_lossy().into_owned());
+    let roomy = FakeMachine { reclaimable: RefCell::new(Some(128 * GIB)), ..Default::default() };
+    let mut other = target("TensorFold/o", free_port());
+    other.endpoint.source = darkmux_types::endpoint::EndpointSource::Named("other".into());
+    let o_rec = prepare_in(&other, &r.dirs, &tf, quick(), &roomy, &mut |_, _| {}).unwrap().record.clone();
+    let frees = || Some(if server::alive(&o_rec) { 10 * GIB } else { 90 * GIB });
+    let machine = || LeasedLater { inner: FakeMachine { capacity: Some(128 * GIB), ..Default::default() }, reclaim: Some(&frees), first: Vec::new(), then: Vec::new(), reads: RefCell::new(0) };
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let start = |port: u16| prepare_in(&target("TensorFold/m", port), &r.dirs, &tf, quick(), &machine(), &mut |_, _| {});
+    assert_eq!(start(taken).err().map(|e| e.code), Some("port_in_use"));
+    assert!(server::alive(&o_rec), "an idle server was evicted for a start that cannot happen");
+    let m_rec = prepare_in(&target("TensorFold/m", free_port()), &r.dirs, &tf, quick(), &roomy, &mut |_, _| {}).unwrap().record.clone();
+    assert_eq!(start(taken).err().map(|e| e.code), Some("port_in_use"));
+    assert!(server::alive(&o_rec) && server::alive(&m_rec), "neither the idle server nor the one it would replace is stopped");
+    assert!(start(free_port()).unwrap().started && !server::alive(&o_rec), "a free port evicts as before");
+}
+
 #[test]
 #[serial_test::serial]
 fn a_start_interrupted_mid_start_still_reserves_while_its_server_loads() {
