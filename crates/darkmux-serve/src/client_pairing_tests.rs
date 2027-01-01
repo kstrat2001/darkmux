@@ -11758,9 +11758,6 @@ async fn a_project_role_is_reached_only_through_its_project() {
         let (code, v) = call(&h, post("/client/work", Some(&token), body.clone())).await;
         assert_eq!(code, 400, "{body}: {v}");
     }
-    let (code, v) = call(&h, post("/client/work", Some(&token), serde_json::json!({"project_role": "coder", "message": "hi", "workspace": "site"}))).await;
-    assert_eq!(code, 400, "a machine role's id is never a project's: {v}");
-    assert!(v["error"].as_str().unwrap().contains("its own id"), "{v}");
     let (code, v) = call(&h, post("/client/work", Some(&token), serde_json::json!({"role": "market-analyst", "message": "hi", "workspace": "site"}))).await;
     assert_ne!(code, 202, "a plain name never reaches a project's role: {v}");
     assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");

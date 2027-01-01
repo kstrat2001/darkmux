@@ -999,7 +999,10 @@ fn project_role_profile(
         anyhow::bail!("darkmux dispatch: a project role runs on the machine that holds its project, never on {machine}");
     }
     let project = darkmux_crew::project_roles::load(workdir, commit, role)?;
-    Ok(profile.or_else(|| darkmux_types::config_access::role_profile(&project.base)))
+    // Why: #4056. Never the binding of a machine role that shares the project role's id.
+    profile.or_else(|| darkmux_types::config_access::role_profile(&project.base)).map(Some).ok_or_else(|| {
+        anyhow::anyhow!("darkmux dispatch: {} has no profile bound to its base `{}`; pass --profile", project.display_name(), project.base)
+    })
 }
 
 fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {

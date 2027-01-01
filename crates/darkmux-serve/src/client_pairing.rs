@@ -2638,9 +2638,6 @@ fn admitted_role(state: &ClientServerState, req: &WorkBody, workdir: Option<&Pat
 /// Read from the work copy's `HEAD` commit, and run only in a version that was approved. Why: #4056.
 fn project_role(state: &ClientServerState, name: &str, dir: &Path, id: &str) -> Result<AdmittedRole, Refused> {
     let bad = |e: anyhow::Error| refuse(StatusCode::BAD_REQUEST, ClientCode::BadRequest, format!("{e:#}"));
-    if (state.role_known)(id).map_err(|e| Box::new(internal(anyhow!(e))))? {
-        return Err(bad(anyhow!(darkmux_crew::project_roles::taken(name, id))));
-    }
     let wc = work_copy_for(state, dir)
         .ok_or_else(|| refuse(StatusCode::CONFLICT, ClientCode::Conflict, "darkmux holds no repository for this workspace"))?;
     let head = git_line(&wc, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])

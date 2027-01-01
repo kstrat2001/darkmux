@@ -80,19 +80,8 @@ pub fn check_base_here(project: &str, id: &str, base: &str) -> Result<()> {
     check_base(found, &display_name(project, id))
 }
 
-/// A project role never shares an id with a machine's role: records, usage and bindings key on the id. Why: #4056.
-pub fn taken(project: &str, id: &str) -> String {
-    format!(
-        "project role `{}` has the id of a role on this machine; give the project's role its own id",
-        display_name(project, id)
-    )
-}
-
 pub fn resolve(project: &str, commit: &str, json: String, md: String, id: &str, roles: &[Role]) -> Result<ProjectRole> {
     let manifest = manifest(&json, id)?;
-    if roles.iter().any(|r| r.id == id) {
-        bail!("{}", taken(project, id));
-    }
     let Some(base) = roles.iter().find(|r| r.id == manifest.extends) else {
         bail!(
             "project role `{}` extends `{}`, which is not a role on this machine. A project role extends one of \
@@ -161,6 +150,10 @@ fn check_id(label: &str, id: &str) -> Result<()> {
     if !ok {
         bail!("{label} `{id}` is not an identifier: 1 to 128 of a-z, 0-9, - and _");
     }
+    // Why: #4056. Usage accounting files this id's calls as darkmux's own routing job.
+    if id == crate::loader::RADIO_ROUTER_ROLE_ID {
+        bail!("{label} `{id}` is the id darkmux keeps for its own radio routing; give the project's role another id");
+    }
     Ok(())
 }
 
@@ -188,7 +181,7 @@ mod tests {
         let got = resolve("desk", "c0", manifest_json(""), "You read prices.".into(), "market-analyst", &[base()]).unwrap();
         assert_eq!(got.role.id, "market-analyst");
         assert_eq!(got.role.description, "Reads the market");
-        assert_eq!((got.role.tool_palette.allow, got.role.tool_palette.deny), (base().tool_palette.allow, base().tool_palette.deny));
+        assert_eq!((&got.role.tool_palette.allow, &got.role.tool_palette.deny), (&base().tool_palette.allow, &base().tool_palette.deny));
         assert_eq!(got.role.role_family.as_deref(), Some("specialist"));
         assert_eq!((got.base.as_str(), got.md.as_str()), ("analyst", "You read prices."));
         assert_eq!(got.display_name(), "desk/market-analyst");
@@ -204,11 +197,13 @@ mod tests {
     }
 
     #[test]
-    fn a_project_role_with_a_machine_roles_id_is_refused() {
+    fn a_project_role_may_share_a_machine_roles_id_but_not_darkmuxs_own_jobs() {
         let mut same = base();
         same.id = "market-analyst".into();
-        let err = resolve("desk", "c0", manifest_json(""), String::new(), "market-analyst", &[base(), same]).unwrap_err().to_string();
-        assert!(err.contains("its own id") && err.contains("desk/market-analyst"), "{err}");
+        let got = resolve("desk", "c0", manifest_json(""), String::new(), "market-analyst", &[base(), same]).unwrap();
+        assert_eq!(got.display_name(), "desk/market-analyst", "namespaced by its project");
+        let err = check_id("project role", crate::loader::RADIO_ROUTER_ROLE_ID).unwrap_err().to_string();
+        assert!(err.contains("radio routing"), "{err}");
     }
 
     #[test]
