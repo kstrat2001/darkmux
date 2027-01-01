@@ -30,6 +30,9 @@ const RUN_KEYS: [&str; 8] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED, NE
 const REACHES: [&str; 2] = ["model-endpoint", "open"];
 const MAX_MODEL: usize = 200;
 const MAX_ARGS: usize = 64;
+/// As many as the site takes.
+const MAX_SEATS: usize = 16;
+const MAX_SERVED: usize = 20;
 const MAX_FLAG: usize = 60;
 /// Values that say how a server ran and can name nobody; any other word is withheld.
 const KNOWN_WORDS: [&str; 24] = [
@@ -347,6 +350,12 @@ impl Refusals {
                 (true, false) => self.errs.push(format!("runs[{i}].{key}: unknown key below format {RAN_SINCE}")),
                 (false, true) => self.errs.push(format!("runs[{i}].{key}: missing (use null when not recorded)")),
                 _ => {}
+            }
+        }
+        for (key, models, most) in [("ranWith.models", &run[RAN_WITH]["models"], MAX_SEATS), (SERVED_MODELS, &run[SERVED_MODELS], MAX_SERVED)] {
+            let n = models.as_array().map_or(0, Vec::len);
+            if n > most {
+                self.errs.push(format!("runs[{i}].{key}: {n} models, and the site takes at most {most}"));
             }
         }
     }

@@ -255,6 +255,29 @@ fn every_fact_of_the_engine_read_at_the_submit_says_so() {
     assert!(built.notes.iter().any(|n| n.contains("LM Studio does not list this model")), "{:?}", built.notes);
 }
 
+/// Why: #3395. As many as the site takes.
+#[test]
+fn a_run_that_names_more_models_than_the_site_takes_is_refused() {
+    let b = bench();
+    let run_of = |name: &str, seats: usize, answered: usize| {
+        let mut ran = with_tools();
+        ran["models"] = (0..seats).map(|i| json!({ "seat": "compactor", "model": format!("darkmux:c{i}"), "n_ctx": 1, "n_ctx_from": "profile" })).collect();
+        let run = b.run(name, "darkmux:m1", json!({ "ran_with": ran }));
+        for i in 0..answered {
+            // Every other one is a name that is withheld, which counts too.
+            let model = if i % 2 == 0 { format!("m{i}") } else { format!("studio:{}", 8000 + i) };
+            b.records(&run, json!({"type": "model.completed", "seq": i, "ts": b.start + 1, "finish_reason": "stop", "reported_model": model}));
+        }
+        b.gather(&b.machine(None), &[run], &Stated::default())
+    };
+    let (built, _) = run_of("most", 16, 20).unwrap();
+    assert_eq!(built.bundle["runs"][0][SERVED_MODELS].as_array().unwrap().len(), 20);
+    let e = run_of("seats", 17, 1).unwrap_err().to_string();
+    assert!(e.contains("runs[0].ranWith.models: 17 models, and the site takes at most 16"), "{e}");
+    let e = run_of("answers", 1, 21).unwrap_err().to_string();
+    assert!(e.contains("runs[0].servedModels: 21 models, and the site takes at most 20"), "{e}");
+}
+
 /// Why: #1257.
 #[test]
 fn a_typed_engine_that_is_not_the_one_the_run_recorded_is_refused() {
