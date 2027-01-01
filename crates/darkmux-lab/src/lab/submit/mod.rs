@@ -555,7 +555,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
         ran::NETWORK: ran::network_from(manifest),
-        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256"),
+        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256").filter(|v| v.as_str().is_some_and(ran::is_sha256)),
     })
 }
 
@@ -1363,7 +1363,7 @@ impl Input {
         names.extend(self.manifest.get("served_model").and_then(Value::as_str).map(str::to_string));
         let names: BTreeSet<String> = names
             .into_iter()
-            .filter_map(|n| stack_string("servedModel", model_id_from(Some(&n)), MAX_MODEL_NAME, why))
+            .filter_map(|n| model_name("servedModel", model_id_from(Some(&n)), why))
             .collect();
         if names.len() > 1 {
             let list = names.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -1690,7 +1690,7 @@ impl Machine {
             engine: engine.engine,
             engine_backend: engine.backend,
             engine_version: engine.version,
-            model: (!model_id.is_empty()).then(|| model_id.clone()),
+            model: model_name("model", (!model_id.is_empty()).then(|| model_id.clone()), &mut why),
             weights_hash,
             quant: engine.quant,
             context_length: recorded_n_ctx(&input.manifest, &mut why),
@@ -1780,6 +1780,23 @@ fn stack_string(key: &str, value: Option<String>, max: usize, why: &mut Vec<Stri
         why.push(format!("{key} is not in the form the site takes ({v})"));
     }
     ok.then_some(v)
+}
+
+/// An endpoint can name its model by its own address, or by a key. The value is not repeated to the terminal.
+/// Why: #3395.
+fn model_name(key: &str, value: Option<String>, why: &mut Vec<String>) -> Option<String> {
+    let value = value?;
+    if names_a_machine_or_key(&value) {
+        why.push(format!("{key} withheld: the model's name reads as an address or a key"));
+        return None;
+    }
+    stack_string(key, Some(value), MAX_MODEL_NAME, why)
+}
+
+fn names_a_machine_or_key(name: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let form = r"(?i)://|[a-z0-9-]:\d{2,5}(?:$|[^0-9a-z])|(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9.])|(?:^|[^a-z0-9])sk-";
+    RE.get_or_init(|| regex::Regex::new(form).expect("valid pattern")).is_match(name)
 }
 
 /// The window the model was served with, else the one a single call planned by. Why: #1257.

@@ -35,7 +35,7 @@ fn stats() -> Value {
     })
 }
 
-fn stack() -> Stack {
+pub(super) fn stack() -> Stack {
     Stack {
         chip: Some("Apple M5 Max".into()),
         ram_gb: Some(128),

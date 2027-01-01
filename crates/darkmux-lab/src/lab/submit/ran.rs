@@ -1,9 +1,11 @@
 //! Bundle format 10: what each run ran with, as its manifest recorded it then. Nothing here reads a profile, a
 //! config or this machine. Why: #3395, #1257, #3320.
 
-use super::{names_any, stack_string, Refusals};
+use super::{model_name, names_any, stack_string, Refusals};
 use crate::lab::ending::Ending;
 use crate::lab::ran_with::{CompactionRan, ModelRan, RanWith, RequestSent, RunHardware};
+use darkmux_types::config_enum::ConfigEnum;
+use darkmux_types::{config::DetectionPolicy, AssistantPrefill};
 use darkmux_flow::payload::{Knob, KnobSource, KnobValue, RuntimeBounds};
 use serde_json::{json, Value};
 
@@ -52,12 +54,12 @@ pub fn ran_with_from(manifest: &Value, names: &[String], why: &mut Vec<String>) 
     let request = ran.request.as_ref();
     json!({
         "models": ran.models.iter().map(|m| model_json(m, why)).collect::<Vec<_>>(),
-        "limits": limits_json(ran.limits.as_ref(), request, asked_by_workload),
-        "compaction": ran.compaction.as_ref().map(compaction_json),
-        "sampling": request.map(sampling_json),
+        "limits": limits_json(ran.limits.as_ref(), request, asked_by_workload, why),
+        "compaction": ran.compaction.as_ref().map(|c| compaction_json(c, why)),
+        "sampling": request.map(|r| sampling_json(r, why)),
         "engine": ran.engine,
         "engineArgs": ran.engine_args.as_deref().map(|a| engine_args_json(a, names, why)),
-        "systemSha256": ran.system_sha256,
+        "systemSha256": sha256_written("systemSha256", ran.system_sha256.as_deref(), why),
         "role": ran.role.as_ref().map(|r| role_json(r, why)),
     })
 }
@@ -84,14 +86,42 @@ fn word<T: serde::Serialize>(v: T) -> Value {
 fn model_json(m: &ModelRan, why: &mut Vec<String>) -> Value {
     json!({
         "seat": word(m.seat),
-        "model": stack_string("ranWith.models.model", super::model_id_from(Some(&m.model)), MAX_MODEL, why),
+        "model": model_name("ranWith.models.model", super::model_id_from(Some(&m.model)), why),
         "contextLength": m.n_ctx,
         "contextLengthFrom": m.n_ctx_from.map(word),
     })
 }
 
+/// A manifest is a file anybody can edit, and the site shows these as they are. Why: #3395.
+fn written<'a>(key: &str, value: Option<&'a str>, is_one: impl Fn(&str) -> bool, why: &mut Vec<String>) -> Option<&'a str> {
+    let value = value?;
+    if !is_one(value) {
+        why.push(format!("{key} withheld: what the run recorded is not one darkmux writes"));
+        return None;
+    }
+    Some(value)
+}
+
+pub(super) fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sha256_written<'a>(key: &str, value: Option<&'a str>, why: &mut Vec<String>) -> Option<&'a str> {
+    written(key, value, is_sha256, why)
+}
+
+fn degeneracy_json(policy: &Knob, why: &mut Vec<String>) -> Value {
+    let said = match &policy.value {
+        Some(KnobValue::Text(t)) => Some(t.as_str()),
+        Some(_) => Some(""),
+        None => None,
+    };
+    let known = written("limits.degeneracyPolicy", said, |p| DetectionPolicy::TOKENS.contains(&p), why);
+    if said.is_some() && known.is_none() { Value::Null } else { knob_json(policy) }
+}
+
 /// A `null` entry was not recorded; a `null` value inside one means no limit.
-fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, asked_by_workload: bool) -> Value {
+fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, asked_by_workload: bool, why: &mut Vec<String>) -> Value {
     let whole = |pick: fn(&RuntimeBounds) -> Option<&Knob>| bounds.and_then(pick).map_or(Value::Null, knob_json);
     json!({
         "replyTokens": reply_cap_json(bounds, request, asked_by_workload),
@@ -110,7 +140,7 @@ fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, as
         "callSeconds": request.and_then(|r| r.timeout_seconds).map(|s| limit(json!(s), json!("built-in"))),
         "turnDelayMs": whole(|b| b.turn_delay_ms.as_ref()),
         "feedbackInjection": whole(|b| b.feedback_injection.as_ref()),
-        "degeneracyPolicy": whole(|b| b.detection_degeneracy_policy.as_ref()),
+        "degeneracyPolicy": bounds.and_then(|b| b.detection_degeneracy_policy.as_ref()).map(|p| degeneracy_json(p, why)),
         "sandboxMemoryBytes": bounds.and_then(|b| b.sandbox_memory.as_ref()).map(memory_json),
     })
 }
@@ -159,29 +189,42 @@ fn reply_cap_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>,
     }
 }
 
-fn compaction_json(c: &CompactionRan) -> Value {
+fn compaction_json(c: &CompactionRan, why: &mut Vec<String>) -> Value {
+    let is_strategy = |s: &str| serde_json::from_value::<darkmux_types::CompactionStrategy>(json!(s)).is_ok();
     json!({
         "triggerTokens": c.trigger_tokens,
         "thresholdTokens": c.threshold_tokens,
         "thresholdRatio": c.threshold_ratio,
-        "strategy": c.strategy,
+        "strategy": written("compaction.strategy", Some(&c.strategy), is_strategy, why),
         "bailAfter": c.bail_after,
-        "customInstructionsSha256": c.custom_instructions_sha256,
+        "customInstructionsSha256": sha256_written("compaction.customInstructionsSha256", c.custom_instructions_sha256.as_deref(), why),
     })
 }
 
-/// A `null` was not in the request: the server used its own default.
-fn sampling_json(r: &RequestSent) -> Value {
-    json!({ "temperature": r.temperature, "reasoningEffort": r.reasoning_effort, "assistantPrefill": r.assistant_prefill })
+/// The profile's own word, sent as it is, so its form is all there is to check.
+fn is_effort(s: &str) -> bool {
+    s.len() <= super::MAX_EFFORT && s.starts_with(|c: char| c.is_ascii_lowercase()) && !s.starts_with("sk-")
+        && s.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+}
+
+/// A `null` was not in the request: the server used its own default. So an effort that is withheld says so.
+fn sampling_json(r: &RequestSent, why: &mut Vec<String>) -> Value {
+    let effort = written("sampling.reasoningEffort", r.reasoning_effort.as_deref(), is_effort, why);
+    let prefill = written("sampling.assistantPrefill", r.assistant_prefill.as_deref(), |p| AssistantPrefill::TOKENS.contains(&p), why);
+    json!({
+        "temperature": r.temperature,
+        "reasoningEffort": effort.or(r.reasoning_effort.as_ref().map(|_| WITHHELD)),
+        "assistantPrefill": prefill,
+    })
 }
 
 fn role_json(r: &darkmux_flow::payload::DispatchRoleInputs, why: &mut Vec<String>) -> Value {
     json!({
         "id": stack_string("ranWith.role.id", Some(r.id.clone()), MAX_MODEL, why),
         "source": word(r.source),
-        "jsonSha256": r.json_sha256,
-        "mdSha256": r.md_sha256,
-        "preambleSha256": r.preamble_sha256,
+        "jsonSha256": sha256_written("role.jsonSha256", Some(&r.json_sha256), why),
+        "mdSha256": sha256_written("role.mdSha256", Some(&r.md_sha256), why),
+        "preambleSha256": sha256_written("role.preambleSha256", r.preamble_sha256.as_deref(), why),
     })
 }
 
@@ -200,12 +243,34 @@ fn is_known_value(value: &str) -> bool {
     number.is_match(value) || KNOWN_WORDS.contains(&value.to_ascii_lowercase().as_str())
 }
 
-/// A flag whose value is a credential, which can be a number too.
+/// Flags whose value is a credential or names an account, which can be a number too.
+const SECRET_WORDS: [&str; 24] = [
+    "key", "apikey", "secret", "password", "passwd", "pass", "pwd", "pw", "passcode", "passphrase", "credential", "credentials",
+    "auth", "bearer", "pin", "access", "user", "username", "userid", "login", "account", "phone", "email", "clientid",
+];
+/// Flags whose value is a machine or an address.
+const HOST_WORDS: [&str; 18] = [
+    "host", "hostname", "hosts", "ip", "bind", "addr", "address", "listen", "server", "servers", "url", "uri", "endpoint", "proxy",
+    "peer", "peers", "rpc", "origin",
+];
+
+fn words_of(flag: &str) -> Vec<String> {
+    let flag = flag.trim_start_matches('-').to_ascii_lowercase().replace('_', "-").replace("client-id", "clientid");
+    flag.split('-').map(str::to_string).collect()
+}
+
 fn takes_a_secret(flag: &str) -> bool {
-    let flag = flag.trim_start_matches('-').to_ascii_lowercase().replace('_', "-");
-    let words: Vec<&str> = flag.split('-').collect();
-    words.iter().any(|w| matches!(*w, "key" | "apikey" | "secret" | "password" | "passwd" | "auth" | "bearer" | "pin"))
-        || words.last() == Some(&"token")
+    let words = words_of(flag);
+    words.iter().any(|w| SECRET_WORDS.contains(&w.as_str())) || words.last().is_some_and(|w| w == "token")
+}
+
+/// Part of an address reads as a decimal number (`10.0`).
+fn is_part_of_an_address(flag: &str, value: &str) -> bool {
+    value.contains('.') && words_of(flag).iter().any(|w| HOST_WORDS.contains(&w.as_str()))
+}
+
+fn is_private_to(flag: &str, value: &str) -> bool {
+    takes_a_secret(flag) || is_part_of_an_address(flag, value)
 }
 
 /// As given when nothing in it can name a person, a file or a secret. Why: #3395.
@@ -214,7 +279,7 @@ fn shareable_arg(arg: &str, names: &[String]) -> String {
     match arg.split_once('=') {
         _ if known(arg) => arg.to_string(),
         Some((flag, value)) if is_flag(flag) && known(flag) => {
-            format!("{flag}={}", if is_known_value(value) && !takes_a_secret(flag) { value } else { WITHHELD })
+            format!("{flag}={}", if is_known_value(value) && !is_private_to(flag, value) { value } else { WITHHELD })
         }
         _ => WITHHELD.to_string(),
     }
@@ -223,7 +288,7 @@ fn shareable_arg(arg: &str, names: &[String]) -> String {
 /// An allow-list, so what nobody thought of is withheld, and that it was is said.
 fn engine_args_json(args: &[String], names: &[String], why: &mut Vec<String>) -> Vec<String> {
     let flags_before = std::iter::once("").chain(args.iter().map(String::as_str));
-    let one = |(arg, before): (&String, &str)| match takes_a_secret(before) && before.starts_with('-') && !arg.starts_with("--") {
+    let one = |(arg, before): (&String, &str)| match before.starts_with('-') && !arg.starts_with("--") && is_private_to(before, arg) {
         true => WITHHELD.to_string(),
         false => shareable_arg(arg, names),
     };

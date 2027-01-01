@@ -291,6 +291,95 @@ fn only_flags_numbers_and_known_words_of_the_servers_arguments_leave() {
     assert_eq!(shareable_arg("--kains-build=4", &["kains".into()]), WITHHELD);
 }
 
+/// Why: #3395. A password, an account or an address can be a number.
+#[test]
+fn a_number_that_names_a_person_or_a_machine_is_withheld() {
+    let args = |list: &[&str]| engine_args_json(&list.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &[], &mut Vec::new());
+    for flag in [
+        "--pass", "--db-pwd", "--pw", "--passcode", "--passphrase", "--credential", "--credentials", "--user", "--login", "--account",
+        "--phone", "--client-id", "--client_id", "--clientid", "--access", "--ACCESS_ID",
+    ] {
+        assert_eq!(args(&[flag, "1234"]), [flag, WITHHELD], "{flag}");
+        assert_eq!(args(&[&format!("{flag}=1234")]), [format!("{flag}={WITHHELD}")], "{flag}");
+    }
+    for flag in ["--host", "--bind-address", "--listen", "--server", "--rpc", "--draft-url", "--peer", "--proxy", "--ip"] {
+        assert_eq!(args(&[flag, "192.168"]), [flag, WITHHELD], "{flag}");
+        assert_eq!(args(&[&format!("{flag}=10.0")]), [format!("{flag}={WITHHELD}")], "{flag}");
+    }
+    assert_eq!(args(&["--port", "8080", "--top-p", "0.95", "--passes", "3", "--host", "1"]), ["--port", "8080", "--top-p", "0.95", "--passes", "3", "--host", "1"]);
+}
+
+/// Why: #3395. An endpoint can name its model by where it is, or by the key it was asked with.
+#[test]
+fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
+    for name in ["studio:8080", "http://studio/m", "10.0.0.2", "m@10.0.0.2", "10.0.0.2/m", "sk-ant-api03-x", "org/SK-live-1", "m:65535/v1"] {
+        let mut ran = with_tools();
+        ran["models"][0]["model"] = json!(name);
+        let mut why = Vec::new();
+        assert_eq!(ran_with_from(&json!({ "ran_with": ran }), &[], &mut why)["models"][0]["model"], Value::Null, "{name}");
+        assert!(why.iter().any(|w| w.contains("ranWith.models.model withheld")) && !why.iter().any(|w| w.contains(name)), "{why:?}");
+    }
+    for name in ["qwen3:4b", "qwen3.6-35b-a3b", "claude-3-5-sonnet-20241022-v2:0", "task-1", "gemma-3.1.0", "org/model@4bit"] {
+        let mut ran = with_tools();
+        ran["models"][0]["model"] = json!(name);
+        assert_eq!(ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new())["models"][0]["model"], name);
+    }
+
+    let b = bench();
+    let run = b.run("r", "studio:8080", json!({ "served_model": "sk-ant-x", "ran_with": with_tools() }));
+    let (built, _) = b.gather(&b.machine(None), &[run], &Stated { engine: Some("rec".into()), ..Default::default() }).unwrap();
+    let run = &built.bundle["runs"][0];
+    assert_eq!((&run["stack"]["model"], &run["stack"]["servedModel"], &run["servedModels"]), (&Value::Null, &Value::Null, &Value::Null));
+    assert!(!built.bundle.to_string().contains("studio:8080") && !built.bundle.to_string().contains("sk-ant"), "{}", built.bundle);
+    assert!(built.notes[0].contains("model withheld") && built.notes[0].contains("servedModel withheld"), "{}", built.notes[0]);
+}
+
+/// Why: #3395. A manifest is a file anybody can edit, and the site shows these as they are.
+#[test]
+fn a_recorded_value_darkmux_never_writes_is_withheld() {
+    let sent = |at: &str, value: Value| {
+        let mut ran = with_tools();
+        ran["limits"]["detection_degeneracy_policy"] = knob(json!("conclude"), "config");
+        ran["compaction"]["custom_instructions_sha256"] = json!("3".repeat(64));
+        ran["request"]["reasoning_effort"] = json!("high");
+        *ran.pointer_mut(at).unwrap() = value;
+        let mut why = Vec::new();
+        let got = ran_with_from(&json!({ "ran_with": ran }), &[], &mut why);
+        (got, why.iter().any(|w| w.contains("is not one darkmux writes")))
+    };
+    for (at, key) in [
+        ("/system_sha256", "/systemSha256"),
+        ("/role/json_sha256", "/role/jsonSha256"),
+        ("/role/md_sha256", "/role/mdSha256"),
+        ("/role/preamble_sha256", "/role/preambleSha256"),
+        ("/compaction/custom_instructions_sha256", "/compaction/customInstructionsSha256"),
+    ] {
+        for bad in ["Kain".to_string(), "G".repeat(64), "A".repeat(64), "a".repeat(63)] {
+            let (got, said) = sent(at, json!(bad));
+            assert_eq!((got.pointer(key), said), (Some(&Value::Null), true), "{at} {bad}");
+        }
+        let (got, said) = sent(at, json!("a".repeat(64)));
+        assert_eq!((got.pointer(key), said), (Some(&json!("a".repeat(64))), false), "{at}");
+    }
+    for (at, key, good, withheld) in [
+        ("/compaction/strategy", "/compaction/strategy", "structured-slot", Value::Null),
+        ("/limits/detection_degeneracy_policy/value", "/limits/degeneracyPolicy", "warn", Value::Null),
+        ("/request/reasoning_effort", "/sampling/reasoningEffort", "xhigh", json!(WITHHELD)),
+        ("/request/assistant_prefill", "/sampling/assistantPrefill", "continues", Value::Null),
+    ] {
+        let (got, said) = sent(at, json!("kain's own"));
+        assert_eq!((got.pointer(key), said), (Some(&withheld), true), "{at}: a null effort would say none was sent");
+        let (got, said) = sent(at, json!(good));
+        let got = got.pointer(key).unwrap();
+        assert_eq!((got.get("value").unwrap_or(got), said), (&json!(good), false), "{at}");
+    }
+    assert_eq!(sent("/request/reasoning_effort", json!("sk-abc")).0["sampling"]["reasoningEffort"], WITHHELD);
+
+    let graded = |sha: &str| json!({ "verify": { "passed": true, "grade": { "grader_sha256": sha } } });
+    let of = |sha: &str| super::super::bundle_run("r", &graded(sha), &json!({}), &Default::default(), &crate::lab::submit::tests::stack(), &[])[GRADER].clone();
+    assert_eq!((of("Kain"), of(&"b".repeat(64))), (Value::Null, json!("b".repeat(64))));
+}
+
 /// Why: #3999. Landlock holds none, which is not the same as not recorded.
 #[test]
 fn a_sandbox_that_holds_no_memory_limit_says_so() {
