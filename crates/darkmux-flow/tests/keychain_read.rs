@@ -231,6 +231,7 @@ fn a_secret_that_is_not_text_is_named_and_not_used() {
             .env("PATH", path_with_security(dir.path(), &format!("echo '{wrote}' >&2")))
             .env("USER", "nobody")
             .env("DARKMUX_TEST_4026_READ", "1")
+            .env("DARKMUX_HOME", dir.path().join("state"))
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
