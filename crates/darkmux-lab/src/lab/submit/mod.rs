@@ -5,6 +5,7 @@ pub use darkmux_types::sha256;
 pub(crate) mod content;
 pub mod isolation;
 pub mod ran;
+mod started;
 pub mod unshared;
 pub mod upload;
 
@@ -1396,6 +1397,11 @@ impl Input {
         ran::recorded_ran_with(&self.manifest)?.engine
     }
 
+    /// What it recorded of the server darkmux started for its model. Why: #1257.
+    fn server(&self) -> Option<darkmux_profiles::engine::model_folder::ServedModel> {
+        ran::recorded_ran_with(&self.manifest)?.served
+    }
+
     fn model_id(&self) -> Option<String> {
         model_id_from(self.stats.get("model").and_then(Value::as_str))
     }
@@ -1477,15 +1483,9 @@ fn refuse_stated_version(stated: &Stated) -> Result<()> {
     Ok(())
 }
 
-/// Why: #1257. No run records its engine's version or its model's quantization, so there is none to hold them to.
-fn refuse_stated_engine(inputs: &[Input], stated: &Stated) -> Result<()> {
-    let Some(typed) = &stated.engine else { return Ok(()) };
-    let other = inputs.iter().filter_map(|i| Some((i, i.engine()?))).filter(|(_, recorded)| !names_engine(typed, *recorded));
-    let refused: Vec<String> = other
-        .map(|(i, recorded)| {
-            format!("{}: --engine {typed} contradicts what the run recorded: {} served it. Drop --engine, or submit this run apart", i.run_id, recorded.display())
-        })
-        .collect();
+/// Why: #1257.
+fn refuse_contradictions(inputs: &[Input], stated: &Stated) -> Result<()> {
+    let refused: Vec<String> = inputs.iter().flat_map(|i| started::contradictions(i, stated)).collect();
     if !refused.is_empty() {
         bail!("not submitted:\n  {}", refused.join("\n  "));
     }
@@ -1557,6 +1557,8 @@ pub struct Machine {
     /// Today's profiles, for a run that recorded nothing of who served it.
     pub registry: Option<darkmux_types::ProfileRegistry>,
     pub provenance: ProvenanceOf,
+    /// Where an engine darkmux starts finds a model now, for a run that did not record it. Why: #1257.
+    pub folder_of: started::FolderOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
     pub ledger: unshared::Ledger,
@@ -1633,6 +1635,7 @@ impl Machine {
             here: RunHardware::of(platform),
             registry: darkmux_profiles::profiles::load_registry_quiet(None).ok().map(|l| l.registry),
             provenance: Box::new(move |model| lmstudio.provenance(model).ok().flatten()),
+            folder_of: Box::new(started::folder_today),
             identifying: identifying_here(
                 platform.identifying_strings(),
                 std::env::var("USER").ok(),
@@ -1649,7 +1652,7 @@ impl Machine {
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
         refuse_stated_version(stated)?;
-        refuse_stated_engine(inputs, stated)?;
+        refuse_contradictions(inputs, stated)?;
         let mut served = Vec::new();
         let mut refused = Vec::new();
         for input in inputs {
@@ -1686,7 +1689,6 @@ impl Machine {
         caches: &mut Caches,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Value, String)> {
-        let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
         let hardware = ran::recorded_hardware(&input.manifest).unwrap_or_else(|| self.here.clone());
@@ -1701,16 +1703,12 @@ impl Machine {
         if let Some(p) = &served.provider {
             why.push(format!("hardware unknown: served by {p}"));
         }
-        let (provenance, weights_hash, weights_changed) = match served.provider {
-            Some(_) => (None, None, None),
+        let Facts { engine, weights_hash } = match &served.provider {
+            Some(p) => Facts { engine: EngineFields { engine: Some(p.clone()), ..Default::default() }, weights_hash: None },
             None => self.model_on_this_side(input, served, stated, caches, &model_id, &mut why, progress)?,
         };
         let ran_by = ran_by(&input.manifest, &mut why);
         let os = recorded_os(&input.manifest, &mut why);
-        let engine = match &served.provider {
-            Some(p) => EngineFields { engine: Some(p.clone()), ..Default::default() },
-            None => engine_of(input.engine(), stated, provenance.as_ref(), weights_changed, started, &mut why),
-        };
         let answered = input.answered(&mut why);
         let stack = Stack {
             chip: hardware.chip,
@@ -1749,17 +1747,15 @@ impl Machine {
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
-    /// Tensorfold and Flint are managed too, and LM Studio can list a model of the same name. Why: #1257.
-    fn lmstudio_facts(
+    fn lmstudio_listing(
         &self,
-        input: &Input,
         served: &ServedBy,
         stated: &Stated,
         caches: &mut Caches,
         model_id: &str,
         why: &mut Vec<String>,
     ) -> Option<darkmux_profiles::engine::ModelProvenance> {
-        if stated.engine.is_some() || input.engine().is_some_and(|e| e != darkmux_types::ManagedBackend::Lmstudio) {
+        if stated.engine.is_some() {
             return None;
         }
         let provenance = served.lmstudio.then(|| caches.provenance(&self.provenance, model_id)).flatten();
@@ -1769,7 +1765,7 @@ impl Machine {
         provenance
     }
 
-    /// Only a managed model's provenance is read (contract 1). Why: #3342.
+    /// Tensorfold and Flint are managed too, and LM Studio can list a model of the same name. Why: #1257.
     #[allow(clippy::too_many_arguments)]
     fn model_on_this_side(
         &self,
@@ -1780,8 +1776,31 @@ impl Machine {
         model_id: &str,
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
-    ) -> Result<(Option<darkmux_profiles::engine::ModelProvenance>, Option<String>, Option<u64>)> {
-        let provenance = self.lmstudio_facts(input, served, stated, caches, model_id, why);
+    ) -> Result<Facts> {
+        match self.server_of(input, served, stated) {
+            started::Server::Started(server) => self.started_facts(server, input, stated, caches, model_id, why, progress),
+            started::Server::LmStudio => self.lmstudio_facts(input, served, stated, caches, model_id, why, progress),
+            started::Server::Unplaced => {
+                why.push("the endpoint the run names is not in today's profiles, so its engine is unknown (pass --engine)".to_string());
+                let nowhere = ServedBy { lmstudio: false, ..served.clone() };
+                self.lmstudio_facts(input, &nowhere, stated, caches, model_id, why, progress)
+            }
+        }
+    }
+
+    /// Only a managed model's provenance is read (contract 1). Why: #3342.
+    #[allow(clippy::too_many_arguments)]
+    fn lmstudio_facts(
+        &self,
+        input: &Input,
+        served: &ServedBy,
+        stated: &Stated,
+        caches: &mut Caches,
+        model_id: &str,
+        why: &mut Vec<String>,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<Facts> {
+        let provenance = self.lmstudio_listing(served, stated, caches, model_id, why);
         let weights_path = stated.weights_dir.clone().or_else(|| provenance.as_ref().and_then(|p| p.weights_path.clone()));
         let (weights_hash, weights_changed) = match &weights_path {
             Some(path) => caches.weights(path, &input.run_id, model_id, input.started(), why, progress)?,
@@ -1790,7 +1809,7 @@ impl Machine {
                 (None, None)
             }
         };
-        Ok((provenance, weights_hash, weights_changed))
+        Ok(Facts { engine: engine_of(input.engine(), stated, provenance.as_ref(), weights_changed, input.started(), why), weights_hash })
     }
 }
 
@@ -1888,13 +1907,15 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
 /// The keys whose value this submit read off this machine, as the run recorded none and nobody typed it. Why: #1257.
 fn read_at_submit(input: &Input, served: &ServedBy, stated: &Stated, stack: &Stack) -> Vec<&'static str> {
     let machine = ran::recorded_hardware(&input.manifest).is_none() && stated.hardware != Some(darkmux_types::Hardware::SubmittingMachine);
-    let read_engine = stated.engine.is_none() && (served.provider.is_none() || served.as_of_now);
+    let engine = stated.engine.is_none() && input.engine().is_none() && (served.provider.is_none() || served.as_of_now);
+    let recorded = input.server().unwrap_or_default();
+    let read = |typed: &Option<String>, recorded: &Option<String>, sent: &Option<String>| typed.is_none() && recorded.is_none() && sent.is_some();
     [
         ("machine", machine),
-        ("engine", read_engine && stack.engine.is_some() && input.engine().is_none()),
-        ("engineBackend", read_engine && stack.engine_backend.is_some()),
-        ("engineVersion", read_engine && stack.engine_version.is_some()),
-        ("quant", read_engine && stack.quant.is_some()),
+        ("engine", engine && stack.engine.is_some()),
+        ("engineBackend", read(&stated.engine_backend, &None, &stack.engine_backend)),
+        ("engineVersion", read(&stated.engine_version, &recorded.engine_version, &stack.engine_version)),
+        ("quant", read(&stated.quant, &recorded.quant, &stack.quant)),
         ("weightsHash", stated.weights_dir.is_none() && stack.weights_hash.is_some()),
     ]
     .into_iter()
@@ -1918,6 +1939,11 @@ fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> Str
         stack.unreported().join(", "),
         if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) }
     )
+}
+
+struct Facts {
+    engine: EngineFields,
+    weights_hash: Option<String>,
 }
 
 #[derive(Default)]
@@ -1971,6 +1997,15 @@ impl Caches {
         self.provenance.entry(model_id.to_string()).or_insert_with(|| of(model_id)).clone()
     }
 
+    /// The hash and the newest file's modification time.
+    fn hashed(&mut self, path: &Path, run_id: &str, model_id: &str, progress: &mut dyn FnMut(&str)) -> Result<(Option<String>, Option<u64>)> {
+        if !self.weights.contains_key(path) {
+            let hashed = hash_weights(path, run_id, model_id, progress)?;
+            self.weights.insert(path.to_path_buf(), hashed);
+        }
+        Ok(self.weights[path].clone())
+    }
+
     /// `None` for the hash when the weights changed after the run.
     fn weights(
         &mut self,
@@ -1981,11 +2016,7 @@ impl Caches {
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Option<String>, Option<u64>)> {
-        if !self.weights.contains_key(path) {
-            let hashed = hash_weights(path, run_id, model_id, progress)?;
-            self.weights.insert(path.to_path_buf(), hashed);
-        }
-        let (hash, changed) = self.weights[path].clone();
+        let (hash, changed) = self.hashed(path, run_id, model_id, progress)?;
         let held = as_of_run(hash, changed, started);
         if held.is_none() {
             why.push("the weights changed after the run".to_string());

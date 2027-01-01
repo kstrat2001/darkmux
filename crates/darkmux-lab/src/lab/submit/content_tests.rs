@@ -44,7 +44,7 @@ fn a_run_of_an_edited_checkout_is_refused_once_the_edit_is_undone() {
     let edited = run_now(&b, "edited", json!({}));
     std::fs::remove_file(b.fixture.join("hint.txt")).unwrap();
     std::fs::write(b.fixture.join(".fixture.json"), &original).unwrap();
-    assert_eq!(submit(&b, std::slice::from_ref(&honest)).unwrap().iter().filter(|n| n.starts_with("honest: ")).count(), 1, "only its own summary line");
+    assert_eq!(submit(&b, std::slice::from_ref(&honest)).unwrap().iter().filter(|n| n.contains("changed")).count(), 0, "nothing of an edit");
 
     let e = submit(&b, &[honest, edited]).unwrap_err();
     let short = &git(&b.fixture, &["rev-parse", "HEAD"])[..7];

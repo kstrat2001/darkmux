@@ -357,7 +357,7 @@ fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
     let two = answered_by("two", &["darkmux:m1", "other"]);
     let (built, _) = b.gather(&machine, std::slice::from_ref(&two), &Stated::default()).unwrap();
     assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["stack"]["servedModel"]), (&json!(5), &Value::Null));
-    assert!(built.notes.iter().any(|n| n == "two: more than one model answered it, so none is named: a format 5 bundle has no mark for that"), "{:?}", built.notes);
+    assert!(built.notes.iter().any(|n| n == "two: the run did not record its engine, so its engine, backend, engine version, quantization and weights are as of now; more than one model answered it, so none is named: a format 5 bundle has no mark for that"), "{:?}", built.notes);
 
     let new = b.run("new", "darkmux:m1", json!({ "ran_with": with_tools() }));
     let (built, _) = b.gather(&machine, &[two, new], &Stated::default()).unwrap();

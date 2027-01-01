@@ -311,14 +311,27 @@ fn answered_by_several(run: &Value) -> bool {
     run[SERVED_MODELS].as_array().is_some_and(|names| names.len() > 1)
 }
 
+/// For a run that did not record its engine: what was read off this machine in its place. Why: #1257.
+fn engine_read_now(run: &Value) -> Option<String> {
+    const WORDS: [(&str, &str); 5] =
+        [("engine", "engine"), ("engineBackend", "backend"), ("engineVersion", "engine version"), ("quant", "quantization"), ("weightsHash", "weights")];
+    let keys = run[READ_AT_SUBMIT].as_array().filter(|keys| keys.contains(&json!("engine")))?;
+    let read: Vec<&str> = WORDS.iter().filter(|(key, _)| keys.contains(&json!(key))).map(|(_, word)| *word).collect();
+    let (last, rest) = read.split_last()?;
+    let list = if rest.is_empty() { format!("{last} is") } else { format!("{} and {last} are", rest.join(", ")) };
+    Some(format!("the run did not record its engine, so its {list} as of now"))
+}
+
 /// What a reader of the run should know that only format 10 has a key for.
 pub(super) fn marks_of(run: &Value) -> Vec<String> {
     let listed = |key: &str| run[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
     let stated = listed(STATED);
+    let engine_read = engine_read_now(run);
     let machine_read = run[READ_AT_SUBMIT].as_array().is_some_and(|keys| keys.contains(&json!("machine")));
     [
         (!stated.is_empty(), format!("you stated {stated}")),
         (machine_read, "the run did not record its machine, so this one is named as it is now".to_string()),
+        (engine_read.is_some(), engine_read.unwrap_or_default()),
         (answered_by_several(run), "more than one model answered it, so none is named".to_string()),
     ]
     .into_iter()

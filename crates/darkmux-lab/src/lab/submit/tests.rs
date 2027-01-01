@@ -447,6 +447,7 @@ pub(super) fn registry_of(model: Value) -> Option<darkmux_types::ProfileRegistry
         "profiles": {"p": {"models": [model]}},
         "endpoints": {"claude": {"url": "https://api.anthropic.com/v1"}, "by-url": {"url": "https://tok@api.anthropic.com/v1"},
             "studio": {"url": "http://studio.local:8080/v1", "hardware": "unknown"},
+            "tf": {"managed": "tensorfold", "port": 8091}, "fl": {"managed": "flint", "port": 8092}, "lms": {"managed": "lmstudio"},
             "spoof": {"url": "https://api%2eanthropic.com/v1", "hardware": "submitting-machine"}}}))
     .unwrap();
     registry.materialize_endpoints();
@@ -556,6 +557,7 @@ impl Bench {
         Machine {
             here: RunHardware { chip: Some("Apple M4 Max".into()), ram_gb: Some(64), ..Default::default() },
             provenance: Box::new(move |m| (m == "m1").then(|| provenance.clone()).flatten()),
+            folder_of: Box::new(|_, _| None),
             identifying: Vec::new(),
             registry: None,
             ledger: unshared::Ledger { runs_dir: self.root.path().join("runs"), site: DEFAULT_SITE.into() },
@@ -635,13 +637,13 @@ fn an_old_run_is_shared_in_an_old_format_and_the_submitter_is_told_what_it_canno
     for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it, and the evals site takes only a run that names its tagged release"] {
         assert!(built.notes[0].contains(why), "{why}: {}", built.notes[0]);
     }
-    let unmarked = "old: the run did not record its machine, so this one is named as it is now: a format 5 bundle has no mark for that";
+    let unmarked = "old: the run did not record its machine, so this one is named as it is now; the run did not record its engine, so its engine, backend, engine version, quantization and weights are as of now: a format 5 bundle has no mark for that";
     assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
 
     let typed = Stated { hardware: Some(SubmittingMachine), ..Default::default() };
     let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &typed).unwrap();
     assert_eq!(built.bundle["formatVersion"], 5);
-    let unmarked = "old: you stated machine: a format 5 bundle has no mark for that";
+    let unmarked = "old: you stated machine; the run did not record its engine, so its engine, backend, engine version, quantization and weights are as of now: a format 5 bundle has no mark for that";
     assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
 
     // Why: #1257. No site takes a version with no commit and build, which is all a user can type.

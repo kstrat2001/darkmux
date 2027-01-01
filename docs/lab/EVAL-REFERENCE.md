@@ -349,6 +349,9 @@ config or machine:
   both check-in intervals, the stall budget, and how a cut-off reply was handed back;
 - `ran_with.compaction`, `ran_with.engine` (the engine, when darkmux manages it) and `ran_with.engine_args` (a
   server darkmux started itself);
+- `ran_with.served` (a server darkmux started itself): the engine's version, the model's quantization, and the folder
+  the server reads the model from with each file's name, size and modification time. It holds a path, so the folder
+  stays on this machine;
 - `ran_with.system_sha256` and `ran_with.role`: hashes of the whole system prompt and of the role's files;
 - `hardware`: chip, RAM, cores and the Mac's model, and no id of the machine;
 - `killed_by`: what darkmux ended the run for, when it did.
@@ -443,15 +446,17 @@ that carries what its runs recorded, so its `formatVersion` depends on them:
 
 A run from before that still goes out in the format it always did, and a site that reads up to 9 takes it. Those
 formats have no place for a mark, so `lab submit` tells you instead: that the machine is this one as of the submit,
-that today's profile said which machine served the model, that a value is one you typed, or that more than one model answered.
+that today's profile said which machine served the model, that the engine, its version, the quantization and the
+weights are as of now, that a value is one you typed, or that more than one model answered.
 
 Each run of a format 7 or later bundle also names the model the endpoint said answered (so an alias such as a
 model family name resolves to the exact version) and the `reasoning_effort` the dispatch actually sent, or
 null for either when there is none to name. Only a call to a role with no tools sends a
 `reasoning_effort`; the sandboxed runtime never does.
 
-The bundle never carries the endpoint's URL or host. A model name that reads as one (`host:port`, an IPv4 address, a
-URL), or as an `sk-` key, is sent as null, and `lab submit` says so.
+The bundle never carries the endpoint's URL or host. A model name that reads as one (`studio.local/model`,
+`host.example:8080`, `localhost`, an IPv4 address, a URL), or as an `sk-` key, is sent as null, and `lab submit`
+says so. A name such as `qwen3:14` or `acme/sk-7b` is not one.
 
 ### What each run ran with: format 10
 
@@ -466,16 +471,33 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 | `stated` | The keys whose value the submitter typed: `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
 | `network` | `model-endpoint` when the run's sandbox could reach no machine but the one it ran on and the model's endpoint, `open` when nothing held it to that. |
 | `brokenReplies` | How many replies the server broke off before the last one: closed with no end, or gone silent. |
-| `readAtSubmit` | What the run did not record and the submit read on this machine instead: `machine`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`, or nothing. A run on an engine darkmux manages records which one, so its `engine` is named there only for an older run. LM Studio is read only for a run it served. |
+| `readAtSubmit` | What the run did not record and the submit read on this machine instead: `machine`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`, or nothing. A run on an engine darkmux manages records which one, so its `engine` is named there only for an older run. See [the engine, its version, the quantization and the weights](#the-engine-its-version-the-quantization-and-the-weights). |
 
 The bundle itself carries `unshared`, null when it could not be counted: for each setup in the bundle, how many
 more runs of the same setup and eval content this machine has that were not shared, as `passed`, `failed` and
 `refused`, with `reportedBy: "submitter"`. Two runs are of one setup when their model, who served it (the engine,
 its arguments, the provider or the endpoint), context window, reply cap, effort, machine and sandbox do not differ;
-a value one of them did not record is no difference. No run records its model's quantization. A run that ended before darkmux
+a value one of them did not record is no difference. Quantizations are not compared, since an LM Studio run records
+none. A run that ended before darkmux
 wrote a manifest is matched by its workload and profile names. `listed` holds each such run's key (the SHA-256
 of its id) and outcome, at most 200, so the site can leave out the ones it has. A run's folder gets a
 `shared.json` once a site took it; runs shared before darkmux wrote that file count as not shared.
+
+### The engine, its version, the quantization and the weights
+
+| The run | Where the facts come from |
+|---|---|
+| On LM Studio | LM Studio's listing, read at the submit: version, quantization and the folder to hash. A version installed after the run, and a folder changed after it, are null. |
+| On Tensorfold or Flint | What the run recorded (`ran_with.served`). The weights hash is taken at the submit, from the recorded folder, when its files still have the recorded names, sizes and modification times; otherwise it is null. |
+| On Tensorfold or Flint, from a darkmux that recorded no engine | The engine and the model folder today's profile names, if no file in it is newer than the run. The version is null. With no such folder, the quantization and the weights are null. |
+| On an endpoint the run names that today's profiles don't have, or that is not a managed engine now | Nothing but what you type. |
+| On a `url` endpoint | Nothing but what you type: darkmux does not know its folder. |
+
+Tensorfold's folder is the one its `serve` opens: the `main` revision in the Hugging Face cache (`HF_HUB_CACHE`,
+`HF_HOME`), or the folder a profile names. The quantization is read from the model's `config.json` in LM Studio's
+spelling (`4bit`, `MXFP4`), so one model on two engines compares; for one it does not name, LM Studio's word is taken
+only if LM Studio lists that same folder. `--weights-dir` names a folder yourself; `--quant` needs `--engine` too. A
+value you type that contradicts a recorded one is refused.
 
 ### Hardware
 

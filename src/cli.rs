@@ -1678,7 +1678,7 @@ pub(crate) enum LabCmd {
         #[arg(long, requires = "engine")]
         quant: Option<String>,
         /// The model's weights (a folder or a file), with --engine or when
-        /// LM Studio's are not found.
+        /// darkmux does not find them.
         #[arg(long = "weights-dir")]
         weights_dir: Option<String>,
         /// Always refused: the evals site takes only a run that recorded the
