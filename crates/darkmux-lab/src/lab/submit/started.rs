@@ -1,11 +1,11 @@
 //! The engine facts of a managed model LM Studio did not serve: what its run recorded of the server darkmux started,
 //! else what the folder that server reads says now. Why: #1257.
 
-use super::{model_files, names_engine, ran, stack_string, Caches, EngineFields, Facts, Input, Machine, ServedBy, Stated};
+use super::{model_files, names_engine, ran, stack_string, Caches, EngineFields, EngineRead, Input, Machine, ServedBy, Stated};
 use crate::lab::manifest::{snapshot_matches, ModelHardware};
 use anyhow::Result;
 use darkmux_profiles::engine::model_folder::{quant_in, ModelFolder, ServedModel};
-use darkmux_types::{EndpointKind, ManagedBackend};
+use darkmux_types::{EndpointKind, ManagedBackend, ProfileModel};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -29,9 +29,9 @@ pub(super) struct Started {
 /// As an engine resolves it on this machine now.
 pub(super) fn folder_today(engine: ManagedBackend, model_id: &str) -> Option<PathBuf> {
     match engine {
-        ManagedBackend::Lmstudio => None,
         ManagedBackend::Tensorfold => darkmux_profiles::engine::tensorfold::model_folder(model_id),
         ManagedBackend::Flint => darkmux_profiles::engine::flint::Rec::installed().model_dir(model_id).ok(),
+        _ => None,
     }
 }
 
@@ -46,8 +46,8 @@ impl Machine {
             return Server::LmStudio;
         }
         let server = match input.engine() {
-            Some(ManagedBackend::Lmstudio) => Server::LmStudio,
-            Some(engine) => Server::Started(self.started(engine, input)),
+            Some(engine) if engine.starts_servers() => Server::Started(self.started(engine, input)),
+            Some(_) => Server::LmStudio,
             None => self.placed(input),
         };
         let typed_another = |s: &Started| stated.engine.as_deref().is_some_and(|t| !names_engine(t, s.engine));
@@ -92,7 +92,7 @@ impl Machine {
 
     /// A managed model with no endpoint is LM Studio's.
     fn endpoint_today(&self, id: Option<&str>) -> Option<EndpointKind> {
-        let Some(id) = id else { return Some(EndpointKind::Managed(ManagedBackend::Lmstudio)) };
+        let Some(id) = id else { return ProfileModel::default().endpoint_kind().ok() };
         self.registry.as_ref()?.endpoints.get(id)?.kind().ok()
     }
 
@@ -106,7 +106,7 @@ impl Machine {
         name: &str,
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
-    ) -> Result<Facts> {
+    ) -> Result<EngineRead> {
         let (folder, weights_hash) = self.weights_served(&server, input, stated, caches, name, why, progress)?;
         // The folder's own words hold for the run when its files do.
         let held = folder.as_deref().filter(|_| weights_hash.is_some());
@@ -118,7 +118,7 @@ impl Machine {
         }
         let version = stated.engine_version.clone().or_else(|| version_written(recorded.engine_version?, why));
         let quant = stack_string("quant", quant, 40, why);
-        Ok(Facts { engine: EngineFields { engine: Some(engine), backend: stated.engine_backend.clone(), version, quant }, weights_hash })
+        Ok(EngineRead { engine: EngineFields { engine: Some(engine), backend: stated.engine_backend.clone(), version, quant }, weights_hash })
     }
 
     fn quant_of(&self, folder: &Path, caches: &mut Caches, name: &str) -> Option<String> {

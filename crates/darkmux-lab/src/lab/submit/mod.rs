@@ -1494,14 +1494,14 @@ fn refuse_contradictions(inputs: &[Input], stated: &Stated) -> Result<()> {
 
 /// Whatever its case and punctuation. Flint is the model `rec-mlx serve` runs, and goes by both names.
 fn names_engine(typed: &str, engine: darkmux_types::ManagedBackend) -> bool {
-    use darkmux_types::ManagedBackend::{Flint, Lmstudio, Tensorfold};
-    let plain: String = typed.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-    let names: &[&str] = match engine {
-        Lmstudio => &["lmstudio", "lms"],
-        Tensorfold => &["tensorfold"],
-        Flint => &["flint", "rec", "recmlx"],
+    let plain = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let typed = plain(typed);
+    let also: &[&str] = match engine {
+        darkmux_types::ManagedBackend::Flint => &["rec", "recmlx"],
+        other if other.starts_servers() => &[],
+        _ => &["lms"],
     };
-    names.contains(&plain.as_str())
+    typed == plain(engine.display()) || also.contains(&typed.as_str())
 }
 
 fn recorded_build(manifest: &Value) -> Option<darkmux_types::BuildInfo> {
@@ -1703,8 +1703,8 @@ impl Machine {
         if let Some(p) = &served.provider {
             why.push(format!("hardware unknown: served by {p}"));
         }
-        let Facts { engine, weights_hash } = match &served.provider {
-            Some(p) => Facts { engine: EngineFields { engine: Some(p.clone()), ..Default::default() }, weights_hash: None },
+        let EngineRead { engine, weights_hash } = match &served.provider {
+            Some(p) => EngineRead { engine: EngineFields { engine: Some(p.clone()), ..Default::default() }, weights_hash: None },
             None => self.model_on_this_side(input, served, stated, caches, &model_id, &mut why, progress)?,
         };
         let ran_by = ran_by(&input.manifest, &mut why);
@@ -1776,7 +1776,7 @@ impl Machine {
         model_id: &str,
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
-    ) -> Result<Facts> {
+    ) -> Result<EngineRead> {
         match self.server_of(input, served, stated) {
             started::Server::Started(server) => self.started_facts(server, input, stated, caches, model_id, why, progress),
             started::Server::LmStudio => self.lmstudio_facts(input, served, stated, caches, model_id, why, progress),
@@ -1799,7 +1799,7 @@ impl Machine {
         model_id: &str,
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
-    ) -> Result<Facts> {
+    ) -> Result<EngineRead> {
         let provenance = self.lmstudio_listing(served, stated, caches, model_id, why);
         let weights_path = stated.weights_dir.clone().or_else(|| provenance.as_ref().and_then(|p| p.weights_path.clone()));
         let (weights_hash, weights_changed) = match &weights_path {
@@ -1809,7 +1809,7 @@ impl Machine {
                 (None, None)
             }
         };
-        Ok(Facts { engine: engine_of(input.engine(), stated, provenance.as_ref(), weights_changed, input.started(), why), weights_hash })
+        Ok(EngineRead { engine: engine_of(input.engine(), stated, provenance.as_ref(), weights_changed, input.started(), why), weights_hash })
     }
 }
 
@@ -1941,7 +1941,7 @@ fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> Str
     )
 }
 
-struct Facts {
+struct EngineRead {
     engine: EngineFields,
     weights_hash: Option<String>,
 }

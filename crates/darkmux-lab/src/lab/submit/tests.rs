@@ -447,7 +447,7 @@ pub(super) fn registry_of(model: Value) -> Option<darkmux_types::ProfileRegistry
         "profiles": {"p": {"models": [model]}},
         "endpoints": {"claude": {"url": "https://api.anthropic.com/v1"}, "by-url": {"url": "https://tok@api.anthropic.com/v1"},
             "studio": {"url": "http://studio.local:8080/v1", "hardware": "unknown"},
-            "tf": {"managed": "tensorfold", "port": 8091}, "fl": {"managed": "flint", "port": 8092}, "lms": {"managed": "lmstudio"},
+            "tf": {"managed": "tensorfold", "port": 8091}, "fl": {"managed": "flint", "port": 8092},
             "spoof": {"url": "https://api%2eanthropic.com/v1", "hardware": "submitting-machine"}}}))
     .unwrap();
     registry.materialize_endpoints();

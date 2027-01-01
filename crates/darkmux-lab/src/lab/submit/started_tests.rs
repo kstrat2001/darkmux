@@ -209,6 +209,7 @@ fn lm_studio_is_read_for_an_older_run_only_when_nothing_says_another_engine_serv
     let on = |name: &str, endpoint: Value, today: Value| {
         let mut m = b.machine(Some(b.provenance()));
         m.registry = registry_of(today);
+        m.registry.as_mut().unwrap().endpoints.insert("lms".into(), serde_json::from_value(json!({ "managed": "lmstudio" })).unwrap());
         let extra = if endpoint == json!("before the snapshot") { json!({}) } else { on_endpoint(endpoint) };
         submit(&b, &m, b.run(name, "darkmux:m1", extra), &Stated::default())
     };
