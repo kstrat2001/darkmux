@@ -18,7 +18,7 @@
 #   * genuinely command-shaped multi-word forms (`mission ship`, `crew sync`,
 #     `ship --merge`, ...) are matched anywhere inside a string literal, since they
 #     read as a command a user would be told to run.
-# Every string literal counts (a `\\` continuation and a raw string span lines), and
+# Every string literal counts (a `\` continuation and a raw string span lines), and
 # so does a doc comment, which clap prints as `--help` text. Plain `//` comments are
 # skipped (a comment explaining a retirement is legitimate).
 #
@@ -125,7 +125,6 @@ ARTIFACT_ROOTS = ["templates/builtin"]
 ARTIFACT_FILES = ["profiles.example.json"]
 ARTIFACT_EXCLUDE = ["templates/builtin/lab-fixtures"]
 ARTIFACT_EXTS = (".md", ".json", ".txt", ".toml")
-
 
 
 def spaced(phrase):
