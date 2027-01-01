@@ -1019,7 +1019,8 @@ fn execute_write_hooked(
     if numbered && write_may_be_pasted(&args.content, &path) {
         return Ok("NOT WRITTEN — `content` still carries `read`'s `N: ` line-number prefix on every line. \
                    The prefix is not part of the file; remove it from each line and call `write` again. \
-                   The file was not changed."
+                   The file was not changed. If the numbers belong in the file, call `write` with an empty \
+                   `content`, then call this `write` again."
             .to_string());
     }
 
@@ -1082,10 +1083,8 @@ fn edit_resolved(path: &Path, edits: &[EditOp]) -> Result<String> {
     let original = read_whole_regular(&path, WHOLE_FILE_MAX_BYTES)
         .with_context(|| format!("reading file for edit: {:?}", workspace::shown(&path)))?;
 
-    if edits.iter().any(|op| pasted_from_read(op, &original)) {
-        return Ok("NOT EDITED — an `old_string`/`new_string` still carries `read`'s `N: ` line-number prefix on every line. \
-                   The prefix is not part of the file; remove it and call `edit` again. The file was not changed."
-            .to_string());
+    if let Some(refusal) = refuse_pasted(edits, &original) {
+        return Ok(refusal);
     }
 
     let (content, total_replacements) = apply_edits(original, edits, &path)?;
@@ -1136,10 +1135,27 @@ fn apply_edits(
 }
 
 /// Why the file decides: #3784.
-fn pasted_from_read(op: &EditOp, file: &str) -> bool {
-    let (old, _) = in_the_files_line_endings(file, op);
-    let found = file.contains(old.as_ref());
-    (!found && numbered_lines(&op.old_string).is_some()) || may_be_pasted(&op.new_string, file)
+fn refuse_pasted(edits: &[EditOp], file: &str) -> Option<String> {
+    const REFUSED: &str = "NOT EDITED — an `old_string`/`new_string` still carries `read`'s `N: ` line-number prefix on every line. \
+        The prefix is not part of the file; remove it and call `edit` again. The file was not changed.";
+    let old_is_pasted = |op: &EditOp| {
+        numbered_lines(&op.old_string).is_some() && !file.contains(in_the_files_line_endings(file, op).0.as_ref())
+    };
+    if edits.iter().any(old_is_pasted) {
+        return Some(REFUSED.to_string());
+    }
+    let new_is_pasted = |op: &EditOp| !keeps_a_numbered_line(op) && may_be_pasted(&op.new_string, file);
+    edits.iter().any(new_is_pasted).then(|| {
+        format!(
+            "{REFUSED} If the numbers belong in the file, call `edit` with only the first numbered line as `new_string`, \
+             then call `edit` again with that line as `old_string` and all the lines as `new_string`."
+        )
+    })
+}
+
+/// A numbered line the edit replaces is the file's own, so the ones around it are too.
+fn keeps_a_numbered_line(op: &EditOp) -> bool {
+    op.new_string.lines().any(|line| numbered_line(line).is_some() && op.old_string.lines().any(|old| old == line))
 }
 
 fn check_edit(op: &EditOp, idx: usize) -> Result<()> {
@@ -1869,21 +1885,58 @@ y = 2
             ("read from the middle of the file", Some("a\nb\nc\n"), "2: b\n3: z\n", false, false),
             ("a CRLF file", Some("a\r\nb\r\n"), "1: a\n2: z\n", false, false),
             ("only a blank line in common", Some("9: a\n\n"), "1: x\n2: \n3: y\n", true, true),
+            ("a numbered Latin-1 file, which cannot be read", Some("caf\u{e9}\n200: OK\n"), "200: OK\n201: Created\n", false, false),
             ("a single numbered line", Some("x = 1\n"), "1: y = 1\n", true, false),
             ("not numbered", Some("a\n"), "a\nb\n", true, false),
         ];
         for (name, before, content, written, noted) in rows {
             let ws = fresh_workspace();
             let file = ws.path().join("f.txt");
+            // One byte for each character, so a row can hold a Latin-1 file.
+            let latin1 = |text: &str| text.chars().map(|c| u8::try_from(c).unwrap()).collect::<Vec<u8>>();
             if let Some(before) = before {
-                fs::write(&file, before).unwrap();
+                fs::write(&file, latin1(before)).unwrap();
             }
             let raw = serde_json::json!({"path": "f.txt", "content": content}).to_string();
             let said = execute_write(&raw, ws.path()).unwrap();
             assert_eq!(said.starts_with("Wrote"), written, "{name}: {said}");
             assert_eq!(said.contains(MAYBE_PASTED), noted, "{name}: {said}");
             let expected = if written { content } else { before.unwrap() };
-            assert_eq!(fs::read_to_string(&file).unwrap(), expected, "{name}");
+            assert_eq!(fs::read(&file).unwrap(), latin1(expected), "{name}");
+        }
+    }
+
+    /// The way out each refusal names, done to the letter: #3784.
+    #[test]
+    fn numbered_lines_that_belong_in_the_file_can_be_written_as_the_refusal_says() {
+        let numbered = "200: OK\n201: Created";
+        for before in ["# statuses go here\n", "OK\nCreated\n", "caf\u{e9} OK\nOK\n"] {
+            let ws = fresh_workspace();
+            let file = ws.path().join("f.txt");
+            fs::write(&file, before).unwrap();
+            let write = |content: &str| execute_write(&serde_json::json!({"path": "f.txt", "content": content}).to_string(), ws.path()).unwrap();
+            let refused = write(numbered);
+            assert!(refused.ends_with("If the numbers belong in the file, call `write` with an empty `content`, then call this `write` again."), "{refused}");
+            write("");
+            assert!(write(numbered).starts_with("Wrote"), "{before:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), numbered);
+        }
+        for (before, old) in [("# statuses go here\n", "# statuses go here"), ("OK\nCreated\nOK\n", "OK\nCreated")] {
+            let ws = fresh_workspace();
+            let file = ws.path().join("f.txt");
+            fs::write(&file, before).unwrap();
+            let edit = |old: &str, new: &str| {
+                let edits = serde_json::json!([{"old_string": old, "new_string": new}]);
+                execute_edit(&serde_json::json!({"path": "f.txt", "edits": edits}).to_string(), ws.path()).unwrap()
+            };
+            let refused = edit(old, numbered);
+            assert!(refused.ends_with(
+                "If the numbers belong in the file, call `edit` with only the first numbered line as `new_string`, \
+                 then call `edit` again with that line as `old_string` and all the lines as `new_string`."
+            ), "{refused}");
+            edit(old, "200: OK");
+            assert!(edit("200: OK", numbered).starts_with("Edited"), "{before:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), before.replacen(old, numbered, 1));
         }
     }
 
@@ -1898,8 +1951,10 @@ y = 2
             ("numbered lines are new to the file", "map:\nTODO\n", "TODO", "200: OK\n201: Created", false, false),
             ("more lines for a numbered file", "1: a\nTODO\n", "TODO", "2: b\n3: c", true, true),
             ("numbered from another line, one changed", "import os\nx = 1\ny = 2\n", "x = 1\ny = 2", "7: x = 10\n8: y = 2", false, false),
+            ("pasted around a blank line", "x = 1\n\ny = 2\n", "x = 1\n\ny = 2", "7: x = 10\n\n8: y = 20", false, false),
             ("numbered from another line, all changed", "import os\nx = 1\ny = 2\n", "x = 1\ny = 2", "7: x = 10\n8: y = 20", false, false),
             ("old_string pasted from read", "a\nb\n", "1: a\n2: b", "c\nd", false, false),
+            ("a numbered file as read shows it", "7: one\n8: two\n", "7: one\n8: two", "1: 7: one\n2: 8: zwei", false, false),
             ("new_string numbered from where old_string starts", "x\ny = 2\nz = 3\n", "y = 2\nz = 3", "2: y = 20\n3: z = 30", false, false),
             ("new_string repeats a line of the file", "x\n5: y\nz\n", "z", "2: x\n3: w", false, false),
         ];
