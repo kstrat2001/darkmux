@@ -126,6 +126,7 @@ fn container_free_single_shot_dispatch_round_trips_through_a_real_http_mock_serv
         sandbox: None,
         model_base_url_override: Some(server.base_url()),
         step_id: None,
+        project_role_commit: None,
         system_prompt_override: None,
         lab_inputs: None,
     };
@@ -259,6 +260,7 @@ fn a_refused_local_single_shot_ends_in_an_error_terminal_with_its_context() {
         sandbox: None,
         model_base_url_override: Some(server.base_url()),
         step_id: None,
+        project_role_commit: None,
         system_prompt_override: None,
         lab_inputs: None,
     };
@@ -360,6 +362,7 @@ fn container_free_single_shot_dispatch_stamps_mission_id_resolved_from_phase() {
         sandbox: None,
         model_base_url_override: Some(server.base_url()),
         step_id: None,
+        project_role_commit: None,
         system_prompt_override: None,
         lab_inputs: None,
     };
@@ -469,6 +472,7 @@ fn a_local_single_shot_promises_its_beat_exactly_when_the_first_beat_landed() {
             sandbox: None,
             model_base_url_override: Some(server.base_url()),
             step_id: None,
+            project_role_commit: None,
             system_prompt_override: None,
             lab_inputs: None,
         };

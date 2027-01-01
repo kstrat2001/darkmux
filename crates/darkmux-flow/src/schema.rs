@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const FLOW_SCHEMA_VERSION: &str = "2.10.0";
+pub const FLOW_SCHEMA_VERSION: &str = "2.11.0";
 // Version history: each bump's issue and CHANGELOG.md. The full per-version log is
 // `git show 61e9072f1:crates/darkmux-flow/src/schema.rs`, lines 22-2332 (cut in #3883).
 

@@ -1261,6 +1261,7 @@ fn answerer_opts(
         step_id: None,
         system_prompt_override,
         lab_inputs: None,
+        project_role_commit: None,
     }
 }
 

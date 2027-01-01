@@ -91,6 +91,9 @@ pub struct DispatchOpts {
     pub timeout_override_seconds: Option<u32>,
     /// (#3363) Set on every lab dispatch: the role and preamble come only from pinned inputs, never the home folder.
     pub lab_inputs: Option<LabInputs>,
+    /// (#4056) The commit the role is read from, as the `workdir` repository's project role
+    /// (`.darkmux/roles/<role_id>.*`); `None` is a role of this machine's.
+    pub project_role_commit: Option<String>,
     /// (#3831) The workload's declared runtimes: pinned builds first on PATH in a host sandbox, or refused.
     pub declared_runtimes: crate::managed_toolchain::Declarations,
 }

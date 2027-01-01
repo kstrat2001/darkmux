@@ -210,6 +210,12 @@ pub(crate) enum Cmd {
         /// before running git there.
         #[arg(long = "workdir-git-writable")]
         workdir_git_writable: bool,
+        /// Run the `--workdir` project's own role: `.darkmux/roles/<ROLE>.json`
+        /// and `.md` as committed in COMMIT (a full SHA), never its working
+        /// files (#4056). It extends a role of this machine's, whose tools,
+        /// limits and model binding it gets; `--profile` still wins.
+        #[arg(long = "project-role", value_name = "COMMIT", requires = "workdir")]
+        project_role: Option<String>,
         /// Skip the pre-flight checks. Use only for debugging.
         #[arg(long, hide = true)]
         skip_preflight: bool,

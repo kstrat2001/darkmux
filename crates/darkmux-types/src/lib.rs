@@ -28,6 +28,7 @@ pub mod interrupt;
 pub mod param_scalar;
 pub mod panel_audience;
 pub mod paths;
+pub mod project_files;
 pub mod profile_address;
 pub mod memory_pressure;
 pub mod numeric_env;

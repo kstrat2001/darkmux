@@ -143,6 +143,7 @@ impl WorkJob {
             sandbox: None,
             model_base_url_override: None,
             step_id: None, // (#1483) set on the graph-step path only
+            project_role_commit: None,
             system_prompt_override: None,
             lab_inputs: None,
         }

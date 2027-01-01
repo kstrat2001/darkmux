@@ -47,7 +47,7 @@ pub fn role_file_paths(source: RoleInputSource, eval_dir: &str, role_id: &str) -
     let dir = match source {
         RoleInputSource::Eval => format!("{eval_dir}/roles"),
         RoleInputSource::LegacyRoot => "roles".to_string(),
-        RoleInputSource::Builtin | RoleInputSource::Unknown => return None,
+        RoleInputSource::Builtin | RoleInputSource::Project | RoleInputSource::Unknown => return None,
     };
     Some(["json", "md"].map(|ext| format!("{dir}/{role_id}.{ext}")))
 }
@@ -134,6 +134,7 @@ fn refuse_symlink(path: &Path, what: &str) -> Result<()> {
 pub(crate) struct ResolvedRole {
     pub(crate) role: Role,
     lab: Option<LabRole>,
+    project: Option<crate::project_roles::ProjectRole>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -145,12 +146,27 @@ pub(crate) struct PromptProvenance {
 /// `Ok(None)` when a non-lab dispatch names a role nobody defines; a lab role that cannot load from its
 /// pinned inputs is refused.
 pub(crate) fn resolve_role(opts: &DispatchOpts) -> Result<Option<ResolvedRole>> {
+    if let Some(commit) = &opts.project_role_commit {
+        let project = read_project_role(opts, commit)?;
+        return Ok(Some(ResolvedRole { role: project.role.clone(), lab: None, project: Some(project) }));
+    }
     if let Some(inputs) = &opts.lab_inputs {
         let (role, lab) = load_lab_role(inputs, &opts.role_id)?;
-        return Ok(Some(ResolvedRole { role, lab: Some(lab) }));
+        return Ok(Some(ResolvedRole { role, lab: Some(lab), project: None }));
     }
     let roles = crate::loader::load_roles().context("loading crew roles for internal dispatch")?;
-    Ok(roles.into_iter().find(|r| r.id == opts.role_id).map(|role| ResolvedRole { role, lab: None }))
+    Ok(roles.into_iter().find(|r| r.id == opts.role_id).map(|role| ResolvedRole { role, lab: None, project: None }))
+}
+
+/// A lab run never runs one; a project role is read from its project's repository, never from a fresh tempdir.
+fn read_project_role(opts: &DispatchOpts, commit: &str) -> Result<crate::project_roles::ProjectRole> {
+    if opts.lab_inputs.is_some() {
+        bail!("a lab run takes its role from its eval, never from a project");
+    }
+    let Some(workdir) = &opts.workdir else {
+        bail!("project role `{}` needs the project it belongs to as --workdir", opts.role_id);
+    };
+    crate::project_roles::load(workdir, commit, &opts.role_id)
 }
 
 /// The lab calls it before any model loads.
@@ -280,9 +296,10 @@ impl ResolvedRole {
     /// `requires` ends the missing-prompt refusal in each path's own words.
     pub(crate) fn role_and_preamble(&self, requires: &str) -> Result<(String, PromptProvenance)> {
         let role = &self.role;
-        let role_prompt = match &self.lab {
-            Some(lab) => Some(lab.md.clone()),
-            None => crate::loader::load_role_prompt_for(role),
+        let role_prompt = match (&self.lab, &self.project) {
+            (Some(lab), _) => Some(lab.md.clone()),
+            (None, Some(project)) => Some(project.md.clone()),
+            (None, None) => crate::loader::load_role_prompt_for(role),
         }
         .ok_or_else(|| {
             anyhow!(
@@ -308,6 +325,20 @@ impl ResolvedRole {
     }
 
     fn provenance(&self) -> PromptProvenance {
+        if let Some(project) = &self.project {
+            return PromptProvenance {
+                additions: PromptAdditions::default(),
+                role: Some(DispatchRoleInputs {
+                    id: self.role.id.clone(),
+                    source: RoleInputSource::Project,
+                    json_sha256: sha256_hex(project.json.as_bytes()),
+                    md_sha256: sha256_hex(project.md.as_bytes()),
+                    preamble_sha256: None,
+                    project: Some(project.project.clone()),
+                    commit: Some(project.commit.clone()),
+                }),
+            };
+        }
         match &self.lab {
             Some(lab) => PromptProvenance {
                 additions: PromptAdditions::default(),
@@ -317,6 +348,8 @@ impl ResolvedRole {
                     json_sha256: sha256_hex(lab.json.as_bytes()),
                     md_sha256: sha256_hex(lab.md.as_bytes()),
                     preamble_sha256: None,
+                    project: None,
+                    commit: None,
                 }),
             },
             None => PromptProvenance {

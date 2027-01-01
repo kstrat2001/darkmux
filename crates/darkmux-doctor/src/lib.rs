@@ -296,7 +296,7 @@ fn installed_skill_content(targets: &[PathBuf], name: &str) -> Option<String> {
     None
 }
 
-/// A repo's `.darkmux/` may hold `lessons.db` and `conventions.json`; anything else in it is never read.
+/// A repo's `.darkmux/` may hold only `darkmux_types::project_files::PROJECT_ENTRIES`; anything else in it is never read.
 /// Why: #2998.
 fn check_ignored_project_darkmux() -> Check {
     ignored_project_status(darkmux_types::paths::ignored_project_state())

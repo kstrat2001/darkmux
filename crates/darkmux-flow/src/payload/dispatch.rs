@@ -343,6 +343,9 @@ pub enum RoleInputSource {
     /// (fixture schema below 1.2, or none). That folder is cloned into the model's
     /// sandbox, so the model can see it.
     LegacyRoot,
+    /// (#4056, flow 2.11.0) A project's own `.darkmux/roles/<id>.json` and
+    /// `.md`, read from one commit of its repository (`project`, `commit`).
+    Project,
     /// A value this build does not name, read from an archive written by another version.
     /// Never written.
     #[serde(other)]
@@ -370,6 +373,13 @@ pub struct DispatchRoleInputs {
     /// carries it with trailing whitespace trimmed: verify it against that
     /// file, not against the prompt's text.
     pub preamble_sha256: Option<String>,
+    /// (#4056, flow 2.11.0) The project a `project` role belongs to: the
+    /// workspace it ran for. Absent for every other source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// (#4056, flow 2.11.0) The commit a `project` role was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// A role execution began: the payload of `dispatch.start`. One type for every producer of the

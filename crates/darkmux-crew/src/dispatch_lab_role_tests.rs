@@ -126,6 +126,7 @@ fn probe_opts() -> DispatchOpts {
         sandbox: None,
         model_base_url_override: None,
         step_id: None,
+        project_role_commit: None,
         system_prompt_override: None,
         lab_inputs: None,
     }
@@ -456,6 +457,8 @@ fn the_hosted_start_record_carries_the_prompt_hash_and_the_role() {
             json_sha256: "j".into(),
             md_sha256: "m".into(),
             preamble_sha256: None,
+            project: None,
+            commit: None,
         }),
     };
     let pm = darkmux_types::ProfileModel::hosted_for_test("gpt-remote", None, serde_json::json!({"url": base_url}));
@@ -712,4 +715,70 @@ fn a_schema_1_2_evals_role_path_is_matched_case_exactly() {
         let err = format!("{:#}", load_owned(&eval, ROLE).expect_err(dir));
         assert!(err.contains("is missing"), "{dir}: {err}");
     }
+}
+
+fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A project folder named `desk` whose commit holds `market-analyst`, extending the home folder's `web-probe`.
+fn desk_project(md: &str) -> (TempDir, std::path::PathBuf, String) {
+    let holder = TempDir::new().unwrap();
+    let desk = holder.path().join("desk");
+    let roles = desk.join(".darkmux/roles");
+    std::fs::create_dir_all(&roles).unwrap();
+    let manifest = serde_json::json!({"id": "market-analyst", "description": "reads the market", "extends": ROLE});
+    std::fs::write(roles.join("market-analyst.json"), manifest.to_string()).unwrap();
+    std::fs::write(roles.join("market-analyst.md"), md).unwrap();
+    git_in(&desk, &["init", "-q"]);
+    git_in(&desk, &["add", "-A"]);
+    git_in(&desk, &["commit", "-qm", "desk"]);
+    let head = git_in(&desk, &["rev-parse", "HEAD"]);
+    (holder, desk, head)
+}
+
+#[test]
+#[serial]
+fn a_project_role_runs_its_committed_prompt_over_its_base_and_records_where_it_came_from() {
+    let home = home_with_overrides();
+    let _env = Env::set(&[("DARKMUX_HOME", home.path())]);
+    let (_holder, desk, head) = desk_project("COMMITTED-DESK-PROMPT");
+    std::fs::write(desk.join(".darkmux/roles/market-analyst.md"), "EDITED-IN-THE-WORK-COPY").unwrap();
+    let mut o = probe_opts();
+    o.role_id = "market-analyst".to_string();
+    o.workdir = Some(desk.clone());
+    o.project_role_commit = Some(head.clone());
+    let resolved = crate::role_inputs::resolve_role(&o).unwrap().expect("the project role");
+    assert_eq!(resolved.role.id, "market-analyst");
+    assert_eq!(resolved.role.tool_palette.allow, vec!["read".to_string()], "the base's palette");
+    let (prompt, prov) = resolved.role_and_preamble("").unwrap();
+    assert!(prompt.contains("COMMITTED-DESK-PROMPT") && !prompt.contains("EDITED-IN-THE-WORK-COPY"), "{prompt}");
+    assert!(prompt.contains(HOME_PREAMBLE), "a project role is not a lab run: the operator's preamble stands");
+    let role = prov.role.expect("a project role is recorded");
+    assert_eq!(role.source, RoleInputSource::Project);
+    assert_eq!((role.project.as_deref(), role.commit.as_deref()), (Some("desk"), Some(head.as_str())));
+    assert_eq!(role.md_sha256, darkmux_flow::sha256_hex(b"COMMITTED-DESK-PROMPT"));
+}
+
+#[test]
+#[serial]
+fn a_project_role_without_its_project_or_in_a_lab_run_is_refused() {
+    let home = home_with_overrides();
+    let _env = Env::set(&[("DARKMUX_HOME", home.path())]);
+    let (_holder, desk, head) = desk_project("P");
+    let mut o = probe_opts();
+    o.role_id = "market-analyst".to_string();
+    o.project_role_commit = Some(head);
+    let err = crate::role_inputs::resolve_role(&o).unwrap_err().to_string();
+    assert!(err.contains("--workdir"), "{err}");
+    o.workdir = Some(desk);
+    o.lab_inputs = Some(LabInputs::Builtin);
+    assert!(crate::role_inputs::resolve_role(&o).unwrap_err().to_string().contains("lab run"));
 }

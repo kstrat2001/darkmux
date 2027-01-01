@@ -417,6 +417,7 @@ pub(crate) fn dispatch_opts_for(
         model_base_url_override: None,
         // (#1483) So the tailer's live records attribute to this seat when a producer named the session.
         step_id: Some(step.id.clone()),
+        project_role_commit: cfg.project_role_commit,
         system_prompt_override: None,
         lab_inputs: None,
         resume_from,

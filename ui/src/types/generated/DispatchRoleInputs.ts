@@ -30,4 +30,13 @@ md_sha256: string,
  * carries it with trailing whitespace trimmed: verify it against that
  * file, not against the prompt's text.
  */
-preamble_sha256: string | null, };
+preamble_sha256: string | null, 
+/**
+ * (#4056, flow 2.11.0) The project a `project` role belongs to: the
+ * workspace it ran for. Absent for every other source.
+ */
+project: string | null, 
+/**
+ * (#4056, flow 2.11.0) The commit a `project` role was read from.
+ */
+commit: string | null, };

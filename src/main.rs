@@ -142,6 +142,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             workdir,
             workspace_read_only,
             workdir_git_writable,
+            project_role,
             skip_preflight,
             json,
             no_wait,
@@ -149,6 +150,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             max_completion_tokens,
             resume_from,
         } => cmd_dispatch(DispatchInvocation {
+            project_role,
             role,
             message,
             message_from_file,
@@ -875,6 +877,7 @@ struct DispatchInvocation {
     workdir: Option<std::path::PathBuf>,
     workspace_read_only: bool,
     workdir_git_writable: bool,
+    project_role: Option<String>,
     skip_preflight: bool,
     json: bool,
     no_wait: bool,
@@ -982,6 +985,23 @@ fn checked_brief_refs(
     Ok(brief_refs)
 }
 
+/// Read once up front, so a bad project role is refused before the message is; an omitted `--profile` is its
+/// base role's binding. Why: #4056.
+fn project_role_profile(
+    commit: Option<&str>,
+    role: &str,
+    workdir: Option<&std::path::Path>,
+    machine: Option<&str>,
+    profile: Option<String>,
+) -> Result<Option<String>> {
+    let (Some(commit), Some(workdir)) = (commit, workdir) else { return Ok(profile) };
+    if let Some(machine) = machine {
+        anyhow::bail!("darkmux dispatch: a project role runs on the machine that holds its project, never on {machine}");
+    }
+    let project = darkmux_crew::project_roles::load(workdir, commit, role)?;
+    Ok(profile.or_else(|| darkmux_types::config_access::role_profile(&project.base)))
+}
+
 fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     // Refused before anything else; `--skip-preflight` skips only the probe. Why: #2947.
     darkmux_crew::user_files::preflight(darkmux_types::config_enum::Scope::Dispatch)?;
@@ -997,6 +1017,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
         workdir,
         workspace_read_only,
         workdir_git_writable,
+        project_role,
         skip_preflight,
         json,
         no_wait,
@@ -1014,6 +1035,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     if let Some(note) = resume_message_note(resume_from.is_some(), message.is_some() || message_from_file.is_some()) {
         eprintln!("{note}");
     }
+    let profile = project_role_profile(project_role.as_deref(), &role, workdir.as_deref(), machine.as_deref(), profile)?;
     let message = resolve_dispatch_message(&role, message, message_from_file, resume_from.is_some())?;
     let brief_refs = checked_brief_refs(&finding, &mod_key, machine.as_deref())?;
     let opts = crew::dispatch::DispatchOpts {
@@ -1058,6 +1080,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
         // Mock-model harness: no CLI surface yet, on purpose; `None` on every operator-facing dispatch. Why: #1337.
         model_base_url_override: None,
         step_id: None, // (#1483) set on the graph-step path only
+        project_role_commit: project_role,
         system_prompt_override: None,
         lab_inputs: None,
         resume_from,

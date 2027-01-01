@@ -1216,6 +1216,11 @@
             "type": "string",
             "const": "dispatch_failed",
             "description": "The run failed with no code of its own (it exited, was killed, or\nprinted no result)."
+          },
+          {
+            "type": "string",
+            "const": "project_role_not_approved",
+            "description": "(#4056) The project role's files in the work copy are not a version\nthat was approved (409): a run changed them. Save the change through\n`POST /client/workspaces/{name}/file` to approve it, or undo it."
           }
         ],
         "description": "Why the client API refused a request, or why a work item failed."
@@ -1939,7 +1944,20 @@
         "additionalProperties": false,
         "properties": {
           "role": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of this machine's roles. Send it or `project_role`.",
+            "default": null
+          },
+          "project_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "(#4056) The workspace's own role, `.darkmux/roles/<id>.*` in its\nrepository; needs `workspace`.",
+            "default": null
           },
           "message": {
             "type": "string"
@@ -1985,7 +2003,6 @@
           }
         },
         "required": [
-          "role",
           "message"
         ]
       },

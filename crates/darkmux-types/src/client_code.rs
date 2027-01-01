@@ -185,6 +185,10 @@ pub enum ClientCode {
     /// The run failed with no code of its own (it exited, was killed, or
     /// printed no result).
     DispatchFailed,
+    /// (#4056) The project role's files in the work copy are not a version
+    /// that was approved (409): a run changed them. Save the change through
+    /// `POST /client/workspaces/{name}/file` to approve it, or undo it.
+    ProjectRoleNotApproved,
 }
 
 impl ClientCode {
@@ -290,6 +294,7 @@ mod tests {
             (NoOrigin, "no_origin"),
             (NoUpstream, "no_upstream"),
             (StaleMain, "stale_main"),
+            (ProjectRoleNotApproved, "project_role_not_approved"),
         ] {
             assert_eq!(wire(c), s);
             assert_eq!(c.as_str(), s, "the method spells it as serde does");
