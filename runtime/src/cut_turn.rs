@@ -130,14 +130,17 @@ fn is_quoted(before: &str, after: &str) -> bool {
     let in_span = in_code && rest_of_line.matches('`').count() % 2 == 1;
     match after.chars().next() {
         Some('`') => in_code,
-        Some('"') => (line.ends_with('"') && !ends_a_quotation(line)) || in_span,
-        Some('\'') => line.ends_with('\'') || in_span,
+        Some(quote @ ('"' | '\'')) => opens_a_quotation(line, quote) || in_span,
         None => in_code && line.ends_with('`'),
         Some(_) => in_span,
     }
 }
 
-/// Whether the quote `line` ends with closes one, as in `Say "hi"`: #3974.
+/// Whether `line` ends with an opening quote, which the `"` in `Say "hi"` is not: #3974.
+fn opens_a_quotation(line: &str, quote: char) -> bool {
+    line.ends_with(quote) && !ends_a_quotation(line)
+}
+
 fn ends_a_quotation(line: &str) -> bool {
     let quoted = line.trim_end_matches('"');
     let after_text = quoted.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '!' | '?'));
