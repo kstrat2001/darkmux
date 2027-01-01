@@ -31,6 +31,16 @@ pub struct PowerPosture {
     /// `cpu_speed_limit_pct: 100` means no cap recorded.
     pub thermal: Option<ThermalSample>,
     pub recent_thermal_emergency: Option<ThermalEmergency>,
+    /// `true` only when the log was wanted and could not be read: no emergency seen is not none. Why: #3782.
+    pub thermal_log_unreadable: bool,
+}
+
+impl PowerPosture {
+    /// `None` is a log that could not be read.
+    pub fn note_thermal_log(&mut self, log: Option<&str>, now: SystemTime) {
+        self.thermal_log_unreadable = log.is_none();
+        self.recent_thermal_emergency = log.and_then(|log| find_recent_thermal_emergency(log, now));
+    }
 }
 
 /// An unrecognized state sorts past `critical`; `None` means no sample at all, not severity, so a refusal reads it as
@@ -243,16 +253,15 @@ mod imp {
             low_power_mode_unreadable,
             thermal,
             recent_thermal_emergency: None,
+            thermal_log_unreadable: false,
         };
         let should_scan_log = always_scan_thermal_log
             || severity(&posture).map(|s| s >= 1).unwrap_or(false)
             || matches!(posture.source, Some(PowerSource::Battery))
             || posture.low_power_mode == Some(true);
-        posture.recent_thermal_emergency = if should_scan_log {
-            thermal_log_bounded().and_then(|log| find_recent_thermal_emergency(&log, SystemTime::now()))
-        } else {
-            None
-        };
+        if should_scan_log {
+            posture.note_thermal_log(thermal_log_bounded().as_deref(), SystemTime::now());
+        }
         posture
     }
 
@@ -279,6 +288,7 @@ pub fn sample() -> PowerPosture {
         low_power_mode_unreadable: false,
         thermal: None,
         recent_thermal_emergency: None,
+        thermal_log_unreadable: false,
     }
 }
 
@@ -355,6 +365,26 @@ mod tests {
         assert!(!found.within_24h, "48h later must not read as recent");
     }
 
+    /// Why: #3782.
+    #[test]
+    fn a_log_that_could_not_be_read_is_not_a_log_with_no_emergency() {
+        let mut p = PowerPosture {
+            source: None,
+            battery_pct: None,
+            low_power_mode: None,
+            low_power_mode_unreadable: false,
+            thermal: None,
+            recent_thermal_emergency: None,
+            thermal_log_unreadable: false,
+        };
+        p.note_thermal_log(None, SystemTime::now());
+        assert!(p.thermal_log_unreadable && p.recent_thermal_emergency.is_none());
+        p.note_thermal_log(Some("a header\n"), SystemTime::now());
+        assert!(!p.thermal_log_unreadable && p.recent_thermal_emergency.is_none());
+        p.note_thermal_log(Some(LOG_FIXTURE), SystemTime::now());
+        assert!(!p.thermal_log_unreadable && p.recent_thermal_emergency.is_some());
+    }
+
     #[test]
     fn no_thermal_emergency_line_is_a_clean_none() {
         let clean = "2026-07-11 07:25:00 +0800 Wake                \tDarkWake from Deep Idle\n";
@@ -426,6 +456,7 @@ mod tests {
                 low_power_mode_unreadable: false,
                 thermal: Some(ThermalSample { state: state.into(), cpu_speed_limit_pct: 100 }),
                 recent_thermal_emergency: None,
+                thermal_log_unreadable: false,
             })
         };
         assert_eq!(at("nominal"), Some(0));
@@ -444,6 +475,7 @@ mod tests {
             low_power_mode_unreadable: false,
             thermal: None,
             recent_thermal_emergency: None,
+            thermal_log_unreadable: false,
         };
         assert_eq!(severity(&p), None, "unreadable thermal (e.g. Intel Mac) must not read as any known severity");
     }

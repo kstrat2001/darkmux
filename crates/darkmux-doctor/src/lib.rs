@@ -183,7 +183,7 @@ fn run_on(
     checks.push(checks_sandbox::check_sandbox_memory());
     checks.extend(check_thermal_governor());
     checks.extend(checks_sandbox::check_undecided_sandboxes());
-    checks.extend(checks_clients::check_clients_settings());
+    checks.extend(checks_clients::check_clients_settings(&sandbox));
     checks.push(checks_clients::check_clients_remote());
     checks.extend(vec![
         check_host_probe(),
@@ -5700,10 +5700,10 @@ fn classify_version_vs_latest(installed: &str, latest: &str, name: &str) -> Chec
                 status,
                 message: format!("v{installed} → v{latest} ({label})"),
                 hint: Some(
-                    "update with `git pull && cargo install --path . --force` in your darkmux checkout, \
-                     or grab the latest release tarball from \
+                    "Installed with Homebrew: `brew upgrade darkmux`. Built from a checkout: `git pull && cargo \
+                     install --path . --force` in it. Otherwise: \
                      https://github.com/kstrat2001/darkmux/releases/latest. \
-                     (set DARKMUX_CHECK_UPDATES=0 to silence this check.)"
+                     (Set DARKMUX_CHECK_UPDATES=0 to silence this check.)"
                         .to_string(),
                 ),
             }
@@ -12360,7 +12360,7 @@ mod tests {
         assert_eq!(c.status, Status::Warn);
         assert!(c.message.contains("minor/patch"));
         let hint = c.hint.as_deref().unwrap_or("");
-        assert!(hint.contains("git pull"));
+        assert!(hint.contains("brew upgrade darkmux") && hint.contains("git pull"), "{hint}");
         assert!(hint.contains("DARKMUX_CHECK_UPDATES=0"));
     }
 

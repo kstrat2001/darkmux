@@ -137,6 +137,7 @@ mod tests {
             low_power_mode_unreadable: false,
             thermal: state.map(|s| ThermalSample { state: s.into(), cpu_speed_limit_pct: 100 }),
             recent_thermal_emergency: None,
+            thermal_log_unreadable: false,
         }
     }
 

@@ -401,7 +401,7 @@ struct StrayOutbox {
 /// A new per-rule sidecar in `darkmux_flow::hooks` belongs here too: an operator deciding what is safe to
 /// delete reads this list.
 const HOOK_SIDECAR_SUFFIXES: &[&str] =
-    &[".cursor", ".last", ".dropped", ".rejected", ".drain.lock", ".outbox.jsonl.quarantine"];
+    &[".cursor", ".last", ".dropped", ".rejected", ".heartbeat", ".drain.lock", ".outbox.jsonl.quarantine"];
 
 /// `current_keys` come from `HookRuleSummary::key`, never recomputed here: a `file` rule has no `http`, so
 /// keying on that would call its real outbox stray: #2183.
@@ -1010,12 +1010,14 @@ mod tests {
 
         // A sidecar missing from `HOOK_SIDECAR_SUFFIXES` is left behind by whoever acts on this listing: #2273.
         std::fs::write(tmp.path().join("127.0.0.1-9999-deadbeefdeadbeef.rejected"), "5").unwrap();
+        std::fs::write(tmp.path().join("127.0.0.1-9999-deadbeefdeadbeef.heartbeat"), "").unwrap();
 
         let checks = build_hooks_check(true, "config.json", &rules, tmp.path(), std::path::Path::new(TEST_CONFIG_PATH));
         let stray = checks.iter().find(|c| c.name == "hooks.stray").expect("a stray-file check must be present");
         assert_eq!(stray.status, Status::Warn, "{}", stray.message);
         assert!(stray.message.contains("127.0.0.1-9999-deadbeefdeadbeef"), "{}", stray.message);
         assert!(stray.message.contains("127.0.0.1-9999-deadbeefdeadbeef.rejected"), "{}", stray.message);
+        assert!(stray.message.contains("127.0.0.1-9999-deadbeefdeadbeef.heartbeat"), "{}", stray.message);
     }
 
     #[test]

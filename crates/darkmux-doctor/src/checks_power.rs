@@ -86,6 +86,8 @@ fn describe(p: PowerPosture, is_macos: bool) -> Check {
         } else {
             facts.push(format!("last thermal emergency at {} (>24h ago)", e.at));
         }
+    } else if p.thermal_log_unreadable {
+        warnings.push("recent thermal emergencies: unknown (`pmset -g log` could not be read)".into());
     } else {
         facts.push("no recent thermal emergency".into());
     }
@@ -115,6 +117,9 @@ fn describe(p: PowerPosture, is_macos: bool) -> Check {
         if p.recent_thermal_emergency.as_ref().is_some_and(|e| e.within_24h) {
             remedies.push("improve airflow before a sustained mission — a thermal-emergency forced sleep happened within the last 24h");
         }
+        if p.thermal_log_unreadable {
+            remedies.push("run `pmset -g log | tail` to see why it fails");
+        }
         let mut lines = vec![format!("{}.", remedies.join("; "))];
         if thermal_serious_or_worse {
             lines.push(
@@ -143,6 +148,7 @@ mod tests {
             low_power_mode_unreadable: false,
             thermal: Some(ThermalSample { state: "nominal".into(), cpu_speed_limit_pct: 100 }),
             recent_thermal_emergency: None,
+            thermal_log_unreadable: false,
         }
     }
 
@@ -211,6 +217,17 @@ mod tests {
         assert!(c.message.contains("2026-08-29 23:16:05 +0800"), "{}", c.message);
     }
 
+    /// Why: #3782.
+    #[test]
+    fn an_unread_log_is_unknown_never_no_emergency() {
+        let mut p = base();
+        p.thermal_log_unreadable = true;
+        let c = describe(p, true);
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.message.contains("unknown") && !c.message.contains("no recent thermal emergency"), "{}", c.message);
+        assert!(c.hint.expect("warn carries a hint").contains("pmset -g log"));
+    }
+
     #[test]
     fn stale_thermal_emergency_beyond_24h_does_not_warn() {
         let mut p = base();
@@ -276,6 +293,7 @@ mod tests {
             low_power_mode_unreadable: true,
             thermal: None,
             recent_thermal_emergency: None,
+            thermal_log_unreadable: false,
         }
     }
 
