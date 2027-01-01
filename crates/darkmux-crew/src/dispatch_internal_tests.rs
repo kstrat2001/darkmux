@@ -6424,12 +6424,13 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn a_remote_origin_dispatch_mounts_no_shared_cache() {
-        assert!(crate::dispatch_internal::shared_cache_dir_for(Some("laptop")).is_none());
-        assert!(crate::dispatch_internal::shared_cache_dir_for(None).is_some());
+        assert!(crate::dispatch_internal::shared_cache_dir_for(Some("laptop"), false).is_none());
+        assert!(crate::dispatch_internal::shared_cache_dir_for(None, true).is_none(), "an eval's run would read an earlier run's notes (#3312)");
+        assert!(crate::dispatch_internal::shared_cache_dir_for(None, false).is_some());
         let mut cfg = argv_config_with_base_url(None);
         let local = build_docker_run_argv(&cfg).join(" ");
         assert!(local.contains(":/darkmux-cache") && local.contains("CARGO_HOME=/darkmux-cache/cargo"), "{local}");
-        cfg.cache_dir = crate::dispatch_internal::shared_cache_dir_for(Some("laptop"));
+        cfg.cache_dir = crate::dispatch_internal::shared_cache_dir_for(Some("laptop"), false);
         let remote = build_docker_run_argv(&cfg).join(" ");
         assert!(!remote.contains("darkmux-cache"), "{remote}");
     }

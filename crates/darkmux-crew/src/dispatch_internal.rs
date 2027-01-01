@@ -1105,12 +1105,9 @@ pub(crate) fn runtime_injection_mount(binary: &Path) -> Mount {
 }
 
 /// (#2916) No shared cache for work another machine submitted: the cache is writable and every later local dispatch
-/// runs what it holds.
-pub(crate) fn shared_cache_dir_for(remote_origin: Option<&str>) -> Option<std::path::PathBuf> {
-    match remote_origin {
-        Some(_) => None,
-        None => Some(darkmux_types::config_access::cache_dir()),
-    }
+/// runs what it holds. (#3312) Nor for an eval's run, which could read there what an earlier run left.
+pub(crate) fn shared_cache_dir_for(remote_origin: Option<&str>, evals: bool) -> Option<std::path::PathBuf> {
+    (remote_origin.is_none() && !evals).then(darkmux_types::config_access::cache_dir)
 }
 
 /// (#703) Package-manager caches are shared; each dispatch's `target/` stays in its workspace, so builds never contend.
@@ -6225,7 +6222,7 @@ fn launch_container(
     let windows = lab_windows(opts, run, &compaction, local_compactor.is_some());
 
     // (#703) Best effort: if create fails, docker creates the mount source and the run is uncached.
-    let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref());
+    let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref(), opts.model_endpoint_only);
     if let Some(c) = &cache_dir {
         let _ = fs::create_dir_all(c);
     }

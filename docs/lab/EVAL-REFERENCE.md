@@ -74,12 +74,17 @@ model's own servers on `localhost` work as before. A blocked command says so its
 
 Only Seatbelt (macOS) can hold this today. Landlock filters ports, not addresses, and a Docker container
 reaches the model only over a network that reaches the rest too, so under those the network stays open. The
-run's `manifest.json` records which it was, in `isolation.network`: `model-endpoint` or `open`. It is absent
+run's `manifest.json` records which it got, as the sandbox was started, in `isolation.network`: `model-endpoint` or `open`. It is absent
 when the model ran with no sandbox, as a one-call prompt run does (that model has no tools). The verify
 command and the grader have no network in any sandbox, unless `runtime.tests_on_host` puts them on the host.
 
 An endpoint on another machine, or named by anything but `localhost` or an address of this machine, is
-dialed by darkmux itself: the sandbox reaches a port here, and darkmux carries the bytes unread.
+dialed by darkmux itself: the runtime reaches a port here, and darkmux carries the bytes unread. The model's
+own commands cannot use that port. An endpoint on this machine is different: it is a service of this machine,
+so the model's commands can reach it, as they can in any run.
+
+Every eval run starts with an empty package cache of its own, in every sandbox. Nothing one run downloads or
+writes there is seen by the next.
 
 ## Roles
 
