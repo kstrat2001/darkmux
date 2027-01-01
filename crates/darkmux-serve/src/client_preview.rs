@@ -14,7 +14,7 @@ pub use darkmux_sandbox::toolchain::Toolchain;
 pub use on_host::OnHost;
 use darkmux_types::data_version::PREVIEW_RECIPE_SCHEMA_VERSION;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -460,6 +460,8 @@ impl Status {
 struct Entry {
     /// A restart, even on the same ports, is another run, so a preview session ends with it. Why: #3560.
     run: String,
+    /// The pairings that asked for this run: it ends with the last of them. Why: #3789.
+    started_by: HashSet<String>,
     port: u16,
     hmr_port: u16,
     status: Status,
@@ -1263,11 +1265,11 @@ impl Previews {
         workdir: &Path,
         source: &RecipeSource,
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
-        self.start_holding(kind, name, workdir, source, ((), CopyLock::WhenDue(Box::new(|| Ok(Box::new(()))))))
+        self.start_holding(kind, (name, ""), workdir, source, ((), CopyLock::WhenDue(Box::new(|| Ok(Box::new(()))))))
     }
 
     /// A start's reply when there is nothing to start: `client serve` is stopping, or the preview is live.
-    fn answered(&self, entries: &Entries, name: &str) -> Option<Result<(PreviewState, bool), RecipeRefusal>> {
+    fn answered(&self, entries: &Entries, (name, by): (&str, &str)) -> Option<Result<(PreviewState, bool), RecipeRefusal>> {
         if self.stopping() {
             return Some(Err(Self::refused_while_stopping()));
         }
@@ -1276,21 +1278,23 @@ impl Previews {
             return None;
         }
         e.last_asked = (self.clock)();
+        e.started_by.insert(by.to_string());
         Some(Ok((Self::snapshot(name, &e), true)))
     }
 
-    /// `hold` keeps the workspace's name, so it cannot be removed under the preview. Why: #3536.
+    /// `by` is the pairing that asks. `hold` keeps the workspace's name, so it cannot be removed under the preview.
+    /// Why: #3536, #3789.
     pub fn start_holding(
         &self,
         kind: BackendKind,
-        name: &str,
+        (name, by): (&str, &str),
         workdir: &Path,
         source: &RecipeSource,
         (hold, copy): (impl Send + 'static, CopyLock),
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
         let loading = {
             let entries = self.entries.lock().unwrap();
-            if let Some(answer) = self.answered(&entries, name) {
+            if let Some(answer) = self.answered(&entries, (name, by)) {
                 return answer;
             }
             Loading::begin(&self.loading, name)
@@ -1298,7 +1302,7 @@ impl Previews {
         // With the entries free, so one recipe never holds up another preview. Why: #3788.
         let recipe = (self.loader)(source)?;
         let mut entries = self.entries.lock().unwrap();
-        if let Some(answer) = self.answered(&entries, name) {
+        if let Some(answer) = self.answered(&entries, (name, by)) {
             return answer;
         }
         if loading.stopped() {
@@ -1318,6 +1322,7 @@ impl Previews {
         let (installing, take) = copy.split();
         let entry = Arc::new(Mutex::new(Entry {
             run: this_run.clone(),
+            started_by: HashSet::from([by.to_string()]),
             port,
             hmr_port,
             status: Status::Starting,
@@ -1451,6 +1456,7 @@ impl Previews {
         let run = run_id();
         let entry = Entry {
             run: run.clone(),
+            started_by: HashSet::new(),
             port,
             hmr_port: port,
             status: Status::Ready,
@@ -1487,8 +1493,9 @@ impl Previews {
         self.stop_where(|_, _| true)
     }
 
-    pub fn stop_live(&self, pick: impl Fn(&str) -> bool) -> Vec<String> {
-        self.stop_where(|name, e| e.status.live() && pick(name))
+    /// Why: #3525, #3789.
+    pub fn stop_unpaired(&self, paired: &HashSet<String>) -> Vec<String> {
+        self.stop_where(|_, e| e.status.live() && e.started_by.is_disjoint(paired))
     }
 
     /// An app that quits never stops its own preview; each is judged and marked stopped under its own lock.

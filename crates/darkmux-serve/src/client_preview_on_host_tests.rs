@@ -919,7 +919,7 @@ fn a_backend_switch_deletes_nothing_under_whatever_holds_the_work_copy() {
     std::fs::create_dir_all(mine.join(".darkmux")).unwrap();
     std::fs::copy(wt.join(".darkmux/preview.json"), mine.join(".darkmux/preview.json")).unwrap();
     let busy = CopyLock::WhenDue(Box::new(|| Err(NotYours { why: "run w-1 is already working in this work copy".to_string(), busy: None })));
-    previews.start_holding(BackendKind::Seatbelt, "w", &wt, &RecipeSource::Checkout(mine), ((), busy)).unwrap();
+    previews.start_holding(BackendKind::Seatbelt, ("w", ""), &wt, &RecipeSource::Checkout(mine), ((), busy)).unwrap();
     let v = until_status(&previews, "w", &["failed"], Duration::from_secs(20));
     assert!(v["error"].as_str().unwrap().contains("run w-1 is already working in this work copy"), "{v}");
     assert!(wt.join("node_modules/built").exists(), "deleted under the run");
@@ -942,7 +942,7 @@ fn a_preview_thread_that_panics_lets_the_work_copy_go() {
     let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let name_held = Arc::new(());
     let source = RecipeSource::Checkout(wt.clone());
-    previews.start_holding(BackendKind::Docker, "w", &wt, &source, (name_held.clone(), Holding::lock(&held))).unwrap();
+    previews.start_holding(BackendKind::Docker, ("w", ""), &wt, &source, (name_held.clone(), Holding::lock(&held))).unwrap();
     // The name's hold goes last, as the thread ends.
     let ended = (0..400).any(|_| {
         std::thread::sleep(Duration::from_millis(25));
@@ -962,7 +962,7 @@ fn a_clean_start_asked_again_while_it_fetches_its_toolchain_frees_the_copy() {
     let wt = a_workspace(dir.path(), serde_json::json!({"schema_version": "1.0", "command": "sleep 30", "install": {"command": "true"}}));
     let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let copy = CopyLock::Held(Box::new(Holding(held.clone())));
-    previews.start_holding(BackendKind::Docker, "w", &wt, &RecipeSource::Checkout(wt.clone()), ((), copy)).unwrap();
+    previews.start_holding(BackendKind::Docker, ("w", ""), &wt, &RecipeSource::Checkout(wt.clone()), ((), copy)).unwrap();
     assert!(held.load(std::sync::atomic::Ordering::SeqCst));
     previews.stop_installing("w");
     assert!(!held.load(std::sync::atomic::Ordering::SeqCst), "free at once, not when the fetch ends");
@@ -979,7 +979,7 @@ fn a_preview_stopped_while_it_fetches_its_toolchain_stays_stopped_and_makes_no_s
     let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let name_held = Arc::new(());
     previews
-        .start_holding(BackendKind::Docker, "w", &wt, &RecipeSource::Checkout(wt.clone()), (name_held.clone(), Holding::lock(&held)))
+        .start_holding(BackendKind::Docker, ("w", ""), &wt, &RecipeSource::Checkout(wt.clone()), (name_held.clone(), Holding::lock(&held)))
         .unwrap();
     assert!(previews.stop("w"));
     let ended = (0..200).any(|_| {

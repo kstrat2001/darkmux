@@ -1288,13 +1288,7 @@ pub fn unpaired_tick(state: &ClientServerState) -> Vec<String> {
     };
     let paired: std::collections::HashSet<String> = store.clients.into_iter().map(|c| c.id).collect();
     let mut lines = cancel_unpaired_work(&state.works, &paired);
-    let Ok(base) = (state.worktrees_base)() else {
-        return lines;
-    };
-    let unpaired = |workspace: &str| {
-        crate::client_workspace::owner_of(&base, workspace).is_some_and(|owner| !paired.contains(&owner))
-    };
-    for name in state.previews.stop_live(unpaired) {
+    for name in state.previews.stop_unpaired(&paired) {
         lines.push(preview_log_line(&name, "revoked", "stopped: its app is no longer paired"));
     }
     lines
@@ -3851,7 +3845,7 @@ fn start_preview(state: &ClientServerState, client: &ApprovedClient, name: &str,
     // A clean start reinstalls in the work copy, so it takes the copy's lock at once. Why: #3681.
     let holds = held_in_use(state, name).and_then(|held| Ok((held, if clean { copy_for_clean(state, name, &dir)? } else { copy_when_due(state, &dir) })));
     match holds {
-        Ok(holds) => start_preview_held(state, name, (kind, &dir, &source), clean, holds),
+        Ok(holds) => start_preview_held(state, (name, &client.id), (kind, &dir, &source), clean, holds),
         Err(r) => *r,
     }
 }
@@ -3876,13 +3870,13 @@ fn copy_when_due(state: &ClientServerState, dir: &Path) -> CopyLock {
 
 fn start_preview_held(
     state: &ClientServerState,
-    name: &str,
+    (name, by): (&str, &str),
     (kind, dir, source): (darkmux_sandbox::BackendKind, &Path, &crate::client_preview::RecipeSource),
     clean: bool,
     (held, copy): (crate::client_workspace::NameHold, CopyLock),
 ) -> Response {
     let started = if clean { state.previews.clean(name, dir, source) } else { Ok(()) }
-        .and_then(|()| state.previews.start_holding(kind, name, dir, source, (held, copy)));
+        .and_then(|()| state.previews.start_holding(kind, (name, by), dir, source, (held, copy)));
     match started {
         Ok((v, true)) => Json(v).into_response(),
         Ok((v, false)) => (StatusCode::ACCEPTED, Json(v)).into_response(),

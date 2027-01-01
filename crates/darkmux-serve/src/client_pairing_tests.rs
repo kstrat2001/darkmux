@@ -8826,6 +8826,37 @@ async fn a_revoked_clients_runs_are_canceled_and_its_previews_stopped() {
     assert_eq!(cancel(&h, Some(&other), &others_run).await.0, 202);
 }
 
+/// `mine` made the workspace throughout; only who started its preview changes. Why: #3789.
+#[tokio::test]
+async fn a_revoke_stops_the_previews_its_client_started_and_no_one_elses() {
+    for (starters, revoked, left) in [
+        (&["other"][..], "other", "stopped"),
+        (&["other"], "mine", "ready"),
+        (&["mine", "other"], "mine", "ready"),
+    ] {
+        let h = harness();
+        let mine = paired(&h).await;
+        let mine_id = h.store.read().unwrap().clients[0].id.clone();
+        let other = paired(&h).await;
+        let (checkout, name, _ws) = served_workspace(&h, &mine).await;
+        recipe(&checkout, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}}));
+        for who in starters {
+            let token = if *who == "mine" { &mine } else { &other };
+            let (code, v) = start_preview(&h, token, &name).await;
+            assert!([200, 202].contains(&code), "{v}");
+        }
+        let ready = preview_until(&h, &other, &name, &["ready", "failed"]).await;
+        assert_eq!(ready["status"], "ready", "{ready}");
+        let clients = h.store.read().unwrap().clients;
+        let gone = clients.iter().find(|c| (c.id == mine_id) == (revoked == "mine")).unwrap();
+        assert!(revoke(&h.store, &gone.name).unwrap());
+        unpaired_tick(&h.state);
+        let now = h.state.previews.status(&name).unwrap().status;
+        h.state.previews.stop(&name);
+        assert_eq!(now, left, "started by {starters:?}, {revoked} revoked");
+    }
+}
+
 #[tokio::test]
 async fn a_revoked_clients_run_is_canceled_once_while_it_ends() {
     let mut h = harness();
