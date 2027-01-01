@@ -5,6 +5,7 @@ pub mod workspace;
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1051,44 +1052,66 @@ fn apply_edits(
     let mut total_replacements: usize = 0;
 
     for (idx, op) in edits.iter().enumerate() {
-        if op.old_string.is_empty() {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string cannot be empty"
-            ));
-        }
-        if op.old_string == op.new_string {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string and new_string are identical — no change to apply"
-            ));
-        }
-
-        let count = content.matches(&op.old_string).count();
-        if count == 0 {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string not found in {:?} \
-                 (checked against the current state after prior edits in this call). \
-                 Did you mean to use `write` to create a new file?",
-                workspace::shown(path)
-            ));
-        }
-        if count > 1 && !op.replace_all {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string appears {count} times in {:?}. \
-                 Pass replace_all=true to replace every occurrence, or \
-                 provide more surrounding context to make old_string unique.",
-                workspace::shown(path)
-            ));
-        }
-
+        check_edit(op, idx)?;
+        let (old, new) = in_the_files_line_endings(&content, op);
+        let count = content.matches(old.as_ref()).count();
+        check_placement(count, op.replace_all, idx, path)?;
         let replacements = if op.replace_all { count } else { 1 };
-        content = if op.replace_all {
-            content.replace(&op.old_string, &op.new_string)
-        } else {
-            content.replacen(&op.old_string, &op.new_string, 1)
-        };
+        content = content.replacen(old.as_ref(), &new, replacements);
         total_replacements += replacements;
     }
     Ok((content, total_replacements))
+}
+
+fn check_edit(op: &EditOp, idx: usize) -> Result<()> {
+    if op.old_string.is_empty() {
+        return Err(anyhow!("edit: edits[{idx}].old_string cannot be empty"));
+    }
+    if op.old_string == op.new_string {
+        return Err(anyhow!(
+            "edit: edits[{idx}].old_string and new_string are identical — no change to apply"
+        ));
+    }
+    Ok(())
+}
+
+fn check_placement(count: usize, replace_all: bool, idx: usize, path: &Path) -> Result<()> {
+    if count == 0 {
+        return Err(anyhow!(
+            "edit: edits[{idx}].old_string not found in {:?} \
+             (checked against the current state after prior edits in this call). \
+             Did you mean to use `write` to create a new file?",
+            workspace::shown(path)
+        ));
+    }
+    if count > 1 && !replace_all {
+        return Err(anyhow!(
+            "edit: edits[{idx}].old_string appears {count} times in {:?}. \
+             Pass replace_all=true to replace every occurrence, or \
+             provide more surrounding context to make old_string unique.",
+            workspace::shown(path)
+        ));
+    }
+    Ok(())
+}
+
+/// `read` shows a CRLF file without its `\r`, so an edit that names none gets the file's: #3747.
+fn in_the_files_line_endings<'a>(content: &str, op: &'a EditOp) -> (Cow<'a, str>, Cow<'a, str>) {
+    let as_sent = (Cow::Borrowed(op.old_string.as_str()), Cow::Borrowed(op.new_string.as_str()));
+    if op.old_string.contains('\r') || op.new_string.contains('\r') {
+        return as_sent;
+    }
+    let (old, new) = (op.old_string.replace('\n', "\r\n"), op.new_string.replace('\n', "\r\n"));
+    let only_crlf_matches = !content.contains(&op.old_string) && content.contains(&old);
+    if only_crlf_matches || every_line_ends_in_crlf(content) {
+        return (Cow::Owned(old), Cow::Owned(new));
+    }
+    as_sent
+}
+
+fn every_line_ends_in_crlf(content: &str) -> bool {
+    let crlf = content.matches("\r\n").count();
+    crlf > 0 && crlf == content.matches('\n').count()
 }
 
 
@@ -2581,6 +2604,42 @@ y = 2
         .to_string();
         let err = execute_edit(&raw, ws.path()).unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    /// `read` shows no `\r`, so the model cannot send one: #3747.
+    #[test]
+    fn edit_matches_and_keeps_the_files_line_endings() {
+        let rows = [
+            ("several lines", "a\r\nb\r\nc\r\n", "a\nb", "A\nB", "A\r\nB\r\nc\r\n"),
+            ("one line becomes two", "a\r\nb\r\n", "b", "b\nb2", "a\r\nb\r\nb2\r\n"),
+            ("the model sends the \\r itself", "a\r\nb\r\n", "a\r\nb", "a\nb", "a\nb\r\n"),
+            ("a file with \\n endings", "a\nb\nc\n", "a\nb", "A\nB", "A\nB\nc\n"),
+            ("the CRLF part of a mixed file", "a\nb\r\nc\r\nd\n", "b\nc", "B\nC", "a\nB\r\nC\r\nd\n"),
+            ("one line of a mixed file", "a\nb\r\n", "a", "a\nx", "a\nx\nb\r\n"),
+            ("a file with no line ending", "a", "a", "a\nb", "a\nb"),
+            ("the LF part of a mixed file", "a\nb\r\nc\r\na\nd\n", "a\nd", "A\nD", "a\nb\r\nc\r\nA\nD\n"),
+        ];
+        for (name, before, old, new, after) in rows {
+            let ws = fresh_workspace();
+            fs::write(ws.path().join("a.txt"), before).unwrap();
+            let raw = serde_json::json!({"path": "a.txt", "edits": [{"old_string": old, "new_string": new}]}).to_string();
+            execute_edit(&raw, ws.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), after, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_batch_edits_a_crlf_file_step_by_step() {
+        let ws = fresh_workspace();
+        fs::write(ws.path().join("a.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        let edits = serde_json::json!([
+            {"old_string": "a\nb", "new_string": "x\ny"},
+            {"old_string": "y\nc", "new_string": "y\nz\nz"},
+            {"old_string": "z", "new_string": "w\n", "replace_all": true},
+        ]);
+        execute_edit(&serde_json::json!({"path": "a.txt", "edits": edits}).to_string(), ws.path()).unwrap();
+        let after = fs::read_to_string(ws.path().join("a.txt")).unwrap();
+        assert_eq!(after, "x\r\ny\r\nw\r\n\r\nw\r\n\r\n");
     }
 
     #[test]
