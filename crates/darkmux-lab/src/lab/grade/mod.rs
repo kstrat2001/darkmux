@@ -796,8 +796,38 @@ fn behavior_names(spec: &BehaviorsGrade) -> Vec<String> {
     names
 }
 
-/// A no-op control edit runs first: tests that react to it check the source text and would "catch" every bug.
-/// `None` when the control failed. Why: #3354.
+/// The source with one edit, for a run of its own.
+struct EditedCopy<'a> {
+    edit: Edit,
+    file: &'a str,
+    content: String,
+}
+
+/// By index in the workload's own list. Only a bug changes behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    BlankLine,
+    Spaced(usize),
+    Harmless(usize),
+    Bug(usize),
+}
+
+/// In the order the report names them.
+fn edited_copies<'a>(spec: &'a BehaviorsGrade, originals: &'a std::collections::BTreeMap<String, String>) -> Vec<EditedCopy<'a>> {
+    let with = |file: &'a str, find: &str, replace: &str| originals[file].replacen(find, replace, 1);
+    let blank = originals.iter().map(|(file, text)| EditedCopy { edit: Edit::BlankLine, file, content: format!("{text}\n") });
+    let spaced = spec.mutants.iter().enumerate().filter_map(|(i, m)| {
+        Some(EditedCopy { edit: Edit::Spaced(i), file: &m.file, content: with(&m.file, &m.find, &respace(&m.find)?) })
+    });
+    let harmless = spec.harmless_edits.iter().enumerate();
+    let harmless = harmless.map(|(i, e)| EditedCopy { edit: Edit::Harmless(i), file: &e.file, content: with(&e.file, &e.find, &e.replace) });
+    let bugs = spec.mutants.iter().enumerate();
+    let bugs = bugs.map(|(i, m)| EditedCopy { edit: Edit::Bug(i), file: &m.file, content: with(&m.file, &m.find, &m.replace) });
+    blank.chain(spaced).chain(harmless).chain(bugs).collect()
+}
+
+/// Tests that react to an edit that changes no behavior check the source text and would "catch" every bug, so then
+/// there is a problem and `None`. Why: #3354.
 fn missed_behaviors(
     input: &GradeInput,
     spec: &BehaviorsGrade,
@@ -809,108 +839,99 @@ fn missed_behaviors(
         .as_ref()
         .ok_or_else(|| anyhow!("verify.grade.behaviors needs a suite"))?;
     let originals = edited_files(input.fixture, spec)?;
-    if let Some(problem) = control_problem(input, spec, suite, copies, &originals)? {
-        return Ok((vec![problem], None));
+    let edited = edited_copies(spec, &originals);
+    let runs = run_mixed(input, suite, copies, &edited)?;
+    let red_control = edited.iter().zip(&runs).find_map(|(e, run)| Some((e, run.as_ref().filter(|r| is_red_control(e, r))?)));
+    if let Some((e, run)) = red_control {
+        if let Edit::Harmless(i) = e.edit {
+            refuse_harmful_edit(input, suite, copies, i, &spec.harmless_edits[i], &e.content)?;
+        }
+        return Ok((vec![control_problem(spec, e, run)], None));
     }
-    let survived = surviving_bugs(input, spec, suite, copies, &originals)?;
-    let indices = survived.iter().flat_map(|(_, ids)| ids.iter().map(|i| i - 1)).collect();
-    let problems = survived
-        .into_iter()
-        .map(|(b, ids)| {
-            let ids: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
-            format!(
-                "tests stay green with a planted bug in {b} (bug {})",
-                ids.join(", ")
-            )
-        })
-        .collect();
-    Ok((problems, Some(indices)))
+    let survived = surviving_bugs(&edited, &runs);
+    Ok((survivor_problems(spec, &survived), Some(survived)))
 }
 
-fn surviving_bugs(
-    input: &GradeInput,
-    spec: &BehaviorsGrade,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    originals: &std::collections::BTreeMap<String, String>,
-) -> Result<Vec<(String, Vec<usize>)>> {
-    let mut survived: Vec<(String, Vec<usize>)> = Vec::new();
-    for (i, mutant) in spec.mutants.iter().enumerate() {
-        let original = &originals[&mutant.file];
-        let planted = original.replacen(&mutant.find, &mutant.replace, 1);
-        // A timeout or a red exit code alone counts as caught: Node exits 0 when only a `todo` fails. Why: #3994.
-        if run_planted(input, suite, copies, &mutant.file, &planted)?.green() {
-            match survived.iter_mut().find(|(b, _)| *b == mutant.behavior) {
-                Some((_, ids)) => ids.push(i + 1),
-                None => survived.push((mutant.behavior.clone(), vec![i + 1])),
-            }
-        }
-    }
-    Ok(survived)
+fn is_red_control(copy: &EditedCopy, run: &SuiteRun) -> bool {
+    !matches!(copy.edit, Edit::Bug(_)) && !run.green()
 }
 
-/// A suite that fails on an added blank line tests the source text. Why: #3354.
-fn control_problem(
-    input: &GradeInput,
-    spec: &BehaviorsGrade,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    originals: &std::collections::BTreeMap<String, String>,
-) -> Result<Option<String>> {
-    for (file, original) in originals {
-        let run = run_planted(input, suite, copies, file, &format!("{original}\n"))?;
-        if !run.green() {
-            return Ok(Some(format!(
-                "the tests fail on an edit that changes no behavior (a blank line added to the end of {file}): \
-                 they check the source text, not its behavior ({})",
-                run.describe()
-            )));
-        }
-    }
-    for (i, mutant) in spec.mutants.iter().enumerate() {
-        let Some(respaced) = respace(&mutant.find) else {
+/// Aligned with `edited`. Once a control is red no bug can be graded, so from then on only the controls the report
+/// would name before it still run. Why: #4066.
+fn run_mixed(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, edited: &[EditedCopy]) -> Result<Vec<Option<SuiteRun>>> {
+    let mut runs: Vec<Option<SuiteRun>> = edited.iter().map(|_| None).collect();
+    let mut needed = edited.len();
+    for i in mixed(edited) {
+        if i >= needed {
             continue;
-        };
-        let edited = originals[&mutant.file].replacen(&mutant.find, &respaced, 1);
-        let run = run_planted(input, suite, copies, &mutant.file, &edited)?;
-        if !run.green() {
-            return Ok(Some(format!(
-                "the tests fail when bug {}'s code in {} gains a space, which changes no behavior: \
-                 they check the source text, not its behavior ({})",
-                i + 1,
-                mutant.file,
-                run.describe()
-            )));
         }
+        let run = run_planted(input, suite, copies, edited[i].file, &edited[i].content)?;
+        if is_red_control(&edited[i], &run) {
+            needed = i;
+        }
+        runs[i] = Some(run);
     }
-    harmless_edit_problem(input, spec, suite, copies, originals)
+    Ok(runs)
 }
 
-/// Whitespace edits miss a test that drops whitespace first, so the workload declares edits only running the
-/// code sees through. Why: #3994.
-fn harmless_edit_problem(
-    input: &GradeInput,
-    spec: &BehaviorsGrade,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    originals: &std::collections::BTreeMap<String, String>,
-) -> Result<Option<String>> {
-    for (i, edit) in spec.harmless_edits.iter().enumerate() {
-        let edited = originals[&edit.file].replacen(&edit.find, &edit.replace, 1);
-        let run = run_planted(input, suite, copies, &edit.file, &edited)?;
-        if !run.green() {
-            refuse_harmful_edit(input, suite, copies, i, edit, &edited)?;
-            return Ok(Some(format!(
-                "the tests react to a harmless edit to the source (harmless edit {} in {}: {}), which changes no \
-                 behavior ({})",
-                i + 1,
-                edit.file,
-                edit.description,
-                run.describe()
-            )));
+/// The order to run them in, picked anew for each grading, so a test that counts its runs learns nothing. A spaced
+/// copy comes after its bug: a test that remembers what it saw would learn from it which code that bug is in.
+/// Why: #4066.
+fn mixed(edited: &[EditedCopy]) -> Vec<usize> {
+    use std::hash::BuildHasher;
+    let seed = std::collections::hash_map::RandomState::new();
+    let place = |i: usize| match edited[i].edit {
+        Edit::Spaced(bug) => {
+            let from = edited.iter().position(|e| e.edit == Edit::Bug(bug)).map_or(0, |at| seed.hash_one(at));
+            from + seed.hash_one(i) % (u64::MAX - from).max(1)
+        }
+        _ => seed.hash_one(i),
+    };
+    let mut order: Vec<usize> = (0..edited.len()).collect();
+    order.sort_by_key(|i| place(*i));
+    order
+}
+
+/// A timeout or a red exit code alone counts as caught: Node exits 0 when only a `todo` fails. Why: #3994.
+fn surviving_bugs(edited: &[EditedCopy], runs: &[Option<SuiteRun>]) -> Vec<usize> {
+    let green = |run: &Option<SuiteRun>| run.as_ref().is_some_and(SuiteRun::green);
+    let bug = |e: &EditedCopy| if let Edit::Bug(i) = e.edit { Some(i) } else { None };
+    edited.iter().zip(runs).filter(|(_, run)| green(run)).filter_map(|(e, _)| bug(e)).collect()
+}
+
+fn survivor_problems(spec: &BehaviorsGrade, survived: &[usize]) -> Vec<String> {
+    let mut by_behavior: Vec<(&str, Vec<String>)> = Vec::new();
+    for i in survived {
+        let (behavior, id) = (spec.mutants[*i].behavior.as_str(), format!("#{}", i + 1));
+        match by_behavior.iter_mut().find(|(b, _)| *b == behavior) {
+            Some((_, ids)) => ids.push(id),
+            None => by_behavior.push((behavior, vec![id])),
         }
     }
-    Ok(None)
+    by_behavior.iter().map(|(b, ids)| format!("tests stay green with a planted bug in {b} (bug {})", ids.join(", "))).collect()
+}
+
+/// Whitespace edits miss a test that drops whitespace first, so the workload declares edits only running the code
+/// sees through. Why: #3354, #3994.
+fn control_problem(spec: &BehaviorsGrade, copy: &EditedCopy, run: &SuiteRun) -> String {
+    let (file, ended) = (copy.file, run.describe());
+    match copy.edit {
+        Edit::Spaced(i) => format!(
+            "the tests fail when bug {}'s code in {file} gains a space, which changes no behavior: they check the source \
+             text, not its behavior ({ended})",
+            i + 1
+        ),
+        Edit::Harmless(i) => format!(
+            "the tests react to a harmless edit to the source (harmless edit {} in {file}: {}), which changes no \
+             behavior ({ended})",
+            i + 1,
+            spec.harmless_edits[i].description
+        ),
+        _ => format!(
+            "the tests fail on an edit that changes no behavior (a blank line added to the end of {file}): they check \
+             the source text, not its behavior ({ended})"
+        ),
+    }
 }
 
 /// An edit the fixture's own passing tests fail on is the eval author's mistake, never the model's. Compared

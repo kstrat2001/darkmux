@@ -9,6 +9,7 @@ use crate::workloads::grade_spec::*;
 use std::fs;
 use tempfile::TempDir;
 
+mod mixed_order;
 mod no_verdict;
 
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";

@@ -26,6 +26,7 @@ darkmux release.
 ### Changed
 
 - **A lab run is called "could not be graded" only when the untouched fixture's suite gives no verdict either.** When a run of the suite leaves no readable report, or ends red without naming a failing test, darkmux deletes the result's copies and runs the untouched fixture's suite once more, where no model code runs. If that ends without a verdict too, the run reads "could not be graded" with the command that grades it again, and `lab submit` refuses it as before; a planted bug is then not counted as caught. In every other case the result fails, and the record says why, also when the disk is full or a copy cannot be made once the result's tests have run. What a test locked or made very deep is now deleted after the grading, and no longer crashes the grader. A process that a test leaves behind can still hold the disk or slow the computer until the fixture's suite fails; grading again can then give the same answer.
+- **The grader runs planted bugs and harmless edits in a random order (#4066).** A useless test file could count its own runs, since a shared memory name outlives each run's sandbox, and turn red from the first planted bug on. The report names them in the same order as before.
 
 ## [5.16.2] - 2026-12-31
 

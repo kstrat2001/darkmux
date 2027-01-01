@@ -243,6 +243,12 @@ added inside each planted bug's span.
 
 Planted bugs are not graded at all when the suite is already red, or not portable, before one is planted.
 
+The edited copies run in an order picked at random for each grading, planted bugs and harmless edits mixed
+(#4066): a test that counts its runs cannot tell from a run's number what was edited. Only a copy with an added
+space always runs after its bug, because it would show which code the bug is in. The report names them in the
+workload's order. When an edit that changes no behavior turns the suite red, no planted bug can be graded, and
+the copies that are not needed for the report are skipped.
+
 A test can still read the source with its whitespace removed, so a workload may list its own edits that
 keep behavior (`verify.grade.behaviors.harmless_edits`, workload schema 1.4, #3994), beside `mutants` and
 in the same shape:
