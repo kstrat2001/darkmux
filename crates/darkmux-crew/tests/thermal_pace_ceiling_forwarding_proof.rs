@@ -158,6 +158,7 @@ fn captured_docker_argv_with(
         // Skips the host-side compactor-residency block, so only the sampler calls `lms`; the URL is never dialed.
         model_base_url_override: base_url_override.map(str::to_string),
         step_id: None,
+        project_role_commit: None,
         system_prompt_override: None,
         lab_inputs: None,
     };

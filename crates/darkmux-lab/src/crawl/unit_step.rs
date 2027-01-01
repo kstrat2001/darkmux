@@ -1023,6 +1023,7 @@ impl StepKind for DispatchUnitStepKind {
                 sandbox: Some(ctx.sandbox.clone()),
                 model_base_url_override: None,
                 step_id: Some(step.id.clone()),
+                project_role_commit: None,
                 system_prompt_override: None,
                 lab_inputs: None,
                 workspace_read_only: true,

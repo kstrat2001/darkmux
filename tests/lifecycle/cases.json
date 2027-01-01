@@ -1897,6 +1897,51 @@
       "status": "complete"
     },
     {
+      "name": "a step whose command still writes its heartbeat is open past the window since its start",
+      "as_of": "2026-09-28T11:30:00Z",
+      "records": [
+        {
+          "ts": "2026-09-28T11:00:00Z",
+          "action": "step.start",
+          "session_id": "m1.task.t",
+          "mission_id": "m1",
+          "machine_uid": "00000000-0000-4000-8000-ABCDEF000001"
+        },
+        {
+          "ts": "2026-09-28T11:24:00Z",
+          "action": "step.heartbeat",
+          "session_id": "m1.task.t",
+          "mission_id": "m1",
+          "machine_uid": "00000000-0000-4000-8000-ABCDEF000001"
+        }
+      ],
+      "phase": "open",
+      "status": "running"
+    },
+    {
+      "name": "a step whose heartbeats stopped for longer than the window has no ending recorded",
+      "as_of": "2026-09-28T11:44:01Z",
+      "records": [
+        {
+          "ts": "2026-09-28T11:00:00Z",
+          "action": "step.start",
+          "session_id": "m1.task.t",
+          "mission_id": "m1",
+          "machine_uid": "00000000-0000-4000-8000-ABCDEF000001"
+        },
+        {
+          "ts": "2026-09-28T11:24:00Z",
+          "action": "step.heartbeat",
+          "session_id": "m1.task.t",
+          "mission_id": "m1",
+          "machine_uid": "00000000-0000-4000-8000-ABCDEF000001"
+        }
+      ],
+      "phase": "stale",
+      "status": "abandoned",
+      "abandoned_reason": "noterminal"
+    },
+    {
       "name": "a step.complete with a later step still planned leaves its task's session open",
       "as_of": "2026-09-28T11:00:30Z",
       "records": [

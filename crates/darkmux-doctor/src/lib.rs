@@ -296,7 +296,7 @@ fn installed_skill_content(targets: &[PathBuf], name: &str) -> Option<String> {
     None
 }
 
-/// A repo's `.darkmux/` may hold `lessons.db` and `conventions.json`; anything else in it is never read.
+/// A repo's `.darkmux/` may hold only `darkmux_types::project_files::PROJECT_ENTRIES`; anything else in it is never read.
 /// Why: #2998.
 fn check_ignored_project_darkmux() -> Check {
     ignored_project_status(darkmux_types::paths::ignored_project_state())
@@ -12630,9 +12630,9 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn stranded_project_contents_are_named_and_relocation_is_offered_only_for_root_files() {
-        let c = ignored_project_check(&[".darkmux/lessons.db", ".darkmux/roles/x.json"], None);
+        let c = ignored_project_check(&[".darkmux/lessons.db", ".darkmux/missions/x.json"], None);
         assert_eq!(c.status, Status::Warn);
-        assert!(c.message.contains("roles"), "names the stranded entry: {}", c.message);
+        assert!(c.message.contains("missions"), "names the stranded entry: {}", c.message);
         assert!(!c.message.contains("lessons.db"), "the per-repo file is not stranded: {}", c.message);
         assert!(c.hint.as_deref().is_some_and(|h| !h.contains("DARKMUX_HOME=")), "{:?}", c.hint);
 

@@ -55,7 +55,8 @@ route?: string, role?: string, model?: string, started_ts?: number, completed_ts
  * reached `scores.json`), so on a real machine dozens of rows carry no
  * time at all. This field is populated for every source with the best
  * activity signal each one actually has — newest-artifact mtime for a
- * lab run, completion-else-start for a mission/dispatch/ghost — so
+ * lab run, completion, else the newest flow record, else start for a
+ * mission/dispatch/ghost (#3762) — so
  * "newest first" is a total order rather than one with a large
  * arbitrarily-ordered tail.
  */

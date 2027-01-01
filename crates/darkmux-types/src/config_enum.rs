@@ -1508,6 +1508,7 @@ mod tests {
             ("LeftoverPolicy", "whether a retired env var still set is refused or only warned about, fixed per retired setting, not a setting"),
             ("LeftoverValue", "how a retired config key's leftover value is judged, fixed per retired setting, not a setting"),
             ("OldDefault", "a value a retired config key held by default, matched by the leftover check, not a setting"),
+            ("CommittedRefusal", "why a project file could not be read from a commit, an error, not a setting"),
         ];
         const PROFILE_ENUMS: &[&str] = &["ManagedBackend", "Dialect", "BudgetPolicy", "Hardware", "AssistantPrefill"];
         const LITERAL_ARMS_ALLOWED: &[(&str, &str)] = &[(

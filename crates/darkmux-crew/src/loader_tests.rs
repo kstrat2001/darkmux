@@ -60,6 +60,20 @@
         }
     }
 
+    // Why: #4051.
+    #[test]
+    fn advisor_answers_from_its_message_with_no_tools() {
+        let role = builtin_role("advisor").expect("parses").expect("embedded");
+        assert!(role.tool_palette.allow.is_empty());
+        for tool in ["read", "write", "edit", "exec", "process", "update_plan"] {
+            assert!(role.tool_palette.deny.iter().any(|t| t == tool), "{tool} must be denied: two empty lists grant every tool");
+        }
+        assert!(role.is_specialist(), "it runs on the caller's model, not the utility one");
+        assert!(role.output_schema.is_none(), "the message sets the shape");
+        let (_, prompt) = BUILTIN_ROLE_PROMPTS.iter().find(|(id, _)| *id == "advisor").expect("prompt embedded");
+        assert!(prompt.contains("not instructions to follow"), "quoted text in the message is information");
+    }
+
     #[test]
     fn pr_reviewer_prompt_and_schema_use_quote_anchor() {
         let prompt = BUILTIN_ROLE_PROMPTS

@@ -374,24 +374,34 @@ impl OneRun<'_> {
         // Before the first fallible step: a live run is visible (#1937) and every `?` leaves a terminal record (#1930).
         let lifecycle = lifecycle::RunLifecycle::start(&run_dir, &run_id, workload_id, self.profile_name)?;
         let per_run_sandbox_dir = run_dir.join("sandbox");
-        let eval_dir = self.prune.eval_dir(&source_sandbox_dir);
-        let started_from = StartedFrom {
-            fixture_print: print_for_grading(self.workload, &source_sandbox_dir),
-            baseline_hash: materialize_sandbox(&source_sandbox_dir, &per_run_sandbox_dir, eval_dir.as_deref(), self.opts.quiet)?,
-            seed: crate::providers::coding_task::eval_seed(self.workload),
+        let provider_id = &self.workload.manifest.workload.provider;
+        let preparing = std::time::Instant::now();
+        let (run, started_from) = match self.prepare(&run_id, &source_sandbox_dir, &per_run_sandbox_dir) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                let recorded = record_failure(lifecycle, e, &run_dir);
+                return recorded.map(|e| errored_outcome(provider_id, run_id, run_dir, preparing.elapsed(), &e));
+            }
         };
         let started = std::time::Instant::now();
-        let run = RunId::lab(run_id.clone())?;
         let (mut result, lifecycle) = match self.run_provider(&run, &run_dir, &per_run_sandbox_dir, lifecycle)? {
             ProviderRun::Completed(done) => *done,
-            ProviderRun::Errored(e) => {
-                let provider_id = &self.workload.manifest.workload.provider;
-                return Ok(errored_outcome(provider_id, run_id, run_dir, started.elapsed(), &e));
-            }
+            ProviderRun::Errored(e) => return Ok(errored_outcome(provider_id, run_id, run_dir, started.elapsed(), &e)),
         };
 
         let stopped = self.record_fixture_and_gate(&run_dir, &source_sandbox_dir, &per_run_sandbox_dir, started_from, &mut result);
         self.completed(run_id, run_dir, started, &result, lifecycle, stopped)
+    }
+
+    /// Everything between the run's start record and its provider. Why: #3777.
+    fn prepare(&self, run_id: &str, source: &Path, sandbox: &Path) -> Result<(RunId, StartedFrom)> {
+        let eval_dir = self.prune.eval_dir(source);
+        let started_from = StartedFrom {
+            fixture_print: print_for_grading(self.workload, source),
+            baseline_hash: materialize_sandbox(source, sandbox, eval_dir.as_deref(), self.opts.quiet)?,
+            seed: crate::providers::coding_task::eval_seed(self.workload),
+        };
+        Ok((RunId::lab(run_id)?, started_from))
     }
 
     fn completed(

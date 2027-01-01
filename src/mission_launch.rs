@@ -672,13 +672,14 @@ pub fn launch(
                     growth.producers_total += 1;
                     if let Some(pe) = &producer_error {
                         phase_producer_errored = true;
-                        growth.producers_errored += 1;
+                        growth.producers_errored += usize::from(!pe.aborted);
                         println!(
                             "  {}",
                             style::warn(&format!(
-                                "graph: `{}` grew ZERO copies from `{}` — producer step `{}` ended \
-                                 {:?}, not Complete (producer_errored)",
-                                event.task_template, event.from, pe.step_id, pe.status
+                                "graph: `{}` grew ZERO copies from `{}` — {}",
+                                event.task_template,
+                                event.from,
+                                pe.ended()
                             ))
                         );
                     } else if event.minted.is_empty() {
@@ -714,7 +715,7 @@ pub fn launch(
                         producer_status: None,
                     };
                     if let Some(pe) = &producer_error {
-                        payload.reason = Some(GrowReason::ProducerErrored);
+                        payload.reason = Some(pe.reason());
                         payload.producer_step = Some(pe.step_id.clone());
                         // The stable mapping, never a `Debug` rendering on the wire. Why: #2310.
                         payload.producer_status = Some(pe.status.as_str().to_string());
@@ -816,7 +817,7 @@ pub fn launch(
         if graph_result.is_err() {
             break;
         }
-        end_unrun_steps(&mission_id, &real_phase_id, &tasks_by_id, &mut steps);
+        end_unrun_steps(&mission_id, &[real_phase_id], &tasks_by_id, &mut steps);
     }
 
     // Loaded, appended to and saved, never rewritten, so a concurrent writer's entries survive. Why: #2300.
@@ -840,6 +841,8 @@ pub fn launch(
     wait_for_late_signal_probe();
     graph_result = fail_if_interrupted(&mission_id, graph_result);
     if let Err(e) = graph_result {
+        // The steps of the phases it never entered. Why: #3744.
+        steps.append(&mut declared);
         // Explicit close with the real error text, which also disarms the finalize guard. Why: #1877, #2131.
         guard.close(|| {
             reconcile_and_finalize_on_error_with_loss(
@@ -868,6 +871,9 @@ pub fn launch(
         crate::launch_guard::reap_and_exit_on_signal();
         return Err(e);
     }
+
+    // A step that waited on a later phase outlives its own phase's exit. Why: #4039.
+    end_unrun_steps(&mission_id, &phase_order, &tasks_by_id, &mut steps);
 
     for task in &tasks {
         for step_id in &task.step_ids {
@@ -982,20 +988,22 @@ fn persist_grown(
     }
 }
 
-/// Phase exit: a step still `Planned` can never run, so it is abandoned in memory and on disk, by the operator's
-/// abort of the phase when there was one. Why: #2310, #3158.
+/// A step still `Planned` at the exit of `phases` can never run, so it is abandoned in memory and on disk, by the
+/// operator's abort of its phase when there was one. Why: #2310, #3158.
 fn end_unrun_steps(
     mission_id: &str,
-    phase_id: &str,
+    phases: &[String],
     tasks: &BTreeMap<String, crew::types::Task>,
     steps: &mut BTreeMap<String, crew::types::Step>,
 ) {
-    let of_phase: Vec<String> = tasks.values().filter(|t| t.phase_id == phase_id).map(|t| t.id.clone()).collect();
+    let tasks_of = |ids: &[String]| -> Vec<String> {
+        tasks.values().filter(|t| ids.contains(&t.phase_id)).map(|t| t.id.clone()).collect()
+    };
     let persist = &mut |step: &crew::types::Step| persist_step_for_phase(mission_id, tasks, step);
-    if crew::step_stop::aborted(Some(mission_id), Some(phase_id)).is_some() {
-        crew::scheduler::abandon_aborted_phase_steps(&of_phase, tasks, steps, persist);
-    }
-    crew::scheduler::abandon_stranded_steps(of_phase, tasks, steps, persist);
+    let aborted = |phase: &&String| crew::step_stop::aborted(Some(mission_id), Some(phase.as_str())).is_some();
+    let aborted: Vec<String> = phases.iter().filter(aborted).cloned().collect();
+    crew::scheduler::abandon_aborted_phase_steps(&tasks_of(&aborted), tasks, steps, persist);
+    crew::scheduler::abandon_stranded_steps(tasks_of(phases), tasks, steps, persist);
 }
 
 fn fail_if_interrupted(
@@ -1031,6 +1039,27 @@ fn wait_for_late_signal_probe() {}
 struct ProducerError {
     step_id: String,
     status: crew::types::NodeStatus,
+    /// The operator aborted its phase: its work is not used, and it did not fail. Why: #4039.
+    aborted: bool,
+}
+
+impl ProducerError {
+    fn of(producer: &crew::types::Step, read_as: NodeStatus) -> Self {
+        let aborted = producer.stopped_by_operator() || (producer.status == NodeStatus::Complete && read_as != NodeStatus::Complete);
+        Self { step_id: producer.id.clone(), status: producer.status, aborted }
+    }
+
+    fn reason(&self) -> GrowReason {
+        if self.aborted { GrowReason::ProducerAborted } else { GrowReason::ProducerErrored }
+    }
+
+    fn ended(&self) -> String {
+        if self.aborted {
+            format!("the operator aborted the phase of step `{}` (producer_aborted)", self.step_id)
+        } else {
+            format!("producer step `{}` ended {:?}, not Complete (producer_errored)", self.step_id, self.status)
+        }
+    }
 }
 
 type GrowthBatch = (
@@ -1093,7 +1122,7 @@ fn grow_phase(
         let Some(spec) = &task_cfg.grow else { continue };
         let (last_step_id, last_step, status) = grow.producing_step(task_cfg, spec)?;
         if status != crew::types::NodeStatus::Complete {
-            out.push(grow.zero_copies(task_cfg, spec, last_step_id, status));
+            out.push(grow.zero_copies(task_cfg, spec, ProducerError::of(last_step, status)));
             continue;
         }
         out.push(grow.copies(task_cfg, spec, last_step_id, last_step)?);
@@ -1164,28 +1193,23 @@ impl<'a> PhaseGrowth<'a> {
         &self,
         task_cfg: &mission_config::TaskConfig,
         spec: &mission_config::GrowSpec,
-        last_step_id: &str,
-        status: crew::types::NodeStatus,
+        producer: ProducerError,
     ) -> GrowthBatch {
-        let reason = format!(
-            "task `{}` grows from `{}`, whose last step `{last_step_id}` ended {:?}, not Complete — \
-             growing zero copies from this template",
-            task_cfg.id, spec.from, status
-        );
-        eprintln!("{}", style::warn(&format!("mission launch: {reason}")));
+        let (task, from, ended) = (&task_cfg.id, &spec.from, producer.ended());
+        eprintln!("{}", style::warn(&format!("mission launch: task `{task}` grows zero copies from `{from}`: {ended}")));
         (
             crew::mission_config::grow::Grown {
                 phase: self.real_phase_id.to_string(),
                 task_template: task_cfg.id.clone(),
                 from: spec.from.clone(),
                 // Always the producing step's id. Why: #2310.
-                source: last_step_id.to_string(),
+                source: producer.step_id.clone(),
                 items: 0,
                 minted: Vec::new(),
             },
             Vec::new(),
             BTreeMap::new(),
-            Some(ProducerError { step_id: last_step_id.to_string(), status }),
+            Some(producer),
         )
     }
 
@@ -2477,6 +2501,58 @@ fn not_measured_remedy(tool_ignore_lines: &[String], workdir: &str, mission_id: 
     out
 }
 
+/// Why `what` was cut off before it started, in a run no operator stopped. Why: #3744.
+fn never_reached(what: &str) -> String {
+    if !crate::launch_guard::wall_clock_exceeded() {
+        return format!("{what} did not run");
+    }
+    let bound = darkmux_types::config_access::mission_wall_clock_timeout_seconds();
+    format!("the run reached its wall-clock bound of {bound}s before {what} ran")
+}
+
+fn why_no_review(verify: &crew::types::Step, result: Option<Result<crate::phase_review::PhaseReviewOutput, String>>) -> String {
+    match result {
+        Some(Err(msg)) => msg,
+        _ if verify.status == NodeStatus::Error => "QA dispatch failed".to_string(),
+        _ => never_reached("the review"),
+    }
+}
+
+/// The coder finished and no review did: the gate holds for a person to review by hand.
+fn hold_without_a_review(
+    mission_id: &str,
+    handles: &CoderPhaseHandles,
+    verify: &crew::types::Step,
+    tokens_total: u64,
+    failed_verifiers: &[darkmux_trajectory::FailedExec],
+) {
+    let result = handles.verify_slot.lock().expect("mission.verify result mutex poisoned").take();
+    let why = why_no_review(verify, result);
+    println!("\n{}", style::header("▶ gate — QA unavailable, manual review required"));
+    println!("  {} {}", style::dim("why:     "), darkmux_types::user_files::escape_text(&why));
+    coder_phase::emit_step_result(
+        flow::Level::Warn,
+        &handles.session,
+        &handles.real_phase_id,
+        StepResultPayload {
+            error: Some(why),
+            total_tokens: Some(tokens_total),
+            ..StepResultPayload::new(&verify.id, "mission.verify")
+        },
+    );
+    coder_phase::print_unverified_banner(failed_verifiers);
+    println!("  {} {}", style::dim("worktree:"), handles.workdir.display());
+    println!("  {} {}", style::dim("branch:  "), style::accent(&handles.branch));
+    println!(
+        "\n{}",
+        style::warn(&format!(
+            "review the diff manually, ship the git work by hand (commit/push/PR), then \
+             finalize:  darkmux mission finalize {mission_id}   (or tear it down: \
+             darkmux mission abort {mission_id})"
+        ))
+    );
+}
+
 fn coder_phase_gate_outcome(
     mission_id: &str,
     handles: &CoderPhaseHandles,
@@ -2525,6 +2601,9 @@ fn coder_phase_gate_outcome(
     if steps[&coder_step_id].status == NodeStatus::Error {
         return Ok(1);
     }
+    if steps[&coder_step_id].status != NodeStatus::Complete {
+        bail!("{}", never_reached("the coder"));
+    }
 
     let coder_result = handles
         .coder_slot
@@ -2537,38 +2616,8 @@ fn coder_phase_gate_outcome(
         .unwrap_or_default();
     let tokens_total = coder_result.map(|r| r.tokens_total).unwrap_or(0);
 
-    if steps[&verify_step_id].status == NodeStatus::Error {
-        let verify_err = handles
-            .verify_slot
-            .lock()
-            .expect("mission.verify result mutex poisoned")
-            .take();
-        let err_text = match verify_err {
-            Some(Err(msg)) => msg,
-            _ => "QA dispatch failed".to_string(),
-        };
-        coder_phase::emit_step_result(
-            flow::Level::Warn,
-            session_id,
-            phase_id,
-            StepResultPayload {
-                error: Some(err_text.clone()),
-                total_tokens: Some(tokens_total),
-                ..StepResultPayload::new(&verify_step_id, "mission.verify")
-            },
-        );
-        println!("\n{}", style::header("▶ gate — QA unavailable, manual review required"));
-        coder_phase::print_unverified_banner(&failed_verifiers);
-        println!("  {} {}", style::dim("worktree:"), handles.workdir.display());
-        println!("  {} {}", style::dim("branch:  "), style::accent(&handles.branch));
-        println!(
-            "\n{}",
-            style::warn(&format!(
-                "review the diff manually, ship the git work by hand (commit/push/PR), then \
-                 finalize:  darkmux mission finalize {mission_id}   (or tear it down: \
-                 darkmux mission abort {mission_id})"
-            ))
-        );
+    if steps[&verify_step_id].status != NodeStatus::Complete {
+        hold_without_a_review(mission_id, handles, &steps[&verify_step_id], tokens_total, &failed_verifiers);
         return Ok(3);
     }
 
@@ -2810,7 +2859,7 @@ fn derive_phase_outcomes(
                 .flat_map(|t| t.step_ids.iter().map(String::as_str))
                 .collect();
             if phase_step_ids.is_empty() {
-                return None;
+                return p.tasks.iter().any(|t| t.grow.is_some()).then(|| grown_nothing_outcome(real_id));
             }
             let phase_steps: Vec<&crew::types::Step> =
                 phase_step_ids.iter().filter_map(|sid| steps.get(*sid)).collect();
@@ -2819,6 +2868,19 @@ fn derive_phase_outcomes(
         })
         .collect()
 }
+
+/// A grow phase with no steps ended as `close_grown_nothing_phase` left it, if the run reached it. Why: #4039.
+fn grown_nothing_outcome(phase_id: &str) -> crew::envelope::PhaseOutcome {
+    use crew::envelope::PhaseOutcomeKind::{Abandoned, Complete};
+    let (outcome, reason) = match crew::lifecycle::load_phase_by_id(phase_id).map(|p| p.status) {
+        Ok(PhaseStatus::Complete) => (Complete, None),
+        Ok(PhaseStatus::Abandoned) => (Abandoned, Some("no task was grown into it")),
+        _ => (Abandoned, Some(NEVER_STARTED)),
+    };
+    crew::envelope::PhaseOutcome { phase_id: phase_id.to_string(), outcome, reason: reason.map(str::to_string) }
+}
+
+const NEVER_STARTED: &str = "phase never started (scheduler did not reach it)";
 
 /// Must match `derive_task_status` on the display side. Why: #2406.
 fn task_status_from_steps(step_statuses: &[NodeStatus]) -> NodeStatus {
@@ -2875,7 +2937,7 @@ fn abandoned_phase_reason(phase_steps: &[&crew::types::Step], errored: usize, an
     } else if errored > 0 {
         format!("{errored} task(s) errored")
     } else if !any_started {
-        "phase never started (scheduler did not reach it)".to_string()
+        NEVER_STARTED.to_string()
     } else {
         "phase did not complete (steps left non-terminal)".to_string()
     }
@@ -2947,7 +3009,7 @@ fn build_envelope(
     let reason = if let Some(bound) = wall_clock_bound_reason(status, &tally) {
         Some(bound)
     } else if errored.is_empty() {
-        None
+        error_without_a_failed_step(status, &tally)
     } else {
         Some(
             errored
@@ -2976,6 +3038,16 @@ fn build_envelope(
     envelope
 }
 
+/// Why: #4039.
+fn error_without_a_failed_step(status: crew::envelope::MissionOutcomeStatus, tally: &crew::envelope::RunTally) -> Option<String> {
+    let why = if tally.delivery_failed {
+        "the task that makes the run's result did not complete"
+    } else {
+        "nothing was planned: no task that plans the work completed"
+    };
+    (status == crew::envelope::MissionOutcomeStatus::Error).then(|| why.to_string())
+}
+
 #[derive(Clone, Copy, Default)]
 struct RunLoss {
     degraded: usize,
@@ -2997,7 +3069,7 @@ fn run_tally(
         errored
             .iter()
             .filter(|id| {
-                steps[**id].output.as_deref().is_some_and(|o| o.contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL))
+                steps[**id].output.as_deref().is_some_and(|o| o.contains(darkmux_types::interrupt::STOPPED_AT_THE_BOUND))
             })
             .count()
     } else {
@@ -3103,7 +3175,7 @@ fn reconcile_and_finalize_on_abort(
 
 fn reconciled_step_output() -> String {
     if crate::launch_guard::wall_clock_exceeded() {
-        format!("{} (the run's wall-clock bound) before completion", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL)
+        format!("{} before completion", darkmux_types::interrupt::STOPPED_AT_THE_BOUND)
     } else {
         "interrupted by a mission-level error before completion".to_string()
     }
@@ -3303,6 +3375,22 @@ fn refuse_utility_staffed_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: #4039.
+    #[test]
+    fn a_producer_the_operator_stopped_did_not_fail() {
+        let read = |status: NodeStatus, by: Option<&str>, read_as: NodeStatus| {
+            let step = serde_json::json!({ "id": "p", "task_id": "t", "kind": "procedural.shell", "status": status.as_str(), "stop_reason": by });
+            let producer = ProducerError::of(&serde_json::from_value(step).unwrap(), read_as);
+            (producer.reason(), producer.status)
+        };
+        use NodeStatus::{Abandoned, Complete, Error};
+        let stop = Some(crew::step_stop::PHASE_ABORT);
+        assert_eq!(read(Complete, None, Abandoned), (GrowReason::ProducerAborted, Complete));
+        assert_eq!(read(Abandoned, stop, Abandoned), (GrowReason::ProducerAborted, Abandoned));
+        assert_eq!(read(Abandoned, None, Abandoned), (GrowReason::ProducerErrored, Abandoned));
+        assert_eq!(read(Error, None, Error), (GrowReason::ProducerErrored, Error));
+    }
     use std::env;
     use std::io::Write as _;
     use tempfile::{NamedTempFile, TempDir};
@@ -4104,6 +4192,113 @@ mod tests {
             ]
         }]
     }"#;
+
+    /// The bound fires once the step is seen running, so no load on the host can make it fire first. Why: #3744.
+    #[test]
+    #[serial_test::serial]
+    fn a_shell_step_the_wall_clock_bound_cut_ends_the_run_degraded_naming_the_bound() {
+        darkmux_types::run_in_own_process!();
+        let guard = LaunchTestGuard::new();
+        let started = guard._tmp_crew.path().join("started");
+        let command = format!(": > '{}'; sleep 60", started.display());
+        let config = serde_json::json!({
+            "id": "bound-cut", "name": "Bound cut", "schema_version": "2.3",
+            "phases": [{ "id": "p1", "tasks": [{ "id": "a", "steps": [{ "id": "a-step", "kind": "procedural.shell", "config": { "command": command } }] }] }],
+        });
+        guard.write_config("bound-cut", &config.to_string());
+        std::thread::spawn(move || {
+            while !started.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            darkmux_types::interrupt::mark_bound_exceeded();
+        });
+        assert_eq!(launch("bound-cut", None, &[], None).unwrap(), 0);
+        let mission = single_mission_id();
+        let envelope = crew::lifecycle::load_envelope(&mission).unwrap().unwrap();
+        assert_eq!(envelope.status, crew::envelope::MissionOutcomeStatus::Degraded, "{envelope:?}");
+        assert!(envelope.reason.as_deref().unwrap().contains("mission wall-clock bound of"), "{envelope:?}");
+        assert_eq!(envelope.payload["errored_steps"], serde_json::json!(["a-step"]));
+        let steps = crew::lifecycle::load_steps_for_phase(&mission, &envelope.phases[0].phase_id).unwrap();
+        let said = steps[0].output.clone().unwrap();
+        assert!(said.contains("stopped at the run's wall-clock bound") && !said.contains("operator"), "{said}");
+    }
+
+    /// This process's stdin and stdout on a terminal of its own until `restore`.
+    struct OwnTerminal {
+        operator: std::fs::File,
+        stdout: libc::c_int,
+    }
+
+    impl OwnTerminal {
+        fn take() -> Self {
+            let (mut operator, mut terminal) = (0, 0);
+            // SAFETY: each call writes only descriptors this process owns.
+            let made = unsafe {
+                libc::openpty(&mut operator, &mut terminal, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            // SAFETY: as above.
+            let (stdout, stdin) = unsafe { (libc::dup(1), libc::dup2(terminal, 0)) };
+            // SAFETY: as above.
+            assert_eq!((made, stdin, unsafe { libc::dup2(terminal, 1) }), (0, 0, 1));
+            // SAFETY: `openpty` made it, and nothing else owns it.
+            Self { operator: unsafe { std::os::fd::FromRawFd::from_raw_fd(operator) }, stdout }
+        }
+
+        /// Reads on after `text`, so the process never blocks on a full terminal.
+        fn on_seeing(&self, text: &'static str, then: impl Fn() + Send + 'static) {
+            let mut screen = self.operator.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (mut shown, mut buf) = (String::new(), [0u8; 4096]);
+                while let Ok(n @ 1..) = std::io::Read::read(&mut screen, &mut buf) {
+                    let seen = shown.contains(text);
+                    shown.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !seen && shown.contains(text) {
+                        then();
+                    }
+                }
+            });
+        }
+
+        fn restore(self) {
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            // SAFETY: both are open descriptors of this process.
+            assert_eq!(unsafe { libc::dup2(self.stdout, 1) }, 1);
+        }
+    }
+
+    /// The bound fires once the prompt is on the terminal, so no load on the host can make it fire first. Why: #3744.
+    #[test]
+    #[serial_test::serial]
+    fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
+        darkmux_types::run_in_own_process!();
+        let guard = LaunchTestGuard::new();
+        let ran = guard._tmp_crew.path().join("ran");
+        let shell = |id: &str| serde_json::json!({ "id": id, "kind": "procedural.shell", "config": { "command": format!(": > '{}'", ran.display()) } });
+        let mut gated = shell("a-step");
+        gated["gate"] = "operator".into();
+        let config = serde_json::json!({
+            "id": "bound-gate", "name": "Bound gate", "schema_version": "2.3",
+            "phases": [{ "id": "p1", "tasks": [{ "id": "a", "steps": [gated] }] }, { "id": "p2", "tasks": [{ "id": "c", "steps": [shell("c-step")] }] }],
+        });
+        guard.write_config("bound-gate", &config.to_string());
+        let terminal = OwnTerminal::take();
+        terminal.on_seeing("Approve? [y/N]", darkmux_types::interrupt::mark_bound_exceeded);
+        let exit = launch("bound-gate", None, &[], None);
+        terminal.restore();
+        assert_eq!(exit.unwrap(), 0, "a time limit is no signal");
+        assert!(!ran.exists(), "nothing was approved");
+
+        let mission = single_mission_id();
+        let status = crew::loader::load_missions().unwrap()[0].status;
+        assert_eq!(status, crew::types::MissionStatus::Finalized);
+        let envelope = crew::lifecycle::load_envelope(&mission).unwrap().unwrap();
+        assert_eq!((envelope.status, &envelope.stop_reason), (crew::envelope::MissionOutcomeStatus::Degraded, &None), "{envelope:?}");
+        assert!(envelope.reason.as_deref().unwrap().contains("mission wall-clock bound of"), "{envelope:?}");
+        let phases: Vec<_> = crew::loader::load_phases().unwrap().iter().map(|p| p.status).collect();
+        assert_eq!(phases, [PhaseStatus::Abandoned, PhaseStatus::Abandoned]);
+        let steps = crew::lifecycle::load_steps_for_phase(&mission, &envelope.phases[0].phase_id).unwrap();
+        assert_eq!((steps[0].status, &steps[0].stop_reason), (NodeStatus::Error, &None));
+    }
 
     /// Why: #1893.
     #[test]
@@ -5200,6 +5395,31 @@ mod tests {
         let exit = coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).unwrap();
         assert_eq!(exit, 3, "QA-unavailable must exit 3, mirroring `mission run`"); // drift-guard:allow mission run — test names the retired verb whose exit code this preserves (#1469)
         assert_eq!(phase_status_on_disk("gate-test-mission", phase_id), PhaseStatus::Running);
+    }
+
+    /// Why: #3744.
+    #[test]
+    #[serial_test::serial]
+    fn a_coder_phase_the_bound_cut_names_the_bound_and_holds_at_the_gate_once_the_coder_finished() {
+        let _guard = LaunchTestGuard::new();
+        let _bound = BoundFired::new();
+        let phase_id = "gate-test-mission-build";
+        seed_running_instance("gate-test-mission", phase_id);
+        use NodeStatus::{Abandoned, Complete};
+        let outcome = |worktree, coder, verify| {
+            let (handles, steps) = scripted_gate_fixture(phase_id, worktree, coder, verify);
+            let registry = crew::step_kinds::StepKindRegistry::new();
+            coder_phase_gate_outcome("gate-test-mission", &handles, &steps, &registry).map_err(|e| e.to_string())
+        };
+        assert_eq!(outcome(Complete, Complete, Abandoned), Ok(3), "the coder's finished work waits for a person");
+        let bound = darkmux_types::config_access::mission_wall_clock_timeout_seconds();
+        for unstarted in [outcome(Complete, Abandoned, Abandoned), outcome(Abandoned, Abandoned, Abandoned)] {
+            assert_eq!(unstarted, Err(format!("the run reached its wall-clock bound of {bound}s before the coder ran")));
+        }
+        assert_eq!(why_no_review(&scripted_step("v", Abandoned), None), format!("the run reached its wall-clock bound of {bound}s before the review ran"));
+        assert_eq!(why_no_review(&scripted_step("v", NodeStatus::Error), None), "QA dispatch failed");
+        drop(_bound);
+        assert_eq!(why_no_review(&scripted_step("v", Abandoned), None), "the review did not run");
     }
 
     #[test]
@@ -7141,7 +7361,7 @@ mod tests {
             let tasks: Vec<_> = tasks.iter().cloned().map(|mut t| { t.phase_id = t.phase_id.replace("gen3lossrec", mid); t }).collect();
             let mut steps = BTreeMap::new();
             let mut interrupted = scripted_step("p1-step", NodeStatus::Error);
-            interrupted.output = Some(format!("hosted dispatch {} (SIGTERM)", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL));
+            interrupted.output = Some(format!("hosted dispatch {}: killed mid-flight", darkmux_types::interrupt::STOPPED_AT_THE_BOUND));
             steps.insert("p1-step".to_string(), interrupted);
             steps.insert("p2-step".to_string(), scripted_step("p2-step", NodeStatus::Complete));
             let err = anyhow::anyhow!("scheduler stopped");
@@ -7169,7 +7389,7 @@ mod tests {
         let (rp1, rp2, rp3) = (real["p1"].clone(), real["p2"].clone(), real["p3"].clone());
         let tasks =
             vec![task_with_step(&rp1, "p1-step"), task_with_step(&rp2, "p2-step"), task_with_step(&rp3, "p3-step")];
-        let interrupt = format!("hosted dispatch {} (SIGTERM)", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
+        let interrupt = format!("hosted dispatch {}: killed mid-flight", darkmux_types::interrupt::STOPPED_AT_THE_BOUND);
         let mut steps = BTreeMap::new();
         let mut broke = scripted_step("p1-step", NodeStatus::Error);
         broke.output = Some("disk full while writing the plan".to_string());
@@ -7183,7 +7403,7 @@ mod tests {
         let env = build_envelope(mid, &config, &real, &tasks, &steps, &[], Default::default());
         assert_eq!(env.status, MissionOutcomeStatus::Error, "{env:?}");
         let reason = env.reason.unwrap();
-        assert!(reason.contains("disk full") && !reason.contains("wall-clock bound"), "{reason}");
+        assert!(reason.contains("disk full") && !reason.contains("mission wall-clock bound of"), "{reason}");
 
         steps.insert("p1-step".to_string(), scripted_step("p1-step", NodeStatus::Complete));
         let env = build_envelope(mid, &config, &real, &tasks, &steps, &[], Default::default());

@@ -31,7 +31,11 @@ fn expand_tilde_dir(s: &str) -> PathBuf {
 
 
 /// Deliberately minimal, not a general glob engine: #2093.
+/// A wildcard never takes `step.heartbeat`. Why: #3762.
 pub fn action_glob_matches(pattern: &str, action: &str) -> bool {
+    if action == crate::FlowAction::StepHeartbeat.as_str() {
+        return pattern == action;
+    }
     if pattern == "*" {
         return true;
     }
@@ -114,6 +118,13 @@ fn never_delivered(record: &FlowRecord) -> bool {
     is_hook_own_action(&record.action) || crate::is_lab_session(record.session_id.as_deref())
 }
 
+fn action_wanted(pattern: Option<&str>, action: &crate::FlowAction) -> bool {
+    match pattern {
+        Some(pattern) => action_glob_matches(pattern, action.as_str()),
+        None => *action != crate::FlowAction::StepHeartbeat,
+    }
+}
+
 /// Why the loop guard and lab records come first, and an empty match matches nothing: #2093.
 pub fn hook_match(m: &HookMatch, record: &FlowRecord) -> bool {
     if never_delivered(record) {
@@ -122,10 +133,8 @@ pub fn hook_match(m: &HookMatch, record: &FlowRecord) -> bool {
     if m.is_empty() {
         return false;
     }
-    if let Some(pat) = m.action.as_deref() {
-        if !action_glob_matches(pat, record.action.as_str()) {
-            return false;
-        }
+    if !action_wanted(m.action.as_deref(), &record.action) {
+        return false;
     }
     if let Some(v) = m.session_id.as_deref() {
         if record.session_id.as_deref() != Some(v) {
@@ -3352,6 +3361,19 @@ mod tests {
     fn action_glob_exact_match_no_wildcard() {
         assert!(action_glob_matches("dispatch.error", "dispatch.error"));
         assert!(!action_glob_matches("dispatch.error", "dispatch.start"));
+    }
+
+    /// Once a minute for each command that runs: only a rule that names it wants it. Why: #3762.
+    #[test]
+    fn a_step_heartbeat_reaches_only_a_rule_that_names_it() {
+        let beat = record(crate::FlowAction::StepHeartbeat);
+        let rule = |action: &str| HookMatch { action: Some(action.to_string()), ..Default::default() };
+        for pattern in ["*", "step.*", "step.heart*"] {
+            assert!(!hook_match(&rule(pattern), &beat), "{pattern}");
+        }
+        assert!(hook_match(&rule("step.heartbeat"), &beat));
+        assert!(!hook_match(&HookMatch { category: Some("work".to_string()), ..Default::default() }, &beat));
+        assert!(hook_match(&rule("step.*"), &record(crate::FlowAction::StepStart)));
     }
 
     #[test]

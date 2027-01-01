@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "id": "advisor",
+  "role_family": "specialist",
+  "description": "Answers one request from the text in its message alone: a short reading, a judgment or a reply, in the shape the message asks for. Tool-less, single exchange, no project and no files. For apps that hand over everything the answer needs.",
+  "skills": [
+    "analyzing"
+  ],
+  "tool_palette": {
+    "allow": [],
+    "deny": [
+      "read",
+      "write",
+      "edit",
+      "exec",
+      "process",
+      "update_plan"
+    ]
+  },
+  "escalation_contract": "bail-with-explanation"
+}
