@@ -841,6 +841,12 @@ impl Start<'_> {
         refuse_a_held_server(Some(other), &held_now(self.machine, self.lease), &self.spec.endpoint)
     }
 
+    /// What no room could help: a held server on the endpoint, or a port something else has: #3731.
+    fn refuse_before_evicting(&self, current: Option<&EngineRecord>, leased: &[String]) -> Result<(), EngineRefusal> {
+        refuse_a_held_server(current, leased, &self.spec.endpoint)?;
+        server::refuse_taken_port(self.spec, self.dirs, current).map_err(server_refusal)
+    }
+
     /// What every `dispatch.model.*` record of this start names.
     fn payload(&self) -> DispatchModelPayload {
         DispatchModelPayload {
@@ -869,8 +875,7 @@ impl Start<'_> {
             return self.reuse(endpoint_lock).map(|reused| reused.map(|record| (record, false)));
         }
         let leased = held_now(machine, lease);
-        refuse_a_held_server(current.as_ref(), &leased, endpoint)?;
-        server::refuse_taken_port(spec, dirs, current.as_ref()).map_err(server_refusal)?;
+        self.refuse_before_evicting(current.as_ref(), &leased)?;
         let room = Room { need: self.need, replacing: current.as_ref(), endpoint, leased: &leased, lease };
         let (need, evicted) = room_unless_pressed(&room, dirs, bounds, machine)?;
         // Decided: the lease, and what the start needs, reserved apart from it.
