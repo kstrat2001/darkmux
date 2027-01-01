@@ -10,4 +10,16 @@ export type RuntimeBounds = { max_tokens_per_call: Knob, inactivity_timeout_seco
 /**
  * The detection regime the run executed under.
  */
-detection_degeneracy_policy?: Knob, thermal_pacing_enabled?: Knob, battery_pause_enabled?: Knob, battery_pause_floor_pct?: Knob, };
+detection_degeneracy_policy?: Knob, thermal_pacing_enabled?: Knob, battery_pause_enabled?: Knob, battery_pause_floor_pct?: Knob, 
+/**
+ * (#3395, flow 2.12.0) A null value is the runtime's own default.
+ */
+generation_checkpoint_interval_tokens?: Knob, 
+/**
+ * (#3395, flow 2.12.0) A null value is the runtime's own default.
+ */
+max_stall_recoveries?: Knob, 
+/**
+ * (#3395, flow 2.12.0) As `sandbox.memory` writes it; a null value is a sandbox that holds no memory limit.
+ */
+sandbox_memory?: Knob, };
