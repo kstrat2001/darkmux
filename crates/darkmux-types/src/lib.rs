@@ -61,6 +61,7 @@ pub use endpoint::{
 
 /// The running build's identifier (`build.rs` bakes `DARKMUX_BUILD_TAG`): `<version> (release)`,
 /// `<version> (release <sha>)`, `<version> (<sha>✱)` for a dirty git build, or bare `<version>`. Why: #1129, #3373.
+/// A rebuilt dev build can miss the `✱` after an unstaged edit: see `build.rs`. Why: #3807.
 pub fn build_version() -> String {
     let v = env!("CARGO_PKG_VERSION");
     match option_env!("DARKMUX_BUILD_TAG") {

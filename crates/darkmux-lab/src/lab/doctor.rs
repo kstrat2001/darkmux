@@ -101,7 +101,7 @@ fn check_registry(report: &mut DoctorReport) -> Result<()> {
 
     if !reg_path.exists() {
         report.warnings.push(format!(
-            "no registry found at {}\n  Options:\n    (a) Bootstrap built-in synthetic fixtures:  `scripts/lab-init.sh`\n    (b) Register your own fixture:              `dm lab fixture register /path/to/your/fixture/`\n    (c) Hand-write the registry:                see docs/lab-registry.md (when published)\n  Until then, `dm lab run` can't resolve any fixture by name.",
+            "no registry found at {}\n  Register a fixture to create it: `darkmux lab fixture register /path/to/your/fixture/`\n  Until then, `darkmux lab run` can't resolve any fixture by name.",
             reg_path.display()
         ));
         push_orphan_signpost(report, &reg_path);
@@ -114,7 +114,7 @@ fn check_registry(report: &mut DoctorReport) -> Result<()> {
 
     if registry.fixtures.is_empty() {
         report.warnings.push(format!(
-            "registry at {} is empty — no fixtures registered.\n  Add one: `dm lab fixture register /path/to/your/fixture/`",
+            "registry at {} is empty — no fixtures registered.\n  Add one: `darkmux lab fixture register /path/to/your/fixture/`",
             reg_path.display()
         ));
         push_orphan_signpost(report, &reg_path);
@@ -202,14 +202,14 @@ fn walk_for_artifacts(name: &str, dir: &Path, descend: bool, findings: &mut Vec<
 fn artifact_warning(name: &str, dir: &str, path: &Path) -> String {
     let p = path.display();
     format!(
-        "fixture '{name}': '{dir}' in source ({p}) is a run-artifact dir, not fixture content — it's excluded from the content hash but shouldn't live in a fixture. If it's leftover from a prior run: `rm -rf {p}` then `dm lab fixture register --force <fixture-path>` to re-baseline."
+        "fixture '{name}': '{dir}' in source ({p}) is a run-artifact dir, not fixture content — it's excluded from the content hash but shouldn't live in a fixture. If it's leftover from a prior run: `rm -rf {p}` then `darkmux lab fixture register --force <fixture-path>` to re-baseline."
     )
 }
 
 fn check_one(name: &str, entry: &RegisteredFixture) -> std::result::Result<(), String> {
     if !entry.path.exists() {
         return Err(format!(
-            "{name}: registered path no longer exists → {}\n  Either restore the dir OR `dm lab fixture unregister {name}`",
+            "{name}: registered path no longer exists → {}\n  Either restore the dir OR `darkmux lab fixture unregister {name}`",
             entry.path.display()
         ));
     }
@@ -248,7 +248,7 @@ fn check_one(name: &str, entry: &RegisteredFixture) -> std::result::Result<(), S
         .map_err(|e| format!("{name}: hash recompute failed: {e}"))?;
     if current_hash != entry.content_hash {
         return Err(format!(
-            "{name}: content drift — recorded {} vs current {}\n  Either restore the fixture, OR\n  `dm lab fixture register --force {}` to accept the new state",
+            "{name}: content drift — recorded {} vs current {}\n  Either restore the fixture, OR\n  `darkmux lab fixture register --force {}` to accept the new state",
             short_hash(&entry.content_hash),
             short_hash(&current_hash),
             entry.path.display()
@@ -257,7 +257,7 @@ fn check_one(name: &str, entry: &RegisteredFixture) -> std::result::Result<(), S
 
     if entry.manifest_version != manifest.version {
         return Err(format!(
-            "{name}: manifest version drift — recorded {} vs on-disk {}\n  `dm lab fixture register --force {}` to accept",
+            "{name}: manifest version drift — recorded {} vs on-disk {}\n  `darkmux lab fixture register --force {}` to accept",
             entry.manifest_version,
             manifest.version,
             entry.path.display()
@@ -469,7 +469,7 @@ mod tests {
         let entry = reg.get("demo").unwrap();
         let err = check_one("demo", entry).unwrap_err();
         assert!(err.contains("content drift"), "got: {err}");
-        assert!(err.contains("dm lab fixture register --force"), "got: {err}");
+        assert!(err.contains("`darkmux lab fixture register --force"), "got: {err}");
     }
 
     #[test]

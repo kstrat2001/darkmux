@@ -19,7 +19,7 @@ use anyhow::Result;
 use darkmux_gestalt::ModelHost;
 use darkmux_types::LoadedModel;
 
-/// One `lms ls --json` row: every model the catalog has downloaded, loaded or not (`darkmux scan`).
+/// One `lms ls --json` row: every model the catalog has downloaded, loaded or not (`darkmux profile scan`).
 #[derive(Debug, Clone)]
 pub struct ModelMeta {
     pub model_key: String,

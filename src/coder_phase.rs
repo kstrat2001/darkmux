@@ -2252,9 +2252,8 @@ pub(crate) fn print_unverified_banner(failed: &[FailedExec]) {
         "  {}",
         style::dim(
             "CONFIRM verification independently before you merge: re-run once the toolchain is \
-             fixed, or verify by hand. Nothing downstream holds on this: `mission ship` retired \
-             (#1463), and with it the automated verifier-fabrication hold (#799). The frontier \
-             orchestrator now does the merge itself: this banner is the only remaining backstop, \
+             fixed, or verify by hand. Nothing downstream holds on this: \
+             you do the merge yourself, and this banner is the only backstop, \
              so treat an unproven SIGNOFF as unverified until you have checked it yourself."
         )
     );

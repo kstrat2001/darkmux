@@ -115,17 +115,17 @@ curl -s http://127.0.0.1:8080/v1/models</code></pre>
     <p>Roles with tools (coder, reviewer, lab workloads) run in darkmux's Landlock sandbox on kernel 6.12 or later with unprivileged user namespaces, with no Docker, and the endpoint stays <code>http://127.0.0.1:8080/v1</code>. A role with tools compacts a long conversation to fit the model's context window. An OpenAI-compatible engine doesn't report that window, so declare it: add <code>"n_ctx": 32768</code> (or the model's real window) to the profile's model.</p>
     <pre><code>darkmux dispatch code-reviewer --profile mlx-small "Use the exec tool to run: echo hello-from-the-sandbox. Then reply with the output in one sentence."</code></pre>
     <h3>If you use Docker instead</h3>
-    <p>On an older kernel, or after <code>darkmux config set runtime.sandbox docker</code>, those roles run in the <code>darkmux-runtime</code> container. Docker Desktop on macOS hides two differences that Docker Engine on Linux doesn't, and darkmux handles both:</p>
+    <p>On an older kernel, or after <code>darkmux config set runtime.sandbox docker</code>, those roles run in the <code>darkmux-runtime</code> container. Docker Desktop on macOS hides two differences that Docker Engine on Linux doesn't:</p>
     <ul>
-      <li><strong>Reaching the host.</strong> Docker Engine doesn't define <code>host.docker.internal</code>, so darkmux maps it to the bridge gateway. The model server has to listen on the bridge, and the firewall has to let that one port in.</li>
-      <li><strong>Who owns the files.</strong> Docker Engine keeps file ownership across mounts, so the container runs as you. Override it with <code>darkmux config set runtime.container_user &lt;uid&gt;:&lt;gid&gt;</code>, or <code>image</code> for the image's own user.</li>
+      <li><strong>Reaching the host.</strong> Inside a container, <code>127.0.0.1</code> is the container itself. The model server has to listen on Docker's bridge, and the firewall has to let that one port in.</li>
+      <li><strong>Who owns the files.</strong> Docker Engine keeps file ownership across mounts, so darkmux runs the container as you. Override it with <code>darkmux config set runtime.container_user &lt;uid&gt;:&lt;gid&gt;</code>, or <code>image</code> for the image's own user.</li>
     </ul>
-    <p>darkmux never runs <code>sudo</code>, so the rest is yours:</p>
+    <p>darkmux never runs <code>sudo</code>, so this part is yours. Membership of the <code>docker</code> group is as good as root on this machine, so do it only if you chose Docker:</p>
     <pre><code>sudo usermod -aG docker "$USER"                       <span class="comment"># then log out and back in</span>
 sudo systemctl enable --now docker.service
 sudo ufw allow in on docker0 to any port 8080 proto tcp
 sudo ufw status verbose</code></pre>
-    <p>Then serve the model on the bridge address (<code>--host 172.17.0.1</code>, Omarchy's Docker bridge) instead of <code>127.0.0.1</code>, so only containers reach it, and point the endpoint at <code>http://host.docker.internal:8080/v1</code>.</p>
+    <p>Then serve the model on the bridge address (<code>--host 172.17.0.1</code>, Omarchy's Docker bridge) instead of <code>127.0.0.1</code>, and point the endpoint at <code>http://172.17.0.1:8080/v1</code>. Containers and this machine both reach that address, so roles with no tools and the utility model keep working. To go back, run <code>darkmux config set runtime.sandbox landlock</code> and put both addresses back to <code>127.0.0.1</code>.</p>
   </div>
 </section>
 
