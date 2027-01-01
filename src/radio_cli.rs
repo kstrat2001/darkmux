@@ -402,6 +402,34 @@ mod tests {
         assert!(out.diagnostic.is_some());
     }
 
+    /// Why: #3710.
+    #[test]
+    fn a_failed_answer_exits_1() {
+        let out = AnswerFailureOutput { answer: "no answer".into(), diagnostic: None };
+        assert_eq!(print_answer_failure(&out), 1);
+    }
+
+    fn signaled_child(script: &str) -> Result<i32> {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new("/bin/sh").args(["-c", script]).stdout(std::process::Stdio::piped()).spawn()?;
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready)?;
+        assert_eq!(ready, "ready\n");
+        let exit = forward_signal_and_wait(&mut child);
+        let _ = child.kill();
+        let _ = child.wait();
+        exit
+    }
+
+    /// The child gets time to end by itself, and its exit is radio's. Why: #2477, #3710.
+    #[test]
+    fn a_forwarded_signal_waits_for_the_child_and_takes_its_exit() {
+        let finalizes = "trap 'sleep 0.3; exit 7' TERM; echo ready; while :; do sleep 0.05; done";
+        assert_eq!(signaled_child(finalizes).unwrap(), 7);
+        let dies = "echo ready; exec sleep 30";
+        assert_eq!(signaled_child(dies).unwrap(), 130, "ended by the signal itself");
+    }
+
     /// Why: #3123.
     #[test]
     fn the_fallback_does_not_repeat_the_routers_claims_as_fact() {

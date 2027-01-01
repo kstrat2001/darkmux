@@ -250,6 +250,26 @@ mod tests {
         assert_eq!(*abort_calls.borrow(), 0, "a disarmed guard must never invoke the abort writer on Drop");
     }
 
+    /// A watchdog left running reaps the next run's children. Why: #3710.
+    #[test]
+    fn dropping_a_stop_guard_tells_its_thread_to_end() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let (reap, clock) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        drop((WatchdogStopGuard(Arc::clone(&reap)), WallClockStopGuard(Arc::clone(&clock))));
+        assert!(reap.load(Ordering::SeqCst), "the reap watchdog");
+        assert!(clock.load(Ordering::SeqCst), "the wall-clock watchdog");
+    }
+
+    #[test]
+    fn the_abort_watcher_ends_once_its_launch_has() {
+        let (ended, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            watch_for_abort(None, &std::sync::atomic::AtomicBool::new(true), std::time::Duration::from_millis(1));
+            let _ = ended.send(());
+        });
+        seen.recv_timeout(std::time::Duration::from_secs(10)).expect("the watcher outlived its launch");
+    }
+
     /// Why: #2678.
     #[test]
     fn spawn_wall_clock_watchdog_with_zero_bound_spawns_nothing() {
