@@ -1067,8 +1067,10 @@ pub fn served_by(
     let entries = snapshot.map(|s| crate::lab::manifest::snapshot_matches(s, dispatched)).unwrap_or_default();
     let known: Vec<Known> = match (entries.is_empty(), current.is_empty()) {
         (false, _) => entries.iter().map(|e| known_from_snapshot(e)).collect(),
-        (true, false) => current.iter().map(|m| known_from_today(dispatched, Some(m))).collect(),
-        (true, true) => vec![known_from_today(dispatched, None)],
+        // darkmux loaded every model of this name itself.
+        (true, _) if dispatched.starts_with("darkmux:") => vec![Known::Fixed(loaded_by_darkmux())],
+        (true, false) => current.iter().map(known_from_today).collect(),
+        (true, true) => vec![Known::Unlisted],
     };
     let answers = known.into_iter().map(|k| served_by_entry(run_id, &model_id, k, flag)).collect();
     one_answer(run_id, &model_id, answers, flag.is_some())
@@ -1153,7 +1155,16 @@ fn served_by_entry(
             told => ServedBy { as_of_now: told.is_none(), ..by },
         }),
         Known::Endpoint { recorded, endpoint } => endpoint_hardware(run_id, model_id, recorded, endpoint, flag),
+        Known::Unlisted => flag.map(|f| ServedBy::fixed(f, None, false)).ok_or_else(|| unlisted(run_id, model_id)),
     }
+}
+
+fn unlisted(run_id: &str, model_id: &str) -> String {
+    format!(
+        "{run_id}: nothing says which machine served {model_id}: the run did not record it, and the run's profile does \
+         not list that model today. Pass --hardware submitting-machine (this machine served it) or --hardware unknown \
+         (another machine did); --hardware applies to every run of a submit"
+    )
 }
 
 enum Known {
@@ -1162,6 +1173,8 @@ enum Known {
     /// Today's answer, which the operator can overrule.
     AsOfNow(ServedBy),
     Endpoint { recorded: Option<darkmux_types::Hardware>, endpoint: Option<String> },
+    /// Only the operator can say. Why: #3397.
+    Unlisted,
 }
 
 fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
@@ -1174,17 +1187,17 @@ fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
     }
 }
 
-/// For a run from before the snapshot: darkmux loaded every `darkmux:` model itself, and today's profile answers for
-/// any other name, as darkmux 5.16 did. An endpoint's declaration today was not the run's. Why: #3397, #3999.
-fn known_from_today(dispatched: &str, current: Option<&darkmux_types::ProfileModel>) -> Known {
+fn loaded_by_darkmux() -> ServedBy {
+    ServedBy::fixed(darkmux_types::Hardware::SubmittingMachine, None, true)
+}
+
+/// For a run from before the snapshot, as darkmux 5.16 did. An endpoint's declaration today was not the run's.
+/// Why: #3397, #3999.
+fn known_from_today(current: &darkmux_types::ProfileModel) -> Known {
     use darkmux_types::{Hardware, HardwareBasis};
-    let managed = ServedBy::fixed(Hardware::SubmittingMachine, None, true);
-    if dispatched.starts_with("darkmux:") {
-        return Known::Fixed(managed);
-    }
-    let endpoint = current.and_then(|m| m.endpoint.as_ref());
+    let endpoint = current.endpoint.as_ref();
     match endpoint.map_or(HardwareBasis::Managed, |e| e.hardware_basis()) {
-        HardwareBasis::Managed => Known::AsOfNow(managed),
+        HardwareBasis::Managed => Known::AsOfNow(loaded_by_darkmux()),
         HardwareBasis::Provider(p) => {
             let hosted = ServedBy::fixed(Hardware::Unknown, Some(p.name.to_string()), false);
             Known::Fixed(ServedBy { as_of_now: true, ..hosted })

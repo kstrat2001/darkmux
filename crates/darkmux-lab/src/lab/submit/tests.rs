@@ -1190,6 +1190,8 @@ fn hardware_precedence_is_the_snapshots_facts_then_flag_then_its_declaration() {
     // A run from before the snapshot says it only by the name it dispatched; today's profile answers for the rest.
     let named = served_by("r1", "darkmux:flint", None, &[], None).unwrap();
     assert_eq!((named.lmstudio, named.as_of_now), (true, false));
+    let named = served_by("r1", "darkmux:flint", None, &[profile_model(json!({"id": "flint", "n_ctx": 1}))], Some(Unknown));
+    assert!(named.unwrap_err().contains("LM Studio"), "its name is a fact, whatever the profile lists");
     let now = |ep: Value, flag| served_by("r1", "flint", None, &[profile_model(ep)], flag);
     let claude = now(json!({"id": "flint", "endpoint": "claude"}), None).unwrap();
     assert_eq!((claude.hardware, claude.provider.as_deref(), claude.as_of_now), (Unknown, Some("Anthropic API"), true));
@@ -1199,11 +1201,15 @@ fn hardware_precedence_is_the_snapshots_facts_then_flag_then_its_declaration() {
         assert!(e.contains(&format!("endpoint `{id}`")) && e.contains("--hardware unknown"), "{e}");
     }
     let listed = now(json!({"id": "flint", "n_ctx": 1}), None).unwrap();
-    for by in [listed, at(None, None).unwrap()] {
-        assert_eq!((by.hardware, by.lmstudio, by.as_of_now), (SubmittingMachine, true, true), "a managed model, or one no profile lists any more");
+    assert_eq!((listed.hardware, listed.lmstudio, listed.as_of_now), (SubmittingMachine, true, true));
+    let told = |flag| now(json!({"id": "flint", "n_ctx": 1}), Some(flag)).map(|by| (by.hardware, by.lmstudio, by.as_of_now)).unwrap();
+    assert_eq!((told(Unknown), told(SubmittingMachine)), ((Unknown, false, false), (SubmittingMachine, true, false)), "the user says it instead");
+    let unlisted = at(None, None).unwrap_err();
+    for says in ["r1: nothing says which machine served flint", "--hardware submitting-machine", "--hardware unknown"] {
+        assert!(unlisted.contains(says), "({says}): {unlisted}");
     }
     let told = |flag| at(None, Some(flag)).map(|by| (by.hardware, by.lmstudio, by.as_of_now)).unwrap();
-    assert_eq!((told(Unknown), told(SubmittingMachine)), ((Unknown, false, false), (SubmittingMachine, true, false)), "the user says it instead");
+    assert_eq!((told(Unknown), told(SubmittingMachine)), ((Unknown, false, false), (SubmittingMachine, false, false)), "only the user says it");
     let mut by_identifier = snap("flint-id", HardwareFrom::Endpoint, Some(Unknown));
     by_identifier.identifier = Some("flint".into());
     assert_eq!(at(Some(&[by_identifier]), None).unwrap().hardware, Unknown);
@@ -1349,7 +1355,11 @@ fn a_run_on_an_endpoint_submits_where_it_was_served_and_never_its_host() {
     let text = serde_json::to_string_pretty(&built.bundle).unwrap();
     assert!(!text.contains("anthropic.com") && !text.contains("tok@"), "{text}");
     let unlisted = b.run("unlisted", "m1", json!({}));
-    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[unlisted], &Stated::default()).unwrap();
+    let mut today = b.machine(Some(b.provenance()));
+    let e = b.gather(&today, std::slice::from_ref(&unlisted), &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("nothing says which machine served m1") && e.contains("--hardware unknown"), "{e}");
+    today.registry = registry_of(json!({"id": "m1", "n_ctx": 1}));
+    let (built, _) = b.gather(&today, &[unlisted], &Stated::default()).unwrap();
     assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["stack"]["engine"]), (&json!(5), &json!("LM Studio")));
     assert!(built.notes[0].contains("which machine served it is as of today's profile"), "{}", built.notes[0]);
 
