@@ -379,8 +379,8 @@ impl OneRun<'_> {
         let (run, started_from) = match self.prepare(&run_id, &source_sandbox_dir, &per_run_sandbox_dir) {
             Ok(prepared) => prepared,
             Err(e) => {
-                let e = record_failure(lifecycle, e, &run_dir)?;
-                return Ok(errored_outcome(provider_id, run_id, run_dir, preparing.elapsed(), &e));
+                let recorded = record_failure(lifecycle, e, &run_dir);
+                return recorded.map(|e| errored_outcome(provider_id, run_id, run_dir, preparing.elapsed(), &e));
             }
         };
         let started = std::time::Instant::now();
