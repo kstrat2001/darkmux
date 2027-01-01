@@ -978,7 +978,23 @@ fn a_dispatch_ended_by_its_memory_limit_is_recorded_as_that() {
     let (ended, code, stderr, _) = seatbelt_dispatch("6m", |_, _| Reply { delay_ms: 20_000, ..answer("late") });
     assert_eq!(ended["action"], "dispatch.error", "{ended}\n{stderr}");
     assert_ne!(code, Some(0));
-    assert_eq!((ended["payload"]["killed_by"].as_str(), ended["payload"]["exit_code"].as_i64()), (Some("memory_limit"), Some(137)), "{ended}");
+    assert_eq!((ended["payload"]["killed_by"].as_str(), ended["payload"]["exit_code"].as_i64()), (Some("runtime_memory_limit"), Some(137)), "{ended}");
+}
+
+/// Why: #3999. A command ran and ended before the reply that the runtime could not hold.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn a_reply_too_large_for_the_runtime_is_not_the_commands_fault() {
+    let (ended, _, stderr, requests) = seatbelt_dispatch("90m", |n, _| {
+        if n == 0 {
+            return as_stream(calls(json!([call("c1", "bash", json!({ "command": "ls" }))])));
+        }
+        let part = json!({ "index": 0, "id": "c2", "type": "function", "function": { "name": "write", "arguments": "a".repeat(900 * 1024) } });
+        let line = json!({ "id": "r", "choices": [{ "index": 0, "delta": { "tool_calls": [part] }, "finish_reason": null }] });
+        Reply { content_type: "text/event-stream", body: format!("data: {line}\n\n").repeat(200), ..answer("") }
+    });
+    assert_eq!(requests.len(), 2, "the command ran: {ended}\n{stderr}");
+    assert_eq!((ended["payload"]["killed_by"].as_str(), ended["payload"]["exit_code"].as_i64()), (Some("runtime_memory_limit"), Some(137)), "{ended}\n{stderr}");
 }
 
 #[test]

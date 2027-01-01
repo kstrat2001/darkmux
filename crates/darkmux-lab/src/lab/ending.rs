@@ -104,6 +104,9 @@ impl Ending {
 
     fn killed(by: KilledBy, ran_a_command: bool) -> Self {
         match by {
+            KilledBy::RuntimeMemoryLimit => {
+                Self::Infrastructure("darkmux's own runtime went over the sandbox's memory limit, with no command of the model's counted in".into())
+            }
             KilledBy::MemoryLimit if !ran_a_command => {
                 Self::Infrastructure("the sandbox went over its memory limit before the model ran a command".into())
             }

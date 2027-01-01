@@ -208,12 +208,23 @@ pub fn says_name_taken(handle: &SandboxHandle, stderr: &str) -> bool {
     stderr.lines().any(|l| l.starts_with(refusal) && l.ends_with(&ends))
 }
 
+/// Whose memory was over the limit when a sandbox was ended for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverMemory {
+    /// The program the sandbox was started with, alone.
+    Program,
+    /// The program and the processes it started, together.
+    Processes,
+}
+
 /// Whether this backend ended the whole sandbox for its memory, read from its own last words. Docker's limit is the
 /// kernel's and says nothing. Why: #3999, #3772.
-pub fn ended_for_memory(handle: &SandboxHandle, status: &std::process::ExitStatus, stderr: &str) -> bool {
-    handle.backend == BackendKind::Seatbelt
-        && status.code() == Some(137)
-        && stderr.trim_end().lines().next_back().is_some_and(|l| l.starts_with(seatbelt::STOPPED_FOR_MEMORY))
+pub fn ended_for_memory(handle: &SandboxHandle, status: &std::process::ExitStatus, stderr: &str) -> Option<OverMemory> {
+    if handle.backend != BackendKind::Seatbelt || status.code() != Some(137) {
+        return None;
+    }
+    let last = stderr.trim_end().lines().next_back()?;
+    seatbelt::STOPPED_FOR_MEMORY.iter().find(|(said, _)| last.starts_with(said)).map(|(_, over)| *over)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -708,14 +719,15 @@ mod tests {
     #[test]
     fn a_sandbox_ended_for_its_memory_is_known_by_its_exit_and_last_words() {
         use std::os::unix::process::ExitStatusExt;
-        let said = format!("out\n{}1 GiB of memory\n", seatbelt::STOPPED_FOR_MEMORY);
+        let [program, processes] = ["its own program", "its processes"].map(|who| format!("out\nseatbelt: the job was stopped: {who} used 1 GiB\n"));
         for (backend, code, stderr, want) in [
-            (BackendKind::Seatbelt, 137, said.clone(), true),
-            (BackendKind::Seatbelt, 1, said.clone(), false),
-            (BackendKind::Seatbelt, 137, format!("{said}more\n"), false),
-            (BackendKind::Seatbelt, 137, String::new(), false),
-            (BackendKind::Docker, 137, said.clone(), false),
-            (BackendKind::Landlock, 137, said.clone(), false),
+            (BackendKind::Seatbelt, 137, program.clone(), Some(OverMemory::Program)),
+            (BackendKind::Seatbelt, 137, processes.clone(), Some(OverMemory::Processes)),
+            (BackendKind::Seatbelt, 1, program.clone(), None),
+            (BackendKind::Seatbelt, 137, format!("{program}more\n"), None),
+            (BackendKind::Seatbelt, 137, String::new(), None),
+            (BackendKind::Docker, 137, program.clone(), None),
+            (BackendKind::Landlock, 137, processes.clone(), None),
         ] {
             let handle = SandboxHandle { backend, id: "s".into() };
             assert_eq!(ended_for_memory(&handle, &std::process::ExitStatus::from_raw(code << 8), &stderr), want, "{backend:?} {code} {stderr:?}");

@@ -40,9 +40,11 @@ impl ResultClass {
 pub enum KilledBy {
     /// darkmux's watchdog: nothing happened for the inactivity budget.
     InactivityTimeout,
-    /// darkmux's memory watch: the sandbox went over `sandbox.memory`. Docker's own limit says nothing, so a
-    /// container it ended has no cause here.
+    /// darkmux's memory watch: the sandbox went over `sandbox.memory` with the model's commands counted in. Docker's
+    /// own limit says nothing, so a container it ended has no cause here.
     MemoryLimit,
+    /// The same watch, when darkmux's own runtime was over the limit alone. Why: #3999.
+    RuntimeMemoryLimit,
     /// A value this build does not name, read from an archive written by another version.
     /// Never written.
     #[serde(other)]
