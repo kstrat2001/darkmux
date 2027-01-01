@@ -87,7 +87,8 @@ impl Platform for LinuxPlatform {
     }
 
     fn process_footprint(&self, pid: u32) -> Option<u64> {
-        footprint_from_status(&read_to_string(&format!("/proc/{pid}/status"))?)
+        let read = |file: &str| read_to_string(&format!("/proc/{pid}/{file}"));
+        footprint_from(read("smaps_rollup").as_deref(), read("status").as_deref())
     }
 
     /// Two processes see each other's pids only when this matches.
@@ -887,10 +888,11 @@ pub(crate) fn pressure_from_meminfo(meminfo: &str) -> Option<crate::MemoryPressu
 }
 
 /// Anonymous and shared memory: what ending the process adds to `MemAvailable`, which counts its file pages (a
-/// mapped model) already: #3767.
-pub(crate) fn footprint_from_status(status: &str) -> Option<u64> {
-    let kb = |key: &str| status.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse::<u64>().ok();
-    Some((kb("RssAnon:")? + kb("RssShmem:")?) * 1024)
+/// mapped model) already. `smaps_rollup` divides a page by the processes that share it; `status` does not: #3767.
+pub(crate) fn footprint_from(smaps_rollup: Option<&str>, status: Option<&str>) -> Option<u64> {
+    let kb = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key))?.split_whitespace().next()?.parse::<u64>().ok();
+    let held = |text: Option<&str>, anon: &str, shared: &str| Some((kb(text?, anon)? + kb(text?, shared)?) * 1024);
+    held(smaps_rollup, "Pss_Anon:", "Pss_Shmem:").or_else(|| held(status, "RssAnon:", "RssShmem:"))
 }
 
 /// `None` on a kernel that does not report it: `MemFree` would understate it.
