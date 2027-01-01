@@ -74,100 +74,52 @@ def tap_pin_problems(formula_text: str, expected_tag: str, tarball_sha256: str, 
 
 COMMIT_C = '    ENV["DARKMUX_COMMIT"] = "' + "c" * 40 + '" unless build.head?\n'
 
+URL_OK = 'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz"\n'
+SHA_OK = '  sha256 "' + "a" * 64 + '"\n'
+
+# Why each case names its one problem: #3807.
 SELF_TEST_CASES = [
-    # (formula_text, expected_tag, tarball_sha, tag_commit, should_flag, why)
-    (
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz"\n'
-        '  sha256 "' + "a" * 64 + '"\n'
-        + COMMIT_C,
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        False,
-        "url and sha both match the released tag",
-    ),
+    # (formula_text, the problems it must report, why), all against tag v3.8.0
+    (URL_OK + SHA_OK + COMMIT_C, [], "url, sha and commit all match the released tag"),
     (
         # THE case that actually happened on 2026-09-19.
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.7.1.tar.gz"\n'
-        '  sha256 "' + "b" * 64 + '"\n',
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
+        URL_OK.replace("v3.8.0", "v3.7.1")
+        + SHA_OK.replace("a" * 64, "b" * 64)
+        + COMMIT_C.replace("c" * 40, "d" * 40),
+        ["url does not point at", "sha256 mismatch", "DARKMUX_COMMIT mismatch"],
         "tap still serves the PREVIOUS tag after a failed sync",
     ),
     (
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz"\n'
-        '  sha256 "' + "b" * 64 + '"\n',
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
-        "right tag, WRONG sha256 — a hand-edit or a stale pin",
+        URL_OK + SHA_OK.replace("a" * 64, "b" * 64) + COMMIT_C,
+        ["sha256 mismatch"],
+        "right tag, WRONG sha256: a hand-edit or a stale pin",
     ),
+    (URL_OK + COMMIT_C, ["formula has no sha256 line"], "no sha256 at all must FLAG, never pass silently"),
+    (SHA_OK + COMMIT_C, ["formula has no url line"], "no url at all must FLAG: a matching sha alone proves nothing"),
     (
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz"\n',
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
-        "no sha256 at all must FLAG, never pass silently",
-    ),
-    (
-        'sha256 "' + "a" * 64 + '"\n',
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
-        "no url at all must FLAG — a matching sha alone proves nothing",
-    ),
-    (
-        # DISCRIMINATING case for `endswith` vs a substring test. The first
-        # draft of this suite used only the `v3.8.01` case below, and a
-        # mutation to `if want not in urls[0]` SURVIVED it -- for that url the
-        # wanted string is not a substring either, so both implementations
-        # flag it and the suite could not tell them apart. A trailing suffix
-        # is what separates them: the tag appears in full, but not at the end.
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz.sig"\n'
-        '  sha256 "' + "a" * 64 + '"\n'
-        + COMMIT_C,
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
+        # DISCRIMINATING case for `endswith` vs a substring test: the tag
+        # appears in full, but not at the end. The `v3.8.01` case below cannot
+        # tell the two apart, since there the wanted string is no substring.
+        URL_OK.replace(".tar.gz", ".tar.gz.sig") + SHA_OK + COMMIT_C,
+        ["url does not point at"],
         "url must END at the tag tarball; a trailing suffix is a different artifact",
     ),
     (
-        # A tag that is a PREFIX of another must not satisfy the check.
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.01.tar.gz"\n'
-        '  sha256 "' + "a" * 64 + '"\n'
-        + COMMIT_C,
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
-        "v3.8.01 must not count as v3.8.0 — substring match would pass this",
+        URL_OK.replace("v3.8.0", "v3.8.01") + SHA_OK + COMMIT_C,
+        ["url does not point at"],
+        "v3.8.01 must not count as v3.8.0",
     ),
     (
         # THE case of 2026-10-28: url and sha256 bumped to the new tag, but
         # DARKMUX_COMMIT left at the previous release's commit, so every brew
         # build stamped the old commit and the evals site refused its runs.
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz"\n'
-        '  sha256 "' + "a" * 64 + '"\n'
-        '    ENV["DARKMUX_COMMIT"] = "' + "d" * 40 + '" unless build.head?\n',
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
+        URL_OK + SHA_OK + COMMIT_C.replace("c" * 40, "d" * 40),
+        ["DARKMUX_COMMIT mismatch"],
         "DARKMUX_COMMIT still names the previous release's commit",
     ),
     (
-        'url "https://github.com/kstrat2001/darkmux/archive/refs/tags/v3.8.0.tar.gz"\n'
-        '  sha256 "' + "a" * 64 + '"\n',
-        "v3.8.0",
-        "a" * 64,
-        "c" * 40,
-        True,
+        URL_OK + SHA_OK,
+        ["formula has no DARKMUX_COMMIT line"],
         "no DARKMUX_COMMIT at all must FLAG: the build would stamp no commit",
     ),
 ]
@@ -175,12 +127,10 @@ SELF_TEST_CASES = [
 
 def self_test() -> int:
     failures = []
-    for text, tag, sha, commit, should_flag, why in SELF_TEST_CASES:
-        got = bool(tap_pin_problems(text, tag, sha, commit))
-        if got != should_flag:
-            verb = "flagged" if got else "passed"
-            want = "flag" if should_flag else "pass"
-            failures.append(f"  expected to {want}, {verb}: {why}")
+    for text, want, why in SELF_TEST_CASES:
+        got = tap_pin_problems(text, "v3.8.0", "a" * 64, "c" * 40)
+        if len(got) != len(want) or not all(g.startswith(w) for g, w in zip(got, want)):
+            failures.append(f"  {why}: expected {want}, got {got}")
     if failures:
         print("tap-pin checker self-test FAILED:\n" + "\n".join(failures))
         return 1
