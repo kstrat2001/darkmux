@@ -466,7 +466,7 @@ impl EngineAnswer for TensorfoldAnswer {
         if let Some(problem) = self.model_problem(model) {
             return problem;
         }
-        if moves_to(port, live.as_ref()) && foreign_on_port(&self.dirs, id, port) {
+        if server::start_finds_port_taken(&self.dirs, id, port, live.as_ref()) {
             return foreign_port(port, id);
         }
         Availability::startable()
@@ -479,17 +479,6 @@ fn foreign_port(port: u16, id: &str) -> Availability {
         format!("something darkmux did not start answers on 127.0.0.1:{port}, the port of endpoint `{id}`"),
     )
 }
-
-/// Whether a start would bind `port` anew: no live server, or one on the endpoint's earlier port: #3731.
-fn moves_to(port: u16, live: Option<&darkmux_types::engine_record::EngineRecord>) -> bool {
-    live.is_none_or(|rec| rec.port != port)
-}
-
-/// Workers darkmux's exited server left on the port are darkmux's: #3497.
-fn foreign_on_port(dirs: &Dirs, id: &str, port: u16) -> bool {
-    server::port_taken(port) && server::left_behind(dirs, id).is_none()
-}
-
 
 #[derive(Debug, Clone)]
 pub struct FlintAnswer {
@@ -638,7 +627,7 @@ impl EngineAnswer for FlintAnswer {
         {
             return Availability::resident();
         }
-        if moves_to(port, live.as_ref()) && foreign_on_port(&self.dirs, id, port) {
+        if server::start_finds_port_taken(&self.dirs, id, port, live.as_ref()) {
             return foreign_port(port, id);
         }
         Availability::startable()

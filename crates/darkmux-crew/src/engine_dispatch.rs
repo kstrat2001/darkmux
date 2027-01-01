@@ -870,6 +870,7 @@ impl Start<'_> {
         }
         let leased = held_now(machine, lease);
         refuse_a_held_server(current.as_ref(), &leased, endpoint)?;
+        server::refuse_taken_port(spec, dirs, current.as_ref()).map_err(server_refusal)?;
         let room = Room { need: self.need, replacing: current.as_ref(), endpoint, leased: &leased, lease };
         let (need, evicted) = room_unless_pressed(&room, dirs, bounds, machine)?;
         // Decided: the lease, and what the start needs, reserved apart from it.

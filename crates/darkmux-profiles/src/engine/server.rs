@@ -440,6 +440,17 @@ fn before_start(spec: &ServerSpec) -> ServerError {
     ServerError::PortInUse { endpoint: spec.endpoint.clone(), port: spec.port, holder: PortHolder::BeforeStart }
 }
 
+/// Whether a start would find `port` held by something else. `current` on the same port is replaced there, and
+/// workers darkmux's exited server left are cleared: #3497, #3731.
+pub fn start_finds_port_taken(dirs: &Dirs, endpoint: &str, port: u16, current: Option<&EngineRecord>) -> bool {
+    current.is_none_or(|rec| rec.port != port) && port_taken(port) && left_behind(dirs, endpoint).is_none()
+}
+
+/// Asked before anything is stopped for the start: #3731.
+pub fn refuse_taken_port(spec: &ServerSpec, dirs: &Dirs, current: Option<&EngineRecord>) -> Result<(), ServerError> {
+    if start_finds_port_taken(dirs, &spec.endpoint, spec.port, current) { Err(before_start(spec)) } else { Ok(()) }
+}
+
 fn stopped_for_pressure(spec: &ServerSpec, dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, reading: String) -> ServerError {
     let left_running = stop_locked(dirs, rec, Bounds { stop_grace: PRESSURE_STOP_GRACE, ..bounds }).err().map(|e| e.to_string());
     ServerError::MemoryPressure { endpoint: spec.endpoint.clone(), model: spec.model.clone(), reading, left_running }
@@ -484,9 +495,7 @@ fn reuse_or_stop(
 
 /// Refused before the stop when the server could not start on its new port: #3731.
 fn replace(spec: &ServerSpec, dirs: &Dirs, bounds: Bounds, rec: &EngineRecord, progress: &mut dyn FnMut(Progress)) -> Result<(), ServerError> {
-    if rec.port != spec.port && port_taken(spec.port) {
-        return Err(before_start(spec));
-    }
+    refuse_taken_port(spec, dirs, Some(rec))?;
     progress(Progress::Replacing { model: rec.model.clone() });
     stop_locked(dirs, rec, bounds)?;
     Ok(())

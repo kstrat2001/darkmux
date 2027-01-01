@@ -7,6 +7,7 @@ use darkmux_gestalt::{
     PoolFact, PoolId, Pools, ResidentFact,
 };
 use darkmux_profiles::engine::server::{self, Dirs};
+use darkmux_profiles::engine::{LmStudioServer, ServerNotReady};
 use darkmux_profiles::model_ledger::{LoadFigures, LoadPricer};
 use darkmux_types::client_code::ClientCode;
 use darkmux_types::residency_lease::LeaseGuard;
@@ -19,6 +20,8 @@ pub(crate) struct ServerRoom<'a> {
     /// (#3509) Keeps a load's reservation until its memory pages in.
     pub(crate) settle: fn(Reserved, Option<u64>),
     pub(crate) workers: fn() -> Option<u64>,
+    /// Asked only before a load or a reload: #3731.
+    pub(crate) lmstudio: fn() -> LmStudioServer,
 }
 
 /// This machine, as the LM Studio path reads it: its utility binding is the
@@ -33,6 +36,7 @@ impl ServerRoom<'static> {
             machine: &THIS_MACHINE,
             settle: settle_on_this_machine,
             workers: darkmux_profiles::model_ledger::lmstudio_workers_footprint,
+            lmstudio: darkmux_profiles::engine::lmstudio_server,
         }
     }
 }
@@ -213,8 +217,16 @@ pub(crate) fn make_room(
     if !plan.actions.iter().any(|a| matches!(a.action, Action::Load { .. })) {
         return Ok(());
     }
-    crate::engine_dispatch::refuse_under_pressure(room.machine)?;
+    refuse_first(room)?;
     room_for_loads(plan, facts, pricing, evict, room, stopped)
+}
+
+/// What refuses a load before anything is stopped or unloaded for it: #3514, #3731.
+fn refuse_first(room: &ServerRoom<'_>) -> Result<(), EngineRefusal> {
+    if let LmStudioServer::OnPort(port) = (room.lmstudio)() {
+        return Err(refuse(ClientCode::EngineUnavailable, ServerNotReady::OnPort(port).to_string()));
+    }
+    crate::engine_dispatch::refuse_under_pressure(room.machine)
 }
 
 fn room_for_loads(
@@ -455,9 +467,9 @@ pub(crate) fn unload_unless_held(gate: &dyn Preflight, identifier: &str, unload:
     unload(identifier)
 }
 
-/// Asked after the pressure gate, so under pressure the instance is kept and the reload refused first.
+/// Asked after [`refuse_first`], so under pressure the instance is kept and the reload refused first.
 pub(crate) fn unload_for_reload(gate: &dyn Preflight, identifier: &str) -> anyhow::Result<()> {
-    crate::engine_dispatch::refuse_under_pressure(gate.room().machine)?;
+    refuse_first(&gate.room())?;
     unload_unless_held(gate, identifier, &|id| gate.unload(id))
 }
 
@@ -637,6 +649,7 @@ impl ServerRoom<'static> {
             machine: &NoMachine,
             settle: |res, _| drop(res),
             workers: || None,
+            lmstudio: || LmStudioServer::Unknown,
         }
     }
 
