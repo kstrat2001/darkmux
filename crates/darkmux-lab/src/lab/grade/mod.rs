@@ -46,6 +46,9 @@ struct Copies<'a> {
     work: &'a Path,
     seed: std::collections::hash_map::RandomState,
     next: std::cell::Cell<u64>,
+    /// How the untouched fixture's suite ended, at the start and when it was asked again.
+    fixture_first: std::cell::Cell<Option<Ending>>,
+    fixture_again: std::cell::Cell<Option<Ending>>,
 }
 
 impl<'a> Copies<'a> {
@@ -54,6 +57,8 @@ impl<'a> Copies<'a> {
             work,
             seed: std::collections::hash_map::RandomState::new(),
             next: std::cell::Cell::new(0),
+            fixture_first: Default::default(),
+            fixture_again: Default::default(),
         }
     }
 
@@ -291,7 +296,8 @@ fn suite_row<'s>(
     if before.counts.is_none() {
         bail!("the fixture's own suite run left no readable report: cannot tell which tests must still pass");
     }
-    let run = run_result_suite(input, spec, &copies.fresh()?, "")?;
+    copies.fixture_first.set(Some(before.ending()));
+    let run = run_result_suite(input, spec, copies, "")?;
     let check = suite_check(spec, &run, &before, input.baseline_test_count)?;
     Ok((check, run, spec))
 }
@@ -305,7 +311,7 @@ fn portable_row(
     let Some(portable) = &input.spec.portable else {
         return Ok(None);
     };
-    let elsewhere = run_result_suite(input, spec, &copies.fresh()?, "elsewhere")?;
+    let elsewhere = run_result_suite(input, spec, copies, "elsewhere")?;
     let same =
         elsewhere.counts.as_ref().map(|c| c.passed()) == suite.counts.as_ref().map(|c| c.passed());
     let problems = match (elsewhere.green(), same) {
@@ -465,6 +471,17 @@ fn row(id: &str, asks: &[String], problems: Vec<String>, ok: &str) -> GradeCheck
 struct SuiteRun {
     outcome: SuiteOutcome,
     counts: Option<junit::Counts>,
+    /// The result's tests gave no verdict where the untouched fixture's gave one.
+    stops_grader: bool,
+}
+
+/// An exit code alone is no answer: the result's tests can end the grader with any. Why: #3774.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Verdict,
+    TimedOut,
+    NoReport,
+    NoFailingTest,
 }
 
 enum SuiteOutcome {
@@ -482,6 +499,20 @@ impl SuiteRun {
     fn unexplained_red(&self) -> bool {
         !matches!(self.outcome, SuiteOutcome::Exited { code: Some(0) })
             && self.counts.as_ref().is_some_and(|c| c.failed == 0)
+    }
+
+    fn ending(&self) -> Ending {
+        match (&self.outcome, &self.counts) {
+            (SuiteOutcome::TimedOut { .. }, _) => Ending::TimedOut,
+            (_, None) => Ending::NoReport,
+            _ if self.unexplained_red() => Ending::NoFailingTest,
+            _ => Ending::Verdict,
+        }
+    }
+
+    /// A timeout counts as the result's own, so a hang costs its time limit once.
+    fn says_nothing(&self) -> bool {
+        matches!(self.ending(), Ending::NoReport | Ending::NoFailingTest)
     }
 
     /// `None` when the report cannot say which tests passed.
@@ -504,16 +535,41 @@ impl SuiteRun {
             SuiteOutcome::Exited { code: None } => "killed by a signal".to_string(),
             SuiteOutcome::TimedOut { seconds } => format!("timed out after {seconds}s"),
         };
+        let why = if self.stops_grader { STOPS_GRADER } else { "" };
         match &self.counts {
             Some(c) => format!(
-                "{ended}, {} passing, {} failing, {} skipped",
+                "{ended}, {} passing, {} failing, {} skipped{why}",
                 c.passed(),
                 c.failed,
                 c.skipped
             ),
-            None => format!("{ended}, no readable test report"),
+            None => format!("{ended}, no readable test report{why}"),
         }
     }
+}
+
+const STOPS_GRADER: &str = ": the result's tests stop the grader, which does grade the untouched fixture here";
+
+/// Only a run with no code of the result's in it can show that the grader fails. So a run that says nothing is made
+/// again, once in a grading, after the untouched fixture's is. Why: #3774.
+fn judged(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, run: impl Fn() -> Result<SuiteRun>) -> Result<SuiteRun> {
+    let mut ran = run()?;
+    if ran.says_nothing() && copies.fixture_again.get().is_none() {
+        copies.fixture_again.set(Some(fixture_still_graded(input, suite, copies)?));
+        ran = run()?;
+    }
+    ran.stops_grader = ran.says_nothing() && copies.fixture_again.get() == Some(Ending::Verdict);
+    Ok(ran)
+}
+
+/// `Err` when the untouched fixture's suite no longer ends as it did at the start.
+fn fixture_still_graded(input: &GradeInput, suite: &SuiteGrade, copies: &Copies) -> Result<Ending> {
+    let now = run_suite(input.runner, suite, input.fixture, &copies.fresh()?, "")?;
+    let ending = now.ending();
+    if ending != Ending::Verdict && Some(ending) != copies.fixture_first.get() {
+        bail!("the grader stopped working: the untouched fixture's own suite, which ran at the start, now ends with {}", now.describe());
+    }
+    Ok(ending)
 }
 
 /// `rel` moves the copy to another path, inside a container too.
@@ -523,9 +579,12 @@ fn run_suite(runner: &Runner, spec: &SuiteGrade, source: &Path, root: &Path, rel
 }
 
 /// A fault in the result's own tree is attributed by [`on_result`]. Why: #3774.
-fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, root: &Path, rel: &str) -> Result<SuiteRun> {
-    copy_result_into(input.result, &root.join(rel))?;
-    run_suite_in(input.runner, spec, root, &Path::new(rel).join("result"))
+fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, copies: &Copies, rel: &str) -> Result<SuiteRun> {
+    judged(input, spec, copies, || {
+        let root = copies.fresh()?;
+        copy_result_into(input.result, &root.join(rel))?;
+        run_suite_in(input.runner, spec, &root, &Path::new(rel).join("result"))
+    })
 }
 
 /// The work dir's faults are the machine's; the result's are attributed by [`on_result`]. Why: #3774.
@@ -584,7 +643,7 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
             .ok()
             .and_then(|xml| junit::parse(&xml)),
     };
-    Ok(SuiteRun { outcome, counts })
+    Ok(SuiteRun { outcome, counts, stops_grader: false })
 }
 
 fn suite_place(runner: &Runner) -> String {
@@ -891,8 +950,18 @@ fn edited_files(fixture: &Path, spec: &BehaviorsGrade) -> Result<std::collection
     Ok(originals)
 }
 
-/// Never writes through a symlink: a link in the copy could lead out of it. Why: #3354.
 fn run_planted(
+    input: &GradeInput,
+    suite: &SuiteGrade,
+    copies: &Copies,
+    file: &str,
+    content: &str,
+) -> Result<SuiteRun> {
+    judged(input, suite, copies, || run_planted_once(input, suite, copies, file, content))
+}
+
+/// Never writes through a symlink: a link in the copy could lead out of it. Why: #3354.
+fn run_planted_once(
     input: &GradeInput,
     suite: &SuiteGrade,
     copies: &Copies,
@@ -1070,16 +1139,17 @@ pub(crate) fn grade_run(
 ) -> (GradeRecord, Option<anyhow::Error>) {
     match try_grade_run(run_dir, spec, prompt, fixture, result, dispatch, runner).or_else(fault_graded) {
         Ok(record) => (record, None),
-        Err(e) if e.downcast_ref::<Interrupted>().is_some() => (not_graded(format!("not graded: {e:#}")), Some(e)),
-        Err(e) => (cannot_grade(&e), None),
+        Err(e) if e.downcast_ref::<Interrupted>().is_some() => (cannot_grade(run_dir, &e), Some(e)),
+        Err(e) => (cannot_grade(run_dir, &e), None),
     }
 }
 
 /// No verdict about the result, so `lab submit` refuses the run. Why: #3774.
 pub(crate) const GRADER_CHECK: &str = "grader";
 
-fn cannot_grade(e: &anyhow::Error) -> GradeRecord {
-    not_graded(format!("could not grade: {e:#}"))
+fn cannot_grade(run_dir: &Path, e: &anyhow::Error) -> GradeRecord {
+    let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    not_graded(format!("could not be graded: {e:#}. To grade this run again: `darkmux lab grade {run} --record`"))
 }
 
 fn not_graded(evidence: String) -> GradeRecord {
@@ -1102,6 +1172,9 @@ fn failed_row(id: &str, evidence: String) -> GradeRecord {
 pub(crate) fn summary(record: &GradeRecord) -> String {
     if record.passed {
         return format!("graded: pass ({} checks)", record.checks.len());
+    }
+    if let Some(c) = record.checks.iter().find(|c| c.id == GRADER_CHECK) {
+        return c.evidence.clone();
     }
     let failed: Vec<String> = record
         .checks
@@ -1259,8 +1332,8 @@ pub(crate) fn apply(
     let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
         _ if fixture_moved(fixture, fixture_print) => (not_graded(FIXTURE_MOVED.into()), None),
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
-        (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
-        (_, Err(e)) => (cannot_grade(e), None),
+        (Err(e), _) => (cannot_grade(run_dir, &anyhow!("resolving the prompt: {e:#}")), None),
+        (_, Err(e)) => (cannot_grade(run_dir, e), None),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     graded.grader_sha256 = grader_hash(loaded);
@@ -1278,7 +1351,7 @@ pub(crate) fn apply(
     }))
 }
 
-const FIXTURE_MOVED: &str = "not graded: the eval's folder changed while the run went on, so the grader would judge the run \
+const FIXTURE_MOVED: &str = "could not be graded: the eval's folder changed while the run went on, so the grader would judge the run \
      by other files than it started from. Check the eval out at the run's commit in a folder of its own, then grade the \
      kept run with `darkmux lab grade <run> --record --fixture <that folder>`";
 

@@ -205,6 +205,21 @@ failure, as a failing `todo` does in Node: it is neither a failure nor a pass, a
 catch a planted bug. One exception: a `todo` that throws after it has returned, from a timer for example,
 makes Node report its whole file as failed, and that counts as a failure.
 
+**When the grader gives no verdict.** The result's own tests run under the grader, so they can stop it, delete
+its report or make it end with any exit code. A run that leaves no readable report, or ends red with a report
+that names no failing test, therefore never shows by itself that the grader failed. darkmux then runs the
+untouched fixture's suite once more, where none of the model's code runs:
+
+- The fixture's suite no longer ends as it did at the start: the run **could not be graded**. Its recorded
+  verdict says so, names the command that grades it again, and `lab submit` refuses it.
+- It does: the result is run once more, and that verdict counts. When there is none again, the check fails,
+  saying the result's tests stop the grader.
+
+One grading makes at most these two extra runs, planted bugs included; every later run with no verdict counts
+against the result's tests (for a planted bug: as caught). A suite that hits its time limit is a fail with no
+second try. No exit code has a meaning of its own, 75 included. A grader that fails must leave no report, or
+end red with no failing test named.
+
 ### Planted bugs and harmless edits
 
 `verify.grade.behaviors.mutants` lists planted bugs. Each is applied to the fixture's own source in a copy,
