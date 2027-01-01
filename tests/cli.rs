@@ -3771,9 +3771,14 @@ impl EditorHost {
     fn prompt(&mut self, text: &str) {
         self.send(1, "initialize", serde_json::json!({ "protocolVersion": 1, "clientCapabilities": {} }));
         self.next_where("initialize", |l| l["id"] == 1);
-        self.send(2, "session/new", serde_json::json!({ "cwd": self.home.path(), "mcpServers": [] }));
-        let session = self.next_where("session/new", |l| l["id"] == 2)["result"]["sessionId"].clone();
-        self.send(3, "session/prompt", serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
+        self.prompt_in_a_new_thread(2, text);
+    }
+
+    /// Uses the request ids `id` and the next one.
+    fn prompt_in_a_new_thread(&mut self, id: u32, text: &str) {
+        self.send(id, "session/new", serde_json::json!({ "cwd": self.home.path(), "mcpServers": [] }));
+        let session = self.next_where("session/new", |l| l["id"] == id)["result"]["sessionId"].clone();
+        self.send(id + 1, "session/prompt", serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
     }
 
     fn records(&self) -> Vec<serde_json::Value> {
@@ -3852,6 +3857,60 @@ fn an_agent_whose_editor_is_gone_still_ends_its_panel_run_on_a_signal() {
     assert_eq!(code, Some(143));
     assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Nobody is left to read the reply, and a hosted call goes on costing. Why: #3794.
+fn assert_radios_call_ends_with_its_editor(configs: &[serde_json::Value], terminal: &str) {
+    let stub = HangingStubServer::start();
+    let mut profiles: serde_json::Value = serde_json::from_str(&hanging_endpoint_profiles_json(stub.port)).unwrap();
+    profiles["internal"]["utility"] = serde_json::json!({ "id": "stub-util", "n_ctx": 8000, "endpoint": "hang" });
+    let mut host = EditorHost::start(configs, &profiles.to_string());
+    host.prompt("how do I launch a mission?");
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    drop(host.stdin.take());
+    let soon = std::time::Duration::from_secs(10);
+    assert!(stub.wait_for_a_connection_to_close(soon), "the call outlived its editor");
+    let deadline = std::time::Instant::now() + soon;
+    let ended = loop {
+        match host.child.try_wait().unwrap() {
+            Some(ended) => break ended,
+            None => assert!(std::time::Instant::now() < deadline, "the agent outlived its editor"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(ended.code(), Some(0));
+    let records = host.records();
+    assert_eq!(records.iter().filter(|r| r["action"] == terminal).count(), 1, "{records:?}");
+    assert!(!stub.wait_for_a_connection(std::time::Duration::ZERO), "no other call was made");
+}
+
+#[test]
+fn an_agent_whose_editor_is_gone_ends_radios_answer_at_once() {
+    let stale = serde_json::json!({ "id": "stale", "name": "Stale", "no_such_key": true, "phases": [] });
+    assert_radios_call_ends_with_its_editor(&[stale], "dispatch.error");
+}
+
+#[test]
+fn an_agent_whose_editor_is_gone_ends_radios_routing_call_at_once() {
+    assert_radios_call_ends_with_its_editor(&[], "utility.error");
+}
+
+/// Why: #3794.
+#[test]
+fn a_panel_run_the_editor_left_does_not_keep_radios_answer() {
+    let stub = HangingStubServer::start();
+    let stale = serde_json::json!({ "id": "stale", "name": "Stale", "no_such_key": true, "phases": [] });
+    let step = serde_json::json!({ "id": "s", "kind": "procedural.shell", "config": { "command": "sleep 60" } });
+    let mut host = EditorHost::start(&[panel_config(step)], &hanging_endpoint_profiles_json(stub.port));
+    host.prompt("/mission launch panel-wait");
+    host.wait_for_record("step.start");
+    fs::write(host.home.path().join("mission-configs/stale.json"), stale.to_string()).unwrap();
+    host.prompt_in_a_new_thread(4, "how do I launch a mission?");
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    drop(host.stdin.take());
+    assert!(stub.wait_for_a_connection_to_close(std::time::Duration::from_secs(10)), "the call outlived its editor");
+    assert!(host.child.try_wait().unwrap().is_none(), "the panel run goes on");
+    assert_eq!(host.stop().0, Some(143));
 }
 
 /// A config that no longer loads sends the text to the answering seat with no routing call. Why: #3794.

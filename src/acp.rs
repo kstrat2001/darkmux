@@ -352,6 +352,13 @@ struct SeatCalls {
 
 pub fn run() -> Result<i32> {
     darkmux_types::config_enum::name_this_process("the editor's darkmux agent (`darkmux acp`)");
+    // Of its own, so a signal is still heard while the editor's runtime below ends. Why: #2476, #2627, #3794.
+    let signals = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .context("building the signal runtime for `darkmux acp`")?;
+    signals.spawn(host_shutdown_reap_loop(reap_on_host_shutdown));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -366,16 +373,12 @@ pub fn run() -> Result<i32> {
     let scope: ScopeCall = Arc::new(crate::radio_answer::grounding_scope_for);
     let busy: BusyCall = Arc::new(crate::radio_busy::answering_seat_busy);
     let fleet: FleetCall = Arc::new(crate::radio_answer::fleet_grounding);
-    rt.block_on(async {
-        // Why: #2476, #2627.
-        tokio::spawn(host_shutdown_reap_loop(reap_on_host_shutdown));
-        let served = serve(router, SeatCalls { call: answerer, scope, busy, fleet }, Arc::new(IdleState::new()), AcpStdio::new()).await;
-        // A run the editor left goes on, and only this runtime hears the signal that ends it. Why: #3794.
-        while own_runs() > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        served
-    })?;
+    let served = rt.block_on(async {
+        serve(router, SeatCalls { call: answerer, scope, busy, fleet }, Arc::new(IdleState::new()), AcpStdio::new()).await
+    });
+    // Ends radio's calls, which nobody waits for now, and waits for a panel run the editor left. Why: #3794.
+    drop(rt);
+    served?;
     Ok(0)
 }
 
@@ -1021,8 +1024,10 @@ async fn routed_decision(
     router_call: RouterCall,
 ) -> Result<crate::radio::RouteDecision> {
     let text_owned = text.to_string();
+    // Dropped by a cancel or with the editor, which ends the call. Why: #3794, #3923.
+    let wanted = darkmux_crew::step_stop::Wanted::default();
     let running = InProcessRun::begin();
-    let mut routing = tokio::task::spawn_blocking(move || {
+    let mut routing = tokio::task::spawn_blocking(wanted.call(move || {
         let _running = running;
         match crate::radio::compile_catalog() {
             Ok(catalog) => {
@@ -1034,7 +1039,7 @@ async fn routed_decision(
             // refusal is the reason, handed to the answering seat like any other.
             Err(refusal) => crate::radio::RouteDecision::Refuse { reason: format!("{refusal:#}") },
         }
-    });
+    }));
     // Past the slow-notice threshold the panel says what holds the instance, then keeps waiting. Why: #2917.
     // The chunk ends in a blank line, so the answer starts its own paragraph.
     let waited = crate::radio::router_slow_notice_after();
