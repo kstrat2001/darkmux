@@ -116,6 +116,36 @@ pub fn set_config_for_test(cfg: DarkmuxConfig) -> ConfigOverrideGuard {
     ConfigOverrideGuard { prev }
 }
 
+/// A bad value set for one registered setting, in its env var, or in config.json when it has none, until dropped.
+#[cfg(feature = "test-support")]
+pub struct EnumSetForTest {
+    /// How a refusal names where the value was set.
+    pub named: &'static str,
+    env: Option<(&'static str, Option<String>)>,
+    _config: Option<ConfigOverrideGuard>,
+}
+
+#[cfg(feature = "test-support")]
+pub fn set_enum_for_test(setting: &crate::config_enum::EnumSetting, raw: &str) -> EnumSetForTest {
+    let env = setting.env.map(|var| (var, std::env::var(var).ok()));
+    if let Some((var, _)) = &env {
+        unsafe { std::env::set_var(var, raw) };
+    }
+    let config = setting.env.is_none().then(|| set_config_for_test(crate::config_enum::config_with_value(setting, raw)));
+    EnumSetForTest { named: setting.env.unwrap_or(setting.key), env, _config: config }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for EnumSetForTest {
+    fn drop(&mut self) {
+        match &self.env {
+            Some((var, Some(prev))) => unsafe { std::env::set_var(var, prev) },
+            Some((var, None)) => unsafe { std::env::remove_var(var) },
+            None => {}
+        }
+    }
+}
+
 /// Read an env var, trimmed; `None` when unset or blank. The single env-read idiom.
 pub(crate) fn env_str(key: &str) -> Option<String> {
     #[cfg(any(test, feature = "test-support"))]
@@ -1959,6 +1989,7 @@ mod location_guard {
         ("as_str", "a tier's name (env, config, default)"),
         ("describe", "where a client address came from (a tier, or the daemon's pid), never the address"),
         ("set_config_for_test", "a test hook that installs a config"),
+        ("set_enum_for_test", "a test hook that installs one enum value"),
     ];
 
     /// `src` without its `#[cfg(test)] mod` blocks, wherever they sit, so

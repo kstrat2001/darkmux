@@ -12110,6 +12110,8 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
     let empty_path = TempDir::new().unwrap();
     let mut exercised = 0;
     for s in ENUM_SETTINGS {
+        // A test build's child reads no config.json (#811): `both_dispatch_primitives_refuse_bad_enum_config_first`,
+        // `lab_run_refuses_…` and `a_launch_refuses_…` set such a setting in-process.
         let Some(var) = s.env else { continue };
         for scope in s.scopes {
             let cases: &[&[&str]] = match scope {
@@ -12120,7 +12122,7 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
                 ],
                 Scope::MissionLaunch => &[&["mission", "launch", "review", "--dry-run"]],
                 Scope::LabRun => &[&["lab", "run", "quick-q"]],
-                // No CLI verb starts this on its own; darkmux-fleet's `configured_provider` test covers it.
+                // A verb that submits work is refused at its own scope; darkmux-fleet's `configured_provider` test covers this one.
                 Scope::FleetSubmission => continue,
                 // Binds a port; covered in-process by
                 // `the_serve_preflight_refuses_a_bad_fleet_listener_enum`.
@@ -12163,6 +12165,58 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
         }
     }
     assert!(exercised >= 12, "only {exercised} (setting, entry point) pairs exercised");
+}
+
+/// The registry a step names is checked before the dry run and the mint, like the default one. Why: #3771.
+#[test]
+fn a_bad_registry_named_by_a_step_is_refused_before_anything_is_minted() {
+    let (_, root) = isolated_roots();
+    let registry = |name: &str, policy: &str| {
+        let path = root.join(name);
+        let text = format!(
+            r#"{{"profiles":{{"p":{{"models":[{{"id":"m","n_ctx":4096}}]}}}},
+                "endpoints":{{"azure":{{"url":"https://h.example/v1","limits":{{"policy":"{policy}","window":{{"period":"1d","tokens":5}}}}}}}}}}"#
+        );
+        fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let (bad, good) = (registry("bad.json", "stop"), registry("good.json", "warn"));
+    let dispatch = |config_path: &str| serde_json::json!({"role_id": "scout", "message": "hi", "config_path": config_path});
+    let step = |config: serde_json::Value| serde_json::json!([{"id": "s", "kind": "dispatch.internal", "config": config}]);
+    let noop = serde_json::json!([{"id": "s0", "kind": "procedural.noop", "config": {}}]);
+    let mission = |id: &str, tasks: serde_json::Value| {
+        let doc = serde_json::json!({
+            "id": id, "name": id, "schema_version": "1.0",
+            "inputs": [{"name": "registry", "required": false}],
+            "phases": [
+                {"id": "first", "tasks": [{"id": "plan", "steps": noop}]},
+                {"id": "then", "tasks": tasks},
+            ],
+        });
+        fs::create_dir_all(root.join("mission-configs")).unwrap();
+        fs::write(root.join("mission-configs").join(format!("{id}.json")), doc.to_string()).unwrap();
+    };
+    mission("by-param", serde_json::json!([{"id": "t", "steps": step(dispatch("{{registry}}"))}]));
+    mission("by-grow", serde_json::json!([{
+        "id": "t",
+        "grow": {"from": "plan", "items": "items", "id": "{{item.id}}", "config": {"config_path": bad}},
+        "steps": step(serde_json::json!({"role_id": "scout", "message": "hi"})),
+    }]));
+    let launch = |args: &[&str]| {
+        let out = darkmux_std_cmd().env("DARKMUX_HOME", &root).args(["mission", "launch"]).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let param = format!("registry={bad}");
+    for args in [&["by-param", "--param", &param, "--dry-run"][..], &["by-param", "--param", &param], &["by-grow", "--dry-run"]] {
+        let (ok, stderr) = launch(args);
+        assert!(!ok && stderr.contains("mission launch: refusing to start: bad config"), "{args:?}: {stderr}");
+        assert!(stderr.contains("endpoints.azure.limits.policy") && stderr.contains("bad.json"), "{args:?} names the file and key: {stderr}");
+        assert!(!root.join("missions").exists(), "{args:?} minted a mission");
+    }
+    for args in [&["by-param", "--param", &format!("registry={good}"), "--dry-run"][..], &["by-param", "--dry-run"]] {
+        let (ok, stderr) = launch(args);
+        assert!(ok, "{args:?}: {stderr}");
+    }
 }
 
 /// Why: #2902.

@@ -963,9 +963,8 @@ mod tests {
         use darkmux_types::config_enum::{Scope, ENUM_SETTINGS};
         let mut exercised = 0;
         for s in ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&Scope::LabRun)) {
-            let var = s.env.expect("every LabRun-scope setting today has an env var");
             let state = darkmux_types::test_isolation::IsolatedState::new();
-            unsafe { std::env::set_var(var, "zz-bad-lab") };
+            let set = darkmux_types::config_access::set_enum_for_test(s, "zz-bad-lab");
             let run_err = super::lab_run(super::RunOpts {
                 workload_id: "quick-q".into(),
                 profile_name: None,
@@ -978,9 +977,8 @@ mod tests {
             })
             .unwrap_err()
             .to_string();
-            unsafe { std::env::remove_var(var) };
             assert!(run_err.contains("lab run: refusing to start: bad config"), "{}: {run_err}", s.key);
-            assert!(run_err.contains("`zz-bad-lab`") && run_err.contains(var), "{}: {run_err}", s.key);
+            assert!(run_err.contains("`zz-bad-lab`") && run_err.contains(set.named), "{}: {run_err}", s.key);
             let mut written = Vec::new();
             fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
                 for e in std::fs::read_dir(d).into_iter().flatten().flatten() {

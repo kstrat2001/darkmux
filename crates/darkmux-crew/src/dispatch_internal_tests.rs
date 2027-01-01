@@ -2874,23 +2874,15 @@
         use darkmux_types::config_enum::{Scope, ENUM_SETTINGS};
         let mut exercised = 0;
         for s in ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&Scope::Dispatch)) {
-            let var = s.env.expect("every Dispatch-scope setting today has an env var");
-            let prev = std::env::var(var).ok();
-            unsafe { std::env::set_var(var, "zz-bad-dispatch") };
+            let set = darkmux_types::config_access::set_enum_for_test(s, "zz-bad-dispatch");
             let errs = [
                 crate::dispatch_internal::dispatch(dispatch_preflight_probe_opts()).unwrap_err(),
                 crate::dispatch_internal::dispatch_local_single_shot(dispatch_preflight_probe_opts()).unwrap_err(),
             ];
-            unsafe {
-                match &prev {
-                    Some(v) => std::env::set_var(var, v),
-                    None => std::env::remove_var(var),
-                }
-            }
             for e in errs {
                 let msg = format!("{e:#}");
                 assert!(msg.contains("dispatch: refusing to start: bad config"), "{}: {msg}", s.key);
-                assert!(msg.contains("`zz-bad-dispatch`") && msg.contains(var), "{}: {msg}", s.key);
+                assert!(msg.contains("`zz-bad-dispatch`") && msg.contains(set.named), "{}: {msg}", s.key);
                 for (t, _) in s.values {
                     assert!(msg.contains(t), "{}: `{t}` missing: {msg}", s.key);
                 }

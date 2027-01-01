@@ -989,7 +989,7 @@ pub static ENUM_SETTINGS: &[EnumSetting] = &[
         "fleet.identity.provider",
         None,
         "tailscale",
-        &[Scope::FleetSubmission, Scope::Serve],
+        &[Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun, Scope::FleetSubmission, Scope::Serve],
         read_fleet_identity_provider,
     ),
     // Read by the fleet listener (which serve starts), and by every busy dispatch. Why: #2916, #3504.
@@ -1056,10 +1056,13 @@ mod tests {
 
     /// Why: #3504.
     #[test]
-    fn every_dispatching_entry_point_refuses_a_bad_busy_policy() {
-        let busy = setting("fleet.busy_policy").unwrap();
-        for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun, Scope::FleetSubmission, Scope::Serve] {
-            assert!(busy.scopes.contains(&scope), "{scope:?}");
+    fn every_dispatching_entry_point_refuses_a_bad_value_a_submission_reads() {
+        // A dispatch addressed to a peer submits work from any of them. Why: #3771.
+        for key in ["fleet.busy_policy", "fleet.identity.provider"] {
+            let setting = setting(key).unwrap();
+            for scope in [Scope::Dispatch, Scope::MissionLaunch, Scope::LabRun, Scope::FleetSubmission, Scope::Serve] {
+                assert!(setting.scopes.contains(&scope), "{key}: {scope:?}");
+            }
         }
     }
     fn with_env_var(var: &str, value: &str, body: impl FnOnce()) {
