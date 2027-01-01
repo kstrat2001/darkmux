@@ -6684,13 +6684,15 @@ fn stop_session_emitter(session_emitter: Option<darkmux_flow::session_presence::
     }
 }
 
-/// Why: #3772.
-fn killed_by(exit_code: i32, watchdog: Option<KillDisposition>, over_memory: bool) -> Option<darkmux_flow::payload::KilledBy> {
+/// Why: #3772, #3999.
+fn killed_by(exit_code: i32, watchdog: Option<KillDisposition>, over_memory: Option<darkmux_sandbox::OverMemory>) -> Option<darkmux_flow::payload::KilledBy> {
     use darkmux_flow::payload::KilledBy;
+    use darkmux_sandbox::OverMemory;
     match (exit_code, watchdog == Some(KillDisposition::Confirmed), over_memory) {
-        (0, _, _) | (_, false, false) => None,
+        (0, _, _) | (_, false, None) => None,
         (_, true, _) => Some(KilledBy::InactivityTimeout),
-        (_, false, true) => Some(KilledBy::MemoryLimit),
+        (_, false, Some(OverMemory::Processes)) => Some(KilledBy::MemoryLimit),
+        (_, false, Some(OverMemory::Program)) => Some(KilledBy::RuntimeMemoryLimit),
     }
 }
 

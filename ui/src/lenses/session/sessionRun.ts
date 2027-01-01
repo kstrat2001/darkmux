@@ -1642,6 +1642,7 @@ const SIGKILL_EXIT = 137;
 function killedWith(killedBy: KilledBy | null, exitCode: number | null): string | null {
   if (killedBy === "inactivity_timeout") return "timeout";
   if (killedBy === "memory_limit") return "memory limit";
+  if (killedBy === "runtime_memory_limit") return "memory limit, the runtime's own";
   return exitCode === SIGKILL_EXIT ? `exit ${SIGKILL_EXIT}` : null;
 }
 

@@ -15,7 +15,8 @@ pub enum CausedBy {
 pub enum Ending {
     /// The model stopped by itself; the grade decides.
     Finished,
-    /// Never a pass, and shared with its reason.
+    /// Shared with its reason. The model's own break is never a pass; at a limit the grade decides, as the work may
+    /// have been done.
     Broke { reason: &'static str, by: CausedBy, says: &'static str },
     /// No result of the model's: never shared.
     Infrastructure(String),
@@ -66,7 +67,7 @@ const REASONS: [(&str, Verdict); 12] = [
     ("cycle_unbroken", Verdict::Broke(CausedBy::Model, "the model repeated the same steps in a loop")),
     ("compaction_reread_loop", Verdict::Broke(CausedBy::Model, "the model read the same files again after every compaction")),
     ("compaction_unproductive", Verdict::Infrastructure("darkmux's compaction could not make room in the context")),
-    ("endpoint_went_silent", Verdict::Infrastructure("the model server went silent in the middle of its replies")),
+    ("endpoint_broke_off", Verdict::Infrastructure("the model server broke off replies, or went silent in them")),
 ];
 
 impl Ending {
@@ -104,6 +105,9 @@ impl Ending {
 
     fn killed(by: KilledBy, ran_a_command: bool) -> Self {
         match by {
+            KilledBy::RuntimeMemoryLimit => {
+                Self::Infrastructure("darkmux's own runtime went over the sandbox's memory limit, with no command of the model's counted in".into())
+            }
             KilledBy::MemoryLimit if !ran_a_command => {
                 Self::Infrastructure("the sandbox went over its memory limit before the model ran a command".into())
             }
@@ -131,6 +135,11 @@ impl Ending {
             Some((_, Verdict::Infrastructure(cause))) => Self::Infrastructure((*cause).to_string()),
             None => Self::Unknown(format!("it ended with `{word}`, which this darkmux does not know")),
         }
+    }
+
+    /// Whether the grade says pass or fail, and not the ending.
+    pub fn is_graded(&self) -> bool {
+        matches!(self, Self::Finished | Self::Broke { by: CausedBy::Limit, .. })
     }
 
     /// Why `lab submit` does not share it.

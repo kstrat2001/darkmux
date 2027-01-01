@@ -479,6 +479,7 @@ describe("runRegions — pure-logic unit coverage beyond the one recorded corpus
     [{ exit_code: 137, killed_by: "inactivity_timeout" }, "killed (timeout)"],
     [{ exit_code: -1, killed_by: "inactivity_timeout" }, "killed (timeout)"],
     [{ exit_code: 137, killed_by: "memory_limit" }, "killed (memory limit)"],
+    [{ exit_code: 137, killed_by: "runtime_memory_limit" }, "killed (memory limit, the runtime's own)"],
     [{ exit_code: 137 }, "killed (exit 137)"],
     [{ exit_code: 137, killed_by: "a_later_cause" }, "killed (exit 137)"],
     [{ exit_code: 139 }, "errored (exit 139)"],

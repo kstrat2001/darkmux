@@ -21803,18 +21803,20 @@ mod single_shot_lease_tests;
 /// Why: #3772. Only a confirmed kill is claimed (#2232), and nothing for a run that ended well.
 #[test]
 fn what_killed_a_run_is_named_only_when_darkmux_did_it() {
-    use darkmux_flow::payload::KilledBy::{InactivityTimeout, MemoryLimit};
+    use darkmux_flow::payload::KilledBy::{InactivityTimeout, MemoryLimit, RuntimeMemoryLimit};
+    use darkmux_sandbox::OverMemory::{Processes, Program};
     for (exit, watchdog, over_memory, want) in [
-        (137, Some(KillDisposition::Confirmed), false, Some(InactivityTimeout)),
-        (137, Some(KillDisposition::Confirmed), true, Some(InactivityTimeout)),
-        (137, None, true, Some(MemoryLimit)),
-        (137, None, false, None),
-        (137, Some(KillDisposition::Absent), false, None),
-        (137, Some(KillDisposition::Unconfirmed), false, None),
-        (137, Some(KillDisposition::Absent), true, Some(MemoryLimit)),
-        (1, None, false, None),
-        (0, Some(KillDisposition::Confirmed), true, None),
+        (137, Some(KillDisposition::Confirmed), None, Some(InactivityTimeout)),
+        (137, Some(KillDisposition::Confirmed), Some(Program), Some(InactivityTimeout)),
+        (137, None, Some(Processes), Some(MemoryLimit)),
+        (137, None, Some(Program), Some(RuntimeMemoryLimit)),
+        (137, None, None, None),
+        (137, Some(KillDisposition::Absent), None, None),
+        (137, Some(KillDisposition::Unconfirmed), None, None),
+        (137, Some(KillDisposition::Absent), Some(Processes), Some(MemoryLimit)),
+        (1, None, None, None),
+        (0, Some(KillDisposition::Confirmed), Some(Program), None),
     ] {
-        assert_eq!(killed_by(exit, watchdog, over_memory), want, "{exit} {watchdog:?} {over_memory}");
+        assert_eq!(killed_by(exit, watchdog, over_memory), want, "{exit} {watchdog:?} {over_memory:?}");
     }
 }

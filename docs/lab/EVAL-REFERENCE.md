@@ -358,9 +358,9 @@ config or machine:
 | What ended the run | Shared? |
 |---|---|
 | The model stopped by itself | Yes, with its grade. |
-| The model broke it: malformed, refused or empty tool calls, an unbroken loop, a reply with no end, the sandbox's memory limit after a command of the model's | Yes, as a fail, with the reason. |
-| A limit the run was given: turns, total tokens, the cap of its one reply, number of compactions | Yes, as a fail, with the reason. |
-| Anything else darkmux knows: an error from the model server, a server that went silent or closed the last reply with no finish reason and no end, a memory limit reached before the model ran a command, a stop by you, a compaction that made no room | No. The refusal names the cause. |
+| The model broke it: malformed, refused or empty tool calls, an unbroken loop, a reply with no end, the sandbox's memory limit with the model's commands counted in | Yes, as a fail, with the reason. |
+| A limit the run was given: turns, total tokens, the cap of its one reply, number of compactions | Yes, with its grade and the reason. The work may have been done by then, so a pass stays a pass. |
+| Anything else darkmux knows: an error from the model server, a server that went silent or closed the last reply with no finish reason and no end, or that broke off one of the replies the run was stopped for, a memory limit that darkmux's own runtime went over alone, a stop by you, a compaction that made no room | No. The refusal names the cause. |
 | An ending this darkmux does not know | No. It is never guessed. |
 
 A server that closes a reply with neither a finish reason nor the stream's end is still read as a finished reply,
@@ -369,7 +369,8 @@ the run went on, so it is shared with the count (`brokenReplies`). A server that
 `[DONE]` is not such a case.
 
 Only Seatbelt says when the sandbox's memory limit ended a run. There darkmux stops the largest commands first, so a
-command fails with exit code 137 and the run goes on; it ends the run only when that did not help. Docker's limit is
+command fails with exit code 137 and the run goes on; it ends the run only when that did not help, or when its own
+runtime is over the limit alone, which is never counted against the model. Docker's limit is
 the kernel's: it ends one command with exit code 137 and says nothing, and when it takes the whole container the run
 has no reason darkmux knows, so it is refused. Landlock holds no memory limit.
 
@@ -442,14 +443,15 @@ that carries what its runs recorded, so its `formatVersion` depends on them:
 
 A run from before that still goes out in the format it always did, and a site that reads up to 9 takes it. Those
 formats have no place for a mark, so `lab submit` tells you instead: that the machine is this one as of the submit,
-that a value is one you typed, or that more than one model answered.
+that today's profile said which machine served the model, that a value is one you typed, or that more than one model answered.
 
 Each run of a format 7 or later bundle also names the model the endpoint said answered (so an alias such as a
 model family name resolves to the exact version) and the `reasoning_effort` the dispatch actually sent, or
 null for either when there is none to name. Only a call to a role with no tools sends a
 `reasoning_effort`; the sandboxed runtime never does.
 
-The bundle never carries the endpoint's URL or host.
+The bundle never carries the endpoint's URL or host. A model name that reads as one (`host:port`, an IPv4 address, a
+URL), or as an `sk-` key, is sent as null, and `lab submit` says so.
 
 ### What each run ran with: format 10
 
@@ -457,8 +459,8 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 
 | Key | Value |
 |---|---|
-| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`. |
-| `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model` or `limit`, and `passed` is false. |
+| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`, and so is a number after a flag for a password, an account or an address. A value darkmux itself never writes is null; for `reasoningEffort`, where null means none was sent, it is `(withheld)`. |
+| `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model`, and `passed` is false, or `limit`, and `passed` is the grader's verdict. |
 | `graderSha256` | The SHA-256 of the eval document that graded. |
 | `servedModels` | Every model the replies named. With more than one, `stack.servedModel` is null. |
 | `stated` | The keys whose value the submitter typed: `darkmuxVersion`, `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |

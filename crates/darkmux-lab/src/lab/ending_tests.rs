@@ -79,6 +79,7 @@ fn the_memory_limit_is_the_models_and_a_silent_server_is_not() {
         Ending::of(&EndRecord { killed_by: Some(by), error: Some("exit 137".into()), ran_a_command: true, ..Default::default() })
     };
     assert!(matches!(killed(KilledBy::MemoryLimit), Ending::Broke { reason: "memory_limit", by: CausedBy::Model, .. }));
+    assert!(matches!(killed(KilledBy::RuntimeMemoryLimit), Ending::Infrastructure(c) if c.contains("darkmux's own runtime")), "a command had run");
     assert!(matches!(killed(KilledBy::InactivityTimeout), Ending::Infrastructure(c) if c.contains("inactivity timeout")));
     assert!(matches!(killed(KilledBy::Unknown), Ending::Unknown(_)));
 }
@@ -148,7 +149,7 @@ fn a_server_that_broke_off_the_last_reply_is_never_the_models_whatever_the_run_e
 
 #[test]
 fn a_server_gone_silent_is_not_the_models_stall() {
-    assert!(matches!(ended("escalation_endpoint_went_silent"), Ending::Infrastructure(c) if c.contains("silent")));
+    assert!(matches!(ended("escalation_endpoint_broke_off"), Ending::Infrastructure(c) if c.contains("silent")));
 }
 
 /// Why: #3999. A single call is never continued, so the cap ended it and not the model.

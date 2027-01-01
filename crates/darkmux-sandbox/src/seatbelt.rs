@@ -112,17 +112,21 @@ const WATCH: &str = concat!(
     r#"next if $p < 2 || $keep{$p} || $up == $$ || $s =~ /^Z/ || syscall(310, $p + 0) != $l; $n =~ s/[^\w.+-]//g; $h{$p} = [$r * 1024, $up == $l, $n] } %h } "#,
     r#"sub note { my ($f, $t) = @_; open(my $h, ">>", "$d/$f") or return; print $h "$t\n"; close $h } "#,
     r#"sub over { my ($until, %gone) = (time + 3); while (1) { my %h = mine(); delete @h{keys %gone}; my $sum = 0; $sum += $_->[0] for values %h; return if $sum <= $cap; "#,
-    r#"my $over = human($sum) . " of memory, over the $limit sandbox memory limit"; "#,
+    r#"my $past = " of memory, over the $limit sandbox memory limit"; my $own = 0; $own += $_->[0] for grep { $_->[1] } values %h; "#,
     r#"my @others = sort { $h{$b}[0] <=> $h{$a}[0] } grep { !$h{$_}[1] } keys %h; "#,
-    r#"if (!@others || time >= $until + 2 || grep { $_->[1] && $_->[0] > $cap } values %h) { note("stopped", "seatbelt: the job was stopped: its processes used $over (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g"); "#,
+    r#"if ($own > $cap || time >= $until + 2) { note("stopped", "seatbelt: the job was stopped: " . ($own > $cap ? "its own program used " . human($own) : "its processes used " . human($sum)) . "$past (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g"); "#,
     r#"for (1 .. 200) { my %p = mine(); last unless %p; kill("KILL", keys %p); select(undef, undef, undef, 0.01) } exit 0 } "#,
     r#"my ($left, $all) = ($sum, time >= $until); while (($all || $left > $cap) && @others) { my $p = shift @others; $left -= $h{$p}[0]; $gone{$p} = 1; "#,
-    r#"note("limit", "$h{$p}[2] was stopped while it held " . human($h{$p}[0]) . ": all processes together used $over"); kill("KILL", $p) } select(undef, undef, undef, 0.02) } } "#,
+    r#"note("limit", "$h{$p}[2] was stopped while it held " . human($h{$p}[0]) . ": all processes together used " . human($sum) . $past); kill("KILL", $p) } select(undef, undef, undef, 0.02) } } "#,
     r#"while (getppid() == $l) { over(); select(undef, undef, undef, 1); }'"#
 );
 
-/// How [`WATCH`]'s last words begin when it ended the whole sandbox.
-pub(crate) const STOPPED_FOR_MEMORY: &str = "seatbelt: the job was stopped: its processes used ";
+/// How [`WATCH`]'s last words begin when it ended the whole sandbox, and whose memory was over the limit: the
+/// program's alone, or only with the processes it started counted in. Why: #3999.
+pub(crate) const STOPPED_FOR_MEMORY: [(&str, crate::OverMemory); 2] = [
+    ("seatbelt: the job was stopped: its own program used ", crate::OverMemory::Program),
+    ("seatbelt: the job was stopped: its processes used ", crate::OverMemory::Processes),
+];
 
 /// Where [`WATCH`] says what it stopped, one line each: in the sandbox's directory, which the sandbox cannot write,
 /// so it can only be read there: #3999.

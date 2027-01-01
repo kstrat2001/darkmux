@@ -164,12 +164,11 @@ fn end_refusal(ending: &Ending, manifest: &Value, stats: &Value) -> Option<Strin
     if stats.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
         return Some("it never reached a model".to_string());
     }
-    match ending {
-        // It is a fail whatever a verify or a grader says, so it needs no verdict of theirs.
-        Ending::Broke { .. } => None,
-        Ending::Finished => refusal_for(manifest, stats).map(str::to_string),
-        _ => ending.refusal(),
+    // What the model broke is a fail whatever a verify or a grader says, so it needs no verdict of theirs.
+    if ending.is_graded() {
+        return refusal_for(manifest, stats).map(str::to_string);
     }
+    ending.refusal()
 }
 
 /// Only a gated verdict is shared. Why: #3342.
@@ -221,7 +220,7 @@ pub fn ungraded_refusal(doc: &[u8], manifest: &Value, ending: &Ending) -> Option
     let doc: Value = serde_json::from_slice(doc).ok()?;
     let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
     let graded = manifest.pointer("/verify/grade").is_some_and(|g| !g.is_null());
-    if declares && !graded && *ending == Ending::Finished {
+    if declares && !graded && ending.is_graded() {
         return Some("declares a grader, but it was not graded");
     }
     let recorded = criterion_ids(manifest, "/verify/grade/criteria");
@@ -556,7 +555,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
         ran::NETWORK: ran::network_from(manifest),
-        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256"),
+        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256").filter(|v| v.as_str().is_some_and(ran::is_sha256)),
     })
 }
 
@@ -1044,30 +1043,53 @@ pub struct ServedBy {
     pub lmstudio: bool,
     /// The snapshot's value, when `--hardware` corrected it.
     pub corrected: Option<darkmux_types::Hardware>,
+    /// The run recorded no answer, and today's profile gave this one.
+    pub as_of_now: bool,
 }
 
 impl ServedBy {
     fn fixed(hardware: darkmux_types::Hardware, provider: Option<String>, lmstudio: bool) -> Self {
-        ServedBy { hardware, provider, lmstudio, corrected: None }
+        ServedBy { hardware, provider, lmstudio, corrected: None, as_of_now: false }
     }
 }
 
 /// THE precedence for one run's hardware: what darkmux knows itself, then `--hardware`, then the snapshot.
-/// `dispatched` keeps its namespace, which picks the entries. Why: #3397, #3644.
+/// `dispatched` keeps its namespace, which picks the entries. `current` are today's for a run from before the
+/// snapshot. Why: #3397, #3644.
 pub fn served_by(
     run_id: &str,
     dispatched: &str,
     snapshot: Option<&[crate::lab::manifest::ModelHardware]>,
+    current: &[darkmux_types::ProfileModel],
     flag: Option<darkmux_types::Hardware>,
 ) -> std::result::Result<ServedBy, String> {
     let model_id = model_id_from(Some(dispatched)).unwrap_or_default();
     let entries = snapshot.map(|s| crate::lab::manifest::snapshot_matches(s, dispatched)).unwrap_or_default();
-    let answers: Vec<_> = if entries.is_empty() {
-        vec![served_by_entry(run_id, &model_id, known_from_name(dispatched), flag)]
-    } else {
-        entries.iter().map(|e| served_by_entry(run_id, &model_id, known_from_snapshot(e), flag)).collect()
+    let known: Vec<Known> = match (entries.is_empty(), current.is_empty()) {
+        (false, _) => entries.iter().map(|e| known_from_snapshot(e)).collect(),
+        (true, false) => current.iter().map(|m| known_from_today(dispatched, Some(m))).collect(),
+        (true, true) => vec![known_from_today(dispatched, None)],
     };
+    let answers = known.into_iter().map(|k| served_by_entry(run_id, &model_id, k, flag)).collect();
     one_answer(run_id, &model_id, answers, flag.is_some())
+}
+
+/// The same rule as the run's snapshot, so the two pick the same entry. Why: #3644.
+pub fn profile_models_named(models: &[darkmux_types::ProfileModel], dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
+    let managed = |m: &darkmux_types::ProfileModel| m.is_managed();
+    // A managed Flint server answers to `flint` whatever its model's id.
+    let flint = |m: &darkmux_types::ProfileModel| {
+        m.endpoint.as_ref().is_some_and(|e| {
+            e.kind() == Ok(darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Flint))
+        })
+    };
+    let names = |m: &darkmux_types::ProfileModel, id: &str| {
+        m.id == id || m.identifier.as_deref() == Some(id) || (id == darkmux_profiles::engine::flint::SERVED_NAME && flint(m))
+    };
+    crate::lab::manifest::by_wire_name(models, dispatched, names, managed)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// With a flag, the models it does not contradict decide; without one, all must agree. Why: #3644.
@@ -1106,6 +1128,7 @@ fn merged(answers: &[ServedBy]) -> Option<ServedBy> {
         provider: all(&|a| a.provider == first.provider).then(|| first.provider.clone()).flatten(),
         lmstudio: all(&|a| a.lmstudio),
         corrected: all(&|a| a.corrected == first.corrected).then_some(first.corrected).flatten(),
+        as_of_now: answers.iter().any(|a| a.as_of_now),
     })
 }
 
@@ -1125,6 +1148,10 @@ fn served_by_entry(
 ) -> std::result::Result<ServedBy, String> {
     match known {
         Known::Fixed(fixed) => fixed_against_flag(run_id, model_id, fixed, flag),
+        Known::AsOfNow(by) => Ok(match flag {
+            Some(f) if f != by.hardware => ServedBy::fixed(f, None, false),
+            told => ServedBy { as_of_now: told.is_none(), ..by },
+        }),
         Known::Endpoint { recorded, endpoint } => endpoint_hardware(run_id, model_id, recorded, endpoint, flag),
     }
 }
@@ -1132,6 +1159,8 @@ fn served_by_entry(
 enum Known {
     /// Not the operator's to change. Why: #3397.
     Fixed(ServedBy),
+    /// Today's answer, which the operator can overrule.
+    AsOfNow(ServedBy),
     Endpoint { recorded: Option<darkmux_types::Hardware>, endpoint: Option<String> },
 }
 
@@ -1145,13 +1174,23 @@ fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
     }
 }
 
-/// For a run from before the snapshot. Today's profile is not the run's, so only the name it dispatched speaks:
-/// darkmux loaded every `darkmux:` model itself. Why: #3397, #1257.
-fn known_from_name(dispatched: &str) -> Known {
+/// For a run from before the snapshot: darkmux loaded every `darkmux:` model itself, and today's profile answers for
+/// any other name, as darkmux 5.16 did. An endpoint's declaration today was not the run's. Why: #3397, #3999.
+fn known_from_today(dispatched: &str, current: Option<&darkmux_types::ProfileModel>) -> Known {
+    use darkmux_types::{Hardware, HardwareBasis};
+    let managed = ServedBy::fixed(Hardware::SubmittingMachine, None, true);
     if dispatched.starts_with("darkmux:") {
-        return Known::Fixed(ServedBy::fixed(darkmux_types::Hardware::SubmittingMachine, None, true));
+        return Known::Fixed(managed);
     }
-    Known::Endpoint { recorded: None, endpoint: None }
+    let endpoint = current.and_then(|m| m.endpoint.as_ref());
+    match endpoint.map_or(HardwareBasis::Managed, |e| e.hardware_basis()) {
+        HardwareBasis::Managed => Known::AsOfNow(managed),
+        HardwareBasis::Provider(p) => {
+            let hosted = ServedBy::fixed(Hardware::Unknown, Some(p.name.to_string()), false);
+            Known::Fixed(ServedBy { as_of_now: true, ..hosted })
+        }
+        _ => Known::Endpoint { recorded: None, endpoint: endpoint.and_then(|e| e.named_id()).map(str::to_string) },
+    }
 }
 
 fn fixed_against_flag(
@@ -1312,9 +1351,9 @@ struct Input {
 }
 
 impl Input {
-    /// A run the model or a limit broke is never a pass. Why: #3999.
+    /// Why: #3999.
     fn passed(&self) -> bool {
-        self.ending == Ending::Finished && passed_from(&self.manifest)
+        self.ending.is_graded() && passed_from(&self.manifest)
     }
 
     /// Every model its replies named; `None` when none did. Why: #3397.
@@ -1324,7 +1363,7 @@ impl Input {
         names.extend(self.manifest.get("served_model").and_then(Value::as_str).map(str::to_string));
         let names: BTreeSet<String> = names
             .into_iter()
-            .filter_map(|n| stack_string("servedModel", model_id_from(Some(&n)), MAX_MODEL_NAME, why))
+            .filter_map(|n| model_name("servedModel", model_id_from(Some(&n)), why))
             .collect();
         if names.len() > 1 {
             let list = names.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -1477,6 +1516,8 @@ pub type ProvenanceOf = Box<dyn Fn(&str) -> Option<darkmux_profiles::engine::Mod
 pub struct Machine {
     /// Stands in for a run that recorded no machine, as no format before 10 can leave it out. Why: #1257.
     pub here: RunHardware,
+    /// Today's profiles, for a run that recorded nothing of who served it.
+    pub registry: Option<darkmux_types::ProfileRegistry>,
     pub provenance: ProvenanceOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
@@ -1552,6 +1593,7 @@ impl Machine {
         let lmstudio = darkmux_profiles::engine::lmstudio();
         Ok(Machine {
             here: RunHardware::of(platform),
+            registry: darkmux_profiles::profiles::load_registry_quiet(None).ok().map(|l| l.registry),
             provenance: Box::new(move |model| lmstudio.provenance(model).ok().flatten()),
             identifying: identifying_here(
                 platform.identifying_strings(),
@@ -1577,7 +1619,8 @@ impl Machine {
                 .manifest
                 .get("model_hardware")
                 .and_then(|v| serde_json::from_value::<Vec<crate::lab::manifest::ModelHardware>>(v.clone()).ok());
-            match served_by(&input.run_id, dispatched, snapshot.as_deref(), stated.hardware) {
+            let current = self.profile_models(&input.manifest, dispatched);
+            match served_by(&input.run_id, dispatched, snapshot.as_deref(), &current, stated.hardware) {
                 Ok(by) => served.push(by),
                 Err(why) => refused.push(why),
             }
@@ -1587,6 +1630,13 @@ impl Machine {
         }
         refuse_stated_model(inputs, &served, stated)?;
         Ok(served)
+    }
+
+    fn profile_models(&self, manifest: &Value, dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
+        let Some(profile) = self.registry.as_ref().and_then(|r| r.profiles.get(manifest.get("profile").and_then(Value::as_str)?)) else {
+            return Vec::new();
+        };
+        profile_models_named(&profile.models, dispatched)
     }
 
     /// With the facts of it that the submit read itself.
@@ -1614,6 +1664,9 @@ impl Machine {
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
         }
+        if served.as_of_now {
+            why.push("the run did not record it, so which machine served it is as of today's profile".to_string());
+        }
         // A provider's model has nothing on this machine to read or hash. Why: #3397.
         if let Some(p) = &served.provider {
             why.push(format!("hardware unknown: served by {p}"));
@@ -1637,7 +1690,7 @@ impl Machine {
             engine: engine.engine,
             engine_backend: engine.backend,
             engine_version: engine.version,
-            model: (!model_id.is_empty()).then(|| model_id.clone()),
+            model: model_name("model", (!model_id.is_empty()).then(|| model_id.clone()), &mut why),
             weights_hash,
             quant: engine.quant,
             context_length: recorded_n_ctx(&input.manifest, &mut why),
@@ -1729,6 +1782,23 @@ fn stack_string(key: &str, value: Option<String>, max: usize, why: &mut Vec<Stri
     ok.then_some(v)
 }
 
+/// An endpoint can name its model by its own address, or by a key. The value is not repeated to the terminal.
+/// Why: #3395.
+fn model_name(key: &str, value: Option<String>, why: &mut Vec<String>) -> Option<String> {
+    let value = value?;
+    if names_a_machine_or_key(&value) {
+        why.push(format!("{key} withheld: the model's name reads as an address or a key"));
+        return None;
+    }
+    stack_string(key, Some(value), MAX_MODEL_NAME, why)
+}
+
+fn names_a_machine_or_key(name: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let form = r"(?i)://|[a-z0-9-]:\d{2,5}(?:$|[^0-9a-z])|(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9.])|(?:^|[^a-z0-9])sk-";
+    RE.get_or_init(|| regex::Regex::new(form).expect("valid pattern")).is_match(name)
+}
+
 /// The window the model was served with, else the one a single call planned by. Why: #1257.
 fn recorded_n_ctx(manifest: &Value, why: &mut Vec<String>) -> Option<u64> {
     let served = ran::recorded_ran_with(manifest).and_then(|r| r.n_ctx_of(darkmux_crew::dispatch_record::ModelSeat::Primary));
@@ -1770,10 +1840,10 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
 }
 
 fn how_it_ended(input: &Input) -> String {
+    let verdict = if input.passed() { "passed" } else { "failed" };
     match &input.ending {
-        Ending::Broke { says, .. } => format!("failed ({says})"),
-        _ if input.passed() => "passed".to_string(),
-        _ => "failed".to_string(),
+        Ending::Broke { says, .. } => format!("{verdict} ({says})"),
+        _ => verdict.to_string(),
     }
 }
 

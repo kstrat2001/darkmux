@@ -95,13 +95,13 @@ pub enum EscalationReason {
     MalformedToolCallsExhausted,
     /// Why: #3707.
     CycleUnbroken,
-    /// A recovery budget that silent streams had a share in is not the model's to answer for: #3999.
-    EndpointWentSilent,
+    /// A streak or budget that broken replies had a share in is not the model's to answer for: #3999.
+    EndpointBrokeOff,
 }
 
-/// The model's reason, unless silent streams spent part of its budget: #3999.
-pub(crate) fn stall_reason(silent: u32, models: EscalationReason) -> EscalationReason {
-    if silent > 0 { EscalationReason::EndpointWentSilent } else { models }
+/// The model's reason, unless the server's broken replies had a share in it: #3999.
+pub(crate) fn stall_reason(broken: u32, models: EscalationReason) -> EscalationReason {
+    if broken > 0 { EscalationReason::EndpointBrokeOff } else { models }
 }
 
 pub fn escalation_reason_str(reason: EscalationReason) -> &'static str {
@@ -119,7 +119,7 @@ const ESCALATION_REASON_STRS: [(EscalationReason, &str); 11] = [
     (EscalationReason::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
     (EscalationReason::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
     (EscalationReason::CycleUnbroken, "escalation_cycle_unbroken"),
-    (EscalationReason::EndpointWentSilent, "escalation_endpoint_went_silent"),
+    (EscalationReason::EndpointBrokeOff, "escalation_endpoint_broke_off"),
 ];
 
 const ESCALATION_UNLISTED: &str = "escalation_unlisted";
@@ -7001,7 +7001,7 @@ mod tests {
             | R::TurnContinuationsExhausted
             | R::MalformedToolCallsExhausted
             | R::CycleUnbroken
-            | R::EndpointWentSilent => r,
+            | R::EndpointBrokeOff => r,
         };
         let all = [
             R::CompactionLimitReached,
@@ -7014,7 +7014,7 @@ mod tests {
             R::TurnContinuationsExhausted,
             R::MalformedToolCallsExhausted,
             R::CycleUnbroken,
-            R::EndpointWentSilent,
+            R::EndpointBrokeOff,
         ];
         for r in all {
             let s = escalation_reason_str(named(r));
@@ -7033,7 +7033,7 @@ mod tests {
             (R::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
             (R::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
             (R::CycleUnbroken, "escalation_cycle_unbroken"),
-            (R::EndpointWentSilent, "escalation_endpoint_went_silent"),
+            (R::EndpointBrokeOff, "escalation_endpoint_broke_off"),
         ] {
             assert_eq!(escalation_reason_str(r), wire, "{r:?}");
         }
@@ -9716,7 +9716,7 @@ mod tests {
         );
     }
 
-    fn productive_compaction_cfg() -> compaction::CompactionConfig {
+    pub(super) fn productive_compaction_cfg() -> compaction::CompactionConfig {
         compaction::CompactionConfig {
             compactor_context_window: None,
             threshold_tokens: 5_000,
@@ -9729,7 +9729,7 @@ mod tests {
         }
     }
 
-    const SHORT_SUMMARY: &str = "Summary of prior work: the four implementation files were read and understood. Their contents are captured in the plan above. Do not read them again; make the edits the plan calls for and run the tests to finish the task.";
+    pub(super) const SHORT_SUMMARY: &str = "Summary of prior work: the four implementation files were read and understood. Their contents are captured in the plan above. Do not read them again; make the edits the plan calls for and run the tests to finish the task.";
 
     fn read_call_json(path: &str) -> serde_json::Value {
         serde_json::json!([{
@@ -9742,7 +9742,7 @@ mod tests {
         }])
     }
 
-    fn seeded_thread() -> Vec<Message> {
+    pub(super) fn seeded_thread() -> Vec<Message> {
         let filler = "seed content ".repeat(80);
         (0..10)
             .map(|i| {

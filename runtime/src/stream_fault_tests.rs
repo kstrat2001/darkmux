@@ -13,6 +13,7 @@ enum Served {
     Closed(String),
     /// These bytes, then nothing, with the connection held open.
     Silent(String),
+    Json(serde_json::Value),
 }
 
 fn delta(content: &str, finish: Option<&str>) -> String {
@@ -20,7 +21,7 @@ fn delta(content: &str, finish: Option<&str>) -> String {
     format!("data: {}\n\n", serde_json::json!({"id": "c", "choices": [choice]}))
 }
 
-fn read_request(sock: &std::net::TcpStream) {
+fn read_request(sock: &std::net::TcpStream) -> String {
     let mut head = std::io::BufReader::new(sock.try_clone().unwrap());
     let mut length = 0usize;
     loop {
@@ -32,13 +33,17 @@ fn read_request(sock: &std::net::TcpStream) {
             length = v.trim().parse().unwrap_or(0);
         }
     }
-    let _ = head.read_exact(&mut vec![0u8; length]);
+    let mut body = vec![0u8; length];
+    let _ = head.read_exact(&mut body);
+    String::from_utf8_lossy(&body).into_owned()
 }
 
 fn answer(mut sock: std::net::TcpStream, served: Served) {
-    read_request(&sock);
     let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
-    let (Served::Closed(body) | Served::Silent(body)) = &served;
+    let body = match &served {
+        Served::Closed(body) | Served::Silent(body) => body.clone(),
+        Served::Json(reply) => reply.to_string(),
+    };
     let _ = sock.write_all(body.as_bytes());
     let _ = sock.flush();
     if matches!(served, Served::Silent(_)) {
@@ -48,12 +53,23 @@ fn answer(mut sock: std::net::TcpStream, served: Served) {
 
 /// The last reply repeats.
 fn server(replies: Vec<Served>) -> String {
+    server_with_compactor(replies, None)
+}
+
+/// A request naming the compactor gets its summary, and uses up none of the replies.
+fn server_with_compactor(replies: Vec<Served>, summary: Option<serde_json::Value>) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
-        for (n, conn) in listener.incoming().enumerate() {
+        let mut next = 0;
+        for conn in listener.incoming() {
             let Ok(sock) = conn else { return };
-            let served = replies.get(n).or(replies.last()).unwrap().clone();
+            let compacts = read_request(&sock).contains("test-compactor");
+            let served = match summary.clone().filter(|_| compacts) {
+                Some(s) => Served::Json(s),
+                None => replies.get(next).or(replies.last()).unwrap().clone(),
+            };
+            next += usize::from(!compacts);
             std::thread::spawn(move || answer(sock, served));
         }
     });
@@ -80,12 +96,20 @@ impl Ran {
 }
 
 fn ran(replies: Vec<Served>, stalls: u32) -> Ran {
-    let client = LmStudioClient::with_base_url_and_read_timeout(server(replies), READ_TIMEOUT);
+    ran_for(replies, stalls, 8)
+}
+
+fn ran_for(replies: Vec<Served>, stalls: u32, turns: u32) -> Ran {
+    ran_at(server(replies), vec![Message::system("s"), Message::user("go")], &compaction::CompactionConfig::never_compact(), stalls, turns)
+}
+
+fn ran_at(url: String, thread: Vec<Message>, cfg: &compaction::CompactionConfig, stalls: u32, turns: u32) -> Ran {
+    let client = LmStudioClient::with_base_url_and_read_timeout(url, READ_TIMEOUT);
     let tmp = tempfile::Builder::new().prefix("stream-fault").tempdir().unwrap();
     let mut traj = Trajectory::open(tmp.path());
     let outcome = run_with_sleeper(
-        &client, &client, "m", vec![Message::system("s"), Message::user("go")], &[Tool::Read], &mut traj, true,
-        &compaction::CompactionConfig::never_compact(), Some(8), None, Some(4_000), Some(1_000), Some(1_000),
+        &client, &client, "m", thread, &[Tool::Read], &mut traj, true,
+        cfg, Some(turns), None, Some(4_000), Some(1_000), Some(1_000),
         Some(stalls), std::collections::BTreeMap::new(), None, tmp.path(), "test-role", None, &RealSleeper,
     )
     .expect("the run ends with a word, not an error");
@@ -119,10 +143,10 @@ fn a_finish_reason_or_an_end_mark_alone_is_a_whole_reply() {
 #[serial_test::serial]
 fn a_server_that_answers_and_then_says_nothing_ends_the_run_with_its_own_reason() {
     let r = ran(vec![Served::Silent(String::new())], 2);
-    assert_eq!(r.escalated(), Some(EscalationReason::EndpointWentSilent));
+    assert_eq!(r.escalated(), Some(EscalationReason::EndpointBrokeOff));
     assert!(r.faults().iter().all(|f| f == "went_silent"), "{:?}", r.faults());
     let said = r.events.iter().find(|v| v["type"] == "dispatch.escalation.triggered").expect("recorded");
-    assert_eq!(said["reason"], "escalation_endpoint_went_silent");
+    assert_eq!(said["reason"], "escalation_endpoint_broke_off");
 }
 
 /// The model's own stalls keep their reason.
@@ -138,7 +162,7 @@ fn empty_cut_replies_are_still_the_models_stall() {
 fn one_silent_stream_in_the_budget_is_enough_to_not_blame_the_model() {
     let empty = Served::Closed(format!("{}data: [DONE]\n\n", delta("", Some("length"))));
     let r = ran(vec![Served::Silent(String::new()), empty], 2);
-    assert_eq!(r.escalated(), Some(EscalationReason::EndpointWentSilent));
+    assert_eq!(r.escalated(), Some(EscalationReason::EndpointBrokeOff));
 }
 
 fn stall() -> Served {
@@ -154,14 +178,94 @@ fn calls(names: &[&str]) -> Served {
     Served::Closed(format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"id": "c", "choices": [choice]})))
 }
 
+/// A call cut off while the server wrote it: its arguments, or its name, end early.
+fn cut_call(name: &str) -> Served {
+    let call = serde_json::json!({"index": 0, "id": "a", "type": "function", "function": {"name": name, "arguments": "{\"path\":\"/no"}});
+    let choice = serde_json::json!({"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": null});
+    Served::Closed(format!("data: {}\n\n", serde_json::json!({"id": "c", "choices": [choice]})))
+}
+
+/// Why: #3999. The run stops where it did; only who is blamed changes.
+#[test]
+#[serial_test::serial]
+fn a_broken_reply_among_invalid_calls_is_the_servers() {
+    let (cut, invalid) = (|| cut_call("rea"), || calls(&["no_such_tool"]));
+    for replies in [vec![cut(), cut(), invalid()], vec![cut(), invalid(), invalid()], vec![invalid(), invalid(), cut()]] {
+        let r = ran(replies, 3);
+        assert_eq!((r.escalated(), r.faults().len()), (Some(EscalationReason::EndpointBrokeOff), 3));
+    }
+    let models = ran(vec![cut(), calls(&["read"]), invalid(), invalid(), invalid()], 3);
+    assert_eq!(models.escalated(), Some(EscalationReason::MalformedToolCallsExhausted), "a call that ran ends the streak");
+}
+
+/// Why: #3999, #3707.
+#[test]
+#[serial_test::serial]
+fn a_broken_reply_in_a_repeat_is_the_servers() {
+    let repeat = crate::cycle_detector::UNBROKEN_REPEAT_LIMIT;
+    let same = || cut_call("read");
+    let whole = |n: usize| std::iter::repeat_with(|| calls(&["read"])).take(n);
+    let all_cut = ran_for(std::iter::repeat_with(same).take(repeat).collect(), 3, 40);
+    assert_eq!(all_cut.escalated(), Some(EscalationReason::EndpointBrokeOff));
+    let models = ran_for(std::iter::once(same()).chain(whole(repeat)).collect(), 3, 40);
+    assert_eq!(models.escalated(), Some(EscalationReason::CycleUnbroken), "the cut call was another one");
+}
+
+/// The same read after every compaction, once the first reply read `first`; `cut` are the replies the server broke off.
+fn rereads(first: &str, cut: std::ops::Range<usize>) -> Ran {
+    let reply = |n: usize| {
+        let arguments = serde_json::json!({"path": if n == 0 { first } else { "/none" }}).to_string();
+        let call = serde_json::json!({"index": 0, "id": "a", "type": "function", "function": {"name": "read", "arguments": arguments}});
+        let finish = (!cut.contains(&n)).then_some("tool_calls");
+        let choice = serde_json::json!({"index": 0, "delta": {"tool_calls": [call]}, "finish_reason": finish});
+        let usage = serde_json::json!({"prompt_tokens": 9_000, "completion_tokens": 50, "total_tokens": 9_050});
+        Served::Closed(format!("data: {}\n\n", serde_json::json!({"id": "c", "choices": [choice], "usage": usage})))
+    };
+    let summary = tests::chat_response_json(Some(tests::SHORT_SUMMARY), None, "stop", 500, 30);
+    let url = server_with_compactor((0..40).map(reply).collect(), Some(summary));
+    ran_at(url, tests::seeded_thread(), &tests::productive_compaction_cfg(), 3, 40)
+}
+
+/// Why: #3999, #3013.
+#[test]
+#[serial_test::serial]
+fn a_broken_reply_in_a_reread_loop_is_the_servers() {
+    assert_eq!(rereads("/none", 0..0).escalated(), Some(EscalationReason::CompactionRereadLoop));
+    assert_eq!(rereads("/none", 2..3).escalated(), Some(EscalationReason::EndpointBrokeOff));
+    assert_eq!(rereads("/other", 0..1).escalated(), Some(EscalationReason::CompactionRereadLoop), "it broke off before the loop began");
+}
+
+/// Why: #3999, #2633. An answer that repeats, in a reply that is cut at its cap or goes silent.
+#[test]
+#[serial_test::serial]
+fn a_repeating_answer_that_went_silent_is_the_servers() {
+    let text = "the same line again and again\n".repeat(12);
+    let whole = Served::Closed(format!("{}data: [DONE]\n\n", delta(&text, Some("length"))));
+    assert_eq!(ran(vec![whole], 3).escalated(), Some(EscalationReason::IntraTurnStallExhausted));
+    assert_eq!(ran(vec![Served::Silent(delta(&text, None))], 3).escalated(), Some(EscalationReason::EndpointBrokeOff));
+}
+
+#[test]
+fn a_reply_broken_off_before_the_streak_excuses_nothing() {
+    let broke_on = |turn| loop_deciders::LoopState { turns: 9, broken_reply_turn: turn, ..Default::default() };
+    for (turn, want) in [
+        (None, EscalationReason::CycleUnbroken),
+        (Some(4), EscalationReason::CycleUnbroken),
+        (Some(5), EscalationReason::EndpointBrokeOff),
+        (Some(9), EscalationReason::EndpointBrokeOff),
+    ] {
+        assert_eq!(broke_on(turn).blame_since(5, EscalationReason::CycleUnbroken), want, "{turn:?}");
+    }
+}
+
 /// The silence that ends the run counts, even where no recovery was left to spend.
 #[test]
 #[serial_test::serial]
 fn a_silence_that_finds_the_budget_spent_is_the_servers() {
-    assert_eq!(ran(vec![Served::Silent(String::new())], 0).escalated(), Some(EscalationReason::EndpointWentSilent));
+    assert_eq!(ran(vec![Served::Silent(String::new())], 0).escalated(), Some(EscalationReason::EndpointBrokeOff));
     assert_eq!(
         ran(vec![Served::Silent(String::new()), calls(&[])], 1).escalated(),
-        Some(EscalationReason::EndpointWentSilent)
+        Some(EscalationReason::EndpointBrokeOff)
     );
 }
 
@@ -177,5 +281,5 @@ fn a_silence_the_run_worked_off_no_longer_excuses_the_model() {
 fn a_turn_cut_by_silence_to_its_continuation_limit_is_the_servers() {
     let parts = ["The river runs north. ", "A mill stands there. ", "Its wheel is oak. ", "Nobody grinds now. ", "Swallows nest inside. ", "Rain fills the race. "];
     let r = ran(parts.iter().map(|p| Served::Silent(delta(p, None))).collect(), 3);
-    assert_eq!(r.escalated(), Some(EscalationReason::EndpointWentSilent));
+    assert_eq!(r.escalated(), Some(EscalationReason::EndpointBrokeOff));
 }

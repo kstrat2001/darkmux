@@ -273,7 +273,7 @@ fn ended_left(dir: &Path, manifest: &Value, stats: Option<Stats>, key: String) -
     let stats = stats.map(|s| s.value).unwrap_or_default();
     let started = stats.get("started_at_unix_ms").and_then(Value::as_u64);
     let ending = Ending::of(&EndRecord::read(dir, manifest, stats.get("result").and_then(Value::as_str)));
-    let passed = ending == Ending::Finished && super::passed_from(manifest);
+    let passed = ending.is_graded() && super::passed_from(manifest);
     let outcome = match (refusal_of(&ending, manifest, &stats), passed) {
         (Some(_), _) => Outcome::Refused,
         (None, true) => Outcome::Passed,
