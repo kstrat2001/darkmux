@@ -67,9 +67,28 @@ else
   exit 127
 fi
 
-# Read Redis password from Keychain if the item exists. Suppress stderr to
-# avoid noise when running in single-machine mode (no Keychain item set up).
-DARKMUX_REDIS_PASS=$(security find-generic-password -a "$USER" -s darkmux-redis -w 2>/dev/null || true)
+new_password_steps() {
+  echo "    PASS=\$(openssl rand -base64 36 | tr -d '/+=' | head -c 48)" >&2
+  echo "    printf 'add-generic-password -U -a \"%s\" -s darkmux-redis -w \"%s\"\\\n' \"\$USER\" \"\$PASS\" | security -i" >&2
+  echo "    # update redis.conf requirepass with the new value + brew services restart redis" >&2
+}
+
+# Read Redis password from Keychain if the item exists; a missing one is the
+# single-machine mode, so nothing is said about it. Never `-w`: it prints a
+# password with a non-ASCII character as hex and does not say so. Why: #4026.
+SECURITY_WROTE=$(security find-generic-password -a "$USER" -s darkmux-redis -g 2>&1 >/dev/null || true)
+SHOWN=${${(M)${(f)SECURITY_WROTE}:#password: *}#password: }
+unset SECURITY_WROTE
+NOT_ASCII=
+if [[ "$SHOWN" == 0x* ]]; then
+  NOT_ASCII=1
+  setopt extended_glob
+  DARKMUX_REDIS_PASS=$(printf '%b' "${${${SHOWN#0x}%% *}//(#m)??/\\x$MATCH}")
+  unsetopt extended_glob
+else
+  DARKMUX_REDIS_PASS=${${SHOWN#\"}%\"}
+fi
+unset SHOWN
 
 if [[ -n "$DARKMUX_REDIS_PASS" ]]; then
   # Fail loud if the password contains URL-reserved characters that would
@@ -80,7 +99,7 @@ if [[ -n "$DARKMUX_REDIS_PASS" ]]; then
   # '/+=' | head -c 48`) or wire in their own URL-encoded form. Better to
   # fail with a clear message than emit a malformed URL the daemon will
   # silently fail to connect with.
-  if [[ "$DARKMUX_REDIS_PASS" == *[@:/\#?\&\ ]* ]]; then
+  if [[ "$DARKMUX_REDIS_PASS" == *[@:/\#?\&[:space:][:cntrl:]]* ]]; then
     echo "darkmux-serve-wrapped: Redis password in Keychain item 'darkmux-redis'" >&2
     echo "  contains URL-reserved characters (one of @ : / # ? & or whitespace)." >&2
     echo "  These break the redis://: URL parser when embedded raw." >&2
@@ -88,12 +107,17 @@ if [[ -n "$DARKMUX_REDIS_PASS" ]]; then
     echo "  the keychain item + Redis requirepass to match, then restart this" >&2
     echo "  service:" >&2
     echo "" >&2
-    echo "    PASS=\$(openssl rand -base64 36 | tr -d '/+=' | head -c 48)" >&2
-    echo "    security delete-generic-password -a \"\$USER\" -s darkmux-redis" >&2
-    echo "    security add-generic-password   -a \"\$USER\" -s darkmux-redis -w \"\$PASS\"" >&2
-    echo "    # update redis.conf requirepass with the new value + brew services restart redis" >&2
+    new_password_steps
     unset DARKMUX_REDIS_PASS
     exit 78  # EX_CONFIG (sysexits.h) — configuration error
+  fi
+  # An older setup step wrote such a password to redis.conf as the hex that `-w` prints. Why: #4026.
+  if [[ -n "$NOT_ASCII" ]]; then
+    echo "darkmux-serve-wrapped: the Redis password in Keychain item 'darkmux-redis' has a character" >&2
+    echo "  outside plain ASCII, and is sent as it is stored. If Redis answers WRONGPASS, its" >&2
+    echo "  requirepass holds the hex form an older setup step wrote: set a new password on both:" >&2
+    echo "" >&2
+    new_password_steps
   fi
   export DARKMUX_REDIS_URL="redis://:${DARKMUX_REDIS_PASS}@127.0.0.1:6379"
   unset DARKMUX_REDIS_PASS

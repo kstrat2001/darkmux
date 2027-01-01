@@ -101,14 +101,7 @@ fn builtin_dirs() -> Vec<PathBuf> {
     for base in darkmux_types::config_access::templates_override_dirs() {
         dirs.push(base.join("mission-configs"));
     }
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(
-            home.join(".darkmux")
-                .join("templates")
-                .join("builtin")
-                .join("mission-configs"),
-        );
-    }
+    dirs.push(darkmux_types::paths::builtin_templates_dir().join("mission-configs"));
     dirs.push(PathBuf::from(
         "/usr/local/share/darkmux/templates/builtin/mission-configs",
     ));

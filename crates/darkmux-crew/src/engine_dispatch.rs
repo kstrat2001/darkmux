@@ -233,11 +233,11 @@ impl OwnRoute {
         routed
     }
 
-    /// The auth header the dispatch sends: rec's key when its server is
+    /// The auth headers the dispatch sends: rec's key when its server is
     /// reused, else `theirs` (the endpoint's own).
-    pub fn auth(&self, theirs: Option<(String, String)>) -> Option<(String, String)> {
+    pub fn auth(&self, theirs: Vec<(String, String)>) -> Vec<(String, String)> {
         match self {
-            OwnRoute::Reuse(own) => Some(own.auth_header()),
+            OwnRoute::Reuse(own) => vec![own.auth_header()],
             _ => theirs,
         }
     }

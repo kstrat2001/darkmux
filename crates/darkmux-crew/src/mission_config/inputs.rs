@@ -329,6 +329,24 @@ pub fn check_resolved_step_configs(config: &MissionConfig, collected: &BTreeMap<
         .with_context(|| format!("mission config \"{}\"", config.id))
 }
 
+/// Every registry a step names by `config_path`. A grown copy's path that only its item resolves is not here:
+/// that copy's own dispatch checks it. Why: #3771.
+pub fn named_registries(config: &MissionConfig, collected: &BTreeMap<String, Value>) -> BTreeSet<String> {
+    let declared: BTreeSet<String> = config.inputs.iter().map(|i| i.name.clone()).collect();
+    let tasks = config.phases.iter().flat_map(|p| &p.tasks);
+    tasks
+        .flat_map(|t| t.steps.iter().filter_map(|s| registry_of(t, s)))
+        .filter_map(|path| substitute_value(path, &declared, collected, "config_path").ok().flatten())
+        .filter_map(|path| path.as_str().map(str::to_string))
+        .collect()
+}
+
+/// `grow.config` is merged over the step's own.
+fn registry_of<'a>(task: &'a super::TaskConfig, step: &'a super::StepConfig) -> Option<&'a Value> {
+    let grown = task.grow.as_ref().and_then(|g| g.config.get("config_path"));
+    grown.or_else(|| step.config.get("config_path"))
+}
+
 /// (#2384) The mirror of [`undeclared_placeholders`]: does every declared input have a reference.
 pub fn referenced_placeholder_names(config: &MissionConfig) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();

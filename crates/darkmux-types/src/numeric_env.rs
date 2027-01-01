@@ -21,7 +21,7 @@ impl Number {
             Number::U32 => raw.parse::<u32>().is_ok(),
             Number::U64 => raw.parse::<u64>().is_ok(),
             Number::Usize => raw.parse::<usize>().is_ok(),
-            Number::F64 => raw.parse::<f64>().is_ok(),
+            Number::F64 => raw.parse::<f64>().is_ok_and(f64::is_finite),
         }
     }
 
@@ -31,7 +31,7 @@ impl Number {
             Number::U16 => "an integer from 0 to 65535",
             Number::U32 => "an integer from 0 to 4294967295",
             Number::U64 | Number::Usize => "a non-negative integer",
-            Number::F64 => "a number",
+            Number::F64 => "a finite number",
         }
     }
 }
@@ -132,6 +132,15 @@ fn notice(bad: &InvalidSetting) -> String {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// `config set` refuses the same words. Why: #3726.
+    #[test]
+    fn a_number_that_is_not_finite_is_refused() {
+        for raw in ["nan", "NaN", "inf", "-infinity", "1e999"] {
+            assert!(refusal("DARKMUX_INJECTED_CONTEXT_FRACTION", Number::F64, raw).is_some(), "{raw}");
+        }
+        assert!(refusal("DARKMUX_INJECTED_CONTEXT_FRACTION", Number::F64, "0.3").is_none());
+    }
 
     /// Every numeric env read in `config_access`'s production code: the var, and the turbofish type if any.
     fn accessor_reads() -> BTreeMap<String, Option<String>> {

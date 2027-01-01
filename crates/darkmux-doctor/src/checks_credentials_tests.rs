@@ -109,6 +109,7 @@ fn only_the_not_found_status_reads_as_a_missing_item() {
         let hint = row.hint.unwrap();
         assert_eq!(hint.contains("add-generic-password"), remedy == "add-generic-password", "{body}: {hint}");
         assert!(hint.contains(remedy), "{body}: {hint}");
+        assert_eq!(hint.contains("| security -i`"), remedy == "add-generic-password", "a prompt would cut a long key: {hint}");
     }
 }
 
