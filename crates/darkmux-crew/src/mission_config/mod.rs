@@ -97,13 +97,20 @@ pub fn check_cmd(config: &MissionConfig) -> Option<String> {
         Some(format!(
             "config \"{}\" requires the allowlist entry \"{verb}\" — darkmux holds no \
              credentials of its own and refuses to run this config's shell-out on the \
-             operator's behalf until it is explicitly allowed. Run `darkmux config set \
-             cmd.enabled true` and `darkmux config set cmd.allowed <comma-separated-list-including-{verb}>` \
+             operator's behalf until it is explicitly allowed. Run {} \
              to allow it (the second command REPLACES the whole list — include every command you \
              want allowed).",
-            config.id
+            config.id,
+            allow_cmd_commands(verb)
         ))
     }
+}
+
+/// The two commands that let `verb` run.
+pub fn allow_cmd_commands(verb: &str) -> String {
+    format!(
+        "`darkmux config set cmd.enabled true` and `darkmux config set cmd.allowed <comma-separated-list-including-{verb}>`"
+    )
 }
 
 /// (#1684) A reserved id resolved at run time (an injected `procedural.noop` task), so

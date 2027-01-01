@@ -1471,7 +1471,7 @@ pub(crate) enum FixtureCmd {
         force: bool,
         /// Idempotent register: if the fixture is already registered,
         /// skip with a no-op success instead of erroring. Lets scripts
-        /// (e.g. scripts/lab-init.sh) re-run cleanly without parsing
+        /// re-run cleanly without parsing
         /// error text. Ignored when `--force` is also passed.
         #[arg(long = "if-absent")]
         if_absent: bool,
