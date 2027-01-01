@@ -237,18 +237,10 @@ impl TokenFingerprint {
     fn check_now(&self, now: Option<String>) -> TokenCheck {
         match now.filter(|t| !t.is_empty()) {
             None => TokenCheck::NotConfigured,
-            Some(t) if tokens_match(&Self::of(&t).0, &self.0) => TokenCheck::Match,
+            Some(t) if crate::tokens_match(&Self::of(&t).0, &self.0) => TokenCheck::Match,
             Some(_) => TokenCheck::Mismatch,
         }
     }
-}
-
-/// The same shape as the viewer's `tokens_match`.
-fn tokens_match(presented: &[u8], expected: &[u8]) -> bool {
-    if presented.len() != expected.len() {
-        return false;
-    }
-    presented.iter().zip(expected).fold(0u8, |d, (a, b)| d | (a ^ b)) == 0
 }
 
 fn check_token(headers: &axum::http::HeaderMap, expected: Option<String>) -> TokenCheck {
@@ -262,7 +254,7 @@ fn check_token(headers: &axum::http::HeaderMap, expected: Option<String>) -> Tok
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, t)| t.trim().to_string());
     match presented {
-        Some(p) if tokens_match(p.as_bytes(), expected.as_bytes()) => TokenCheck::Match,
+        Some(p) if crate::tokens_match(p.as_bytes(), expected.as_bytes()) => TokenCheck::Match,
         _ => TokenCheck::Mismatch,
     }
 }
@@ -3161,6 +3153,8 @@ mod tests {
         assert!(matches!(check("Basic s3cret"), TokenCheck::Mismatch), "the token under another scheme");
         assert!(matches!(check("Token s3cret"), TokenCheck::Mismatch));
         assert!(matches!(check("s3cret"), TokenCheck::Mismatch), "no scheme at all");
+        assert!(matches!(check("Bearer s3cre"), TokenCheck::Mismatch), "a prefix of it");
+        assert!(matches!(check("Bearer s3crets"), TokenCheck::Mismatch), "longer than it");
         assert!(matches!(check("Bearer wrong"), TokenCheck::Mismatch));
     }
 
