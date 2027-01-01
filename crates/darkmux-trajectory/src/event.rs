@@ -607,11 +607,11 @@ impl Checkpoint {
         self.would_conclude.unwrap_or(self.verdict == Verdict::Conclude)
     }
 
-    /// Whether the verdict is not the one [`crate::DEGENERATE_TAIL_RATIO`] gives this ratio. With no ratio
-    /// the character fallback may have decided, and `off` gives no verdict: #3766.
+    /// Whether a ratio under [`crate::DEGENERATE_TAIL_RATIO`] was judged clean. Not the reverse: the
+    /// character fallback condemns at any ratio. `off` gives no verdict: #3766.
     pub fn contradicts_its_ratio(&self) -> bool {
-        let judged = self.policy.as_deref() != Some("off");
-        self.tail_ratio.is_some_and(|r| judged && self.judged_degenerate() != (r < crate::DEGENERATE_TAIL_RATIO))
+        let judged_clean = self.policy.as_deref() != Some("off") && !self.judged_degenerate();
+        judged_clean && self.tail_ratio.is_some_and(|r| r < crate::DEGENERATE_TAIL_RATIO)
     }
 }
 

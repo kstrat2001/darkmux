@@ -236,15 +236,16 @@ fn a_tail_ratio_is_not_rounded_into_the_threshold() {
 #[test]
 fn a_verdict_the_threshold_does_not_reproduce_is_surfaced() {
     let traj = line(serde_json::json!({
-        "type":"dispatch.checkpoint","seq":1,"tail_ratio":0.9,
-        "verdict":"conclude","would_conclude":true
+        "type":"dispatch.checkpoint","seq":1,"tail_ratio":0.1,
+        "verdict":"continue","would_conclude":false
     }));
     let s = stats(&traj, 10_000);
     assert!(!s.checks.verdict_matches_ratio);
     assert!(s.unreconciled().iter().any(|r| r.contains("disagree")));
 }
 
-/// Only a verdict the ratio could have decided can show another threshold: #3766.
+/// The character fallback can condemn a slice at any ratio and never clears one, so only a clean
+/// verdict under the threshold shows another threshold: #3766.
 #[test]
 fn a_verdict_the_ratio_did_not_decide_is_not_a_mismatch() {
     let ruling = |ratio: Option<f64>, would: Option<bool>, policy: &str| {
@@ -253,7 +254,8 @@ fn a_verdict_the_ratio_did_not_decide_is_not_a_mismatch() {
                                 "would_conclude": would, "policy": policy}))
     };
     let rows = [
-        ("the character fallback judged it", vec![ruling(None, Some(true), "conclude")], true),
+        ("the character fallback judged a slice with no ratio", vec![ruling(None, Some(true), "conclude")], true),
+        ("the character fallback judged long repeated tokens", vec![ruling(Some(1.0), Some(true), "conclude")], true),
         ("the policy was off", vec![ruling(Some(0.12), None, "off")], true),
         ("a clean verdict under the threshold", vec![ruling(Some(0.12), Some(false), "conclude")], false),
         ("one turn, the fallback and then a mismatch", vec![ruling(None, Some(true), "warn"), ruling(Some(0.12), Some(false), "warn")], false),

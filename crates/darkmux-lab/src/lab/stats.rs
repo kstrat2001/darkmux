@@ -84,7 +84,7 @@ pub struct RunChecks {
     pub have_telemetry_samples: bool,
     pub have_flow_records: bool,
     /// False: the build that recorded the run judged with another threshold than [`DEGENERATE_TAIL_RATIO`].
-    /// A verdict with no ratio, or under `off`, says nothing about the threshold (#3766).
+    /// Only a clean verdict under the threshold shows that: the character fallback condemns at any ratio (#3766).
     pub verdict_matches_ratio: bool,
     /// False: `tok_per_s` covers the billed streams only; quote [`RunStats::billed_gen_fraction`] with it (#2859).
     pub all_streams_billed: bool,
