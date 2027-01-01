@@ -807,7 +807,26 @@ fn finalize_mission_if_complete(mission_id: &str) {
     };
     let mut envelope = MissionEnvelope::new(mission_id, status, &[]);
     envelope.phases = outcomes;
+    if only_a_phase_abort_ended_it(&envelope) {
+        let stop = crew::step_stop::PHASE_ABORT;
+        envelope.status = MissionOutcomeStatus::Error;
+        envelope.reason = Some(format!("the operator aborted the phase (`{stop}`)"));
+        envelope.stop_reason = Some(stop.to_string());
+    }
     crew::envelope::finalize_mission(&envelope);
+}
+
+/// No phase went on, an abort cut a step, and no step failed by itself. Why: #4039.
+fn only_a_phase_abort_ended_it(envelope: &crew::envelope::MissionEnvelope) -> bool {
+    use crew::types::NodeStatus;
+    let steps: Vec<crew::types::Step> = envelope
+        .phases
+        .iter()
+        .flat_map(|p| crew::lifecycle::load_steps_for_phase(&envelope.mission_id, &p.phase_id).unwrap_or_default())
+        .collect();
+    envelope.phases.iter().all(|p| p.outcome == crew::envelope::PhaseOutcomeKind::Abandoned)
+        && steps.iter().any(|s| s.stop_reason.as_deref() == Some(crew::step_stop::PHASE_ABORT))
+        && steps.iter().all(|s| s.status != NodeStatus::Error)
 }
 
 /// A launch that still runs closes its own mission, and its envelope says how. Why: #3763.

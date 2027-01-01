@@ -645,13 +645,14 @@ pub fn launch(
                     growth.producers_total += 1;
                     if let Some(pe) = &producer_error {
                         phase_producer_errored = true;
-                        growth.producers_errored += 1;
+                        growth.producers_errored += usize::from(!pe.aborted);
                         println!(
                             "  {}",
                             style::warn(&format!(
-                                "graph: `{}` grew ZERO copies from `{}` — producer step `{}` ended \
-                                 {:?}, not Complete (producer_errored)",
-                                event.task_template, event.from, pe.step_id, pe.status
+                                "graph: `{}` grew ZERO copies from `{}` — {}",
+                                event.task_template,
+                                event.from,
+                                pe.ended()
                             ))
                         );
                     } else if event.minted.is_empty() {
@@ -687,7 +688,7 @@ pub fn launch(
                         producer_status: None,
                     };
                     if let Some(pe) = &producer_error {
-                        payload.reason = Some(GrowReason::ProducerErrored);
+                        payload.reason = Some(pe.reason());
                         payload.producer_step = Some(pe.step_id.clone());
                         // The stable mapping, never a `Debug` rendering on the wire. Why: #2310.
                         payload.producer_status = Some(pe.status.as_str().to_string());
@@ -789,7 +790,7 @@ pub fn launch(
         if graph_result.is_err() {
             break;
         }
-        end_unrun_steps(&mission_id, &real_phase_id, &tasks_by_id, &mut steps);
+        end_unrun_steps(&mission_id, &[real_phase_id], &tasks_by_id, &mut steps);
     }
 
     // Loaded, appended to and saved, never rewritten, so a concurrent writer's entries survive. Why: #2300.
@@ -841,6 +842,9 @@ pub fn launch(
         crate::launch_guard::reap_and_exit_on_signal();
         return Err(e);
     }
+
+    // A step that waited on a later phase outlives its own phase's exit. Why: #4039.
+    end_unrun_steps(&mission_id, &phase_order, &tasks_by_id, &mut steps);
 
     for task in &tasks {
         for step_id in &task.step_ids {
@@ -955,20 +959,22 @@ fn persist_grown(
     }
 }
 
-/// Phase exit: a step still `Planned` can never run, so it is abandoned in memory and on disk, by the operator's
-/// abort of the phase when there was one. Why: #2310, #3158.
+/// A step still `Planned` at the exit of `phases` can never run, so it is abandoned in memory and on disk, by the
+/// operator's abort of its phase when there was one. Why: #2310, #3158.
 fn end_unrun_steps(
     mission_id: &str,
-    phase_id: &str,
+    phases: &[String],
     tasks: &BTreeMap<String, crew::types::Task>,
     steps: &mut BTreeMap<String, crew::types::Step>,
 ) {
-    let of_phase: Vec<String> = tasks.values().filter(|t| t.phase_id == phase_id).map(|t| t.id.clone()).collect();
+    let tasks_of = |ids: &[String]| -> Vec<String> {
+        tasks.values().filter(|t| ids.contains(&t.phase_id)).map(|t| t.id.clone()).collect()
+    };
     let persist = &mut |step: &crew::types::Step| persist_step_for_phase(mission_id, tasks, step);
-    if crew::step_stop::aborted(Some(mission_id), Some(phase_id)).is_some() {
-        crew::scheduler::abandon_aborted_phase_steps(&of_phase, tasks, steps, persist);
-    }
-    crew::scheduler::abandon_stranded_steps(of_phase, tasks, steps, persist);
+    let aborted = |phase: &&String| crew::step_stop::aborted(Some(mission_id), Some(phase.as_str())).is_some();
+    let aborted: Vec<String> = phases.iter().filter(aborted).cloned().collect();
+    crew::scheduler::abandon_aborted_phase_steps(&tasks_of(&aborted), tasks, steps, persist);
+    crew::scheduler::abandon_stranded_steps(tasks_of(phases), tasks, steps, persist);
 }
 
 fn fail_if_interrupted(
@@ -1004,6 +1010,27 @@ fn wait_for_late_signal_probe() {}
 struct ProducerError {
     step_id: String,
     status: crew::types::NodeStatus,
+    /// The operator aborted its phase: its work is not used, and it did not fail. Why: #4039.
+    aborted: bool,
+}
+
+impl ProducerError {
+    fn of(producer: &crew::types::Step, read_as: NodeStatus) -> Self {
+        let aborted = producer.stopped_by_operator() || (producer.status == NodeStatus::Complete && read_as != NodeStatus::Complete);
+        Self { step_id: producer.id.clone(), status: producer.status, aborted }
+    }
+
+    fn reason(&self) -> GrowReason {
+        if self.aborted { GrowReason::ProducerAborted } else { GrowReason::ProducerErrored }
+    }
+
+    fn ended(&self) -> String {
+        if self.aborted {
+            format!("the operator aborted the phase of step `{}` (producer_aborted)", self.step_id)
+        } else {
+            format!("producer step `{}` ended {:?}, not Complete (producer_errored)", self.step_id, self.status)
+        }
+    }
 }
 
 type GrowthBatch = (
@@ -1066,7 +1093,7 @@ fn grow_phase(
         let Some(spec) = &task_cfg.grow else { continue };
         let (last_step_id, last_step, status) = grow.producing_step(task_cfg, spec)?;
         if status != crew::types::NodeStatus::Complete {
-            out.push(grow.zero_copies(task_cfg, spec, last_step_id, status));
+            out.push(grow.zero_copies(task_cfg, spec, ProducerError::of(last_step, status)));
             continue;
         }
         out.push(grow.copies(task_cfg, spec, last_step_id, last_step)?);
@@ -1137,28 +1164,23 @@ impl<'a> PhaseGrowth<'a> {
         &self,
         task_cfg: &mission_config::TaskConfig,
         spec: &mission_config::GrowSpec,
-        last_step_id: &str,
-        status: crew::types::NodeStatus,
+        producer: ProducerError,
     ) -> GrowthBatch {
-        let reason = format!(
-            "task `{}` grows from `{}`, whose last step `{last_step_id}` ended {:?}, not Complete — \
-             growing zero copies from this template",
-            task_cfg.id, spec.from, status
-        );
-        eprintln!("{}", style::warn(&format!("mission launch: {reason}")));
+        let (task, from, ended) = (&task_cfg.id, &spec.from, producer.ended());
+        eprintln!("{}", style::warn(&format!("mission launch: task `{task}` grows zero copies from `{from}`: {ended}")));
         (
             crew::mission_config::grow::Grown {
                 phase: self.real_phase_id.to_string(),
                 task_template: task_cfg.id.clone(),
                 from: spec.from.clone(),
                 // Always the producing step's id. Why: #2310.
-                source: last_step_id.to_string(),
+                source: producer.step_id.clone(),
                 items: 0,
                 minted: Vec::new(),
             },
             Vec::new(),
             BTreeMap::new(),
-            Some(ProducerError { step_id: last_step_id.to_string(), status }),
+            Some(producer),
         )
     }
 
@@ -2784,7 +2806,7 @@ fn derive_phase_outcomes(
                 .flat_map(|t| t.step_ids.iter().map(String::as_str))
                 .collect();
             if phase_step_ids.is_empty() {
-                return None;
+                return p.tasks.iter().any(|t| t.grow.is_some()).then(|| grown_nothing_outcome(real_id));
             }
             let phase_steps: Vec<&crew::types::Step> =
                 phase_step_ids.iter().filter_map(|sid| steps.get(*sid)).collect();
@@ -2793,6 +2815,19 @@ fn derive_phase_outcomes(
         })
         .collect()
 }
+
+/// A grow phase with no steps ended as `close_grown_nothing_phase` left it, if the run reached it. Why: #4039.
+fn grown_nothing_outcome(phase_id: &str) -> crew::envelope::PhaseOutcome {
+    use crew::envelope::PhaseOutcomeKind::{Abandoned, Complete};
+    let (outcome, reason) = match crew::lifecycle::load_phase_by_id(phase_id).map(|p| p.status) {
+        Ok(PhaseStatus::Complete) => (Complete, None),
+        Ok(PhaseStatus::Abandoned) => (Abandoned, Some("no task was grown into it")),
+        _ => (Abandoned, Some(NEVER_STARTED)),
+    };
+    crew::envelope::PhaseOutcome { phase_id: phase_id.to_string(), outcome, reason: reason.map(str::to_string) }
+}
+
+const NEVER_STARTED: &str = "phase never started (scheduler did not reach it)";
 
 /// Must match `derive_task_status` on the display side. Why: #2406.
 fn task_status_from_steps(step_statuses: &[NodeStatus]) -> NodeStatus {
@@ -2849,7 +2884,7 @@ fn abandoned_phase_reason(phase_steps: &[&crew::types::Step], errored: usize, an
     } else if errored > 0 {
         format!("{errored} task(s) errored")
     } else if !any_started {
-        "phase never started (scheduler did not reach it)".to_string()
+        NEVER_STARTED.to_string()
     } else {
         "phase did not complete (steps left non-terminal)".to_string()
     }
@@ -2921,7 +2956,7 @@ fn build_envelope(
     let reason = if let Some(bound) = wall_clock_bound_reason(status, &tally) {
         Some(bound)
     } else if errored.is_empty() {
-        None
+        error_without_a_failed_step(status, &tally)
     } else {
         Some(
             errored
@@ -2948,6 +2983,16 @@ fn build_envelope(
         "abandoned_steps": never_ran,
     });
     envelope
+}
+
+/// Why: #4039.
+fn error_without_a_failed_step(status: crew::envelope::MissionOutcomeStatus, tally: &crew::envelope::RunTally) -> Option<String> {
+    let why = if tally.delivery_failed {
+        "the task that makes the run's result did not complete"
+    } else {
+        "nothing was planned: no task that plans the work completed"
+    };
+    (status == crew::envelope::MissionOutcomeStatus::Error).then(|| why.to_string())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3277,6 +3322,22 @@ fn refuse_utility_staffed_tasks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: #4039.
+    #[test]
+    fn a_producer_the_operator_stopped_did_not_fail() {
+        let read = |status: NodeStatus, by: Option<&str>, read_as: NodeStatus| {
+            let step = serde_json::json!({ "id": "p", "task_id": "t", "kind": "procedural.shell", "status": status.as_str(), "stop_reason": by });
+            let producer = ProducerError::of(&serde_json::from_value(step).unwrap(), read_as);
+            (producer.reason(), producer.status)
+        };
+        use NodeStatus::{Abandoned, Complete, Error};
+        let stop = Some(crew::step_stop::PHASE_ABORT);
+        assert_eq!(read(Complete, None, Abandoned), (GrowReason::ProducerAborted, Complete));
+        assert_eq!(read(Abandoned, stop, Abandoned), (GrowReason::ProducerAborted, Abandoned));
+        assert_eq!(read(Abandoned, None, Abandoned), (GrowReason::ProducerErrored, Abandoned));
+        assert_eq!(read(Error, None, Error), (GrowReason::ProducerErrored, Error));
+    }
     use std::env;
     use std::io::Write as _;
     use tempfile::{NamedTempFile, TempDir};

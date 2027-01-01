@@ -4826,15 +4826,74 @@ fn aborting_one_phase_stops_only_that_phase() {
     assert!(launch.handles_of("run.error").is_empty());
 }
 
+const GROW_ITEMS: &str = r#"echo '{"units":[{"id":"x"}]}'"#;
+
+fn grows(id: &str, from: &str) -> serde_json::Value {
+    let mut task = shell_task(id, &[], "true");
+    task["grow"] = serde_json::json!({ "from": from, "items": "units", "id": "{{item.id}}", "config": {} });
+    task
+}
+
+/// Aborts phase `one` once `held` steps ran; what the launch printed, and its exit code.
+fn launched_with_one_aborted(phases: serde_json::Value, held: usize) -> (AbortableLaunch, String, Option<i32>) {
+    let mut launch = AbortableLaunch::start_with(phases, |command, home| {
+        command.stdout(fs::File::create(home.join("printed")).unwrap());
+    });
+    launch.wait_for("the held step", |l| l.ran().len() == held);
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &format!("{}-one", launch.mission_id)]);
+    let code = launch.exit_code();
+    let printed = fs::read_to_string(launch.home.path().join("printed")).unwrap();
+    (launch, printed, code)
+}
+
+/// Why: #4039.
+#[test]
+fn a_step_of_an_aborted_phase_that_waited_on_a_later_phase_ends_with_it() {
+    let mut launch = AbortableLaunch::start(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "true"), shell_task("waits", &["b"], "true")] },
+        { "id": "two", "tasks": [shell_task("b", &[], "sleep 3")] },
+    ]));
+    launch.wait_for("phase two", |l| l.ran().len() == 2);
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &format!("{}-one", launch.mission_id)]);
+    assert_eq!(launch.exit_code(), Some(0));
+    assert_eq!(launch.step("one", "waits-step"), stopped("darkmux mission abort --phase"));
+    assert_eq!(launch.step("two", "b-step"), ("complete".to_string(), None));
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["payload"]["abandoned_steps"]), (&"degraded".into(), &serde_json::json!(["waits-step"])), "{envelope}");
+}
+
+/// Why: #4039.
+#[test]
+fn growing_from_a_phase_that_was_aborted_names_the_abort_and_fails_no_run() {
+    let (launch, printed, code) = launched_with_one_aborted(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], GROW_ITEMS), shell_task("b", &["a"], "sleep 60")] },
+        { "id": "two", "tasks": [grows("of-a", "a")] },
+    ]), 2);
+    let envelope = launch.json("envelope.json");
+    assert_eq!((code, &envelope["status"]), (Some(0), &"degraded".into()), "{envelope}");
+    assert_eq!(outcomes_of(&envelope), ["abandoned", "abandoned"], "{envelope}");
+    assert!(printed.contains("the operator aborted the phase of step `a-step` (producer_aborted)"), "{printed}");
+    assert!(!printed.contains("not Complete"), "{printed}");
+}
+
+/// Why: #4039.
+#[test]
+fn a_run_that_fails_with_no_failed_step_still_says_why() {
+    let (launch, _, code) = launched_with_one_aborted(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "sleep 60")] },
+        { "id": "two", "tasks": [shell_task("p", &["a"], GROW_ITEMS)] },
+        { "id": "three", "tasks": [grows("of-p", "p")] },
+    ]), 1);
+    let envelope = launch.json("envelope.json");
+    assert_eq!((code, &envelope["status"]), (Some(1), &"error".into()), "{envelope}");
+    assert_eq!(envelope["reason"], "nothing was planned: no task that plans the work completed", "{envelope}");
+    assert_eq!(outcomes_of(&envelope), ["abandoned", "abandoned", "abandoned"], "{envelope}");
+}
+
 /// `grow` names what it reads without a `depends_on`. Why: #3763.
 #[test]
 fn nothing_grows_from_what_an_aborted_phase_completed() {
-    let items = r#"echo '{"units":[{"id":"x"}]}'"#;
-    let grows = |id: &str, from: &str| {
-        let mut task = shell_task(id, &[], "true");
-        task["grow"] = serde_json::json!({ "from": from, "items": "units", "id": "{{item.id}}", "config": {} });
-        task
-    };
+    let items = GROW_ITEMS;
     let mut launch = AbortableLaunch::start(serde_json::json!([
         { "id": "zero", "tasks": [shell_task("z", &[], items)] },
         { "id": "one", "tasks": [shell_task("a", &[], items), shell_task("b", &["a"], "sleep 60")] },
@@ -4852,7 +4911,8 @@ fn nothing_grows_from_what_an_aborted_phase_completed() {
     assert_eq!(phases, ["complete", "abandoned", "abandoned", "complete"].map(serde_json::Value::from));
     let records = flow_actions(&launch.flows);
     let grown = &records.iter().find(|r| r["action"] == "mission.grow").unwrap()["payload"];
-    assert_eq!((&grown["reason"], &grown["producer_status"]), (&"producer_errored".into(), &"abandoned".into()), "{grown}");
+    assert_eq!((&grown["reason"], &grown["producer_status"]), (&"producer_aborted".into(), &"complete".into()), "{grown}");
+    assert_eq!(outcomes_of(&launch.json("envelope.json")), ["complete", "abandoned", "abandoned", "complete"]);
 }
 
 /// The bundled crawl's own `summarize` and `create-mods`, with the coder's dispatch as a shell step. The summary runs
@@ -4960,6 +5020,38 @@ fn a_dispatch_the_abort_failed_before_its_launcher_looked_again_still_exits_as_s
     });
     assert_eq!(launch.exit_code(), Some(130));
     assert_eq!(launch.minted().json("mission.json")["status"], "aborted");
+}
+
+/// Nothing is left to close the run, so the abort records how it ended. Why: #4039.
+#[test]
+fn aborting_the_phase_of_a_killed_dispatch_reads_aborted_like_aborting_its_mission() {
+    let stub = HangingStubServer::start();
+    for phase_only in [false, true] {
+        let (home, flows, repo) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().unwrap().success());
+        let args = ["dispatch", "pr-reviewer", "hang please"];
+        let mut launch = AbortableLaunch::spawn(home, flows, repo, &args, call_hanging_endpoint(stub.port));
+        assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(20)), "the model call never went out");
+        signal_to(&launch.child, libc::SIGKILL);
+        launch.child.wait().unwrap();
+        let launch = launch.minted();
+        let phase = fs::read_dir(one_mission_dir(&launch.home).join("phases")).unwrap().next().unwrap().unwrap().path();
+        let phase = phase.file_stem().unwrap().to_str().unwrap().to_string();
+        let mut abort = vec!["mission", "abort", launch.mission_id.as_str()];
+        if phase_only {
+            abort.extend(["--phase", &phase]);
+        }
+        launch.cli(&abort);
+
+        let row = run_list_row(&launch.home, &launch.flows, &launch.mission_id);
+        assert_eq!((&row["status"], &row["abandoned_reason"]), (&"abandoned".into(), &"aborted".into()), "phase only: {phase_only}; {row}");
+        if phase_only {
+            let envelope = launch.json("envelope.json");
+            let stop = "darkmux mission abort --phase";
+            assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &stop.into()), "{envelope}");
+            assert_eq!(envelope["phases"][0]["outcome"], "abandoned", "{envelope}");
+        }
+    }
 }
 
 // The seam this drives is compiled out of a release binary (#3074).
@@ -8250,6 +8342,10 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
         serde_json::json!("abandoned"),
         "a phase whose grow producer errored must close Abandoned, not Complete: {review_phase}"
     );
+    // Why: #4039.
+    let envelope: serde_json::Value = serde_json::from_str(&fs::read_to_string(mission_dir.join("envelope.json")).unwrap()).unwrap();
+    let listed = envelope["phases"].as_array().unwrap().iter().find(|p| p["phase_id"] == review_phase["id"]);
+    assert_eq!(listed.map(|p| &p["outcome"]), Some(&"abandoned".into()), "{envelope}");
 
     let grow_records: Vec<serde_json::Value> = flow_actions(&flows)
         .into_iter()

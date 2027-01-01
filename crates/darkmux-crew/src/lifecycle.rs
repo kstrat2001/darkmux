@@ -405,7 +405,7 @@ pub(crate) fn load_phase(mission_id: &str, phase_id: &str) -> Result<Phase> {
 
 /// (#148) Scans every mission for a bare phase id. A duplicate is possible only mid-migration: the first in
 /// `(mission_id, phase_id)` order wins and a flow record says so.
-pub(crate) fn load_phase_by_id(phase_id: &str) -> Result<Phase> {
+pub fn load_phase_by_id(phase_id: &str) -> Result<Phase> {
     let all = load_phases()?;
     let mut matches: Vec<&Phase> = all.iter().filter(|s| s.id == phase_id).collect();
     match matches.as_slice() {
