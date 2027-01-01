@@ -372,8 +372,23 @@ fn runtime_installed_at(runtime: &str, backends_dir: &std::path::Path) -> Option
     })
 }
 
+/// Whether `name` is a variant whose size `ls --json`'s row does not state: the row's is the selected one's: #3729.
+fn is_unselected_variant(row: &serde_json::Value, name: &str) -> bool {
+    variant_keys(row).any(|v| v == name) && row.get("selectedVariant").and_then(|v| v.as_str()) != Some(name)
+}
+
+pub(crate) fn names_an_unselected_variant(rows: &[serde_json::Value], name: &str) -> bool {
+    find_row(rows, name).is_some_and(|row| is_unselected_variant(row, name))
+}
+
+/// The weights `lms load <name>` reads, for a `name` of `row`'s: #3729.
+pub(crate) fn size_as(row: &serde_json::Value, variants: &[serde_json::Value], name: &str) -> Option<u64> {
+    let stating = if is_unselected_variant(row, name) { variant_row(variants, Some(name))? } else { row };
+    stating.get("sizeBytes")?.as_u64()
+}
+
 /// Why: #3466.
-fn load_names_of(v: &serde_json::Value) -> Vec<String> {
+pub(crate) fn load_names_of(v: &serde_json::Value) -> Vec<String> {
     let path = v.get("path").and_then(|s| s.as_str()).map(str::to_string);
     let variants = v.get("variants").and_then(|a| a.as_array()).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string));
     path.into_iter().chain(variants).collect()

@@ -1551,3 +1551,29 @@ fn a_waves_load_cut_for_pressure_is_left_loaded_when_a_dispatch_took_it_up() {
     assert!(!host.inner.inner.ops.iter().any(|op| matches!(op, HostOp::Unload { .. })), "never unloaded: {:?}", host.inner.inner.ops);
     assert_eq!(host.peers.len(), 1, "the dispatch that took it up");
 }
+
+/// Why: #3729. A profile that names a variant gets the same refusal as one that names the key.
+#[test]
+fn a_load_named_by_a_variant_has_a_figure_to_be_refused_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let stub = dir.path().join("lms");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+case "$*" in
+  "ls --json") echo '[{"modelKey":"q/m","path":"q/m","sizeBytes":16000000000,"variants":["q/m@4bit","q/m@8bit"],"selectedVariant":"q/m@4bit"}]' ;;
+  "ls --variants --json") echo '[{"variants":[{"modelKey":"q/m@8bit","sizeBytes":32000000000}]}]' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let price = |key: &str| {
+        let mut host = darkmux_profiles::gestalt_host::LmsHost::with_bin(stub.to_string_lossy());
+        LoadPricing::for_load(key, 1000, &Unpriced, Some(&mut host)).potential().estimate_bytes(key, 1000, None)
+    };
+    let (key, own, selected) = (price("q/m").unwrap(), price("q/m@8bit").expect("a figure for the variant"), price("q/m@4bit").unwrap());
+    assert_eq!(selected, key);
+    assert!(own >= 32_000_000_000 && key < 20_000_000_000, "{own} {key}");
+}

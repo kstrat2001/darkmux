@@ -87,9 +87,20 @@ impl ModelHost for LmsHost {
     /// Errors here; the leniency (catalog unavailable, fast-fail skipped) is the caller's: #1276.
     fn list_catalog(&mut self) -> Result<Vec<CatalogFact>, HostError> {
         let rows = self.run_json_list(&["ls", "--json"], "ls", Deadline(self.list_bound))?;
-        let catalog = rows.iter().filter_map(catalog_fact_from_json).collect();
+        let catalog = catalog_facts(&rows, &[]);
         self.last_ls = Some(rows);
         Ok(catalog)
+    }
+
+    /// Why: #3729.
+    fn catalog_for(&mut self, model_keys: &[&str]) -> Result<Vec<CatalogFact>, HostError> {
+        let catalog = self.list_catalog()?;
+        let rows = self.last_ls.as_deref().unwrap_or_default();
+        if !model_keys.iter().any(|key| crate::lms::names_an_unselected_variant(rows, key)) {
+            return Ok(catalog);
+        }
+        let variants = self.run_json_list(&["ls", "--variants", "--json"], "ls --variants", Deadline(self.list_bound)).unwrap_or_default();
+        Ok(catalog_facts(rows, &variants))
     }
 
     /// Why: #3508.
@@ -205,11 +216,16 @@ fn resident_fact_from_json(v: &serde_json::Value) -> ResidentFact {
     ResidentFact { identifier, model_key, ctx, est_bytes, parallel }
 }
 
-/// A row without `modelKey` is skipped; a size-less one keeps `None`, never a fake 0 bytes.
-fn catalog_fact_from_json(v: &serde_json::Value) -> Option<CatalogFact> {
-    let model_key = v.get("modelKey").and_then(|s| s.as_str())?.to_string();
-    let size_bytes = v.get("sizeBytes").and_then(|n| n.as_u64());
-    Some(CatalogFact { model_key, size_bytes })
+/// One per name a load may use: #3729. A row without `modelKey` is skipped; a size-less one keeps `None`, never a
+/// fake 0 bytes.
+pub(crate) fn catalog_facts(rows: &[serde_json::Value], variants: &[serde_json::Value]) -> Vec<CatalogFact> {
+    rows.iter()
+        .filter_map(|row| Some((row, row.get("modelKey")?.as_str()?.to_string())))
+        .flat_map(|(row, key)| {
+            let others = crate::lms::load_names_of(row).into_iter().filter(|name| *name != key).collect::<Vec<_>>();
+            std::iter::once(key).chain(others).map(|name| CatalogFact { size_bytes: crate::lms::size_as(row, variants, &name), model_key: name })
+        })
+        .collect()
 }
 
 /// What is left of the load deadline, capped at the list bound; never unbounded: #1276.
@@ -505,18 +521,19 @@ mod tests {
 
     #[test]
     fn catalog_fact_requires_model_key_and_keeps_size_optional() {
+        let catalog_fact = |row: serde_json::Value| catalog_facts(&[row], &[]).into_iter().next();
         assert_eq!(
-            catalog_fact_from_json(&json!({"modelKey": "qwen/qwen3-4b-2507", "sizeBytes": 2_500_000_000u64})),
+            catalog_fact(json!({"modelKey": "qwen/qwen3-4b-2507", "sizeBytes": 2_500_000_000u64})),
             Some(CatalogFact {
                 model_key: "qwen/qwen3-4b-2507".into(),
                 size_bytes: Some(2_500_000_000)
             })
         );
         assert_eq!(
-            catalog_fact_from_json(&json!({"modelKey": "k"})),
+            catalog_fact(json!({"modelKey": "k"})),
             Some(CatalogFact { model_key: "k".into(), size_bytes: None })
         );
-        assert_eq!(catalog_fact_from_json(&json!({"sizeBytes": 5})), None);
+        assert_eq!(catalog_fact(json!({"sizeBytes": 5})), None);
     }
 
 
@@ -915,7 +932,7 @@ esac"#,
         );
         let calls = || std::fs::read_to_string(&count).map(|s| s.lines().count()).unwrap_or(0);
         let mut host = LmsHost::with_bin(stub.to_string_lossy());
-        assert_eq!(host.list_catalog().unwrap().len(), 1);
+        assert_eq!(host.list_catalog().unwrap().len(), 2, "its key and its path");
         let _ = host.arch_facts(&["m"]);
         assert_eq!(calls(), 1, "the catalog's rows are reused");
         let mut fresh = LmsHost::with_bin(stub.to_string_lossy());
@@ -1023,6 +1040,38 @@ esac"#,
                 CatalogFact { model_key: "mlx-community/qwen3.6-35b".into(), size_bytes: None },
             ]
         );
+    }
+
+    /// Why: #3729. Every name `lms load` takes is priced, a variant by its own weights; the second listing is read only
+    /// for a variant the row's size is not about.
+    #[cfg(unix)]
+    #[test]
+    fn a_model_named_by_its_path_or_a_variant_is_priced_as_its_own_weights() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let count = dir.path().join("variants-calls");
+        let stub = write_stub(
+            dir.path(),
+            &format!(
+                r#"case "$*" in
+  "ls --json") echo '[
+    {{"modelKey":"q/m","path":"q/M-4bit","sizeBytes":16,"variants":["q/m@4bit","q/m@8bit","q/m@6bit"],"selectedVariant":"q/m@4bit"}},
+    {{"modelKey":"plain","path":"c/Plain","sizeBytes":5}}
+  ]' ;;
+  "ls --variants --json") echo x >> '{}'; echo '[{{"model":{{}},"variants":[{{"modelKey":"q/m@4bit","sizeBytes":16}},{{"modelKey":"q/m@8bit","sizeBytes":32}},{{"modelKey":"q/m@6bit"}}]}}]' ;;
+esac"#,
+                count.display()
+            ),
+        );
+        let mut host = LmsHost::with_bin(stub.to_string_lossy());
+        let mut size = |name: &str| host.catalog_for(&[name]).unwrap().into_iter().find(|c| c.model_key == name).and_then(|c| c.size_bytes);
+        assert_eq!(["q/m", "q/M-4bit", "q/m@4bit", "plain", "c/Plain"].map(&mut size), [Some(16), Some(16), Some(16), Some(5), Some(5)]);
+        assert!(!count.exists(), "no second listing for a size the row states");
+        assert_eq!(size("q/m@8bit"), Some(32), "never the selected variant's 16");
+        assert_eq!(size("q/m@6bit"), None, "a variant with no stated size has none");
+        assert_eq!(size("absent"), None);
+        let catalog = host.catalog_for(&["q/m@8bit"]).unwrap();
+        let figures = crate::model_ledger::LoadPricer::new(Default::default()).figures("q/m@8bit", 1000, Some(&catalog));
+        assert!(figures.is_some(), "a load by variant gets a memory figure");
     }
 
     #[cfg(unix)]

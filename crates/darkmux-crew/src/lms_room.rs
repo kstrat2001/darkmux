@@ -151,7 +151,7 @@ impl<'a> LoadPricing<'a> {
     }
 
     fn measured(keys: &[&str], caller: &'a dyn FootprintEstimator, host: &mut dyn ModelHost) -> Self {
-        let catalog = host.list_catalog().unwrap_or_default();
+        let catalog = host.catalog_for(keys).unwrap_or_default();
         let arch = host.arch_facts(keys);
         LoadPricing { caller, measured: Some((LoadPricer::new(arch), catalog)) }
     }
