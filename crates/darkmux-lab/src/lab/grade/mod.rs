@@ -1,6 +1,7 @@
 //! (#3353) The coding grader: each check is tied to the prompt sentence it grades, on copies only. SECURITY: the
 //! suite runs the model's code, in a sandbox unless `runtime.tests_on_host`. Why: #906.
 
+mod delete_copy;
 pub(crate) mod files;
 mod junit;
 #[cfg(test)]
@@ -79,7 +80,7 @@ impl<'a> Copies<'a> {
 
     fn delete_all(&self) -> Result<()> {
         for entry in fs::read_dir(self.work).with_context(|| format!("reading {}", self.work.display()))? {
-            darkmux_platform::delete_tree(&entry?.path())?;
+            delete_copy::delete_copy(&entry?.path())?;
         }
         Ok(())
     }
@@ -1172,7 +1173,7 @@ pub(crate) fn try_grade_run(
     runner: &Runner,
 ) -> Result<GradeRecord> {
     let work = run_dir.join(WORK_DIR);
-    let _ = darkmux_platform::delete_tree(&work);
+    let _ = delete_copy::delete_copy(&work);
     let reply = final_reply(run_dir);
     let result_kind = result_kind(run_dir);
     let workload = RunManifest::read(run_dir).ok().and_then(|m| m.workload);
@@ -1193,7 +1194,7 @@ pub(crate) fn try_grade_run(
                 runner,
             })
         });
-    let _ = darkmux_platform::delete_tree(&work);
+    let _ = delete_copy::delete_copy(&work);
     graded
 }
 

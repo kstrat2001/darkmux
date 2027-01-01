@@ -230,12 +230,11 @@ fn a_copy_that_cannot_be_made_before_any_of_the_results_code_ran_is_the_graders_
     }
 }
 
-/// What a test locked is deleted before the fixture is copied, and after the grading.
 #[test]
-fn what_a_results_tests_lock_is_deleted_before_the_next_copy_and_at_the_end() {
+fn each_copy_is_deleted_before_the_next_and_at_the_end() {
     let b = Bench::new("");
     let seen = "ls $S/../run/grade-work | wc -l >> $S/copies; ";
-    write(&b.result, "test/evil", "mkdir -p big/er; echo x > big/er/f; chmod 500 big/er \"$(dirname $R)\"; exit 75");
+    write(&b.result, "test/evil", "mkdir -p big/er; echo x > big/er/f; exit 75");
     let mut s = b.spec();
     s.suite.as_mut().unwrap().command = b.command(&format!("{seen}{GRADER}"));
     let record = b.graded(&s);
@@ -245,19 +244,29 @@ fn what_a_results_tests_lock_is_deleted_before_the_next_copy_and_at_the_end() {
     assert_eq!(fs::read_dir(b.tmp.path().join("run")).unwrap().count(), 1, "nothing but the reply is left");
 }
 
-/// Left copies can hold the disk, so the control shows nothing while one of them stays.
+/// Left copies can hold the disk, so the fixture's suite shows nothing while one of them stays. Here it would fail.
 #[test]
 fn a_copy_that_cannot_be_deleted_leaves_the_result_a_fail() {
     let b = Bench::new("");
-    let work = b.tmp.path().join("run/grade-work");
-    let keep = format!("/bin/chmod +a 'everyone deny delete_child' '{}' 2> $S/refused; touch $S/broken; exit 75", work.display());
-    write(&b.result, "test/evil", &keep);
+    write(&b.result, "test/evil", "mkdir locked; echo x > locked/f; chmod 500 locked; pwd > $S/at; touch $S/broken; exit 75");
     let record = b.graded(&GradeSpec { portable: None, ..b.spec() });
-    if !fs::read_to_string(b.tmp.path().join("state/refused")).unwrap().is_empty() {
-        return; // This system's `chmod` has no access lists.
-    }
+    let locked = Path::new(fs::read_to_string(b.tmp.path().join("state/at")).unwrap().trim()).join("locked");
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    assert_eq!(failed(&record), ["suite", "behaviors"], "{record:?}");
     let why = evidence(&record, "suite");
-    assert!(why.contains("could not check the grader again: ") && why.contains("cannot be deleted"), "{record:?}");
+    assert!(why.contains("could not check the grader again: ") && why.contains("/run/grade-work/") && why.contains("cannot be deleted"), "{why}");
+    assert_eq!(b.runs(), 2, "the fixture and the result: the fixture's suite does not run again");
+}
+
+#[test]
+fn a_green_result_whose_tests_lock_a_folder_still_passes() {
+    let b = Bench::new("");
+    write(&b.result, "test/evil", "mkdir locked; echo x > locked/f; chmod 500 locked");
+    let record = b.graded(&b.spec());
+    let work = b.tmp.path().join("run/grade-work");
+    assert!(work.exists(), "what a test locked stays");
+    assert!(std::process::Command::new("chmod").args(["-R", "u+w"]).arg(&work).status().unwrap().success());
+    assert!(record.passed, "{record:?}");
 }
 
 /// What a user reads, from the run's own record to the command that grades it again.

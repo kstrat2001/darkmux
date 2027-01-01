@@ -216,12 +216,16 @@ happens at most once in a grading, and the result itself is never run a second t
   For a planted bug, a run with no verdict counts as caught.
 - The fixture's suite runs and gives no verdict either: the run **could not be graded**. Its record says so and
   names the command that grades it again, and `lab submit` refuses it.
-- The fixture's suite cannot be started (no space on the disk, no room for another process): the result still
-  fails, and the record says why the grader could not be checked. A model's tests can cause this.
+- The fixture's suite does not run, because a copy of the result cannot be deleted or the suite cannot be started
+  (no space on the disk, no room for another process): the result still fails, and the record says why the grader
+  could not be checked. A model's tests can cause this.
 
 For the same reason, a copy that darkmux cannot make or start once the result's tests have run is a failed
 `result` check, never a grader fault. Before that, it is a grader fault. If another program filled the disk,
 free some space and grade the run again.
+
+darkmux deletes the copies with `rm` and changes no permissions, so a folder that a test locked can stay in the
+run's `grade-work` folder.
 
 One case is left where a model's tests can get "could not be graded" for a wrong answer: a process they leave
 behind that keeps the disk full, or slows the computer, until the fixture's suite itself ends without a

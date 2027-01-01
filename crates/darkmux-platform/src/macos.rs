@@ -239,10 +239,6 @@ impl Platform for MacPlatform {
         dialog_run_answer(crate::output_within(cmd, deadline))
     }
 
-    fn clear_locks(&self, path: &std::path::Path) {
-        clear_flags_and_access_list(path);
-    }
-
     /// Not waited on.
     fn notify(&self, message: &str) {
         let mut cmd = std::process::Command::new("/usr/bin/osascript");
@@ -1027,40 +1023,6 @@ fn phys_footprint(pid: u32) -> Option<u64> {
 fn phys_footprint(_pid: u32) -> Option<u64> {
     None
 }
-
-/// Leaves the access list of a file with a second name, which may be outside the folder being deleted. A file that
-/// was immutable could not have got that second name: #3774.
-#[cfg(target_os = "macos")]
-fn clear_flags_and_access_list(path: &std::path::Path) {
-    use std::os::macos::fs::MetadataExt;
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt as _};
-    const ACL_TYPE_EXTENDED: std::ffi::c_int = 0x100;
-    const LOCKS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
-    unsafe extern "C" {
-        fn lchflags(path: *const std::ffi::c_char, flags: u32) -> std::ffi::c_int;
-        fn acl_init(count: std::ffi::c_int) -> *mut std::ffi::c_void;
-        fn acl_set_link_np(path: *const std::ffi::c_char, kind: std::ffi::c_int, acl: *mut std::ffi::c_void) -> std::ffi::c_int;
-        fn acl_free(acl: *mut std::ffi::c_void) -> std::ffi::c_int;
-    }
-    let (Ok(meta), Ok(name)) = (std::fs::symlink_metadata(path), std::ffi::CString::new(path.as_os_str().as_bytes())) else { return };
-    if meta.st_flags() & LOCKS != 0 {
-        // SAFETY: `name` is a valid C string for the call.
-        unsafe { lchflags(name.as_ptr(), meta.st_flags() & !LOCKS) };
-    }
-    if meta.is_dir() || meta.nlink() == 1 {
-        // SAFETY: `name` is a valid C string; an empty list from `acl_init` is used and freed once, unless null.
-        unsafe {
-            let empty = acl_init(1);
-            if !empty.is_null() {
-                acl_set_link_np(name.as_ptr(), ACL_TYPE_EXTENDED, empty);
-                acl_free(empty);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clear_flags_and_access_list(_path: &std::path::Path) {}
 
 #[cfg(target_os = "macos")]
 fn sysctl_memsize() -> Option<String> {

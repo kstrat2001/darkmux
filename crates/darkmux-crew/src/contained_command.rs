@@ -250,10 +250,6 @@ pub fn run_supplied(placement: &Placement, run: &Run, timeout: Duration) -> Resu
         remove_container(&handle);
     }
     let _ = std::fs::remove_dir_all(&sentinel_dir);
-    // Why: #3774. A command can lock its temporary folder against the sandbox's own clean-up.
-    if let Some(left) = darkmux_sandbox::for_handle(&handle).host_dir(&handle.id).filter(|_| began) {
-        let _ = darkmux_platform::delete_tree(&left);
-    }
     started(ran, handle.backend).map(|ran| (ran, began.then_some(supplied)))
 }
 
@@ -607,31 +603,6 @@ mod tests {
         let name = calls[1][4].clone();
         assert_eq!(calls[1], container_args("img:1", &name, &run_));
         assert_eq!(calls[2], strings(&["rm", "-f", &name]));
-    }
-
-    /// Why: #3774.
-    #[test]
-    #[serial_test::serial]
-    fn what_a_command_locks_in_its_own_temporary_folder_is_deleted_too() {
-        if !darkmux_sandbox::SeatbeltBackend::available() {
-            return;
-        }
-        let root = tempfile::TempDir::new().unwrap();
-        let (tree, state) = (root.path().join("tree"), root.path().join("state"));
-        std::fs::create_dir(&tree).unwrap();
-        let env = darkmux_sandbox::seatbelt::STATE_DIR_ENV;
-        let prev = std::env::var_os(env);
-        unsafe { std::env::set_var(env, &state) };
-        let placement = Placement::Container("host".into(), darkmux_sandbox::BackendKind::Seatbelt);
-        for (end, seconds) in [("", 30), ("; sleep 30", 2)] {
-            let command = format!("echo $TMPDIR > at; mkdir $TMPDIR/d; echo x > $TMPDIR/d/f; chflags uchg $TMPDIR/d/f; chmod 500 $TMPDIR/d{end}");
-            let r = Run { command: &command, tree: &tree, workdir: "", ..a_run(&[], None) };
-            run(&placement, &r, Duration::from_secs(seconds)).unwrap();
-            assert!(std::fs::read_to_string(tree.join("at")).unwrap().contains("/state/darkmux-test-"));
-            let left: Vec<_> = std::fs::read_dir(&state).unwrap().flatten().collect();
-            assert!(left.is_empty(), "{left:?} was left{end}");
-        }
-        unsafe { prev.map_or_else(|| std::env::remove_var(env), |v| std::env::set_var(env, v)) };
     }
 
     /// The placement says Seatbelt while the setting says Docker, then the reverse.

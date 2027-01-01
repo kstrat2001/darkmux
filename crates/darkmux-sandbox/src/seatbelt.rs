@@ -878,10 +878,6 @@ impl SandboxBackend for SeatbeltBackend {
         dir_of(name).map(|d| d.join(NOTICE))
     }
 
-    fn host_dir(&self, name: &str) -> Option<PathBuf> {
-        dir_of(name)
-    }
-
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: policy.name.clone() };
         let (dir, limits) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {

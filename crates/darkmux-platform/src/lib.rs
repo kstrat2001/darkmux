@@ -13,16 +13,6 @@ pub use other::OtherPlatform;
 
 mod dates;
 
-#[cfg(unix)]
-mod delete_tree;
-#[cfg(unix)]
-pub use delete_tree::delete_tree;
-
-#[cfg(not(unix))]
-pub fn delete_tree(at: &std::path::Path) -> std::io::Result<()> {
-    std::fs::remove_dir_all(at)
-}
-
 pub mod confine;
 
 mod port_free;
@@ -160,10 +150,6 @@ pub trait Platform: Send + Sync {
 
     /// Not waited for; nothing where there is no screen to show it on.
     fn notify(&self, message: &str);
-
-    /// Clears what only this OS can put on a file against its deletion (macOS: flags, an access list). Best effort;
-    /// a link's own, never its target's: #3774.
-    fn clear_locks(&self, path: &std::path::Path);
 
     /// Hardware id, serial number and network names. darkmux never sends them, and checks what it shares
     /// against them: #3346.
