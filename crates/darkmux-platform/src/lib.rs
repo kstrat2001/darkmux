@@ -130,6 +130,9 @@ pub trait Platform: Send + Sync {
 
     fn process_group(&self, pid: u32) -> Option<u32>;
 
+    /// The processes `pid` itself started that still run. `None` when the process table cannot be read: #3312.
+    fn child_processes(&self, pid: u32) -> Option<Vec<u32>>;
+
     /// Whether `pid` is sandboxed work led by one of `leaders`, or the operator's own, when both connect from
     /// the loopback. `None` when the process table cannot be read: #3645.
     fn in_sandbox_of(&self, pid: u32, leaders: &[u32]) -> Option<bool>;
@@ -212,6 +215,10 @@ pub const CONTAINER_FORWARDERS: &[&str] =
 
 pub fn is_container_forwarder(name: &str) -> bool {
     CONTAINER_FORWARDERS.contains(&name)
+}
+
+pub(crate) fn children_in(parent: u32, table: &[(u32, u32, u32, u32)]) -> Vec<u32> {
+    table.iter().filter(|(_, ppid, ..)| *ppid == parent).map(|(pid, ..)| *pid).collect()
 }
 
 pub(crate) fn in_sandbox_of_table(pid: u32, leaders: &[u32], table: &[(u32, u32, u32, u32)]) -> bool {
