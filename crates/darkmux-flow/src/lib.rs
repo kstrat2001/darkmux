@@ -388,16 +388,23 @@ pub enum KeychainRead {
     Unavailable,
 }
 
+impl KeychainRead {
+    /// The outcome alone, never the value.
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::Found(_) => "found",
+            Self::NotText => "not-text",
+            Self::Absent => "absent",
+            Self::TimedOut => "timeout",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 // Hand-written so `{:?}` cannot show the value: #4026.
 impl std::fmt::Debug for KeychainRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Found(_) => "Found(***)",
-            Self::NotText => "NotText",
-            Self::Absent => "Absent",
-            Self::TimedOut => "TimedOut",
-            Self::Unavailable => "Unavailable",
-        })
+        f.write_str(self.tag())
     }
 }
 
@@ -558,14 +565,7 @@ fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Optio
     let start = std::time::Instant::now();
     let outcome = read_keychain_bounded(item, Some(&user), KEYCHAIN_READ_TIMEOUT);
     let ms = start.elapsed().as_millis();
-    let tag = match &outcome {
-        KeychainRead::Found(_) => "found",
-        KeychainRead::NotText => "not-text",
-        KeychainRead::Absent => "absent",
-        KeychainRead::TimedOut => "timeout",
-        KeychainRead::Unavailable => "unavailable",
-    };
-    mark(&format!("done tier=keychain outcome={tag} elapsed_ms={ms}"));
+    mark(&format!("done tier=keychain outcome={} elapsed_ms={ms}", outcome.tag()));
     match outcome {
         KeychainRead::Found(v) => Some(v),
         KeychainRead::NotText => {
@@ -1939,7 +1939,7 @@ mod tests {
         for unknown in ["password: 0x4", "password: 0xZZ", "password: \"open", "secret: \"v\""] {
             assert!(matches!(read(unknown.as_bytes()), KeychainRead::Unavailable), "{unknown}");
         }
-        assert_eq!(format!("{:?}", read(br#"password: "v""#)), "Found(***)");
+        assert_eq!(format!("{:?}", read(br#"password: "v""#)), "found");
     }
 
     #[test]

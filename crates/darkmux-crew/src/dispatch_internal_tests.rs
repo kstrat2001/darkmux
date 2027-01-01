@@ -1844,6 +1844,25 @@
         assert!(msg.contains("Set `\"default_profile\": \"<name>\"`"), "the one fix wording: {msg}");
     }
 
+    /// Why: #1311, #4026.
+    #[test]
+    fn a_keychain_read_gives_the_secret_or_names_the_item_and_the_fix() {
+        use darkmux_flow::KeychainRead;
+        let read = |outcome| secret_or_why(outcome, "my-item", " export `KEY`, or").map_err(|e| e.to_string());
+        assert_eq!(read(KeychainRead::Found("s3cret\n".into())).unwrap(), "s3cret");
+        for (outcome, tag, says) in [
+            (KeychainRead::NotText, "not-text", "not UTF-8 text"),
+            (KeychainRead::Absent, "absent", "security add-generic-password -s my-item -a <account> -w\n"),
+            (KeychainRead::TimedOut, "timeout", "security unlock-keychain"),
+            (KeychainRead::Unavailable, "unavailable", "Could not run"),
+        ] {
+            assert_eq!(format!("{outcome:?}"), tag);
+            let why = read(outcome).unwrap_err();
+            assert!(why.contains("`my-item`") && why.contains(says), "{tag}: {why}");
+        }
+        assert!(!format!("{:?}", KeychainRead::Found("s3cret".into())).contains("s3cret"));
+    }
+
     /// Why: #3726.
     #[test]
     fn a_default_profile_that_names_no_profile_is_named_not_called_missing() {

@@ -2562,6 +2562,32 @@ pub(crate) fn remote_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Op
     Ok(Some((kind.header_name().to_string(), value)))
 }
 
+/// The secret a Keychain read found, else the refusal that names the item and the fix, never the value.
+fn secret_or_why(outcome: darkmux_flow::KeychainRead, keychain: &str, env_hint: &str) -> Result<String> {
+    match outcome {
+        darkmux_flow::KeychainRead::Found(v) => Ok(v.trim_end_matches('\n').to_string()),
+        darkmux_flow::KeychainRead::NotText => bail!("{}", darkmux_flow::keychain_not_text(keychain)),
+        darkmux_flow::KeychainRead::Absent => bail!(
+            "Keychain item `{keychain}` not found on this machine (this machine is the keymaster \
+             for the endpoint). Add it with:\n  \
+             security add-generic-password -s {keychain} -a <account> -w\n\
+             Or{env_hint} provide the key that way (#1312)."
+        ),
+        darkmux_flow::KeychainRead::TimedOut => bail!(
+            "Keychain read for `{keychain}` timed out after {}s — is the login keychain locked on \
+             the runner? A keychain read should be instant; a hang here freezes the dispatch \
+             before any flow record (#1311). Unlock it \
+             (`security unlock-keychain`), run on an interactive login session, or{env_hint} skip \
+             the Keychain entirely (#1312).",
+            darkmux_flow::KEYCHAIN_READ_TIMEOUT.as_secs()
+        ),
+        darkmux_flow::KeychainRead::Unavailable => bail!(
+            "Could not run `security find-generic-password` to read Keychain item `{keychain}` \
+             (is this macOS?). Or{env_hint} provide the key that way (#1312)."
+        ),
+    }
+}
+
 /// (#1312, #1311) `auth.key_env` verbatim > process cache > bounded Keychain read. With the env var present `security`
 /// is never spawned; the value is never logged.
 fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String> {
@@ -2617,28 +2643,7 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
     let outcome =
         darkmux_flow::read_keychain_bounded(keychain, None, darkmux_flow::KEYCHAIN_READ_TIMEOUT);
     let ms = start.elapsed().as_millis();
-    let secret = match outcome {
-        darkmux_flow::KeychainRead::Found(v) => v.trim_end_matches('\n').to_string(),
-        darkmux_flow::KeychainRead::NotText => bail!("{}", darkmux_flow::keychain_not_text(keychain)),
-        darkmux_flow::KeychainRead::Absent => bail!(
-            "Keychain item `{keychain}` not found on this machine (this machine is the keymaster \
-             for the endpoint). Add it with:\n  \
-             security add-generic-password -s {keychain} -a <account> -w\n\
-             Or{env_hint} provide the key that way (#1312)."
-        ),
-        darkmux_flow::KeychainRead::TimedOut => bail!(
-            "Keychain read for `{keychain}` timed out after {}s — is the login keychain locked on \
-             the runner? A keychain read should be instant; a hang here freezes the dispatch \
-             before any flow record (#1311). Unlock it \
-             (`security unlock-keychain`), run on an interactive login session, or{env_hint} skip \
-             the Keychain entirely (#1312).",
-            darkmux_flow::KEYCHAIN_READ_TIMEOUT.as_secs()
-        ),
-        darkmux_flow::KeychainRead::Unavailable => bail!(
-            "Could not run `security find-generic-password` to read Keychain item `{keychain}` \
-             (is this macOS?). Or{env_hint} provide the key that way (#1312)."
-        ),
-    };
+    let secret = secret_or_why(outcome, keychain, &env_hint)?;
     darkmux_types::dispatch_liveness::liveness_detail(
         &format!("credential-read:{keychain}"),
         "endpoint-auth",
