@@ -1265,11 +1265,11 @@ impl Previews {
         workdir: &Path,
         source: &RecipeSource,
     ) -> Result<(PreviewState, bool), RecipeRefusal> {
-        self.start_holding(kind, (name, ""), workdir, source, ((), CopyLock::WhenDue(Box::new(|| Ok(Box::new(()))))))
+        self.start_holding(kind, (name, &HashSet::new()), workdir, source, ((), CopyLock::WhenDue(Box::new(|| Ok(Box::new(()))))))
     }
 
     /// A start's reply when there is nothing to start: `client serve` is stopping, or the preview is live.
-    fn answered(&self, entries: &Entries, (name, by): (&str, &str)) -> Option<Result<(PreviewState, bool), RecipeRefusal>> {
+    fn answered(&self, entries: &Entries, (name, by): (&str, &HashSet<String>)) -> Option<Result<(PreviewState, bool), RecipeRefusal>> {
         if self.stopping() {
             return Some(Err(Self::refused_while_stopping()));
         }
@@ -1278,16 +1278,16 @@ impl Previews {
             return None;
         }
         e.last_asked = (self.clock)();
-        e.started_by.insert(by.to_string());
+        e.started_by.extend(by.iter().cloned());
         Some(Ok((Self::snapshot(name, &e), true)))
     }
 
-    /// `by` is the pairing that asks. `hold` keeps the workspace's name, so it cannot be removed under the preview.
+    /// `by` is every pairing that asked for it. `hold` keeps the workspace's name, so it cannot be removed under the preview.
     /// Why: #3536, #3789.
     pub fn start_holding(
         &self,
         kind: BackendKind,
-        (name, by): (&str, &str),
+        (name, by): (&str, &HashSet<String>),
         workdir: &Path,
         source: &RecipeSource,
         (hold, copy): (impl Send + 'static, CopyLock),
@@ -1322,7 +1322,7 @@ impl Previews {
         let (installing, take) = copy.split();
         let entry = Arc::new(Mutex::new(Entry {
             run: this_run.clone(),
-            started_by: HashSet::from([by.to_string()]),
+            started_by: by.clone(),
             port,
             hmr_port,
             status: Status::Starting,
@@ -1359,13 +1359,13 @@ impl Previews {
     }
 
     /// The workspace is run-written: the path is moved only once it resolves inside, a link moved as itself.
-    /// Never the user's checkout. Why: #3484, #3496.
+    /// Never the user's checkout. Returns who had asked for the preview it stopped. Why: #3484, #3496, #3789.
     pub fn clean(
         &self,
         name: &str,
         workdir: &Path,
         source: &RecipeSource,
-    ) -> Result<(), RecipeRefusal> {
+    ) -> Result<HashSet<String>, RecipeRefusal> {
         let recipe = source.load()?;
         if self.stopping() {
             return Err(Self::refused_while_stopping());
@@ -1376,6 +1376,7 @@ impl Previews {
                 workdir.display()
             )));
         }
+        let asked = self.askers(name);
         self.stop(name);
         if let Some(base) = workdir.parent() {
             crate::client_workspace::forget_install(base, name);
@@ -1385,9 +1386,15 @@ impl Previews {
             .as_ref()
             .and_then(|i| i.unless_exists.as_deref())
         else {
-            return Ok(());
+            return Ok(asked);
         };
-        self.clear_aside(name, workdir, rel).map_err(RecipeRefusal::Unreadable)
+        self.clear_aside(name, workdir, rel).map(|()| asked).map_err(RecipeRefusal::Unreadable)
+    }
+
+    fn askers(&self, name: &str) -> HashSet<String> {
+        let entry = self.entries.lock().unwrap().get(name).cloned();
+        let live = entry.as_ref().map(|e| e.lock().unwrap()).filter(|e| e.status.live());
+        live.map(|e| e.started_by.clone()).unwrap_or_default()
     }
 
     /// The workspace holds all of it or none, never a half-deleted tree; where it cannot be moved it is deleted
@@ -3329,7 +3336,7 @@ mod tests {
         {
             let (previews, wt) = (previews.clone(), wt.clone());
             std::thread::spawn(move || {
-                let started = previews.clean("w", &wt, &source).and_then(|()| previews.start("w", &wt, &source));
+                let started = previews.clean("w", &wt, &source).and_then(|_| previews.start("w", &wt, &source));
                 let _ = answered.send(started.map(|_| ()).map_err(|e| format!("{e:?}")));
             });
         }

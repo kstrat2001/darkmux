@@ -3875,8 +3875,11 @@ fn start_preview_held(
     clean: bool,
     (held, copy): (crate::client_workspace::NameHold, CopyLock),
 ) -> Response {
-    let started = if clean { state.previews.clean(name, dir, source) } else { Ok(()) }
-        .and_then(|()| state.previews.start_holding(kind, (name, by), dir, source, (held, copy)));
+    let asked_before = if clean { state.previews.clean(name, dir, source) } else { Ok(Default::default()) };
+    let started = asked_before.and_then(|mut asked| {
+        asked.insert(by.to_string());
+        state.previews.start_holding(kind, (name, &asked), dir, source, (held, copy))
+    });
     match started {
         Ok((v, true)) => Json(v).into_response(),
         Ok((v, false)) => (StatusCode::ACCEPTED, Json(v)).into_response(),

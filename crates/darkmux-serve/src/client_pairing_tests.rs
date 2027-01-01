@@ -8833,6 +8833,9 @@ async fn a_revoke_stops_the_previews_its_client_started_and_no_one_elses() {
         (&["other"][..], "other", "stopped"),
         (&["other"], "mine", "ready"),
         (&["mine", "other"], "mine", "ready"),
+        (&["mine", "other afresh"], "other", "ready"),
+        (&["mine", "other afresh"], "mine", "ready"),
+        (&["mine", "stop", "other afresh"], "other", "stopped"),
     ] {
         let h = harness();
         let mine = paired(&h).await;
@@ -8841,8 +8844,13 @@ async fn a_revoke_stops_the_previews_its_client_started_and_no_one_elses() {
         let (checkout, name, _ws) = served_workspace(&h, &mine).await;
         recipe(&checkout, serde_json::json!({"command": serve(), "env": {"PORT": "{port}"}}));
         for who in starters {
-            let token = if *who == "mine" { &mine } else { &other };
-            let (code, v) = start_preview(&h, token, &name).await;
+            if *who == "stop" {
+                h.state.previews.stop(&name);
+                continue;
+            }
+            let (token, clean) = (if *who == "mine" { &mine } else { &other }, who.ends_with("afresh"));
+            let path = format!("/client/workspaces/{name}/preview");
+            let (code, v) = call(&h, post(&path, Some(token), serde_json::json!({"clean": clean}))).await;
             assert!([200, 202].contains(&code), "{v}");
         }
         let ready = preview_until(&h, &other, &name, &["ready", "failed"]).await;
