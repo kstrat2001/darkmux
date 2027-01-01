@@ -367,7 +367,7 @@ fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
     assert!(built.notes[0].contains("MORE THAN ONE MODEL answered this run: m1, other"), "{}", built.notes[0]);
 
     let hidden = b.run("hidden", "darkmux:m1", json!({ "ran_with": with_tools() }));
-    for m in ["darkmux:m1", "studio:8080", "10.0.0.2"] {
+    for m in ["darkmux:m1", "studio.local:8080", "10.0.0.2"] {
         b.records(&hidden, json!({"type": "model.completed", "seq": 1, "ts": b.start + 1, "finish_reason": "stop", "reported_model": m}));
     }
     let (built, _) = b.gather(&machine, &[hidden], &Stated::default()).unwrap();
@@ -458,14 +458,18 @@ fn a_number_that_names_a_person_or_a_machine_is_withheld() {
 /// Why: #3395. An endpoint can name its model by where it is, or by the key it was asked with.
 #[test]
 fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
-    for name in ["studio:8080", "http://studio/m", "10.0.0.2", "m@10.0.0.2", "10.0.0.2/m", "sk-ant-api03-x", "org/SK-live-1", "m:65535/v1"] {
+    let key = "0123456789abcdef";
+    for name in [
+        "localhost:8080", "api.acme.com:8080", "studio.local:8080", "m@studio.lan:65535/v1", "http://studio/m", "10.0.0.2", "m@10.0.0.2", "10.0.0.2/m", "10.0.0.2:80",
+        "studio.local/model", "Studio.Local", "host-0a1b2c3d.tailnet-0123456789.ts.net/m", "localhost/m", &format!("sk-{key}"), &format!("org/SK-proj_{key}"), "sk-ant-api03-abcd_efgh",
+    ] {
         let mut ran = with_tools();
         ran["models"][0]["model"] = json!(name);
         let mut why = Vec::new();
         assert_eq!(ran_with_from(&json!({ "ran_with": ran }), &[], &mut why)["models"][0]["model"], Value::Null, "{name}");
         assert!(why.iter().any(|w| w.contains("ranWith.models.model withheld")) && !why.iter().any(|w| w.contains(name)), "{why:?}");
     }
-    for name in ["qwen3:4b", "qwen3.6-35b-a3b", "claude-3-5-sonnet-20241022-v2:0", "task-1", "gemma-3.1.0", "org/model@4bit"] {
+    for name in ["qwen3:14", "foo:1234-q4", "acme/sk-7b", "qwen2.5:14", "llama3.2:1234/q4", "m.localized/x", "task-0123456789abcdef", "qwen3:4b", "qwen3.6-35b-a3b", "claude-3-5-sonnet-20241022-v2:0", "task-1", "gemma-3.1.0", "org/model@4bit"] {
         let mut ran = with_tools();
         ran["models"][0]["model"] = json!(name);
         assert_eq!(ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new())["models"][0]["model"], name);
@@ -473,11 +477,11 @@ fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
 
     let b = bench();
     let on_flint = served_on(json!("flint"))["ran_with"].clone();
-    let run = b.run("r", "studio:8080", json!({ "served_model": "sk-ant-x", "ran_with": on_flint }));
+    let run = b.run("r", "studio.local:8080", json!({ "served_model": "sk-ant-api03-abcd_efgh", "ran_with": on_flint }));
     let (built, _) = b.gather(&b.machine(None), &[run], &Stated { engine: Some("rec".into()), hardware: Some(darkmux_types::Hardware::SubmittingMachine), ..Default::default() }).unwrap();
     let run = &built.bundle["runs"][0];
     assert_eq!((&run["stack"]["model"], &run["stack"]["servedModel"], &run["servedModels"]), (&Value::Null, &Value::Null, &json!([null])));
-    assert!(!built.bundle.to_string().contains("studio:8080") && !built.bundle.to_string().contains("sk-ant"), "{}", built.bundle);
+    assert!(!built.bundle.to_string().contains("studio.local") && !built.bundle.to_string().contains("sk-ant"), "{}", built.bundle);
     assert!(built.notes[0].contains("model withheld") && built.notes[0].contains("servedModel withheld"), "{}", built.notes[0]);
 }
 

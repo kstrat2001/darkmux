@@ -1835,8 +1835,15 @@ fn model_name(key: &str, value: Option<String>, why: &mut Vec<String>) -> Option
 
 fn names_a_machine_or_key(name: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let form = r"(?i)://|[a-z0-9-]:\d{2,5}(?:$|[^0-9a-z])|(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9.])|(?:^|[^a-z0-9])sk-";
-    RE.get_or_init(|| regex::Regex::new(form).expect("valid pattern")).is_match(name)
+    const FORMS: [&str; 5] = [
+        r"://",
+        // A model's own tag can be digits too (`qwen2.5:14`), so a port counts only after a host's name.
+        r"(?:^|[^0-9a-z.-])(?:[0-9a-z-]+\.)+[a-z][0-9a-z-]*:\d{2,5}(?:$|[^0-9a-z])",
+        r"(?:^|[^0-9a-z.-])(?:localhost|(?:[0-9a-z-]+\.)+(?:local|localdomain|lan|internal|ts\.net))(?:[/:]|$)",
+        r"(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9.])",
+        r"(?:^|[^a-z0-9])sk-[a-z0-9_-]{16}",
+    ];
+    RE.get_or_init(|| regex::Regex::new(&format!("(?i){}", FORMS.join("|"))).expect("valid pattern")).is_match(name)
 }
 
 /// The window the model was served with, else the one a single call planned by. Why: #1257.

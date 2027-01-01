@@ -91,9 +91,12 @@ pub fn huggingface_folder(id: &str, hub: Option<&Path>) -> Option<PathBuf> {
     let plain = |s: &str| !s.is_empty() && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     let (owner, name) = id.split_once('/').filter(|(o, n)| plain(o) && plain(n))?;
     let repo = hub?.join(format!("models--{owner}--{name}"));
-    let revision = std::fs::read_to_string(repo.join("refs").join("main")).ok()?;
-    let revision = Some(revision.trim()).filter(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    Some(repo.join("snapshots").join(revision)).filter(|p| p.is_dir())
+    Some(repo.join("snapshots").join(main_revision(&repo)?)).filter(|p| p.is_dir())
+}
+
+fn main_revision(repo: &Path) -> Option<String> {
+    let said = std::fs::read_to_string(repo.join("refs").join("main")).ok()?;
+    Some(said.trim().to_string()).filter(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A variable set to nothing, or to a relative path, names no cache the engine serves from.
