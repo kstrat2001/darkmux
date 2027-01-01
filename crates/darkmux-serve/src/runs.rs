@@ -710,6 +710,8 @@ struct FlowMissionAgg {
     /// Its launch ended and left it Active, for a person to work or sign off. Why: #3760.
     left_active: bool,
     close: crate::run_lifecycle::CloseFold,
+    /// Any record but the asker's `dispatch.route`, which decides where a run goes and is none. Why: #4049.
+    ran: bool,
     session_ids: Vec<String>,
     last_key: Option<u64>,
     /// `None` before FLOW 2.2.0. Why: #3124.
@@ -720,6 +722,7 @@ impl FlowMissionAgg {
     fn fold_record(&mut self, v: &serde_json::Value) {
         let ts = v.get("ts").and_then(|t| t.as_str()).unwrap_or("");
         self.last_key = self.last_key.max(record_receive_key(v));
+        self.ran |= darkmux_flow::reader::action_of(v) != Some(FlowAction::DispatchRoute);
         if self.machine.is_none() {
             if let Some(m) = v.get("machine_id").and_then(|m| m.as_str()) {
                 if !m.is_empty() {
@@ -1689,6 +1692,7 @@ fn build_flow_indexes_in(
         }
         fold(v);
     });
+    missions.retain(|_, agg| agg.ran);
     settle_session_index(&mut idx);
     peers.apply(&mut idx);
     (idx, missions)
@@ -6598,6 +6602,41 @@ mod tests {
             !runs.iter().any(|r| r.id == "peer-session-1"),
             "the peer's session is represented by its mission row, not duplicated as a ghost"
         );
+    }
+
+    /// The asker writes only its routing decision; the executor's records name the relay session and no mission.
+    /// Why: #4049.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_routed_to_a_peer_is_listed_once_with_the_executors_outcome() {
+        use darkmux_types::session_id::{RunId, SessionId};
+        let _g = CrewGuard::new();
+        let flows = TempDir::new().unwrap();
+        let asker = SessionId::adhoc(RunId::mission("dispatch-coder-1").unwrap(), "coder", "n1");
+        let relay = SessionId::relay(asker.clone(), "laptop").wire();
+        let route = serde_json::json!({
+            "ts": darkmux_flow::ts_utc_now(), "level": "info", "category": "work", "stage": "dispatch", "action": "dispatch.route",
+            "handle": "coder", "session_id": asker.wire(), "mission_id": "dispatch-coder-1", "machine_id": "laptop",
+            "machine_uid": "LAPTOP-UID", "payload": {"target_machine": "studio", "decision": "pinned"},
+        });
+        let ran = |action: &str| {
+            let mut r = peer_record(action, &darkmux_flow::ts_utc_now());
+            r["session_id"] = serde_json::json!(relay);
+            r.as_object_mut().unwrap().remove("mission_id");
+            r
+        };
+        let listed = |fleet: Vec<serde_json::Value>| -> Vec<(String, RunStatus)> {
+            build_runs(flows.path(), None, &fleet).into_iter().map(|r| (r.id, r.status)).collect()
+        };
+        assert_eq!(listed(vec![route.clone()]), [], "a route is a decision, not a run");
+        assert!(mission_owner_machine(flows.path(), &vec![route.clone()], "dispatch-coder-1").is_none());
+        let done = vec![route.clone(), ran("dispatch.start"), ran("dispatch.complete")];
+        assert_eq!(listed(done), [(relay.clone(), RunStatus::Complete)]);
+        for own in [[route.clone(), peer_record("dispatch.start", &darkmux_flow::ts_utc_now())], [peer_record("dispatch.start", &darkmux_flow::ts_utc_now()), route.clone()]] {
+            let mut own = own.to_vec();
+            own.iter_mut().for_each(|r| r["mission_id"] = serde_json::json!("dispatch-coder-1"));
+            assert_eq!(listed(own), [("dispatch-coder-1".to_string(), RunStatus::Running)], "work of its own makes it one");
+        }
     }
 
     /// Written by the real lifecycle writer under a throwaway peer state. Why: #3124.
