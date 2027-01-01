@@ -253,6 +253,19 @@ jobs:
         if: needs.changes.outputs.tests != 'false'
         run: cargo nextest run --workspace --profile ci
 
+      # Why: #3804. The run above rewrote every binding (a workspace build turns `ts-export` on), so this only reads git.
+      - name: Generated TS bindings match the Rust types
+        if: needs.changes.outputs.tests != 'false'
+        run: |
+          stale=$(git status --porcelain -- ui/src/types/generated)
+          if [ -n "$stale" ]; then
+            git diff -- ui/src/types/generated
+            echo "::error::ui/src/types/generated is stale. Run 'bun run types:regen' in ui/ and commit these files:"
+            echo "$stale"
+            exit 1
+          fi
+          echo "generated bindings match the Rust types"
+
       # Why: #3989. One at a time: the fork-limit case counts every process of
       # this user. `--workspace` reuses the build above; `-p` would rebuild.
       - name: Seatbelt sandbox tests (ignored elsewhere)
@@ -999,7 +1012,8 @@ jobs:
           # exit status, not cmd1's — a path error in cmd1 (exit 2) was
           # doubly invisible. Capture cmd1's status directly, then filter
           # its captured output as a second, exit-code-free step.
-          VERBPAT='darkmux (profiles|scan|notebook|pr-review|external|skills|crew|status|swap|model|fleet|recommendations|lessons|phase|mission run|mission ship|mission close|mission propose|mission dispatch|mission add-phase|mission start|mission pause|mission resume|lab runs|lab workloads|lab fixtures|lab inspect|lab compare|lab register|lab unregister|lab review-bench|lab eval|lab notebook|lab run list|lab run inspect|lab run stats|lab run compare)\b'
+          # Why: #3804. One list, in the script, for the docs and the Rust text.
+          VERBPAT=$(python3 scripts/rs-drift-guard.py --docs-pattern)
           set +e
           raw=$(grep -rniE "$VERBPAT" $SCAN 2>"$VERB_ERRF")
           STATUS=$?
@@ -1086,7 +1100,7 @@ jobs:
             exit 1
           fi
           echo "docs drift guard passed: no retired terms"
-      - name: No retired verbs in .rs string literals
+      - name: No retired verbs in Rust text (string literals and doc comments)
         # (#1469) The docs scan above anchors on `darkmux <verb>` in DOCS, so it
         # misses a retired verb baked into a Rust user-facing string — a help/
         # error/hint message or a `println!`/`format!` banner. That blind spot
@@ -1094,7 +1108,9 @@ jobs:
         # --merge` banner). This sibling scan closes it. The retired-verb list +
         # the allowlist mechanism (`// drift-guard:allow <verb> — <reason>`) live
         # in scripts/rs-drift-guard.py so both halves of the guard can't drift.
-        run: python3 scripts/rs-drift-guard.py
+        run: |
+          python3 scripts/rs-drift-guard.py --self-test
+          python3 scripts/rs-drift-guard.py
       - name: No flow action outside the vocabulary (4.0)
         # Every flow action is a `darkmux_flow::FlowAction` variant; its wire
         # string lives only in darkmux-flow's action.rs (retired spellings in
@@ -1131,9 +1147,9 @@ jobs:
       - name: No unused Rust dependencies
         run: cargo machete
       # (4.0) The complexity ratchet, Rust half: no new function above
-      # cyclomatic complexity 15 and no function above its recorded baseline;
-      # a function that got simpler, or was split or removed, passes with a
-      # notice naming `--prune`. See the script's header for the measure and
+      # cyclomatic complexity 10 and no function above its recorded baseline;
+      # a function that got simpler, or was split or removed, takes `--prune`
+      # in the same PR (#3804). See the script's header for the measure and
       # the two files it reads. rust-code-analysis reads sources, not a build;
       # it is pinned and compiled once, then cached by version. The
       # TypeScript half runs in the ui job.
@@ -1194,10 +1210,11 @@ jobs:
         run: python3 scripts/ci-rerun-dropped.py --self-test
       - name: Nightly mutation sweep choice self-test (#3710)
         run: python3 scripts/ci-mutants-nightly.py --self-test
-      - name: Demo world build and export self-tests (#3806)
-        # What a rebuild deletes, and which exports are refused. The live half needs a daemon.
+      - name: Demo world build, serve and export self-tests (#3806, #3807)
+        # What a rebuild deletes, what the proxy scrubs, and which exports are refused. The live half needs a daemon.
         run: |
           python3 scripts/demo-env/build.py --self-test
+          python3 scripts/demo-env/serve.py --self-test
           python3 scripts/demo-env/export_static.py --self-test
       - name: No tracked file is one .gitignore says to ignore
         # Self-maintaining: it needs no list of its own, so it cannot drift
@@ -1342,7 +1359,7 @@ jobs:
         run: bun run knip
 
       # The TypeScript half of the complexity ratchet (the Rust half runs in the
-      # `docs-drift` job): ESLint's `complexity` rule at 15 over ui/src, each
+      # `docs-drift` job): ESLint's `complexity` rule at 10 over ui/src, each
       # reported function held to its recorded baseline.
       - name: UI complexity ratchet
         if: steps.filter.outputs.ui == 'true'

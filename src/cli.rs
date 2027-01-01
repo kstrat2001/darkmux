@@ -72,9 +72,10 @@ pub(crate) enum Cmd {
     /// Dispatch a single turn to the named role: the task-grain execution
     /// entry point. Loads the role manifest + `.md` system prompt and
     /// runs the role through the in-house runtime, isolated in the sandbox
-    /// `runtime.sandbox` names (macOS's own Seatbelt by default on a Mac, a
-    /// per-dispatch `darkmux-runtime` Docker container elsewhere or when set
-    /// to `docker`), with the assembled message.
+    /// `runtime.sandbox` names (by default macOS's own Seatbelt on a Mac and
+    /// Landlock on a Linux whose kernel can run it; a per-dispatch
+    /// `darkmux-runtime` Docker container elsewhere or when set to
+    /// `docker`), with the assembled message.
     ///
     /// The MESSAGE is positional. When it is omitted, darkmux reads the
     /// message from stdin, so a diff pipes straight in:
@@ -225,8 +226,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         no_wait: bool,
         /// Dispatch into a specific Docker image (`runtime.sandbox docker`
-        /// only: a Seatbelt sandbox runs this host's own programs and
-        /// refuses it). Default: the
+        /// only: a Seatbelt or Landlock sandbox runs this host's own
+        /// programs and refuses it). Default: the
         /// darkmux runtime image built for this version (slim: python +
         /// node): a local `darkmux-runtime:latest` whose version label
         /// matches, else `ghcr.io/kstrat2001/darkmux-runtime:<version>`,
@@ -734,8 +735,8 @@ pub(crate) enum MissionCmd {
     /// sign-off gate: the phase stays Running. The frontier orchestrator
     /// ships the git work by hand (commit/push/PR/merge), then `mission
     /// finalize` closes it out; `mission abort` tears it down. Launch
-    /// never auto-closes past the gate. `review` (the
-    /// retired `pr-review run`) runs through this SAME generic launcher,
+    /// never auto-closes past the gate. `review`
+    /// runs through this SAME generic launcher,
     /// not a launcher of its own: the bespoke launcher was deleted
     /// and its ten Tier-3 `review.*` step kinds. A `plan-<rule>` task
     /// mints one `plan.sites` task per enabled rule; a `unit-<rule>` task
@@ -786,7 +787,7 @@ pub(crate) enum MissionCmd {
         params: Vec<String>,
         /// Per-dispatch timeout (seconds), for a config whose graph
         /// executes a dispatch. For coder-phase, the default when omitted
-        /// is `600` (`mission run`'s own default), stamped onto the coder
+        /// is `600`, stamped onto the coder
         /// step unconditionally: that field bounds only the tool-less
         /// single-call paths a container-agentic coder dispatch never
         /// takes, so collapsing an omitted flag to `600` there is always
@@ -805,11 +806,7 @@ pub(crate) enum MissionCmd {
         /// outright, never merely fills a gap" rule the container-agentic
         /// dispatch path already applies to this exact flag one layer
         /// down (`dispatch_internal::effective_inactivity_timeout_seconds`).
-        /// `review` no longer gets its own 3600s default: before the
-        /// funnel deletion (P4d) the retired `pr-review run`'s
-        /// dedicated launcher resolved `None` -> 3600 so a long judge pass
-        /// wouldn't time out (review gate, must-fix 1);
-        /// `review` now runs the same generic path as every other config.
+        /// `review` uses this default too, like every other config.
         /// A review whose seats need longer than the standing default
         /// should pass `--timeout` explicitly, or raise
         /// `config.runtime.inactivity_timeout_seconds`.
@@ -1221,8 +1218,7 @@ pub(crate) enum MachineCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum ProfileCmd {
-    /// List profiles in the registry. (the retired top-level
-    /// `darkmux profiles` verb; now `darkmux profile list`.)
+    /// List profiles in the registry.
     ///
     /// `--machine <peer>` lists the profiles that roster peer lets THIS
     /// machine dispatch to: each profile's name, its models, and the
@@ -1246,8 +1242,7 @@ pub(crate) enum ProfileCmd {
     /// Scan the LM Studio model catalog for downloaded models that aren't yet
     /// covered by any profile. For each uncovered model, suggests a task class
     /// and rough memory impact. Run after downloading a new model in LM Studio
-    /// to see whether you'd want to define a profile for it. (the
-    /// retired top-level `darkmux scan` verb; now `darkmux profile scan`.)
+    /// to see whether you'd want to define a profile for it.
     Scan {
         #[command(flatten)]
         profiles: ProfilesFileArg,
@@ -1470,7 +1465,7 @@ pub(crate) enum FixtureCmd {
         force: bool,
         /// Idempotent register: if the fixture is already registered,
         /// skip with a no-op success instead of erroring. Lets scripts
-        /// (e.g. scripts/lab-init.sh) re-run cleanly without parsing
+        /// re-run cleanly without parsing
         /// error text. Ignored when `--force` is also passed.
         #[arg(long = "if-absent")]
         if_absent: bool,

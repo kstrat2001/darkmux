@@ -1,5 +1,6 @@
 //! Bakes the build tag, full commit and kind: `DARKMUX_RELEASE` is a release, else a clean checkout at
 //! `v<version>`, else the git SHA (`✱` when dirty), else empty. Why: #1129, #3373, #3380.
+//! A rebuilt dev build can miss the `✱` until git's index or HEAD changes, to keep rebuilds cheap. Why: #3807.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

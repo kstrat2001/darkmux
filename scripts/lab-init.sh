@@ -93,7 +93,7 @@ fi
 echo "lab-init: found ${#fixtures_found[@]} built-in fixture(s) under $BUILTINS_DIR"
 
 # Register each. With --force we replace existing entries; otherwise
-# --if-absent makes `dm lab fixture register` idempotent (#544): it exits 0
+# --if-absent makes `darkmux lab fixture register` idempotent (#544): it exits 0
 # whether it registered or skipped an already-present fixture, so a
 # re-run after `git pull` is clean WITHOUT parsing error text. (force
 # and if-absent are mutually exclusive; force wins.)

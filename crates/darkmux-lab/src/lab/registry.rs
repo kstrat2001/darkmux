@@ -34,7 +34,7 @@ pub(crate) fn orphan_signpost_line(orphan: &Path) -> String {
         "Note: {} also exists (in this directory's own `.darkmux/`) but is never consulted — \
          the fixture registry always resolves to the home tier now. It was left on disk \
          untouched; inspect it directly (`cat {}`) and re-register any fixtures you still \
-         want from the home tier: `dm lab fixture register <path-to-fixture>`.",
+         want from the home tier: `darkmux lab fixture register <path-to-fixture>`.",
         orphan.display(),
         orphan.display()
     )
@@ -95,8 +95,8 @@ impl LabRegistry {
             format!(
                 "parsing {} as lab registry — the file appears corrupt. \
                  New writes are atomic (#543), so this is most likely a legacy \
-                 torn write or a bad hand-edit. Back it up and remove it to rebuild \
-                 from `scripts/lab-init.sh` (+ re-`darkmux lab fixture register` any custom fixtures).",
+                 torn write or a bad hand-edit. Back it up, remove it, \
+                 then register each fixture again: `darkmux lab fixture register <path-to-fixture>`.",
                 path.display()
             )
         })?;

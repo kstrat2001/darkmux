@@ -2,7 +2,7 @@ name: Publish runtime image
 
 # Builds the runtime image (`runtime/Dockerfile`, repo-root context) and
 # pushes it to GHCR as
-# `ghcr.io/kstrat2001/darkmux-runtime:<darkmux-version>` (+ `:latest`) so a
+# `ghcr.io/kstrat2001/darkmux-runtime:<darkmux-version>` (+ `:latest` on a release) so a
 # `brew install` user can pull the runtime image on demand for `dispatch`
 # / `lab run` instead of needing a source checkout + local `docker build`.
 # See https://github.com/kstrat2001/darkmux/issues/759.
@@ -21,8 +21,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "darkmux version to tag the image (e.g. 0.9.0). Blank = read from Cargo.toml."
-        required: false
+        description: "released version to publish again (e.g. 5.16.2). Built from its tag; :latest does not move."
+        required: true
 
 permissions:
   contents: read
@@ -41,25 +41,29 @@ jobs:
     # the cargo release build.
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-
+      # The version names the tag the code is checked out from, so an image never holds other code. Why: #3807.
       - name: Resolve darkmux version
         id: ver
+        env:
+          EVENT: ${{ github.event_name }}
+          ASKED: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            V="${{ github.event.release.tag_name }}"
-          elif [ -n "${{ github.event.inputs.version }}" ]; then
-            V="${{ github.event.inputs.version }}"
-          else
-            V="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-          fi
-          V="${V#v}"  # strip a leading v (v0.9.0 -> 0.9.0)
-          if [ -z "$V" ]; then
-            echo "::error::could not resolve a darkmux version to tag the image"
+          V="${ASKED#v}"  # strip a leading v (v0.9.0 -> 0.9.0)
+          if ! printf '%s\n' "$V" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "::error::'$ASKED' is not a darkmux version; give a released one, e.g. 5.16.2"
             exit 1
           fi
+          TAGS="ghcr.io/kstrat2001/darkmux-runtime:$V"
+          if [ "$EVENT" = "release" ]; then
+            TAGS="$TAGS,ghcr.io/kstrat2001/darkmux-runtime:latest"
+          fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "Resolved darkmux version: $V"
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "Resolved darkmux version: $V ($TAGS)"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/v${{ steps.ver.outputs.version }}
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
@@ -85,6 +89,4 @@ jobs:
           # can flag a runtime image that is older than the installed binary.
           build-args: |
             DARKMUX_VERSION=${{ steps.ver.outputs.version }}
-          tags: |
-            ghcr.io/kstrat2001/darkmux-runtime:${{ steps.ver.outputs.version }}
-            ghcr.io/kstrat2001/darkmux-runtime:latest
+          tags: ${{ steps.ver.outputs.tags }}

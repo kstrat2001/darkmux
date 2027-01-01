@@ -65,7 +65,7 @@ not a file present anywhere in the current tree.
 | `bun run test` | vitest, `src/**/*.test.{ts,tsx}` only (`verify/` is excluded — see `vitest.config.ts`). |
 | `bun run typecheck` | `tsc --noEmit`. |
 | `bun run types:regen` | Regenerates `src/types/generated/*.ts` from the live Rust structs (`cargo test -p darkmux-serve export_bindings --lib`). |
-| `bun run types:check` | Regenerates, then `git diff --exit-code` on the generated dir — the drift guard. Wire this into CI in a follow-up packet; it's a local check today. |
+| `bun run types:check` | Regenerates, then `git diff --exit-code` on the generated dir — the drift guard. CI's `build-test-lint` job fails a PR whose bindings are stale. |
 
 ## The `#lens=` compatibility promise
 
@@ -87,7 +87,6 @@ moves here. An unrecognized route renders a named placeholder
   as a dependency of a crate consumed by production code, not just
   `darkmux-serve`'s test-only surface; ledgered rather than chased (see the
   overnight runbook's FOLLOW-UPS section).
-- `types:check` is a local script, not a CI job yet.
 - The SSE spike (`src/lib/sse.ts`) is unit-tested against a mock
   `EventSource` only — the live proof against a real `/flow/:date/stream`
   is Packet 5's job.

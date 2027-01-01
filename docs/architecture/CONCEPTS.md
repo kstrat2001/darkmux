@@ -212,8 +212,9 @@ anything runs.
 ## 5. The internal runtime + compaction
 
 `darkmux dispatch` and `darkmux lab run` use the **internal runtime**:
-a per-dispatch `darkmux-runtime` Docker container running an in-house Rust agent
-loop (`runtime/src/loop_runner.rs`).
+an in-house Rust agent loop (`runtime/src/loop_runner.rs`) in the sandbox
+`runtime.sandbox` names (by default Seatbelt on a Mac, Landlock on a Linux whose
+kernel can run it, a per-dispatch `darkmux-runtime` Docker container elsewhere).
 
 ### Compaction is a runtime primitive, not a crew role
 
