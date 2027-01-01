@@ -441,16 +441,16 @@ fn a_compacted_thread_is_measured_without_the_turn_the_model_has_not_answered() 
     let head = || vec![Message::system("s".repeat(400)), Message::user("t".repeat(400))];
     let measured = |thread: &[Message]| {
         let left = compacted(thread, 9_000);
-        (left.tokens, left.answered_tokens, left.unanswered_calls.len())
+        (left.tokens, left.answered_chars, left.unanswered_calls.len())
     };
-    assert_eq!(measured(&head()), (9_000, 200, 0), "no turn yet: everything is answered");
+    assert_eq!(measured(&head()), (9_000, 800, 0), "no turn yet: everything is answered");
     let mut thread = head();
     thread.extend([assistant(None, 2), result(), result()]);
-    assert_eq!(measured(&thread), (9_000, 200, 2), "the only turn is unanswered");
+    assert_eq!(measured(&thread), (9_000, 800, 2), "the only turn is unanswered");
     thread.extend([assistant(None, 1), result()]);
     assert_eq!(compacted(&thread, 9_000).unanswered_calls.len(), 1, "the last turn's calls only");
     let calls_chars = 2 * ("read".len() + "{}".len());
-    assert_eq!(measured(&thread).1 as usize, 200 + 2_000 + calls_chars / 4, "an answered turn counts, call and results");
+    assert_eq!(measured(&thread).1, 800 + 8_000 + calls_chars, "an answered turn counts, call and results");
 }
 
 /// Why: #474, #3074.

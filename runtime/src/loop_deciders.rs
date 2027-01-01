@@ -415,7 +415,7 @@ pub(super) fn compacted(messages: &[Message], tokens: u32) -> crate::unproductiv
     let (sys_chars, prompt_chars) = measure_request_context(answered);
     crate::unproductive_compactions::Compacted {
         tokens,
-        answered_tokens: ((sys_chars + prompt_chars) / 4) as u32,
+        answered_chars: sys_chars + prompt_chars,
         unanswered_calls: unanswered.first().and_then(|m| m.tool_calls.as_deref()).unwrap_or_default(),
     }
 }

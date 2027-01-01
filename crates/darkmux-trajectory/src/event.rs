@@ -527,6 +527,7 @@ pub struct CompactionUnproductive {
     pub turn: u64,
     pub ts: u64,
     pub consecutive: u64,
+    /// The endpoint's count, or the estimate when that alone is at or over the trigger.
     pub tokens_after: u64,
     pub trigger_tokens: u64,
 }
@@ -604,6 +605,13 @@ impl Checkpoint {
     /// A record older than `would_conclude` only knows what it did, so a conclusion counts.
     pub fn judged_degenerate(&self) -> bool {
         self.would_conclude.unwrap_or(self.verdict == Verdict::Conclude)
+    }
+
+    /// Whether a ratio under [`crate::DEGENERATE_TAIL_RATIO`] was judged clean. Not the reverse: the
+    /// character fallback condemns at any ratio. `off` gives no verdict: #3766.
+    pub fn contradicts_its_ratio(&self) -> bool {
+        let judged_clean = self.policy.as_deref() != Some("off") && !self.judged_degenerate();
+        judged_clean && self.tail_ratio.is_some_and(|r| r < crate::DEGENERATE_TAIL_RATIO)
     }
 }
 
