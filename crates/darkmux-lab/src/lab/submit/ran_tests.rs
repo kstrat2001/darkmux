@@ -257,6 +257,27 @@ fn every_fact_of_the_engine_read_at_the_submit_says_so() {
 
 /// Why: #1257.
 #[test]
+fn a_typed_engine_that_is_not_the_one_the_run_recorded_is_refused() {
+    let b = bench();
+    let machine = b.machine(Some(b.provenance()));
+    let typed = |engine: &str, recorded: Value| {
+        let run = b.run("r", "darkmux:m1", served_on(recorded));
+        b.gather(&machine, &[run], &Stated { engine: Some(engine.into()), ..Default::default() })
+    };
+    for (engine, recorded, shown) in [("LM Studio", "tensorfold", "Tensorfold"), ("rec", "lmstudio", "LM Studio"), ("Tensorfold", "flint", "Flint"), ("--", "flint", "Flint")] {
+        let e = typed(engine, json!(recorded)).unwrap_err().to_string();
+        assert!(e.contains(&format!("r: --engine {engine} contradicts what the run recorded: {shown} served it")), "{e}");
+    }
+    for (engine, recorded) in [("lm-studio", "lmstudio"), ("Tensorfold", "tensorfold"), ("rec", "flint"), ("rec-mlx", "flint"), ("Flint", "flint")] {
+        let (built, _) = typed(engine, json!(recorded)).unwrap();
+        let run = &built.bundle["runs"][0];
+        assert_eq!((&run["stack"]["engine"], &run["stated"]), (&json!(engine), &json!(["engine"])), "the same engine, in the user's words");
+    }
+    assert!(typed("vLLM", Value::Null).is_ok(), "the run recorded none");
+}
+
+/// Why: #1257.
+#[test]
 fn what_the_user_typed_is_marked_and_what_the_run_recorded_cannot_be_typed() {
     let b = bench();
     let machine = b.machine(Some(b.provenance()));
@@ -265,7 +286,8 @@ fn what_the_user_typed_is_marked_and_what_the_run_recorded_cannot_be_typed() {
         m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         m
     };
-    let old = b.run("old", "darkmux:flint", flint(json!({ "darkmux": null, "hardware": null })));
+    let on_flint = served_on(json!("flint"))["ran_with"].clone();
+    let old = b.run("old", "darkmux:flint", flint(json!({ "darkmux": null, "hardware": null, "ran_with": on_flint })));
     let typed = Stated {
         engine: Some("rec".into()),
         engine_version: Some("0.9".into()),
@@ -427,7 +449,8 @@ fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
     }
 
     let b = bench();
-    let run = b.run("r", "studio:8080", json!({ "served_model": "sk-ant-x", "ran_with": with_tools() }));
+    let on_flint = served_on(json!("flint"))["ran_with"].clone();
+    let run = b.run("r", "studio:8080", json!({ "served_model": "sk-ant-x", "ran_with": on_flint }));
     let (built, _) = b.gather(&b.machine(None), &[run], &Stated { engine: Some("rec".into()), hardware: Some(darkmux_types::Hardware::SubmittingMachine), ..Default::default() }).unwrap();
     let run = &built.bundle["runs"][0];
     assert_eq!((&run["stack"]["model"], &run["stack"]["servedModel"], &run["servedModels"]), (&Value::Null, &Value::Null, &json!([null])));

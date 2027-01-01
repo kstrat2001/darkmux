@@ -1665,6 +1665,7 @@ pub(crate) enum LabCmd {
         commit: Option<String>,
         /// The engine, when it is not LM Studio (LM Studio is then not read).
         /// The bundle marks it, and each value below, as stated by you.
+        /// Refused when the run recorded another engine.
         #[arg(long)]
         engine: Option<String>,
         /// The engine's backend, with --engine.

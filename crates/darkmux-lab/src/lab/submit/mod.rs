@@ -1495,6 +1495,33 @@ fn refuse_stated_version(stated: &Stated) -> Result<()> {
     Ok(())
 }
 
+/// Why: #1257. No run records its engine's version or its model's quantization, so there is none to hold them to.
+fn refuse_stated_engine(inputs: &[Input], stated: &Stated) -> Result<()> {
+    let Some(typed) = &stated.engine else { return Ok(()) };
+    let other = inputs.iter().filter_map(|i| Some((i, i.engine()?))).filter(|(_, recorded)| !names_engine(typed, *recorded));
+    let refused: Vec<String> = other
+        .map(|(i, recorded)| {
+            format!("{}: --engine {typed} contradicts what the run recorded: {} served it. Drop --engine, or submit this run apart", i.run_id, recorded.display())
+        })
+        .collect();
+    if !refused.is_empty() {
+        bail!("not submitted:\n  {}", refused.join("\n  "));
+    }
+    Ok(())
+}
+
+/// Whatever its case and punctuation. Flint is the model `rec-mlx serve` runs, and goes by both names.
+fn names_engine(typed: &str, engine: darkmux_types::ManagedBackend) -> bool {
+    use darkmux_types::ManagedBackend::{Flint, Lmstudio, Tensorfold};
+    let plain: String = typed.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let names: &[&str] = match engine {
+        Lmstudio => &["lmstudio", "lms"],
+        Tensorfold => &["tensorfold"],
+        Flint => &["flint", "rec", "recmlx"],
+    };
+    names.contains(&plain.as_str())
+}
+
 fn recorded_build(manifest: &Value) -> Option<darkmux_types::BuildInfo> {
     serde_json::from_value(manifest.get("darkmux")?.clone()).ok()
 }
@@ -1640,6 +1667,7 @@ impl Machine {
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
         refuse_stated_version(stated)?;
+        refuse_stated_engine(inputs, stated)?;
         let mut served = Vec::new();
         let mut refused = Vec::new();
         for input in inputs {
