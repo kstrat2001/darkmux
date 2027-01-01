@@ -47,10 +47,24 @@ pub type DispatchJob<T> = Box<dyn FnOnce() -> JobOutcome<T> + Send>;
 
 type ResultsSink<T> = Mutex<Vec<(usize, JobOutcome<T>)>>;
 
-/// Where a track reports outcomes, and (#3195) each job that waits for a slot, told once.
+/// Where a track reports outcomes, and what it asks about its jobs.
 struct TrackOut<'a, T> {
     results: &'a ResultsSink<T>,
-    on_queued: &'a (dyn Fn(usize) + Sync),
+    hooks: JobHooks<'a>,
+}
+
+/// What the caller of [`run_bounded`] is told and asked about each job, by index.
+#[derive(Clone, Copy)]
+pub(crate) struct JobHooks<'a> {
+    /// (#3195) Hears each job that waits for a slot, once.
+    pub(crate) on_queued: &'a (dyn Fn(usize) + Sync),
+    /// The abort that ends this job before its model loads. Why: #4039.
+    pub(crate) stopped: &'a (dyn Fn(usize) -> Option<&'static str> + Sync),
+}
+
+impl JobHooks<'_> {
+    #[cfg(test)]
+    pub(crate) const NONE: JobHooks<'static> = JobHooks { on_queued: &|_| {}, stopped: &|_| None };
 }
 
 /// Workers inherit the spawning thread's step and its name, so the env-read audit can attribute their reads.
@@ -135,7 +149,7 @@ pub fn lms_host_factory() -> Box<dyn ModelHost> {
 }
 
 /// Runs `jobs` on interleaved tracks, one per seat class (#2394). Results come back in completion order,
-/// tagged by `index`; (#3195) `on_queued` hears each job that waits, once.
+/// tagged by `index`.
 pub(crate) fn run_bounded<T: Send + 'static>(
     jobs: Vec<QueuedJob<T>>,
     facts: &Facts,
@@ -143,7 +157,7 @@ pub(crate) fn run_bounded<T: Send + 'static>(
     dispatch_free_cap: usize,
     host_factory: &(dyn Fn() -> Box<dyn ModelHost> + Sync),
     room: Option<&crate::lms_room::ServerRoom<'_>>,
-    on_queued: &(dyn Fn(usize) + Sync),
+    hooks: JobHooks<'_>,
 ) -> Result<Vec<(usize, JobOutcome<T>)>> {
     // Each local placement's seat gets a job-unique suffix so identical placements stay distinguishable;
     // `seat` never bears on the planner's decisions (#1230).
@@ -178,7 +192,7 @@ pub(crate) fn run_bounded<T: Send + 'static>(
     let schedule = schedule_waves(&placements, facts, est, host_factory, room)?;
 
     let results: ResultsSink<T> = Mutex::new(Vec::new());
-    let out = TrackOut { results: &results, on_queued };
+    let out = TrackOut { results: &results, hooks };
     let out = &out;
 
     std::thread::scope(|scope| {
@@ -290,10 +304,14 @@ fn run_local_waves<T: Send + 'static>(
     }
     // (#3195) Every remaining job waits for its wave's model: report each once, before any wave loads.
     for (index, _) in by_seat.values() {
-        (out.on_queued)(*index);
+        (out.hooks.on_queued)(*index);
     }
-    let out = &TrackOut { results: out.results, on_queued: &|_| {} };
+    let out = &TrackOut { results: out.results, hooks: JobHooks { on_queued: &|_| {}, ..out.hooks } };
     for wave in &schedule.waves {
+        let wave = &still_wanted(wave, &mut by_seat, out);
+        if wave.is_empty() {
+            continue;
+        }
         if let Err(e) = ensure_wave_loaded(wave, est, host.as_mut(), &lease_guard, utility_binding, room) {
             for placement in wave {
                 if let Some((index, _job)) = by_seat.remove(&placement.seat) {
@@ -323,6 +341,22 @@ fn run_local_waves<T: Send + 'static>(
             }
         });
     }
+}
+
+/// The wave without the jobs an abort already ended, whose models no one else may want. Why: #4039.
+fn still_wanted<T>(wave: &[Placement], by_seat: &mut HashMap<String, (usize, DispatchJob<T>)>, out: &TrackOut<'_, T>) -> Vec<Placement> {
+    let mut wanted = Vec::with_capacity(wave.len());
+    for placement in wave {
+        let stop = by_seat.get(&placement.seat).and_then(|(index, _)| (out.hooks.stopped)(*index).map(|stop| (*index, stop)));
+        let Some((index, stop)) = stop else {
+            wanted.push(placement.clone());
+            continue;
+        };
+        by_seat.remove(&placement.seat);
+        let refused = anyhow!("interrupted by `{stop}`: the step's model was not loaded");
+        out.results.lock().expect("results mutex poisoned").push((index, Err(refused)));
+    }
+    wanted
 }
 
 /// (#2772) `env > config.json > declared PARALLEL`; an identifier missing from `residents` caps at 1.
@@ -831,7 +865,7 @@ fn run_capped_batches<T: Send + 'static>(
     // (#3195) Every job past the first batch waits for a slot: say so
     // now, before any of them runs.
     for (index, _) in capped_jobs.iter().skip(width) {
-        (out.on_queued)(*index);
+        (out.hooks.on_queued)(*index);
     }
     let results = out.results;
     for batch in capped_jobs.chunks_mut(width) {
@@ -934,7 +968,7 @@ mod tests {
         dispatch_free_cap: usize,
         host_factory: &(dyn Fn() -> Box<dyn ModelHost> + Sync),
     ) -> Result<Vec<(usize, JobOutcome<T>)>> {
-        super::run_bounded(jobs, facts, est, dispatch_free_cap, host_factory, Some(&crate::lms_room::ServerRoom::without_machine()), &|_| {})
+        super::run_bounded(jobs, facts, est, dispatch_free_cap, host_factory, Some(&crate::lms_room::ServerRoom::without_machine()), JobHooks::NONE)
     }
 
     /// [`super::ensure_wave_loaded`] in its host's room: a double's loads
@@ -2691,7 +2725,7 @@ mod tests {
             ran_before_told.fetch_max(marker.load(Ordering::SeqCst), Ordering::SeqCst);
             told.lock().unwrap().push(i);
         };
-        let results = super::run_bounded(jobs, &facts, &est, 4, &mock_host_factory, Some(&crate::lms_room::ServerRoom::without_machine()), &on_queued).expect("planned");
+        let results = super::run_bounded(jobs, &facts, &est, 4, &mock_host_factory, Some(&crate::lms_room::ServerRoom::without_machine()), JobHooks { on_queued: &on_queued, ..JobHooks::NONE }).expect("planned");
         assert_eq!(results.len(), 5);
         let mut told = told.into_inner().unwrap();
         told.sort_unstable();
@@ -2949,38 +2983,59 @@ mod tests {
         );
     }
 
+    struct RecHost {
+        inner: MockHost,
+        unloads: Arc<Mutex<Vec<String>>>,
+    }
+    impl ModelHost for RecHost {
+        fn list_resident(&mut self) -> Result<Vec<darkmux_gestalt::ResidentFact>, darkmux_gestalt::HostError> {
+            self.inner.list_resident()
+        }
+        fn list_catalog(&mut self) -> Result<Vec<darkmux_gestalt::CatalogFact>, darkmux_gestalt::HostError> {
+            self.inner.list_catalog()
+        }
+        fn load(
+            &mut self,
+            model_key: &str,
+            identifier: &str,
+            min_ctx: u32,
+            deadline: Deadline,
+        ) -> Result<darkmux_gestalt::LoadReport, darkmux_gestalt::HostError> {
+            self.inner.load(model_key, identifier, min_ctx, deadline)
+        }
+        fn unload(
+            &mut self,
+            target: &darkmux_gestalt::OwnedTarget,
+            deadline: Deadline,
+        ) -> Result<(), darkmux_gestalt::HostError> {
+            self.unloads.lock().unwrap().push(target.identifier().to_string());
+            self.inner.unload(target, deadline)
+        }
+    }
+    /// Why: #4039.
+    #[serial_test::serial]
+    #[test]
+    fn a_wave_whose_every_step_was_stopped_changes_nothing_on_the_host() {
+        let _env = LeaseTestEnv::new();
+        let est = FixedEstimator(BTreeMap::from([("m".to_string(), 1_000u64)]));
+        let unloads = Arc::new(Mutex::new(Vec::new()));
+        let factory = {
+            let unloads = unloads.clone();
+            move || -> Box<dyn ModelHost> {
+                Box::new(RecHost { inner: MockHost::new().resident("darkmux:orphan", "orphan", 32_000, Some(1_000)), unloads: unloads.clone() })
+            }
+        };
+        let ran = Arc::new(AtomicU32::new(0));
+        let jobs = vec![QueuedJob { index: 0, seat: SeatClaim::LocalModel(placement("m", 8_000)), job: ok_job(0, ran.clone()) }];
+        let hooks = JobHooks { stopped: &|_| Some("a stop"), ..JobHooks::NONE };
+        let results = super::run_bounded(jobs, &Facts::default(), &est, 4, &factory, Some(&crate::lms_room::ServerRoom::without_machine()), hooks).unwrap();
+        assert_eq!(results[0].1.as_ref().unwrap_err().to_string(), "interrupted by `a stop`: the step's model was not loaded");
+        assert_eq!((unloads.lock().unwrap().clone(), ran.load(Ordering::SeqCst)), (Vec::<String>::new(), 0));
+    }
+
     #[serial_test::serial]
     #[test]
     fn run_bounded_threads_the_utility_binding_to_the_reconcile() {
-        struct RecHost {
-            inner: MockHost,
-            unloads: Arc<Mutex<Vec<String>>>,
-        }
-        impl ModelHost for RecHost {
-            fn list_resident(&mut self) -> Result<Vec<darkmux_gestalt::ResidentFact>, darkmux_gestalt::HostError> {
-                self.inner.list_resident()
-            }
-            fn list_catalog(&mut self) -> Result<Vec<darkmux_gestalt::CatalogFact>, darkmux_gestalt::HostError> {
-                self.inner.list_catalog()
-            }
-            fn load(
-                &mut self,
-                model_key: &str,
-                identifier: &str,
-                min_ctx: u32,
-                deadline: Deadline,
-            ) -> Result<darkmux_gestalt::LoadReport, darkmux_gestalt::HostError> {
-                self.inner.load(model_key, identifier, min_ctx, deadline)
-            }
-            fn unload(
-                &mut self,
-                target: &darkmux_gestalt::OwnedTarget,
-                deadline: Deadline,
-            ) -> Result<(), darkmux_gestalt::HostError> {
-                self.unloads.lock().unwrap().push(target.identifier().to_string());
-                self.inner.unload(target, deadline)
-            }
-        }
         let _env = LeaseTestEnv::new();
         unsafe { std::env::remove_var("DARKMUX_LOCAL_DISPATCH_CONCURRENCY") };
         let est = FixedEstimator(BTreeMap::from([("m".to_string(), 1_000u64)]));
@@ -3139,7 +3194,7 @@ mod tests {
             ran_before_told.fetch_max(high_water.load(Ordering::SeqCst), Ordering::SeqCst);
             told.lock().unwrap().push(i);
         };
-        let results = super::run_bounded(jobs, &Facts::default(), &FixedEstimator::default(), 1, &mock_host_factory, None, &on_queued).expect("planned");
+        let results = super::run_bounded(jobs, &Facts::default(), &FixedEstimator::default(), 1, &mock_host_factory, None, JobHooks { on_queued: &on_queued, ..JobHooks::NONE }).expect("planned");
         assert_eq!(results.len(), 8);
         let mut told = told.into_inner().unwrap();
         told.sort_unstable();

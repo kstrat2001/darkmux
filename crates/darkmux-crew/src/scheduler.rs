@@ -353,12 +353,17 @@ fn step_inputs(
     inputs
 }
 
-/// What the steps of a wave work for, each once; a step with no Task still ends with its mission.
+/// What a step works for; a step with no Task still ends with its mission.
+fn step_works_for(step: &Step, tasks: &BTreeMap<String, Task>) -> crate::step_stop::WorksFor {
+    let of_task = |t: &Task| crate::step_stop::WorksFor { phase_id: t.phase_id.clone(), needs: needed_phases(t, tasks) };
+    tasks.get(&step.task_id).map(of_task).unwrap_or_default()
+}
+
+/// What the steps of a wave work for, each once.
 fn wave_works_for(ready_ids: &[String], steps: &BTreeMap<String, Step>, tasks: &BTreeMap<String, Task>) -> Vec<crate::step_stop::WorksFor> {
     let mut works_for = Vec::new();
     for step in ready_ids.iter().filter_map(|id| steps.get(id)) {
-        let of_task = |t: &Task| crate::step_stop::WorksFor { phase_id: t.phase_id.clone(), needs: needed_phases(t, tasks) };
-        let one = tasks.get(&step.task_id).map(of_task).unwrap_or_default();
+        let one = step_works_for(step, tasks);
         if !works_for.contains(&one) {
             works_for.push(one);
         }
@@ -680,6 +685,8 @@ pub fn run_step_graph(
         // no terminal: a panic (#1452) or a refused or failed wave load (#1877).
         let mut applied: HashSet<usize> = HashSet::new();
         let works_for = wave_works_for(&ready_ids, steps, tasks);
+        let of_each: Vec<crate::step_stop::WorksFor> = ready_ids.iter().map(|id| step_works_for(&steps[id], tasks)).collect();
+        let stopped = move |index: usize| crate::step_stop::aborted_for(run.mission_id(), &of_each[index].phase_id, &of_each[index].needs);
         let results = std::thread::scope(|scope| {
             // (#2632) Named so the env-read audit attributes this thread's reads.
             let worker = crate::concurrent_dispatch::spawn_scoped_named(scope, move || {
@@ -692,7 +699,7 @@ pub fn run_step_graph(
                     host_factory,
                     // (#3514) Planned against this machine only when the host's loads take its memory.
                     None,
-                    &on_queued,
+                    crate::concurrent_dispatch::JobHooks { on_queued: &on_queued, stopped: &stopped },
                 ))
             });
             for sig in rx.iter() {
@@ -4776,13 +4783,13 @@ mod tests {
     fn an_abort_that_stops_one_step_of_a_wave_leaves_the_other_its_model() {
         let _state = darkmux_types::test_isolation::IsolatedState::new();
         let loads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let config = json!({ "model": "map-model", "user_template": "check {item}", "n_ctx": 8000, "collection": ["x"] });
+        let config = |model: &str| json!({ "model": model, "user_template": "check {item}", "n_ctx": 8000, "collection": ["x"] });
         let (mut needed, mut done) = task_and_step("needed", &[]);
         (needed.phase_id, done.status, done.output) = ("earlier".to_string(), NodeStatus::Complete, Some("x".to_string()));
         let (tasks, mut steps) = graph(vec![
             (needed, done),
-            kinded_step("needs", "dispatch.map", config.clone(), &["needed"]),
-            kinded_step("other", "dispatch.map", config, &[]),
+            kinded_step("needs", "dispatch.map", config("only-its-model"), &["needed"]),
+            kinded_step("other", "dispatch.map", config("map-model"), &[]),
         ]);
         let loads_for_factory = loads.clone();
         let factory = move || -> Box<dyn ModelHost> {
@@ -4793,7 +4800,7 @@ mod tests {
             Ok(crate::single_shot::SingleShotReply { content: "fine".into(), model: None, counts: Default::default(), finish_reason: None })
         });
         let facts = Facts { budget: darkmux_gestalt::Budget { max_darkmux_bytes: Some(20_000_000_000) }, ..Default::default() };
-        let est = FixedEstimator(BTreeMap::from([("map-model".to_string(), 5_000_000_000)]));
+        let est = FixedEstimator(BTreeMap::from(["map-model", "only-its-model"].map(|m| (m.to_string(), 5_000_000_000))));
         run_step_graph(&crate::test_run(), &mut steps, &tasks, &StepKindRegistry::with_builtins(), &facts, &est, &factory,
             &mut |_r| {}, &mut |_s| {}, None, Some(answer), &[]).unwrap();
         assert_eq!(*loads.lock().unwrap(), ["map-model"]);
@@ -4801,6 +4808,7 @@ mod tests {
         assert_eq!(ended("other-step").0, NodeStatus::Complete, "{:?}", ended("other-step"));
         assert_eq!(ended("needs-step").0, NodeStatus::Abandoned, "{:?}", ended("needs-step"));
         assert_eq!(ended("needs-step").1, Some("darkmux mission abort --phase"));
+        assert!(ended("needs-step").2.unwrap().contains("the step's model was not loaded"), "{:?}", ended("needs-step"));
     }
 
     /// (#3514) Planned against this machine, this wave would be `wont_fit` on a small CI runner.
