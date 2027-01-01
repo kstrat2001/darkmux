@@ -253,6 +253,19 @@ jobs:
         if: needs.changes.outputs.tests != 'false'
         run: cargo nextest run --workspace --profile ci
 
+      # Why: #3804. The run above rewrote every binding (a workspace build turns `ts-export` on), so this only reads git.
+      - name: Generated TS bindings match the Rust types
+        if: needs.changes.outputs.tests != 'false'
+        run: |
+          stale=$(git status --porcelain -- ui/src/types/generated)
+          if [ -n "$stale" ]; then
+            git diff -- ui/src/types/generated
+            echo "::error::ui/src/types/generated is stale. Run 'bun run types:regen' in ui/ and commit these files:"
+            echo "$stale"
+            exit 1
+          fi
+          echo "generated bindings match the Rust types"
+
       # Why: #3989. One at a time: the fork-limit case counts every process of
       # this user. `--workspace` reuses the build above; `-p` would rebuild.
       - name: Seatbelt sandbox tests (ignored elsewhere)
