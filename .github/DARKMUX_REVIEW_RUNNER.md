@@ -26,19 +26,23 @@ lives on the runner's own `~/.darkmux/config.json` `role_profiles` map (see
 below), not a per-run flag.
 
 (or the **Run workflow** button under Actions → *darkmux self-review*). The job
-reads the PR **diff** plus its **title and description** via the GitHub API —
-all data, never checked out or executed — and dispatches them to `darkmux
+reads the PR **diff** plus its **title and description** via the GitHub API
+and passes them to `darkmux
 mission launch review`, which plans each enabled rule against the diff
 (`plan.sites`) and dispatches one `dispatch.unit` reviewer task per planned site,
-then gates and delivers any findings (`create-mods`/`deliver`) in the
-sandboxed, network-isolated internal runtime. The pipeline's
-own GitHub file source (used when a `reviewer` dispatch wants to see more of a
-changed file than the diff shows) also reads file contents via the API as
-data, never executed — same trust class as the diff. (The title + description
+then gates and delivers any findings (`create-mods`/`deliver`).
+
+**The PR's code does land on this machine.** So that a reviewer can read more of
+a changed file than the diff shows, darkmux clones the repository and checks out
+the PR's head commit into its own workspace, read-only. darkmux never runs that
+code itself: the job refuses to start if the runner's `review` mission config
+sets a `test_command`, which is what would run it. The `reviewer` role does have
+the `exec` tool, so a command the model chooses can run on that checkout, inside
+the sandbox `runtime.sandbox` names. (The title + description
 give the review its stated intent, so it assesses the diff against
 its purpose instead of flagging the bug a fix removes — #1053.) The findings
-post back as native inline review comments. The only checkout is of trusted
-`main` (the review tooling), not the PR.
+post back as native inline review comments. The workflow's own
+checkout (the review tooling) is of trusted `main`, never the PR.
 
 If you later want it to feel automatic without reopening the public-trigger
 surface, add an `issue_comment` trigger gated on
