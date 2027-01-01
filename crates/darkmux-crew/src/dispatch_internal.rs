@@ -6134,6 +6134,17 @@ struct LaunchedContainer {
 }
 
 /// Spawned async so the trajectory tailer runs alongside and emits records mid-dispatch (#231).
+/// Only a lab run asks the engine, and only for a model it serves here. Why: #1257.
+fn lab_windows(
+    opts: &DispatchOpts,
+    run: &ContainerRun,
+    compaction: &crate::dispatch::CompactionDispatchArgs,
+    local_compactor: bool,
+) -> Vec<crate::dispatch_record::ModelWindow> {
+    let asks_engine = opts.lab_inputs.is_some() && (run.leased_job.is_some() || local_compactor);
+    crate::dispatch_record::windows(&run.model, compaction, &resident_windows(asks_engine))
+}
+
 fn launch_container(
     opts: &DispatchOpts,
     execution: &ExecutionId,
@@ -6152,8 +6163,7 @@ fn launch_container(
     let local_compactor = compaction.compactor_model.as_deref().filter(|_| unmanaged_compactor.is_none());
     crate::lms_room::hold_dispatch_models(&run.lease, run.leased_job.as_deref(), local_compactor)?;
     drop(compactor_hold);
-    let asks_engine = opts.lab_inputs.is_some() && (run.leased_job.is_some() || local_compactor.is_some());
-    let windows = crate::dispatch_record::windows(&run.model, &compaction, &resident_windows(asks_engine));
+    let windows = lab_windows(opts, run, &compaction, local_compactor.is_some());
 
     // (#703) Best effort: if create fails, docker creates the mount source and the run is uncached.
     let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref());

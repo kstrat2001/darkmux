@@ -558,6 +558,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "stack": with_reply_cap(stack.to_json(), manifest),
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
+        ran::NETWORK: ran::network_from(manifest),
         ran::GRADER: manifest.pointer("/verify/grade/grader_sha256"),
     })
 }
@@ -956,7 +957,6 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     refuse_repeats(runs)?;
     let inputs = read_runs(runs, flows_dir)?;
     let source = one_fixture(&inputs)?;
-    refuse_stated_version(&inputs, stated)?;
     let served = machine.served_all(&inputs, stated)?;
     let Bundled { runs: mut bundled, mut notes, starts } = bundle_all(machine, &inputs, &served, stated, progress)?;
     let (repo, commit_sha, fixture_manifest) = fixture_at(&source, &starts, stated.commit.as_deref())?;
@@ -965,15 +965,8 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     name_eval_workloads(&mut bundled, &workloads);
     notes.extend(share_criteria(&mut bundled, &inputs, &workloads));
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
-    let (left_out, counted) = unshared::count(&machine.ledger, flows_dir, &inputs);
     let mut bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
-    if bundle["formatVersion"] == ran::RAN_SINCE {
-        bundle[unshared::UNSHARED] = left_out;
-        notes.extend(counted);
-    } else {
-        // Why: #3395. An older format has no place for it, so it is for the submitter to read.
-        notes.extend(counted.into_iter().map(|n| format!("{n}; the bundle does not say so")));
-    }
+    notes.extend(unshared::add(&mut bundle, unshared::count(&machine.ledger, flows_dir, &inputs)));
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
@@ -1558,6 +1551,7 @@ impl Machine {
     }
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
+        refuse_stated_version(inputs, stated)?;
         let mut served = Vec::new();
         let mut refused = Vec::new();
         for input in inputs {

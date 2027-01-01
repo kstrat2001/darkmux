@@ -212,3 +212,15 @@ fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
     assert_eq!(run["stack"]["servedModel"], Value::Null, "one name for it would be a guess");
     assert!(built.notes[0].contains("MORE THAN ONE MODEL answered this run: m1, other"), "{}", built.notes[0]);
 }
+
+/// Why: #3312.
+#[test]
+fn what_the_sandbox_could_reach_is_the_runs_own_record() {
+    for (recorded, sent) in [(json!("open"), json!("open")), (json!("model-endpoint"), json!("model-endpoint")), (json!("lan"), Value::Null), (Value::Null, Value::Null)] {
+        assert_eq!(network_from(&json!({ "isolation": { "network": recorded } })), sent);
+    }
+    let b = bench();
+    let run = b.run("r", "darkmux:m1", json!({ "ran_with": with_tools() }));
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
+    assert!(built.bundle["runs"][0].get("network").is_some_and(Value::is_null), "said to be not recorded, never left out");
+}

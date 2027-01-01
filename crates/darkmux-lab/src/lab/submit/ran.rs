@@ -14,11 +14,15 @@ pub(super) const ENDING: &str = "ending";
 pub(super) const GRADER: &str = "graderSha256";
 /// (#3397) Every model the replies named: `stack.servedModel` can say one only.
 pub(super) const SERVED_MODELS: &str = "servedModels";
+/// (#3312) What the run's sandbox could reach.
+pub(super) const NETWORK: &str = "network";
 /// The keys whose value the user typed.
 pub(super) const STATED: &str = "stated";
 pub(super) const MACHINE_ID: &str = "machineId";
 /// Every run carries each of them from format 10 on.
-const RUN_KEYS: [&str; 5] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED];
+const RUN_KEYS: [&str; 6] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED, NETWORK];
+/// What `isolation.network` may say.
+const REACHES: [&str; 2] = ["model-endpoint", "open"];
 const MAX_MODEL: usize = 200;
 const MAX_ARGS: usize = 64;
 const MAX_ARG: usize = 200;
@@ -47,6 +51,12 @@ pub fn ran_with_from(manifest: &Value, names: &[String], why: &mut Vec<String>) 
         "systemSha256": ran.system_sha256,
         "role": ran.role.as_ref().map(|r| role_json(r, why)),
     })
+}
+
+/// `null` for a run that did not record it, and for a word this darkmux does not know.
+pub(super) fn network_from(manifest: &Value) -> Value {
+    let said = manifest.pointer("/isolation/network").and_then(Value::as_str);
+    json!(said.filter(|w| REACHES.contains(w)))
 }
 
 /// `null` when the run is an older one that just stopped: it recorded no more than that.

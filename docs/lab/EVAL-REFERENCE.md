@@ -230,8 +230,8 @@ One that names tests is not graded when the suite ends red but its report names 
 `after` hook, for example): the report then cannot say which test failed.
 
 `lab submit` shares the criteria (bundle format 6), and the evals site shows which a run missed, each linked
-to its anchor at the eval's commit. The site cannot say "not graded" yet, so it shows such a criterion as
-missed, and `lab submit` says which.
+to its anchor at the eval's commit. A criterion that was not graded is sent as that (format 9), never as missed,
+and `lab submit` says which.
 
 A criteria list the grader cannot grade (an undeclared or ungraded criterion, an id used twice, an anchor not in
 its file exactly once) is refused before any model loads, naming every problem, and again when a run is
@@ -260,13 +260,17 @@ grade could not be shown to be this run's:
   `fixture.workload_sha256`). The grader is part of the workload, so a grade by a changed one is not this
   run's. When you fix a grader, that is a new version of the eval: commit it, raise its version and run it
   again. To record a grade by the run's own grader, check the eval out at the run's commit in a folder of its
-  own and pass that folder with `--fixture`.
+  own and pass that folder with `--fixture`. An eval's author who wants the changed grader's verdict on record
+  adds `--regrade "<why>"`: the manifest keeps the reason (`verify.grade.regraded_because`), and `lab submit`
+  refuses the run until its own grader records a verdict again.
 - **The run recorded no placement for its tests** (a run from before darkmux 5.11). No grade recorded now
   could be shown to have run where its tests did, so `lab submit` would refuse it.
 - **The current `runtime.sandbox` and `runtime.tests_on_host` would grade somewhere else** than where the
   run's tests ran.
 - **Under Docker, the image no longer has the runtime versions** the run measured in it.
 - **The runtimes darkmux supplies for the workload are no longer the ones the run recorded.**
+
+Every recorded grade carries `verify.grade.grader_sha256`, the SHA-256 of the eval document that graded.
 
 A plain `lab grade` still grades such a run and shows the result, with one exception: when darkmux itself
 would now run the suite on another build of a runtime than the run did, it refuses too. Regrade with the
@@ -305,6 +309,27 @@ itself is `fixture.workload_sha256`. A run started by an older darkmux has no `e
   `roles/`, `builtin` for darkmux's compiled-in role;
 - the SHA-256 of the role's `.json`, its `.md` and the preamble (as the release ships it), next to the
   SHA-256 of the assembled prompt.
+
+**What it ran with.** Written once, when the run ends, and read by `lab submit` instead of today's profile,
+config or machine:
+
+- `ran_with.models`: each model with the context window it was really served with, and where that came from;
+- `ran_with.limits`: every limit with its value and where it was set (the `bounds` of `dispatch.start`);
+- `ran_with.request`: the reply cap, temperature, effort and timeout as the requests carried them;
+- `ran_with.compaction` and `ran_with.engine_args` (a server darkmux started itself);
+- `ran_with.system_sha256` and `ran_with.role`: hashes of the whole system prompt and of the role's files;
+- `hardware`: chip, RAM, cores, the Mac's model, and `machine_id`, a one-way hash of its hardware id;
+- `killed_by`: what darkmux ended the run for, when it did.
+
+**How it ended.** `lab submit` reads one classification of every ending:
+
+| What ended the run | Shared? |
+|---|---|
+| The model stopped by itself | Yes, with its grade. |
+| The model broke it: malformed, refused or empty tool calls, an unbroken loop, a reply with no end, the sandbox's memory limit | Yes, as a fail, with the reason. |
+| A limit the run was given: turns, total tokens, number of compactions | Yes, as a fail, with the reason. |
+| Anything else darkmux knows: an error from the model server, a server that went silent, a stop by you, a compaction that made no room | No. The refusal names the cause. |
+| An ending this darkmux does not know | No. It is never guessed. |
 
 **Telemetry.** The internal runtime and dispatch emit it as `category=telemetry` flow records on the flow
 stream, with no flag and no sidecar file (#557). Sources include `lms`, `host`, `tokens`, `context`,
@@ -346,9 +371,8 @@ The limits of this check:
   run's own records.
 - File modes are not hashed.
 - A limit on turns, tokens or time that was set through the environment or the config
-  (`DARKMUX_RUNTIME_MAX_TURNS`, `runtime.max_turns`) is not checked, so a run it cut short can be shared. The
-  `bounds` block of the run's `dispatch.start` flow record shows each limit and where it was set; a run whose role
-  has no tools has no such block.
+  (`DARKMUX_RUNTIME_MAX_TURNS`, `runtime.max_turns`) is not refused. Format 10 sends each limit with its value
+  and where it was set.
 - An eval that uses git submodules cannot be shared: their files are not in its commit.
 - A run regraded by another version of its grader before darkmux refused that shows only when the two versions
   declare different criteria. With the same criterion ids it cannot be told from the run's own grade.
@@ -369,12 +393,39 @@ that carries what its runs recorded, so its `formatVersion` depends on them:
 - **Format 8**: any run recorded where its work ran. Every run since darkmux 5.11 records its sandbox and
   tests; runtime versions are recorded since 5.14.
 
-Each run of a format 7 or 8 bundle also names the model the endpoint said answered (so an alias such as a
+- **Format 9**: a criterion was not graded.
+- **Format 10**: a run recorded [what it ran with](#what-each-run-ran-with-format-10), was broken by the model or
+  by a limit, was answered by more than one model, or did not record its machine. Every run from a darkmux that
+  records these is format 10, so a site that reads formats up to 9 refuses it.
+
+Each run of a format 7 or later bundle also names the model the endpoint said answered (so an alias such as a
 model family name resolves to the exact version) and the `reasoning_effort` the dispatch actually sent, or
 null for either when there is none to name. Only a call to a role with no tools sends a
 `reasoning_effort`; the sandboxed runtime never does.
 
 The bundle never carries the endpoint's URL or host.
+
+### What each run ran with: format 10
+
+Every run of a format 10 bundle carries each of these keys, null when the run did not record it.
+
+| Key | Value |
+|---|---|
+| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engineArgs`, `systemSha256`, `role`. |
+| `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model` or `limit`, and `passed` is false. |
+| `graderSha256` | The SHA-256 of the eval document that graded. |
+| `servedModels` | Every model the replies named. With more than one, `stack.servedModel` is null. |
+| `stated` | The keys whose value the submitter typed: `darkmuxVersion`, `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
+| `network` | `model-endpoint` when the run's sandbox could reach nothing but the model's endpoint and itself, `open` when nothing held it to that. |
+| `stack.machineId` | The one-way hash of the machine's hardware id. `stack.chip` may be null from this format on. |
+
+The bundle itself carries `unshared`, null when it could not be counted: for each setup in the bundle, how many
+more runs of the same setup and eval content this machine has that were not shared, as `passed`, `failed` and
+`refused`, with `reportedBy: "submitter"`. Two runs are of one setup when their model, context window, reply cap
+and effort do not differ; a value one of them did not record is no difference. A run that ended before darkmux
+wrote a manifest is matched by its workload and profile names. `listed` holds each such run's key (the SHA-256
+of its id) and outcome, at most 200, so the site can leave out the ones it has. A run's folder gets a
+`shared.json` once a site took it; runs shared before darkmux wrote that file count as not shared.
 
 ### Hardware
 

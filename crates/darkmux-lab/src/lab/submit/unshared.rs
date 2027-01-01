@@ -171,6 +171,15 @@ pub(super) fn count(ledger: &Ledger, flows_dir: &Path, inputs: &[Input]) -> (Val
     (json!({ "reportedBy": "submitter", "setups": groups.iter().map(Group::json).collect::<Vec<_>>() }), notes)
 }
 
+/// An older format has no place for the count, so there it is for the submitter to read only.
+pub(super) fn add(bundle: &mut Value, (left_out, counted): (Value, Vec<String>)) -> Vec<String> {
+    if bundle["formatVersion"] != ran::RAN_SINCE {
+        return counted.into_iter().map(|n| format!("{n}; the bundle does not say so")).collect();
+    }
+    bundle[UNSHARED] = left_out;
+    counted
+}
+
 fn groups_of(inputs: &[Input]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     for input in inputs {

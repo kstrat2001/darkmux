@@ -67,7 +67,7 @@ fn only_the_same_setup_and_eval_content_counts() {
         std::fs::create_dir(&dir).unwrap();
         life(&dir, status, started);
     }
-    let built = gathered(&b, &[shared.clone()]);
+    let built = gathered(&b, std::slice::from_ref(&shared));
     assert_eq!(counts(&built, 0), [1, 0, 0], "an effort only one of them recorded is no difference: {:?}", built.notes);
 
     let strong = b.run("b", "darkmux:m1", with(json!({ "ran_with": { "request": { "max_tokens": 4096, "reasoning_effort": "low" } } })));
@@ -81,11 +81,11 @@ fn a_run_the_site_took_is_not_left_out() {
     let shared = b.run("a", "darkmux:m1", NEW());
     let before = b.run("b", "darkmux:m1", NEW());
     let elsewhere = b.run("c", "darkmux:m1", NEW());
-    assert_eq!(mark_shared(&[before.clone()], DEFAULT_SITE, 0), Vec::<String>::new());
+    assert_eq!(mark_shared(std::slice::from_ref(&before), DEFAULT_SITE, 0), Vec::<String>::new());
     assert!(mark_shared(&[elsewhere], "https://preview.example.com", 0).is_empty());
-    let built = gathered(&b, &[shared.clone()]);
+    let built = gathered(&b, std::slice::from_ref(&shared));
     assert_eq!(counts(&built, 0), [1, 0, 0], "only the one another site has");
-    mark_shared(&[before.clone()], "https://preview.example.com", 0);
+    mark_shared(std::slice::from_ref(&before), "https://preview.example.com", 0);
     let marks: Value = serde_json::from_slice(&std::fs::read(Path::new(&before).join("shared.json")).unwrap()).unwrap();
     assert_eq!(marks["sites"].as_object().unwrap().len(), 2, "{marks}");
     let gone = mark_shared(&["/no/such/run".into()], DEFAULT_SITE, 0);

@@ -63,15 +63,13 @@ impl Ending {
         if let Some(killed) = f.killed_by {
             return Self::killed(killed);
         }
-        let result = f.result.as_deref().unwrap_or_default();
-        if f.status == Some(LifecycleStatus::Interrupted) || result == darkmux_trajectory::RESULT_INTERRUPTED {
+        if f.was_stopped() {
             return Self::Infrastructure("it was stopped before it ended (a signal, or `darkmux` itself was)".into());
         }
-        match result {
-            "stop" if f.ok => Self::Finished,
-            "error" => Self::Infrastructure(f.error.clone().unwrap_or_else(|| "the dispatch failed and left no message".into())),
+        match f.result.as_deref().unwrap_or_default() {
             // A run from before the runtime recorded its end, or a single call, says only whether it completed.
-            "" if f.ok => Self::Finished,
+            "stop" | "" if f.ok => Self::Finished,
+            "error" => Self::Infrastructure(f.error.clone().unwrap_or_else(|| "the dispatch failed and left no message".into())),
             "" => Self::no_word(f.error.as_deref()),
             word => Self::named(word),
         }
@@ -116,6 +114,10 @@ impl Ending {
 }
 
 impl Facts {
+    fn was_stopped(&self) -> bool {
+        self.status == Some(LifecycleStatus::Interrupted) || self.result.as_deref() == Some(darkmux_trajectory::RESULT_INTERRUPTED)
+    }
+
     pub fn read(run_dir: &std::path::Path, manifest: &serde_json::Value, result: Option<&str>) -> Self {
         let text = |k: &str| manifest.get(k).and_then(|v| v.as_str()).map(str::to_string);
         let life = super::lifecycle::read(run_dir);
