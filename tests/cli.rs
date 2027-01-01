@@ -15780,6 +15780,21 @@ fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
     }
 }
 
+/// Why: #4033.
+#[test]
+fn a_failed_coder_run_names_the_runtimes_error_in_the_terminal_and_in_mission_show() {
+    let f = FailingCoder::new();
+    let docker = "#!/bin/sh\ncase \"$1\" in\n  image) printf 'sha256:%064d|@version@\\n' 1 ;;\n  run) echo 'dispatching to model: m' >&2; \
+                  printf 'dispatch failed: streaming request transport failure: refused\\033[2J\\na later note\\033[2J\\n' >&2; exit 1 ;;\nesac\n";
+    let (ok, said) = ran(f.under(f.launch(), docker));
+    assert!(!ok, "{said}");
+    let why = "coder dispatch exited 1: dispatch failed: streaming request transport failure: refused";
+    assert!(said.contains(why) && said.contains("a later note"), "the terminal does not name the reason: {said}");
+    assert!(!said.contains("\u{1b}[2J"), "what the runtime printed reached the terminal raw: {said}");
+    let (_, shown) = ran(f.command(&["mission", "show", &f.mission()]));
+    assert!(shown.contains(&format!("error: {why}")), "{shown}");
+}
+
 /// A signal records the abort and deletes nothing; `mission abort` or `finalize` after it cleans up. Why: #4045.
 #[test]
 fn a_coder_launch_a_signal_stopped_keeps_its_worktree_until_the_mission_is_ended_by_command() {
