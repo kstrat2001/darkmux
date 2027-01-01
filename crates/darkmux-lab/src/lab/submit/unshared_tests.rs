@@ -133,3 +133,44 @@ fn two_evals_of_one_bundle_are_counted_apart() {
     let built = gathered(&b, &[one, two]);
     assert_eq!((counts(&built, 0), counts(&built, 1)), ([0, 0, 0], [1, 0, 0]));
 }
+
+/// Why: #3395. Two engines' runs of one model are two rows on the site.
+#[test]
+fn runs_of_another_engine_machine_or_sandbox_are_another_setup() {
+    let b = bench();
+    let served = |by: Value| json!([{ "model": "m1", "from": by["from"], "provider": by["provider"], "endpoint": by["endpoint"], "hardware": "submitting-machine" }]);
+    let of = |by: Value, extra: Value| {
+        let mut m = with(json!({ "model_hardware": served(by), "isolation": { "sandbox": "seatbelt" } }));
+        m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        m
+    };
+    let managed = || json!({ "from": "managed" });
+    let args = |list: Value| json!({ "ran_with": { "request": { "max_tokens": 4096 }, "engine_args": list } });
+    let engine = |name: &str| json!({ "ran_with": { "request": { "max_tokens": 4096 }, "engine": name } });
+    let shared = b.run("a", "darkmux:m1", of(managed(), engine("lmstudio")));
+    b.run("same", "darkmux:m1", of(managed(), json!({})));
+    b.run("old-and-silent", "darkmux:m1", json!({ "hardware": null }));
+    b.run("on-an-endpoint", "m1", of(json!({ "from": "endpoint", "endpoint": "splash" }), json!({})));
+    b.run("by-tensorfold", "darkmux:m1", of(managed(), engine("tensorfold")));
+    b.run("with-flags", "darkmux:m1", of(managed(), args(json!(["--flash-attn"]))));
+    b.run("in-docker", "darkmux:m1", of(managed(), json!({ "isolation": { "sandbox": "docker" } })));
+    b.run("on-another-mac", "darkmux:m1", of(managed(), json!({ "hardware": { "chip": "Apple M1", "ram_gb": 8 } })));
+    let built = gathered(&b, &[shared]);
+    assert_eq!(counts(&built, 0), [2, 0, 0], "{:?}", built.notes);
+
+    let endpoint = |id: &str| of(json!({ "from": "endpoint", "endpoint": id }), json!({}));
+    let (one, two) = (b.run("x", "m1", endpoint("rec")), b.run("y", "m1", endpoint("splash")));
+    let built = gathered(&b, &[one, two]);
+    assert_eq!(built.bundle["unshared"]["setups"].as_array().unwrap().len(), 2);
+    assert_eq!((counts(&built, 0), counts(&built, 1)), ([0, 0, 0], [1, 0, 0]), "{:?}", built.notes);
+}
+
+#[test]
+fn flint_serves_every_model_under_one_name_and_the_profile_tells_them_apart() {
+    let b = bench();
+    let of = |model: &str| with(json!({ "model_hardware": [{ "model": model, "from": "managed", "hardware": "submitting-machine" }] }));
+    let shared = b.run("a", "flint", of("m1"));
+    b.run("same", "flint", of("m1"));
+    b.run("another-model", "flint", of("m2"));
+    assert_eq!(counts(&gathered(&b, &[shared]), 0), [1, 0, 0]);
+}

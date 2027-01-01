@@ -7,7 +7,7 @@ fn knob(value: Value, source: &str) -> Value {
 }
 
 /// As a run with tools writes it.
-fn with_tools() -> Value {
+pub(super) fn with_tools() -> Value {
     json!({
         "models": [
             { "seat": "primary", "model": "darkmux:m1", "n_ctx": 131072, "n_ctx_from": "engine" },
@@ -21,9 +21,14 @@ fn with_tools() -> Value {
             "max_tokens": knob(Value::Null, "built-in"),
             "turn_delay_ms": knob(json!(0), "config"),
             "feedback_injection": knob(json!(true), "built-in"),
+            "generation_checkpoint_interval_tokens": knob(Value::Null, "built-in"),
+            "max_stall_recoveries": knob(Value::Null, "built-in"),
+            "sandbox_memory": knob(json!("4g"), "config"),
         },
-        "request": { "max_tokens": 32000, "temperature": 0.2, "reasoning_checkpoint_interval": 500 },
+        "request": { "max_tokens": 32000, "temperature": 0.2, "reasoning_checkpoint_interval": 500,
+            "generation_checkpoint_interval": 4000, "max_stall_recoveries": 3, "assistant_prefill": "restarts" },
         "compaction": { "trigger_tokens": 45875, "threshold_ratio": 0.35, "strategy": "narrative", "bail_after": 5 },
+        "engine": "tensorfold",
         "engine_args": ["--flash-attn", "--draft-model", "/Users/someone/draft", "--api-key", "sk-x", "--max-tokens", "9", "--token=abc", "Kains-Mac"],
         "system_sha256": "d".repeat(64),
         "role": { "id": "coder", "source": "eval", "json_sha256": "1".repeat(64), "md_sha256": "2".repeat(64), "preamble_sha256": null },
@@ -54,12 +59,16 @@ fn a_bundle_says_what_the_run_ran_with() {
     assert_eq!(limit_of(&got, "inactivitySeconds"), (json!(1800), json!("config")));
     assert_eq!((&got["limits"]["callSeconds"], &got["limits"]["degeneracyPolicy"]), (&Value::Null, &Value::Null), "not recorded");
     assert_eq!(got["compaction"]["triggerTokens"], 45875);
-    assert_eq!(got["sampling"], json!({ "temperature": 0.2, "reasoningEffort": null }));
+    assert_eq!(limit_of(&got, "generationCheckpointTokens"), (json!(4000), json!("built-in")));
+    assert_eq!(limit_of(&got, "stallRecoveries"), (json!(3), json!("built-in")));
+    assert_eq!(limit_of(&got, "sandboxMemoryBytes"), (json!(4_294_967_296_u64), json!("config")));
+    assert_eq!(got["sampling"], json!({ "temperature": 0.2, "reasoningEffort": null, "assistantPrefill": "restarts" }));
+    assert_eq!(got["engine"], "tensorfold");
     assert_eq!(
         got["engineArgs"],
-        json!(["--flash-attn", "--draft-model", WITHHELD, "--api-key", WITHHELD, "--max-tokens", "9", WITHHELD, WITHHELD])
+        json!(["--flash-attn", "--draft-model", WITHHELD, "--api-key", WITHHELD, "--max-tokens", "9", "--token=(withheld)", WITHHELD])
     );
-    assert_eq!(why, vec!["4 of the model server's arguments withheld (a path, a name or a credential)"]);
+    assert_eq!(why, vec!["4 of the model server's arguments withheld (only flags, numbers and a few known words are sent)"]);
     assert_eq!(got["role"]["mdSha256"], "2".repeat(64));
     assert_eq!(got["systemSha256"], "d".repeat(64));
 }
@@ -76,7 +85,7 @@ fn a_single_calls_limits_are_the_ones_it_sent() {
     assert_eq!(limit_of(&got, "replyTokens"), (json!(4096), json!("built-in")));
     assert_eq!(limit_of(&got, "callSeconds"), (json!(600), json!("built-in")));
     assert_eq!(got["limits"]["turns"], Value::Null, "a single call has no turn limit to report");
-    assert_eq!(got["sampling"], json!({ "temperature": null, "reasoningEffort": "high" }));
+    assert_eq!(got["sampling"], json!({ "temperature": null, "reasoningEffort": "high", "assistantPrefill": null }));
     assert_eq!((&got["compaction"], &got["engineArgs"]), (&Value::Null, &Value::Null));
     let asked = ran_with_from(&manifest(json!(4096)), &[], &mut Vec::new());
     assert_eq!(limit_of(&asked, "replyTokens"), (json!(4096), json!("workload")));
@@ -97,6 +106,9 @@ fn a_reply_cap_nobody_recorded_is_null_never_no_limit() {
     ran.as_object_mut().unwrap().remove("request");
     let got = ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new());
     assert_eq!((&got["limits"]["replyTokens"], &got["sampling"]), (&Value::Null, &Value::Null));
+    for key in ["generationCheckpointTokens", "stallRecoveries"] {
+        assert_eq!(got["limits"][key], Value::Null, "{key}: the runtime's own default, which nothing said");
+    }
     assert_eq!(limit_of(&got, "turns"), (json!(80), json!("env")));
     assert_eq!(ran_with_from(&json!({}), &[], &mut Vec::new()), Value::Null);
 }
@@ -250,4 +262,55 @@ fn a_reply_the_server_broke_off_is_counted_when_the_run_went_on_and_refused_when
     let last = with_replies("last", &[Value::Null, json!("closed_early")]);
     let e = b.gather(&machine, &[last], &Stated::default()).unwrap_err().to_string();
     assert!(e.contains("last: it broke before the model could finish") && e.contains("broke off the last reply"), "{e}");
+}
+
+/// Why: #3395. What nobody thought of is withheld.
+#[test]
+fn only_flags_numbers_and_known_words_of_the_servers_arguments_leave() {
+    for kept in ["--flash-attn", "-c", "--max_tokens", "8192", "0.9", "-1", "true", "OFF", "q8_0", "--kv-bits=4", "--cache-type-k=q8_0"] {
+        assert_eq!(shareable_arg(kept, &[]), kept);
+    }
+    for (given, sent) in [
+        ("--draft=/Users/someone/m", "--draft=(withheld)"),
+        ("--model=$HOME/m", "--model=(withheld)"),
+        ("--env=HF_TOKEN=abc", "--env=(withheld)"),
+        ("--header=Authorization: Bearer x", "--header=(withheld)"),
+    ] {
+        assert_eq!(shareable_arg(given, &[]), sent);
+    }
+    for withheld in [
+        "/opt/models/m", "~/m", "$HOME/m", "models/m", "HF_TOKEN=abc", "hf_abcdef", "sk-ant-1", "Authorization: Bearer x", "X-Key:1",
+        "http://10.0.0.2:8080", "someone@example.com", "0.0.0.0", "12345678901234567890", "my-draft", "--a b", "-", "--", "", "-/Users/x", "-psecret",
+    ] {
+        assert_eq!(shareable_arg(withheld, &[]), WITHHELD, "{withheld}");
+    }
+    let args = |list: &[&str]| engine_args_json(&list.iter().map(|a| a.to_string()).collect::<Vec<_>>(), &[], &mut Vec::new());
+    assert_eq!(args(&["--api-key", "123456", "--pin=4711", "-c", "4096"]), ["--api-key", WITHHELD, "--pin=(withheld)", "-c", "4096"]);
+    assert_eq!(args(&["--no-auth", "--max-tokens", "9"]), ["--no-auth", "--max-tokens", "9"]);
+    assert_eq!(shareable_arg("--kains-build", &["kains".into()]), WITHHELD);
+    assert_eq!(shareable_arg("--kains-build=4", &["kains".into()]), WITHHELD);
+}
+
+/// Why: #3999. Landlock holds none, which is not the same as not recorded.
+#[test]
+fn a_sandbox_that_holds_no_memory_limit_says_so() {
+    let bounds = |memory: Value| {
+        let mut ran = with_tools();
+        ran["limits"]["sandbox_memory"] = memory;
+        ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new())
+    };
+    assert_eq!(limit_of(&bounds(knob(Value::Null, "config")), "sandboxMemoryBytes"), (Value::Null, json!("config")));
+    assert!(bounds(knob(Value::Null, "config"))["limits"]["sandboxMemoryBytes"].is_object());
+    for unread in [Value::Null, knob(json!("lots"), "config")] {
+        assert_eq!(bounds(unread)["limits"]["sandboxMemoryBytes"], Value::Null);
+    }
+}
+
+#[test]
+fn a_budget_of_no_recoveries_is_zero_and_not_no_limit() {
+    let mut ran = with_tools();
+    ran["request"]["max_stall_recoveries"] = json!(0);
+    ran["limits"]["max_stall_recoveries"] = knob(json!(0), "env");
+    let got = ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new());
+    assert_eq!(limit_of(&got, "stallRecoveries"), (json!(0), json!("env")));
 }

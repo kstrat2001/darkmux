@@ -1,10 +1,10 @@
 //! Bundle format 10: what each run ran with, as its manifest recorded it then. Nothing here reads a profile, a
 //! config or this machine. Why: #3395, #1257, #3320.
 
-use super::{looks_like_path, looks_personal, names_any, stack_string, Refusals};
+use super::{names_any, stack_string, Refusals};
 use crate::lab::ending::Ending;
 use crate::lab::ran_with::{CompactionRan, ModelRan, RanWith, RequestSent, RunHardware};
-use darkmux_flow::payload::{Knob, KnobSource, RuntimeBounds};
+use darkmux_flow::payload::{Knob, KnobSource, KnobValue, RuntimeBounds};
 use serde_json::{json, Value};
 
 pub(super) const RAN_SINCE: u64 = 10;
@@ -28,7 +28,12 @@ const RUN_KEYS: [&str; 8] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED, NE
 const REACHES: [&str; 2] = ["model-endpoint", "open"];
 const MAX_MODEL: usize = 200;
 const MAX_ARGS: usize = 64;
-const MAX_ARG: usize = 200;
+const MAX_FLAG: usize = 60;
+/// Values that say how a server ran and can name nobody; any other word is withheld.
+const KNOWN_WORDS: [&str; 24] = [
+    "true", "false", "on", "off", "auto", "none", "all", "default", "metal", "cpu", "gpu", "mlx", "gguf", "f16", "bf16", "f32",
+    "float16", "bfloat16", "float32", "q4_0", "q8_0", "4bit", "8bit", "int8",
+];
 /// Stands where an argument was, so the count still reads right.
 pub const WITHHELD: &str = "(withheld)";
 
@@ -50,6 +55,7 @@ pub fn ran_with_from(manifest: &Value, names: &[String], why: &mut Vec<String>) 
         "limits": limits_json(ran.limits.as_ref(), request, asked_by_workload),
         "compaction": ran.compaction.as_ref().map(compaction_json),
         "sampling": request.map(sampling_json),
+        "engine": ran.engine,
         "engineArgs": ran.engine_args.as_deref().map(|a| engine_args_json(a, names, why)),
         "systemSha256": ran.system_sha256,
         "role": ran.role.as_ref().map(|r| role_json(r, why)),
@@ -93,6 +99,11 @@ fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, as
             bounds.and_then(|b| b.reasoning_checkpoint_interval_tokens.as_ref()),
             request.and_then(|r| r.reasoning_checkpoint_interval),
         ),
+        "generationCheckpointTokens": sent_or(
+            bounds.and_then(|b| b.generation_checkpoint_interval_tokens.as_ref()),
+            request.and_then(|r| r.generation_checkpoint_interval),
+        ),
+        "stallRecoveries": stall_recoveries_json(bounds, request),
         "turns": whole(|b| Some(&b.max_turns)),
         "totalTokens": whole(|b| Some(&b.max_tokens)),
         "inactivitySeconds": whole(|b| Some(&b.inactivity_timeout_seconds)),
@@ -100,6 +111,7 @@ fn limits_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>, as
         "turnDelayMs": whole(|b| b.turn_delay_ms.as_ref()),
         "feedbackInjection": whole(|b| b.feedback_injection.as_ref()),
         "degeneracyPolicy": whole(|b| b.detection_degeneracy_policy.as_ref()),
+        "sandboxMemoryBytes": bounds.and_then(|b| b.sandbox_memory.as_ref()).map(memory_json),
     })
 }
 
@@ -111,9 +123,28 @@ fn knob_json(k: &Knob) -> Value {
     limit(json!(k.value), word(k.source))
 }
 
-/// The value is the one in the request; the setting only says who chose it.
+/// A null value is a sandbox that holds no limit.
+fn memory_json(k: &Knob) -> Value {
+    let bytes = match &k.value {
+        Some(KnobValue::Text(t)) => darkmux_types::size::sandbox_memory_bytes(t).ok(),
+        _ => None,
+    };
+    if k.value.is_some() && bytes.is_none() { Value::Null } else { limit(json!(bytes), word(k.source)) }
+}
+
+/// Zero is a budget of none, unlike the other limits' zero.
+fn stall_recoveries_json(bounds: Option<&RuntimeBounds>, request: Option<&RequestSent>) -> Value {
+    let setting = bounds.and_then(|b| b.max_stall_recoveries.as_ref());
+    match request.and_then(|r| r.max_stall_recoveries) {
+        Some(n) => limit(json!(n), word(setting.map_or(KnobSource::BuiltIn, |k| k.source))),
+        None => setting.filter(|k| k.value.is_some()).map_or(Value::Null, knob_json),
+    }
+}
+
+/// The value is the one in the request; the setting only says who chose it. A setting with no value is the
+/// runtime's own default, which only the request can say.
 fn sent_or(setting: Option<&Knob>, sent: Option<u64>) -> Value {
-    let Some(sent) = sent else { return setting.map_or(Value::Null, knob_json) };
+    let Some(sent) = sent else { return setting.filter(|k| k.value.is_some()).map_or(Value::Null, knob_json) };
     // The runtime writes no limit as 0.
     limit(json!(Some(sent).filter(|n| *n > 0)), word(setting.map_or(KnobSource::BuiltIn, |k| k.source)))
 }
@@ -141,7 +172,7 @@ fn compaction_json(c: &CompactionRan) -> Value {
 
 /// A `null` was not in the request: the server used its own default.
 fn sampling_json(r: &RequestSent) -> Value {
-    json!({ "temperature": r.temperature, "reasoningEffort": r.reasoning_effort })
+    json!({ "temperature": r.temperature, "reasoningEffort": r.reasoning_effort, "assistantPrefill": r.assistant_prefill })
 }
 
 fn role_json(r: &darkmux_flow::payload::DispatchRoleInputs, why: &mut Vec<String>) -> Value {
@@ -154,38 +185,55 @@ fn role_json(r: &darkmux_flow::payload::DispatchRoleInputs, why: &mut Vec<String
     })
 }
 
-/// A flag whose value would be a credential.
+/// A flag's name alone: what follows `=` is judged as a value. A longer one-dash flag can hold its value (`-psecret`).
+fn is_flag(arg: &str) -> bool {
+    let short = || arg.strip_prefix('-').filter(|name| name.len() <= 3);
+    let name = arg.strip_prefix("--").or_else(short).unwrap_or_default();
+    arg.len() <= MAX_FLAG
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+fn is_known_value(value: &str) -> bool {
+    static NUMBER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let number = NUMBER.get_or_init(|| regex::Regex::new(r"^-?\d{1,9}(?:\.\d{1,6})?$").expect("valid pattern"));
+    number.is_match(value) || KNOWN_WORDS.contains(&value.to_ascii_lowercase().as_str())
+}
+
+/// A flag whose value is a credential, which can be a number too.
 fn takes_a_secret(flag: &str) -> bool {
     let flag = flag.trim_start_matches('-').to_ascii_lowercase().replace('_', "-");
     let words: Vec<&str> = flag.split('-').collect();
-    words.iter().any(|w| matches!(*w, "key" | "apikey" | "secret" | "password" | "passwd" | "auth" | "bearer"))
+    words.iter().any(|w| matches!(*w, "key" | "apikey" | "secret" | "password" | "passwd" | "auth" | "bearer" | "pin"))
         || words.last() == Some(&"token")
 }
 
-fn shareable_arg(arg: &str, names: &[String]) -> bool {
-    arg.encode_utf16().count() <= MAX_ARG
-        && !arg.chars().any(char::is_control)
-        && !(looks_like_path(arg) || looks_personal(arg) || names_any(arg, names))
-        && !arg.contains("://")
+/// As given when nothing in it can name a person, a file or a secret. Why: #3395.
+fn shareable_arg(arg: &str, names: &[String]) -> String {
+    let known = |arg: &str| (is_flag(arg) && !names_any(arg, names)) || is_known_value(arg);
+    match arg.split_once('=') {
+        _ if known(arg) => arg.to_string(),
+        Some((flag, value)) if is_flag(flag) && known(flag) => {
+            format!("{flag}={}", if is_known_value(value) && !takes_a_secret(flag) { value } else { WITHHELD })
+        }
+        _ => WITHHELD.to_string(),
+    }
 }
 
-/// Each argument as given, or [`WITHHELD`]: a path, a credential or a name never leaves, and that one did not is said.
+/// An allow-list, so what nobody thought of is withheld, and that it was is said.
 fn engine_args_json(args: &[String], names: &[String], why: &mut Vec<String>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut after_secret = false;
-    for arg in args.iter().take(MAX_ARGS) {
-        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(f, _)| (f, true));
-        let secret = arg.starts_with('-') && takes_a_secret(flag);
-        let keep = !after_secret && !(secret && inline) && shareable_arg(arg, names);
-        out.push(if keep { arg.clone() } else { WITHHELD.to_string() });
-        after_secret = secret && !inline;
-    }
+    let flags_before = std::iter::once("").chain(args.iter().map(String::as_str));
+    let one = |(arg, before): (&String, &str)| match takes_a_secret(before) && before.starts_with('-') && !arg.starts_with("--") {
+        true => WITHHELD.to_string(),
+        false => shareable_arg(arg, names),
+    };
+    let mut out: Vec<String> = args.iter().zip(flags_before).take(MAX_ARGS).map(one).collect();
     if args.len() > MAX_ARGS {
         out.push(WITHHELD.to_string());
     }
-    let withheld = out.iter().filter(|a| *a == WITHHELD).count();
+    let withheld = out.iter().filter(|a| a.ends_with(WITHHELD)).count();
     if withheld > 0 {
-        why.push(format!("{withheld} of the model server's arguments withheld (a path, a name or a credential)"));
+        why.push(format!("{withheld} of the model server's arguments withheld (only flags, numbers and a few known words are sent)"));
     }
     out
 }
@@ -240,3 +288,7 @@ impl Refusals {
 #[cfg(test)]
 #[path = "ran_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings;

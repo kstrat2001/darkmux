@@ -4,7 +4,10 @@
 use super::{fixture_field, ran, refusal_of, sha256, Input, Stats};
 use crate::lab::ending::{EndRecord, Ending};
 use crate::lab::lifecycle::{self, LifecycleStatus};
+use crate::lab::manifest::{snapshot_matches, HardwareFrom, ModelHardware};
+use crate::lab::ran_with::RunHardware;
 use anyhow::{Context, Result};
+use darkmux_types::ManagedBackend;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +25,7 @@ pub struct Ledger {
     pub site: String,
 }
 
-/// What the site tells setups apart by, as far as a run recorded it.
+/// What the site tells setups apart by, as far as a run recorded it. No run records its model's quantization.
 #[derive(Debug, Clone, PartialEq)]
 struct Setup {
     workload: Option<String>,
@@ -33,6 +36,13 @@ struct Setup {
     n_ctx: Option<u64>,
     reply_cap: Option<u64>,
     effort: Option<String>,
+    /// Who served the model: an engine darkmux manages, a provider or an endpoint.
+    served: Option<Vec<String>>,
+    engine: Option<ManagedBackend>,
+    /// The inner `None` is a server darkmux did not start.
+    engine_args: Option<Option<Vec<String>>>,
+    machine: Option<RunHardware>,
+    sandbox: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +76,24 @@ fn alike<T: PartialEq>(a: &Option<T>, b: &Option<T>) -> bool {
     a.is_none() || b.is_none() || a == b
 }
 
+/// A managed entry is named with its model: Flint answers to one name whatever it serves. Why: #3453.
+fn served_by(manifest: &Value, dispatched: &str) -> Option<Vec<String>> {
+    let managed = |model: &str| format!("managed {model}");
+    let Some(snapshot) = manifest.get("model_hardware").and_then(|v| serde_json::from_value::<Vec<ModelHardware>>(v.clone()).ok()) else {
+        return dispatched.strip_prefix("darkmux:").map(|model| vec![managed(model)]);
+    };
+    let of = |e: &ModelHardware| match e.from {
+        HardwareFrom::Managed => managed(&e.model),
+        HardwareFrom::Provider => format!("provider {}", e.provider.as_deref().unwrap_or_default()),
+        HardwareFrom::Endpoint => format!("endpoint {}", e.endpoint.as_deref().unwrap_or_default()),
+    };
+    let named: BTreeSet<String> = snapshot_matches(&snapshot, dispatched).into_iter().map(of).collect();
+    (!named.is_empty()).then(|| named.into_iter().collect())
+}
+
 impl Setup {
-    fn of(manifest: &Value, model: Option<String>) -> Self {
+    /// `dispatched` keeps its namespace, which says who served it.
+    fn of(manifest: &Value, dispatched: Option<&str>) -> Self {
         let text = |k: &str| manifest.get(k).and_then(Value::as_str).map(str::to_string);
         let ran = ran::recorded_ran_with(manifest);
         let request = ran.as_ref().and_then(|r| r.request.as_ref());
@@ -76,10 +102,15 @@ impl Setup {
             profile: text("profile"),
             content: ["workload_sha256", "baseline_hash"].map(|k| fixture_field(manifest, k)),
             eval_inputs: manifest.pointer("/fixture/eval_inputs").cloned(),
-            model,
+            model: super::model_id_from(dispatched),
             n_ctx: super::recorded_n_ctx(manifest, &mut Vec::new()),
             reply_cap: request.and_then(|r| r.max_tokens).or_else(|| manifest.get("max_completion_tokens")?.as_u64()),
             effort: request.and_then(|r| r.reasoning_effort.clone()).or_else(|| text("effort")),
+            served: served_by(manifest, dispatched.unwrap_or_default()),
+            engine: ran.as_ref().and_then(|r| r.engine),
+            engine_args: ran.as_ref().map(|r| r.engine_args.clone()),
+            machine: ran::recorded_hardware(manifest),
+            sandbox: manifest.pointer("/isolation/sandbox").and_then(Value::as_str).map(str::to_string),
         }
     }
 
@@ -97,8 +128,17 @@ impl Setup {
                     && alike(&self.n_ctx, &other.n_ctx)
                     && alike(&self.reply_cap, &other.reply_cap)
                     && alike(&self.effort, &other.effort)
+                    && self.same_place(other)
             }
         }
+    }
+
+    fn same_place(&self, other: &Setup) -> bool {
+        alike(&self.served, &other.served)
+            && alike(&self.engine, &other.engine)
+            && alike(&self.engine_args, &other.engine_args)
+            && alike(&self.machine, &other.machine)
+            && alike(&self.sandbox, &other.sandbox)
     }
 }
 
@@ -183,7 +223,7 @@ pub(super) fn add(bundle: &mut Value, (left_out, counted): (Value, Vec<String>))
 fn groups_of(inputs: &[Input]) -> Vec<Group> {
     let mut groups: Vec<Group> = Vec::new();
     for input in inputs {
-        let setup = Setup::of(&input.manifest, input.model_id());
+        let setup = Setup::of(&input.manifest, input.stats.get("model").and_then(Value::as_str));
         let key = sha256::hex(input.run_id.as_bytes());
         match groups.iter_mut().find(|g| g.setup.same_content(&setup) && g.setup.holds(&setup)) {
             Some(g) => {
@@ -232,7 +272,6 @@ fn read_left(dir: &Path, flows_dir: &Path, groups: &[Group]) -> Option<Left> {
 fn ended_left(dir: &Path, manifest: &Value, stats: Option<Stats>, key: String) -> Left {
     let stats = stats.map(|s| s.value).unwrap_or_default();
     let started = stats.get("started_at_unix_ms").and_then(Value::as_u64);
-    let model = super::model_id_from(stats.get("model").and_then(Value::as_str));
     let ending = Ending::of(&EndRecord::read(dir, manifest, stats.get("result").and_then(Value::as_str)));
     let passed = ending == Ending::Finished && super::passed_from(manifest);
     let outcome = match (refusal_of(&ending, manifest, &stats), passed) {
@@ -240,7 +279,8 @@ fn ended_left(dir: &Path, manifest: &Value, stats: Option<Stats>, key: String) -
         (None, true) => Outcome::Passed,
         (None, false) => Outcome::Failed,
     };
-    Left { setup: Setup::of(manifest, model), outcome, key, started, bare: false }
+    let setup = Setup::of(manifest, stats.get("model").and_then(Value::as_str));
+    Left { setup, outcome, key, started, bare: false }
 }
 
 fn is_shared(dir: &Path, site: &str) -> bool {
