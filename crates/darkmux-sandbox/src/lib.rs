@@ -473,6 +473,12 @@ pub trait SandboxBackend: Send + Sync {
         None
     }
 
+    /// What the sandbox named `name` keeps on this host while it runs, its `tmp` included; `None` for a container.
+    fn host_dir(&self, name: &str) -> Option<PathBuf> {
+        let _ = name;
+        None
+    }
+
     /// Killing the command need not stop the sandbox: a caller whose run was cut short removes it.
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle);
 

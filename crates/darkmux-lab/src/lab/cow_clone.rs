@@ -80,8 +80,18 @@ fn run_cp(attempt: &[&str], src: &Path, dst: &Path) -> std::result::Result<(), S
         "cp {:?} returned status {}: {}",
         attempt,
         out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stderr).trim()
+        said(&String::from_utf8_lossy(&out.stderr))
     ))
+}
+
+/// `cp` says the same for every file on a full disk. Why: #3774.
+fn said(stderr: &str) -> String {
+    let (first, more) = (stderr.trim().lines().next().unwrap_or_default(), stderr.trim().lines().skip(1).count());
+    match more {
+        0 => first.to_string(),
+        1 => format!("{first} (and 1 more line)"),
+        n => format!("{first} (and {n} more lines)"),
+    }
 }
 
 /// Before anything prunes or writes the clone: through a link, both would reach the original. Why: #488.
@@ -368,5 +378,23 @@ mod tests {
         let err = format!("{:#}", clone_with(&attempts, &project(&tmp), &tmp.path().join("dst")).unwrap_err());
         assert!(err.contains("first attempt: cp [\"--no-such-option-1\"]"), "{err}");
         assert!(err.contains("last attempt:  cp [\"--no-such-option-2\"]"), "{err}");
+    }
+
+    /// Why: #3774. A full disk makes `cp` print a line for every file.
+    #[test]
+    fn a_failed_copy_shows_the_first_line_of_cp_and_counts_the_rest() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for i in 0..9 {
+            std::fs::write(src.join(format!("f{i}")), "x").unwrap();
+            std::fs::set_permissions(src.join(format!("f{i}")), std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        }
+        let err = format!("{:#}", cow_clone_dir(&src, &tmp.path().join("dst")).unwrap_err());
+        assert_eq!(err.matches("cp: ").count(), 2, "one for each attempt: {err}");
+        assert_eq!(err.matches(" (and 8 more lines)").count(), 2, "{err}");
+        assert_eq!(said("one\n"), "one");
+        assert_eq!(said("one\ntwo"), "one (and 1 more line)");
+        assert_eq!(said(""), "");
     }
 }

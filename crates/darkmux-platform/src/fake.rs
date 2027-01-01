@@ -276,4 +276,6 @@ impl Platform for FakePlatform {
     }
 
     fn notify(&self, _message: &str) {}
+
+    fn clear_locks(&self, _path: &std::path::Path) {}
 }

@@ -12,9 +12,11 @@ Claude Code loads this file when it works in this directory. The root `CLAUDE.md
 - **Every strategy module compiles on every OS**, so each one's answers are unit-tested in CI on Linux and macOS alike. An OS-only call inside a module (a sysctl, a `/proc` read) is `cfg`-gated at that leaf, with its parsing compiled everywhere (the `gestalt_host::mac_probe` shape).
 - **Answers are facts or capabilities, not OS names.** `container_host_access` answers *how a container reaches this machine*, not *is this Linux*: Docker Desktop for Linux and Docker Engine are both Linux, and the question is what the engine needs.
 
-## Actions, not questions: `confine`
+## Actions, not questions: `confine` and `delete_tree`
 
-`confine.rs` is the one module here that does something rather than answer: it confines a process with the kernel's own pieces for darkmux-sandbox's Landlock backend (#3112). Its Linux code is `cfg`-gated at the leaf like any other; elsewhere `enter` fails as unsupported. The question it answers, whether this host can, is a `Platform` method like any other (`confine_support`).
+`confine.rs` does something rather than answer: it confines a process with the kernel's own pieces for darkmux-sandbox's Landlock backend (#3112). Its Linux code is `cfg`-gated at the leaf like any other; elsewhere `enter` fails as unsupported. The question it answers, whether this host can, is a `Platform` method like any other (`confine_support`).
+
+`delete_tree.rs` is the other one: it deletes a folder that a program locked (modes, and what the `clear_locks` method knows of: a Mac's file flags and access lists), for a grader that must not keep what a model's tests made undeletable (#3774).
 
 ## Adding a question
 

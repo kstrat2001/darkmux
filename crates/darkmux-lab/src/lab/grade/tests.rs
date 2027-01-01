@@ -9,7 +9,7 @@ use crate::workloads::grade_spec::*;
 use std::fs;
 use tempfile::TempDir;
 
-mod second_try;
+mod no_verdict;
 
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";
 
@@ -2221,7 +2221,7 @@ fn a_criterion_is_not_graded_by_the_names_in_a_red_report_with_no_failing_test()
         assert!(results(&red).iter().all(|(_, word)| *word == "not graded"), "{unnamed}: {red:?}");
         let why = evidence(&red, "suite");
         assert!(why.contains("not green: exit 1, 3 passing, 0 failing"), "{why}");
-        assert!(why.contains("names no failing test, so it cannot say which test failed"), "{why}");
+        assert!(why.contains("names no failing test; its report cannot say which test failed"), "{why}");
     }
     let tmp = TempDir::new().unwrap();
     let named = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
@@ -2782,7 +2782,7 @@ fn the_summary_says_the_reaction_to_a_harmless_edit_not_that_nothing_was_graded(
 #[test]
 fn an_edit_breaks_a_suite_that_turns_red_or_loses_a_passing_test() {
     let run = |code: i32, failed: u64, passing: &[&str]| SuiteRun {
-        stops_grader: false,
+        asked_again: None,
         outcome: SuiteOutcome::Exited { code: Some(code) },
         counts: Some(junit::Counts {
             tests: failed + passing.len() as u64,

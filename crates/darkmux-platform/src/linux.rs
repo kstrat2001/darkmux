@@ -284,6 +284,9 @@ impl Platform for LinuxPlatform {
         zenity_run_answer(crate::output_within(cmd, deadline))
     }
 
+    /// Only root can set a file's immutable attribute.
+    fn clear_locks(&self, _path: &std::path::Path) {}
+
     fn notify(&self, message: &str) {
         if let Some(tool) = graphical_tool("notify-send") {
             let mut cmd = std::process::Command::new(tool);

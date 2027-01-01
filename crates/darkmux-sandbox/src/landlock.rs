@@ -378,6 +378,10 @@ impl SandboxBackend for LandlockBackend {
         crate::seatbelt::reads_as_given(path, |p| SYSTEM_READ.iter().any(|s| p.starts_with(s)))
     }
 
+    fn host_dir(&self, name: &str) -> Option<PathBuf> {
+        dir_of(name)
+    }
+
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
         let (dir, rules) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {

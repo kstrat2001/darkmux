@@ -25,7 +25,7 @@ darkmux release.
 
 ### Changed
 
-- **A lab run whose grader failed is no longer blamed on the model, and a model's tests cannot pretend that it did.** When a run of the suite leaves no readable report, or ends red without naming a failing test, darkmux runs the untouched fixture's suite once more, where no model code runs. If that no longer works either, the run reads "could not be graded" with the command that grades it again, and `lab submit` refuses it as before. If it works, the result gets one more try, and then the run is a fail: "the result's tests stop the grader". A machine's fault no longer counts as a caught planted bug. At most two extra suite runs per grading.
+- **A lab run is called "could not be graded" only when the untouched fixture's suite gives no verdict either.** When a run of the suite leaves no readable report, or ends red without naming a failing test, darkmux deletes the result's copies and runs the untouched fixture's suite once more, where no model code runs. If that ends without a verdict too, the run reads "could not be graded" with the command that grades it again, and `lab submit` refuses it as before; a planted bug is then not counted as caught. In every other case the result fails, and the record says why, also when the disk is full or a copy cannot be made once the result's tests have run. What a test locked or made very deep is now deleted after the grading, and no longer crashes the grader. A process that a test leaves behind can still hold the disk or slow the computer until the fixture's suite fails; grading again can then give the same answer.
 
 ## [5.16.2] - 2026-12-31
 
