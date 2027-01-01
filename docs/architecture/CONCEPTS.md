@@ -250,7 +250,9 @@ that did not help. A compaction that leaves the thread at or above the trigger
 counts when the part before the unanswered turn is over the trigger by itself, or
 when the unanswered turn only repeats calls the model already made during this run
 of compactions. Any other compaction restarts the count, so a run whose large
-turns keep making new calls goes on.
+turns keep making new calls goes on. The size is the larger of the runtime's
+estimate and the prompt tokens the endpoint counts for the next request, tool
+schemas included: the trigger reads that same count.
 
 A narrative summary that reaches the compactor's token limit is asked for once
 more, shorter. If no whole summary comes back within three quarters of the

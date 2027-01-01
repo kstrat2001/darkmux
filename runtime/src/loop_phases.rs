@@ -821,7 +821,9 @@ impl<'a> AgentLoop<'a> {
         // An uncounted cut call's tokens count at the runtime's estimate; the trajectory keeps
         // the two apart: #3018.
         self.state.fold_completion(this_turn_completion_tokens, spent_estimate);
-        if let Some(prompt_tokens) = usage.and_then(|u| u.prompt).map(saturating_u32) {
+        let prompt_tokens = usage.and_then(|u| u.prompt).map(saturating_u32);
+        self.unproductive_compactions.first_reply(prompt_tokens, self.cfg.effective_trigger_tokens());
+        if let Some(prompt_tokens) = prompt_tokens {
             // Why a usage-less turn neither counts nor resets the staleness run: #854. Why
             // the reported count anchors the next estimate: #2792.
             self.state.fold_prompt_count(prompt_tokens, request_message_chars);
@@ -1292,6 +1294,10 @@ impl<'a> AgentLoop<'a> {
             self.unproductive_compactions.end_episode();
             return None;
         }
+        // Why before another compaction: #3764.
+        if let Some(outcome) = self.stop_if_unproductive() {
+            return Some(outcome);
+        }
         self.compact_thread(effective_prompt_tokens)
     }
 
@@ -1453,12 +1459,10 @@ impl<'a> AgentLoop<'a> {
             return Some(self.escalate(EscalationReason::CompactionRereadLoop, final_answer));
         }
         // Why a compaction that stays above its trigger is unproductive: #2793.
-        let trigger = self.cfg.effective_trigger_tokens();
-        let consecutive_unproductive_compactions =
-            self.unproductive_compactions.record(compacted(&self.messages, tokens_after), trigger);
-        // Why no latch: #2805.
-        if unproductive_compactions_escalate(consecutive_unproductive_compactions) {
-            return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, tokens_after, trigger));
+        self.unproductive_compactions
+            .record(compacted(&self.messages, tokens_after), self.cfg.effective_trigger_tokens());
+        if let Some(outcome) = self.stop_if_unproductive() {
+            return Some(outcome);
         }
         // Why staleness tracking restarts: #854.
         self.state.frozen_prompt_turns = 0;
@@ -1468,7 +1472,14 @@ impl<'a> AgentLoop<'a> {
         None
     }
 
-    fn escalate_unproductive_compaction(&mut self, consecutive_unproductive_compactions: u32, tokens_after: u32, trigger: u32) -> LoopOutcome {
+    /// Why no latch: #2805.
+    fn stop_if_unproductive(&mut self) -> Option<LoopOutcome> {
+        let consecutive_unproductive_compactions = self.unproductive_compactions.consecutive();
+        if !unproductive_compactions_escalate(consecutive_unproductive_compactions) {
+            return None;
+        }
+        let tokens_after = self.unproductive_compactions.left_tokens();
+        let trigger = self.cfg.effective_trigger_tokens();
         eprintln!(
             "darkmux-runtime: {consecutive_unproductive_compactions} \
              compactions in a row have left the thread at \
@@ -1489,7 +1500,7 @@ impl<'a> AgentLoop<'a> {
         );
         // Why escalate rather than report, as a graceful terminal: #2805.
         let final_answer = self.turn.pending_answer();
-        self.escalate(EscalationReason::CompactionUnproductive, final_answer)
+        Some(self.escalate(EscalationReason::CompactionUnproductive, final_answer))
     }
 
 

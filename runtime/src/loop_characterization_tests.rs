@@ -1354,16 +1354,19 @@ fn a_resume_dispatches_only_the_pending_calls_then_continues() {
 
 // An escalation on a salvaged tool turn hands over the turn's banked answer: #3610.
 
+/// Under the 5,000 trigger right after a compaction, and over it once the turn's results join: #3764.
+const UNDER_5_000: u32 = 4_985;
+
 const BANKED: &str = "the first part of a long answer that ";
 
 fn banked_turn_after(lead: u32, summary: &str) -> Vec<Reply> {
     let mut replies = Vec::new();
     for i in 0..lead {
-        replies.push(reply(None, Some(read_x()), "tool_calls", 9_000 + i, 50));
+        replies.push(reply(None, Some(read_x()), "tool_calls", UNDER_5_000 + i, 50));
         replies.push(reply(Some(summary), None, "stop", 500, 30));
     }
-    replies.push(reply(Some(BANKED), None, "length", 9_000, 500));
-    replies.push(reply(Some("cut mid-sentence while calling"), Some(read_x()), "length", 9_000, 500));
+    replies.push(reply(Some(BANKED), None, "length", UNDER_5_000 + lead, 500));
+    replies.push(reply(Some("cut mid-sentence while calling"), Some(read_x()), "length", UNDER_5_000 + lead, 500));
     replies.push(reply(Some(summary), None, "stop", 500, 30));
     replies
 }
@@ -1869,6 +1872,37 @@ fn an_unanswered_turn_over_the_window_is_trimmed_to_fit_before_it_is_sent() {
     assert!(last.contains(crate::tool_result_prune::TOOL_RESULT_TRIM_MARKER_SENTINEL), "the cut names itself");
     for i in 4..8 {
         assert!(last.contains(&format!("f{i}:")), "every result is still there, whole or cut: {i}");
+    }
+}
+
+/// The endpoint's own count decides, with the tool schemas the estimate never sees: #3764.
+#[test]
+#[serial_test::serial]
+fn a_compaction_is_judged_by_the_count_the_next_trigger_uses() {
+    const TURNS: usize = 11;
+    // What the endpoint counts for each request, and whether five compactions in a row end the run.
+    for (counted, escalates) in [(9_800, false), (11_900, false), (14_000, true)] {
+        let files = Files::new(TURNS, 6_000);
+        let mut replies = Vec::new();
+        for turn in 0..TURNS {
+            replies.push(reply(None, Some(files.read(turn..turn + 1)), "tool_calls", counted, 50));
+            if turn > 1 {
+                replies.push(compactor_reply(compaction::CompactionStrategy::Narrative));
+            }
+        }
+        replies.push(reply(Some("done"), None, "stop", counted, 5));
+        let mut s = Scenario::new("counted_above_the_estimate", replies);
+        s.cfg = compaction::CompactionConfig { threshold_tokens: 11_200, ..compaction_cfg(None) };
+        let ran = run_scenario(s);
+        let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{counted}: {e}"));
+        let (expected, compactions) = if escalates {
+            (TerminalReason::EscalationTriggered(EscalationReason::CompactionUnproductive), UNPRODUCTIVE_COMPACTION_TURNS as usize)
+        } else {
+            (TerminalReason::Stop, TURNS - 2)
+        };
+        assert_eq!(outcome.terminal_reason, expected, "counted {counted}");
+        assert_eq!(events_of(&ran, "compaction"), compactions, "counted {counted}");
+        assert_eq!(events_of(&ran, "compaction.unproductive"), usize::from(escalates), "counted {counted}");
     }
 }
 

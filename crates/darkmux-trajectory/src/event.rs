@@ -527,6 +527,7 @@ pub struct CompactionUnproductive {
     pub turn: u64,
     pub ts: u64,
     pub consecutive: u64,
+    /// The endpoint's count, or the estimate when that alone is at or over the trigger.
     pub tokens_after: u64,
     pub trigger_tokens: u64,
 }
