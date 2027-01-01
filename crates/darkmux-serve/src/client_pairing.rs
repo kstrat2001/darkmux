@@ -5403,9 +5403,7 @@ fn undo_run(st: &ClientServerState, headers: &HeaderMap, work_id: &str) -> Respo
         return err(StatusCode::CONFLICT, ClientCode::Conflict, format!("couldn't undo it: {e}"));
     }
     let revert = git_line(&wd, &["rev-parse", "HEAD"]).unwrap_or_default();
-    if let Some(e) = st.works.lock().unwrap().get_mut(work_id) {
-        e.decided = Some(format!("undone by {revert}"));
-    }
+    crate::client_git_route::note_reverted(st, &wd, &commit);
     Json(UndoReply {
         revert: short(&revert),
         files: w.files,

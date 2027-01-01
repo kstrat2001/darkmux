@@ -748,24 +748,29 @@ fn names(id: &str, sha: &str) -> bool {
 /// The undos after `full`, and which of them still stand: an undo that was itself undone does not. Why: #3721.
 struct Undos {
     reverts: Vec<(String, String)>,
-    undone: Vec<String>,
+    /// Each with the undo that stands on it.
+    undone: Vec<(String, String)>,
 }
 
 impl Undos {
     fn since(wc: &WorkCopy, full: &str) -> Self {
         let reverts = reverts_in(wc, &format!("{full}..HEAD"));
-        let mut undone: Vec<String> = Vec::new();
+        let mut undone: Vec<(String, String)> = Vec::new();
         // Newest first, so whether an undo stands is known before what it undid is read.
         for (revert, of) in &reverts {
-            if !undone.iter().any(|x| names(x, revert)) {
-                undone.push(of.clone());
+            if !undone.iter().any(|(x, _)| names(x, revert)) {
+                undone.push((of.clone(), revert.clone()));
             }
         }
         Self { reverts, undone }
     }
 
     fn undid(&self, sha: &str) -> bool {
-        self.undone.iter().any(|x| names(x, sha))
+        self.undo_of(sha).is_some()
+    }
+
+    fn undo_of(&self, sha: &str) -> Option<&str> {
+        self.undone.iter().find(|(x, _)| names(x, sha)).map(|(_, by)| by.as_str())
     }
 
     /// An undo, or a change one undid: together they leave the files as they were.
@@ -807,21 +812,34 @@ fn revert(st: &ClientServerState, name: &str, wc: &WorkCopy, commit: &str) -> Re
         return Err(conflict(format!("couldn't undo it: {e}")));
     }
     let revert = line(wc, &["rev-parse", "HEAD"]).unwrap_or_default();
-    note_reverted(&mut st.works.lock().unwrap(), &full, &revert);
+    note_reverted(st, wc, &full);
     Ok(GitReverted { commit: full, revert, files })
 }
 
 
-/// A run darkmux still knows whose commit this was reads as undone too; one this commit had undone, as done again.
-/// Why: #3721.
-fn note_reverted(works: &mut HashMap<String, cp::WorkEntry>, full: &str, revert: &str) {
-    for e in works.values_mut() {
-        if undone_by(e) == Some(full) {
-            e.decided = None;
-        } else if e.commit.as_deref() == Some(full) {
-            e.decided.get_or_insert_with(|| format!("undone by {revert}"));
+/// `full` was just undone. It, and each change it had itself undone or restored, reads in its run as the history now
+/// has it. Why: #3721.
+pub(crate) fn note_reverted(st: &ClientServerState, wc: &WorkCopy, full: &str) {
+    let chain = undone_in_turn(wc, full);
+    let undos = Undos::since(wc, chain.last().map_or(full, String::as_str));
+    for e in st.works.lock().unwrap().values_mut().filter(|e| is_of(e, wc)) {
+        if let Some(commit) = e.commit.as_ref().filter(|c| chain.contains(c)) {
+            e.decided = undos.undo_of(commit).map(|by| format!("undone by {by}"));
         }
     }
+}
+
+/// `full`, the commit it undid, the one that undid, and so on.
+fn undone_in_turn(wc: &WorkCopy, full: &str) -> Vec<String> {
+    let of = |at: &String| {
+        let id = line(wc, &["log", "-1", "--format=%B", at])?.lines().find_map(reverted_in)?;
+        line(wc, &["rev-parse", "--verify", "--quiet", &format!("{id}^{{commit}}")])
+    };
+    std::iter::successors(Some(full.to_string()), of).collect()
+}
+
+fn is_of(e: &cp::WorkEntry, wc: &WorkCopy) -> bool {
+    e.git.as_ref().is_some_and(|g| g.git_dir == wc.git_dir)
 }
 
 fn full_id(c: &str) -> bool {
@@ -1026,8 +1044,7 @@ fn next_branch(st: &ClientServerState, name: &str) -> Result<String, Refused> {
 
 /// A run's commit, and the undo of one, is its carried copy from then on. Why: #3721.
 fn note_carried(works: &mut HashMap<String, cp::WorkEntry>, wc: &WorkCopy, (branch, copies): (&str, &[(String, String)])) {
-    let here = |e: &&mut cp::WorkEntry| e.git.as_ref().is_some_and(|g| g.git_dir == wc.git_dir);
-    for e in works.values_mut().filter(here) {
+    for e in works.values_mut().filter(|e| is_of(e, wc)) {
         for (old, copy) in copies {
             if e.commit.as_ref() == Some(old) {
                 (e.commit, e.branch) = (Some(copy.clone()), Some(branch.to_string()));
@@ -1047,7 +1064,7 @@ fn undone_by(e: &cp::WorkEntry) -> Option<&str> {
 fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<Vec<(String, String)>, Refused> {
     let mut landed = Vec::new();
     for commit in later {
-        match pick(wc, commit) {
+        match pick(wc, commit, &landed) {
             Ok(true) => landed.extend(line(wc, &["rev-parse", "HEAD"]).map(|copy| (commit.clone(), copy))),
             Ok(false) => {}
             Err(e) => {
@@ -1060,10 +1077,19 @@ fn carry(wc: &WorkCopy, later: &[String], old: &str, new: &str) -> Result<Vec<(S
     Ok(landed)
 }
 
+/// A carried undo still names the commit it undid on the old branch; from now on, that one's copy. Why: #3721.
+fn name_the_copy(wc: &WorkCopy, landed: &[(String, String)]) -> Result<(), String> {
+    let message = line(wc, &["log", "-1", "--format=%B"]).unwrap_or_default();
+    let Some(id) = message.lines().find_map(reverted_in) else { return Ok(()) };
+    let Some((_, copy)) = landed.iter().find(|(old, _)| names(&id, old)) else { return Ok(()) };
+    let message = message.replace(&id, copy);
+    client_git::quiet(wc, &["commit", "--amend", "--quiet", "--no-verify", "--allow-empty", "--cleanup=verbatim", "-m", &message])
+}
+
 /// `false` when the merged main already holds the change: nothing is left to commit, so it is skipped. Why: #3718.
-fn pick(wc: &WorkCopy, commit: &str) -> Result<bool, String> {
+fn pick(wc: &WorkCopy, commit: &str, landed: &[(String, String)]) -> Result<bool, String> {
     match client_git::run_or_why(wc, None, &["cherry-pick", "--allow-empty", commit]) {
-        Ok(_) => Ok(true),
+        Ok(_) => name_the_copy(wc, landed).map(|()| true),
         Err(_) if held_already(wc, commit) => client_git::quiet(wc, &["cherry-pick", "--skip"]).map(|()| false),
         Err(e) => Err(e),
     }
