@@ -2118,16 +2118,15 @@ fn check_redis_config() -> Check {
 
 fn check_gh_allowlist() -> Check {
     let name = "gh verb allowlist";
-    let env_enabled = std::env::var("DARKMUX_CMD_ENABLED").ok().filter(|s| !s.trim().is_empty()).is_some();
-    let env_allowed = std::env::var("DARKMUX_CMD_ALLOWED").ok().filter(|s| !s.trim().is_empty()).is_some();
-    let enabled = darkmux_types::config_access::cmd_enabled();
-    let allowed = darkmux_types::config_access::cmd_allowed_verbs();
-    let provenance = if env_enabled || env_allowed { "env" } else { "config.json" };
+    let (enabled, enabled_from) = darkmux_types::config_access::cmd_enabled_with_source();
+    let (allowed, allowed_from) = darkmux_types::config_access::cmd_allowed_verbs_with_source();
+    let enabled_from = provenance(enabled_from, "DARKMUX_CMD_ENABLED");
+    let allowed_from = provenance(allowed_from, "DARKMUX_CMD_ALLOWED");
     if !enabled {
         return Check {
             name: name.into(),
             status: Status::Pass,
-            message: format!("disabled ({provenance}) — every cmd-declaring panel command refuses to run"),
+            message: format!("disabled ({enabled_from}) — every cmd-declaring panel command refuses to run"),
             hint: None,
         };
     }
@@ -2142,7 +2141,7 @@ fn check_gh_allowlist() -> Check {
     Check {
         name: name.into(),
         status: Status::Pass,
-        message: format!("enabled ({provenance}) — allowed: {}", allowed.join(", ")),
+        message: format!("enabled ({enabled_from}) — allowed ({allowed_from}): {}", allowed.join(", ")),
         hint: None,
     }
 }
@@ -2240,23 +2239,20 @@ fn check_role_skill_references() -> Check {
     }
 }
 
+/// Where a value a row shows came from.
+fn provenance(source: darkmux_types::config_access::Source, env_var: &str) -> String {
+    use darkmux_types::config_access::Source;
+    match source {
+        Source::Env => format!("from {env_var} env"),
+        Source::Config => "from config.json".to_string(),
+        Source::BuiltIn => "default".to_string(),
+    }
+}
+
 fn check_step_command_timeout() -> Check {
     let name = "runtime.step_command_timeout_seconds";
-    let env_set = std::env::var("DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-    let cfg_set = darkmux_types::config::DarkmuxConfig::load_resolved()
-        .runtime
-        .and_then(|r| r.step_command_timeout_seconds)
-        .is_some();
-    let provenance = if env_set {
-        "from DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS env"
-    } else if cfg_set {
-        "from config.json"
-    } else {
-        "default"
-    };
-    let seconds = darkmux_types::config_access::step_command_timeout_seconds();
+    let (seconds, source) = darkmux_types::config_access::step_command_timeout_seconds_with_source();
+    let provenance = provenance(source, "DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS");
     if seconds == 0 {
         return Check {
             name: name.into(),
@@ -2282,11 +2278,7 @@ fn check_step_command_timeout() -> Check {
 fn check_inactivity_timeout() -> Check {
     let name = "runtime.inactivity_timeout_seconds";
     let (seconds, source) = darkmux_types::config_access::inactivity_timeout_seconds_with_source();
-    let provenance = match source {
-        darkmux_types::config_access::Source::Env => "from DARKMUX_INACTIVITY_TIMEOUT_SECONDS env",
-        darkmux_types::config_access::Source::Config => "from config.json",
-        darkmux_types::config_access::Source::BuiltIn => "default",
-    };
+    let provenance = provenance(source, "DARKMUX_INACTIVITY_TIMEOUT_SECONDS");
     let message = if seconds == 0 {
         format!(
             "0s ({provenance}) — unbounded; a dispatch runs until it finishes or darkmux is \
@@ -2304,21 +2296,8 @@ fn check_inactivity_timeout() -> Check {
 /// Not an endpoint's `limits.concurrent_calls`. Why: #2394.
 fn check_dispatch_free_concurrency() -> Check {
     let name = "runtime.dispatch_free_concurrency";
-    let env_set = std::env::var("DARKMUX_DISPATCH_FREE_CONCURRENCY")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-    let cfg_set = darkmux_types::config::DarkmuxConfig::load_resolved()
-        .runtime
-        .and_then(|r| r.dispatch_free_concurrency)
-        .is_some();
-    let provenance = if env_set {
-        "from DARKMUX_DISPATCH_FREE_CONCURRENCY env"
-    } else if cfg_set {
-        "from config.json"
-    } else {
-        "default"
-    };
-    let n = darkmux_types::config_access::dispatch_free_concurrency();
+    let (n, source) = darkmux_types::config_access::dispatch_free_concurrency_with_source();
+    let provenance = provenance(source, "DARKMUX_DISPATCH_FREE_CONCURRENCY");
     Check {
         name: name.into(),
         status: Status::Pass,
@@ -6990,6 +6969,28 @@ mod tests {
         }
     }
 
+    /// Why: #3726.
+    #[serial_test::serial]
+    #[test]
+    fn check_gh_allowlist_names_the_source_of_each_value() {
+        let message = |cfg: serde_json::Value, env: Option<&str>| {
+            let _guard = darkmux_types::config_access::set_config_for_test(serde_json::from_value(cfg).unwrap());
+            if let Some(v) = env {
+                unsafe { std::env::set_var("DARKMUX_CMD_ENABLED", v) };
+            }
+            let message = check_gh_allowlist().message;
+            unsafe { std::env::remove_var("DARKMUX_CMD_ENABLED") };
+            message
+        };
+        let both = serde_json::json!({"schema_version": "1.21", "cmd": {"enabled": true, "allowed": ["pr-list"]}});
+        let none = serde_json::json!({"schema_version": "1.21"});
+        let split = message(both.clone(), Some("true"));
+        assert!(split.contains("enabled (from DARKMUX_CMD_ENABLED env)"), "{split}");
+        assert!(split.contains("allowed (from config.json): pr-list"), "{split}");
+        assert!(message(both, None).contains("enabled (from config.json)"));
+        assert!(message(none, None).contains("disabled (default)"), "neither tier sets it");
+    }
+
     #[serial_test::serial]
     #[test]
     fn check_gh_allowlist_enabled_with_empty_list_warns() {
@@ -7666,25 +7667,24 @@ mod tests {
         assert_ne!(check.status, Status::Warn, "{}", check.message);
     }
 
-    /// Provenance only: an unseeded test build reads an empty config, so the value is the default. Why: #811.
+    /// The value shown came from a lower tier, so the row names that one. Why: #3726.
+    #[serial_test::serial]
+    #[test]
+    fn an_env_value_that_does_not_read_is_not_credited_as_the_source() {
+        let cfg = serde_json::json!({"schema_version": "1.21", "runtime": {"step_command_timeout_seconds": 45, "dispatch_free_concurrency": 3}});
+        let _guard = darkmux_types::config_access::set_config_for_test(serde_json::from_value(cfg).unwrap());
+        let step = step_command_timeout_check_with(Some("10m")).message;
+        assert!(step.starts_with("45s (from config.json)"), "{step}");
+        let free = dispatch_free_concurrency_check_with(Some("many")).message;
+        assert!(free.starts_with("3 (from config.json)"), "{free}");
+    }
+
     #[serial_test::serial]
     #[test]
     fn check_step_command_timeout_reads_config_json_when_env_is_unset() {
-        let home = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            home.path().join("config.json"),
-            r#"{"schema_version":"1.2","runtime":{"step_command_timeout_seconds":45}}"#,
-        )
-        .unwrap();
-        let prev_home = std::env::var("DARKMUX_HOME").ok();
-        unsafe { std::env::set_var("DARKMUX_HOME", home.path()) };
+        let cfg = serde_json::json!({"schema_version": "1.21", "runtime": {"step_command_timeout_seconds": 45}});
+        let _guard = darkmux_types::config_access::set_config_for_test(serde_json::from_value(cfg).unwrap());
         let check = step_command_timeout_check_with(None);
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("DARKMUX_HOME", v),
-                None => std::env::remove_var("DARKMUX_HOME"),
-            }
-        }
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("from config.json"), "provenance named: {}", check.message);
         assert!(!check.message.contains("env"), "the env tier is absent here: {}", check.message);
@@ -7807,25 +7807,12 @@ mod tests {
         assert!(check.message.contains("env"), "provenance named: {}", check.message);
     }
 
-    /// Provenance only: an unseeded test build reads an empty config, so the value is the default. Why: #811.
     #[serial_test::serial]
     #[test]
     fn check_dispatch_free_concurrency_reads_config_json_when_env_is_unset() {
-        let home = tempfile::TempDir::new().unwrap();
-        std::fs::write(
-            home.path().join("config.json"),
-            r#"{"schema_version":"1.21","runtime":{"dispatch_free_concurrency":3}}"#,
-        )
-        .unwrap();
-        let prev_home = std::env::var("DARKMUX_HOME").ok();
-        unsafe { std::env::set_var("DARKMUX_HOME", home.path()) };
+        let cfg = serde_json::json!({"schema_version": "1.21", "runtime": {"dispatch_free_concurrency": 3}});
+        let _guard = darkmux_types::config_access::set_config_for_test(serde_json::from_value(cfg).unwrap());
         let check = dispatch_free_concurrency_check_with(None);
-        unsafe {
-            match prev_home {
-                Some(v) => std::env::set_var("DARKMUX_HOME", v),
-                None => std::env::remove_var("DARKMUX_HOME"),
-            }
-        }
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("from config.json"), "provenance named: {}", check.message);
         assert!(!check.message.contains("env"), "the env tier is absent here: {}", check.message);

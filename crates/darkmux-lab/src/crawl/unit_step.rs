@@ -475,7 +475,7 @@ pub fn resolve_crawler_seat(role: &str) -> CrawlerSeat {
         Ok(darkmux_crew::target::Resolution::NoModel { profile_name, .. }) => {
             CrawlerSeat { model: None, locality: "unknown", profile_name: Some(profile_name) }
         }
-        Ok(darkmux_crew::target::Resolution::NoProfile) | Err(_) => unresolved(),
+        Ok(darkmux_crew::target::Resolution::NoProfile { .. }) | Err(_) => unresolved(),
     }
 }
 

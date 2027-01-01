@@ -180,6 +180,11 @@ pub fn resolve(scope: ResolveScope) -> DarkmuxPaths {
     paths_from_root(chosen, chosen_scope)
 }
 
+/// `templates/builtin` under the darkmux root, wherever `DARKMUX_HOME` puts it. Why: #3726.
+pub fn builtin_templates_dir() -> PathBuf {
+    resolve(ResolveScope::ForceUser).root.join("templates").join("builtin")
+}
+
 /// `resolve(ForceUser).root`, redirected to [`test_isolated_root`] in a test build when it is the
 /// real `~/.darkmux`, because these registries prune on write. Why: #2653.
 pub fn user_root_guarded() -> PathBuf {

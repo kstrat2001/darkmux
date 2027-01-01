@@ -1844,6 +1844,21 @@
         assert!(msg.contains("Set `\"default_profile\": \"<name>\"`"), "the one fix wording: {msg}");
     }
 
+    /// Why: #3726.
+    #[test]
+    fn a_default_profile_that_names_no_profile_is_named_not_called_missing() {
+        let tmp = TempDir::new().unwrap();
+        let pf = tmp.path().join("profiles.json");
+        std::fs::write(&pf, r#"{"profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}},"default_profile":"ghost"}"#).unwrap();
+        for requested in [None, Some("other")] {
+            let err = resolve_dispatch_model_internal(&quarantine_test_role(), requested, pf.to_str(), false, false).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("default_profile `ghost` is not defined in"), "got: {msg}");
+            assert!(!msg.contains("no default_profile"), "it is set: {msg}");
+            assert!(msg.contains("`darkmux profile list`") && msg.contains("profiles.json"), "names the fix: {msg}");
+        }
+    }
+
     #[test]
     fn resolve_target_fails_early_when_no_profile_resolves() {
         let tmp = TempDir::new().unwrap();

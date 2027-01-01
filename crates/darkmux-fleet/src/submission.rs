@@ -734,6 +734,14 @@ fn check_boundary(job: &WorkJob, scoped: &ScopedJob) -> std::result::Result<(), 
     }
 }
 
+fn nothing_resolves(undefined_default: Option<&str>, receiver: &str) -> String {
+    let default = match undefined_default {
+        Some(name) => format!("`default_profile` {name} is not defined on {receiver}"),
+        None => format!("no `default_profile` on {receiver}"),
+    };
+    format!("no profile resolves (no `role_profiles` binding for the role, and {default})")
+}
+
 /// An explicit profile must exist here: falling to `default_profile` would run something the sender did not
 /// ask for. `mapped` is the role's `role_profiles` binding.
 pub fn classify_profile(
@@ -755,9 +763,9 @@ pub fn classify_profile(
     let mapped = if requested.is_some() { None } else { mapped };
     match darkmux_crew::target::resolve_in(registry, role, requested, mapped, false) {
         Err(e) => ProfileResolution::Unresolved(format!("{e:#}")),
-        Ok(Resolution::NoProfile) => ProfileResolution::Unresolved(format!(
-            "no profile resolves (no `role_profiles` binding for the role and no `default_profile` on {receiver})"
-        )),
+        Ok(Resolution::NoProfile { undefined_default }) => {
+            ProfileResolution::Unresolved(nothing_resolves(undefined_default.as_deref(), receiver))
+        }
         Ok(Resolution::NoModel { profile_name, profile, error }) => {
             let utility = registry.utility_model_id();
             if utility.is_some() && !profile.models.is_empty() && profile.models.iter().all(|m| Some(m.id.as_str()) == utility) {
@@ -2406,6 +2414,17 @@ mod tests {
         assert!(matches!(
             classify_profile(&reg, &r, Some("nope"), None, "studio"),
             ProfileResolution::Unresolved(ref d) if d.contains("not defined on studio")
+        ));
+        // Why: #3726.
+        let bare = registry(r#"{"profiles":{"host":{"models":[{"id":"big","n_ctx":32000}]}}}"#);
+        assert!(matches!(
+            classify_profile(&bare, &r, None, None, "studio"),
+            ProfileResolution::Unresolved(ref d) if d.contains("no `default_profile` on studio")
+        ));
+        let ghost = registry(r#"{"profiles":{"host":{"models":[{"id":"big","n_ctx":32000}]}},"default_profile":"ghost"}"#);
+        assert!(matches!(
+            classify_profile(&ghost, &r, None, None, "studio"),
+            ProfileResolution::Unresolved(ref d) if d.contains("`default_profile` ghost is not defined on studio")
         ));
     }
 

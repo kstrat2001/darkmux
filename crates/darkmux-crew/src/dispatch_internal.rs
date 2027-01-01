@@ -10363,7 +10363,7 @@ fn resolve_dispatch_windows_with(
     Ok(match crate::target::resolve_in(&loaded.registry, role, profile_override, mapped, allow_utility_model)? {
         crate::target::Resolution::Target(t) => t.n_ctx(),
         crate::target::Resolution::NoModel { profile, .. } => profile_context_window(&profile),
-        crate::target::Resolution::NoProfile => None,
+        crate::target::Resolution::NoProfile { .. } => None,
     })
 }
 

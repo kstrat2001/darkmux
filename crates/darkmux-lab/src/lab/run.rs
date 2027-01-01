@@ -949,7 +949,7 @@ fn run_profile_name(
         .ok_or_else(|| {
             anyhow!(
                 "darkmux lab run: {}",
-                darkmux_profiles::profiles::no_profile_message(role, None, Some(registry_path))
+                darkmux_profiles::profiles::no_profile_message(role, None, None, Some(registry_path))
             )
         })
 }

@@ -115,8 +115,8 @@ pub fn utility_target_in(registry: &ProfileRegistry) -> Result<Option<UtilityTar
 #[derive(Debug, Clone)]
 pub enum Resolution {
     Target(Box<Target>),
-    /// The container path refuses to dispatch.
-    NoProfile,
+    /// The container path refuses to dispatch. `undefined_default` is a `default_profile` that names no profile.
+    NoProfile { undefined_default: Option<String> },
     NoModel { profile_name: String, profile: Box<Profile>, error: String },
 }
 
@@ -130,9 +130,10 @@ impl Resolution {
     ) -> Result<Target> {
         match self {
             Resolution::Target(t) => Ok(*t),
-            Resolution::NoProfile => bail!(darkmux_profiles::profiles::no_profile_message(
+            Resolution::NoProfile { undefined_default } => bail!(darkmux_profiles::profiles::no_profile_message(
                 Some(role_id),
                 requested,
+                undefined_default.as_deref(),
                 Some(registry_path),
             )),
             Resolution::NoModel { profile_name, error, .. } => bail!(
@@ -203,7 +204,7 @@ pub fn resolve_in(
                 bail!(msg);
             }
         }
-        return Ok(Resolution::NoProfile);
+        return Ok(Resolution::NoProfile { undefined_default: registry.default_profile.clone() });
     };
     select_in_profile(registry, role, profile_name, profile, allow_utility_model)
 }

@@ -293,7 +293,7 @@ pub fn fleet_identity_provider(
     resolve_enum("fleet.identity.provider").map(|(v, _)| v)
 }
 
-/// The provider's command-line tool, `config.fleet.identity.bin`, when set.
+/// The provider's command-line tool, `config.fleet.identity.bin`, when set; a path as in [`lms_bin_with_source`].
 pub fn fleet_identity_bin() -> Option<String> {
     config()
         .fleet
@@ -301,6 +301,7 @@ pub fn fleet_identity_bin() -> Option<String> {
         .and_then(|f| f.identity.as_ref())
         .and_then(|i| i.bin.clone())
         .filter(|s| !s.trim().is_empty())
+        .map(|bin| anchor_program_path(bin, std::env::current_dir().ok().as_deref()))
 }
 
 /// Whether `darkmux serve` opens the work-submission listener,
@@ -404,13 +405,15 @@ fn default_lms_bin(path_var: Option<&std::ffi::OsStr>, home: Option<&std::path::
     bare_or_installed(LMS, ".lmstudio/bin/lms", path_var, home)
 }
 
-/// Joins a relative, path-bearing program value onto `cwd`; anything else passes through.
+/// Expands `~` (#3726) and joins a relative, path-bearing program value onto `cwd`; anything else passes through.
 fn anchor_program_path(value: String, cwd: Option<&std::path::Path>) -> String {
+    let path = crate::paths::expand_tilde(&value);
     // `Path::join` with an absolute argument returns it.
-    match cwd {
-        Some(cwd) if value.contains('/') => cwd.join(&value).to_string_lossy().into_owned(),
-        _ => value,
-    }
+    let path = match cwd {
+        Some(cwd) if value.contains('/') => cwd.join(path),
+        _ => path,
+    };
+    path.to_string_lossy().into_owned()
 }
 /// (#316) The raw `default_engine` and its tier: `env(DARKMUX_DEFAULT_ENGINE) > config.default_engine > lmstudio`.
 /// [`crate::default_engine::resolve`] decides whether it names a real engine.
@@ -542,18 +545,30 @@ pub fn audit_enabled() -> bool {
 
 /// (#1685) `env(DARKMUX_CMD_ENABLED) > config.cmd.enabled > false`, fail closed.
 pub fn cmd_enabled() -> bool {
+    cmd_enabled_with_source().0
+}
+pub fn cmd_enabled_with_source() -> (bool, Source) {
     if let Some(s) = env_str("DARKMUX_CMD_ENABLED") {
         // One boolean vocabulary (`parse_bool_token`); `unwrap_or(false)` fails closed. Why: #2774.
-        return parse_bool_token(&s).unwrap_or(false);
+        return (parse_bool_token(&s).unwrap_or(false), Source::Env);
     }
-    config().cmd.as_ref().and_then(|g| g.enabled).unwrap_or(false)
+    match config().cmd.as_ref().and_then(|g| g.enabled) {
+        Some(on) => (on, Source::Config),
+        None => (false, Source::BuiltIn),
+    }
 }
 /// `env(DARKMUX_CMD_ALLOWED)` (comma-separated) `> config.cmd.allowed > []`.
 pub fn cmd_allowed_verbs() -> Vec<String> {
+    cmd_allowed_verbs_with_source().0
+}
+pub fn cmd_allowed_verbs_with_source() -> (Vec<String>, Source) {
     if let Some(s) = env_str("DARKMUX_CMD_ALLOWED") {
-        return s.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+        return (s.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect(), Source::Env);
     }
-    config().cmd.as_ref().and_then(|g| g.allowed.clone()).unwrap_or_default()
+    match config().cmd.as_ref().and_then(|g| g.allowed.clone()) {
+        Some(verbs) => (verbs, Source::Config),
+        None => (Vec::new(), Source::BuiltIn),
+    }
 }
 /// The gate is on and `verb` is listed.
 pub fn cmd_allowed(verb: &str) -> bool {
@@ -895,8 +910,12 @@ pub fn model_load_timeout_seconds() -> u64 {
 }
 /// (#2361) Bound on one shell command a step runs, for `bounded_command::configured_timeout`. `0` is unbounded.
 pub fn step_command_timeout_seconds() -> u64 {
+    step_command_timeout_seconds_with_source().0
+}
+pub fn step_command_timeout_seconds_with_source() -> (u64, Source) {
     let cfg = config().runtime.as_ref().and_then(|r| r.step_command_timeout_seconds);
-    pick_parsed("DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS", cfg, Some(600)).unwrap()
+    let (v, s) = pick_parsed_with_source("DARKMUX_STEP_COMMAND_TIMEOUT_SECONDS", cfg, Some(600));
+    (v.unwrap(), s)
 }
 /// (#2678) Wall-clock bound on one `mission launch` run; `0` (default) is unbounded and starts no watchdog.
 pub fn mission_wall_clock_timeout_seconds() -> u64 {
@@ -906,8 +925,12 @@ pub fn mission_wall_clock_timeout_seconds() -> u64 {
 /// (#2394) How many dispatch-free steps run at once: `env(DARKMUX_DISPATCH_FREE_CONCURRENCY) > config > 8`, clamped
 /// to at least 1. Separate from an endpoint's `limits.concurrent_calls`.
 pub fn dispatch_free_concurrency() -> u32 {
+    dispatch_free_concurrency_with_source().0
+}
+pub fn dispatch_free_concurrency_with_source() -> (u32, Source) {
     let cfg = config().runtime.as_ref().and_then(|r| r.dispatch_free_concurrency);
-    pick_parsed("DARKMUX_DISPATCH_FREE_CONCURRENCY", cfg, Some(8)).unwrap().max(1)
+    let (v, s) = pick_parsed_with_source("DARKMUX_DISPATCH_FREE_CONCURRENCY", cfg, Some(8));
+    (v.unwrap().max(1), s)
 }
 /// (#2772) How many local-model dispatches run at once on one instance: `env > config > declared_parallel` (its
 /// `PARALLEL` from `lms ps`), clamped to at least 1, so an unknown `PARALLEL` is 1.
@@ -1114,13 +1137,9 @@ fn resolve_serve_read_auth(env: Option<String>, cfg: Option<bool>) -> (bool, Sou
 /// (#1011) `env(DARKMUX_INJECTED_CONTEXT_FRACTION) > config > 0.15`, clamped to `[0.0, 1.0]`.
 pub fn injected_context_fraction() -> f64 {
     let cfg = config().runtime.as_ref().and_then(|r| r.injected_context_fraction);
-    let v = pick_parsed("DARKMUX_INJECTED_CONTEXT_FRACTION", cfg, Some(0.15)).unwrap();
-    // A non-finite value falls back to the default (`clamp` passes `NaN` through).
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
-    } else {
-        0.15
-    }
+    let env = env_str("DARKMUX_INJECTED_CONTEXT_FRACTION").and_then(|s| s.parse::<f64>().ok());
+    // `clamp` passes `NaN` through.
+    env.into_iter().chain(cfg).find(|v| v.is_finite()).unwrap_or(0.15).clamp(0.0, 1.0)
 }
 /// `env(DARKMUX_STRICT_SELECTION) > config.runtime.strict_selection > false`.
 pub fn strict_selection() -> bool {
@@ -2375,6 +2394,11 @@ mod tests {
         assert_eq!(anchor_program_path("bin/lms".into(), Some(cwd)), "/work/tree/bin/lms");
         assert_eq!(anchor_program_path("/opt/lms".into(), Some(cwd)), "/opt/lms");
         assert_eq!(anchor_program_path("lms".into(), Some(cwd)), "lms");
+        // (#3726) `~` is the home directory, as in every `dirs.*` value.
+        let home = dirs::home_dir().expect("home dir");
+        for cwd in [Some(cwd), None] {
+            assert_eq!(anchor_program_path("~/.lmstudio/bin/lms".into(), cwd), home.join(".lmstudio/bin/lms").to_string_lossy());
+        }
         // No readable cwd: the value passes through rather than being invented.
         assert_eq!(anchor_program_path("./bin/lms".into(), None), "./bin/lms");
     }
@@ -3818,6 +3842,26 @@ mod tests {
                 None => std::env::remove_var("DARKMUX_FEEDBACK_INJECTION"),
             }
         }
+    }
+
+    /// Why: #3726.
+    #[cfg(feature = "test-support")]
+    #[serial_test::serial]
+    #[test]
+    fn a_fraction_that_is_not_finite_reads_as_unset_and_an_identity_tool_path_is_a_program_path() {
+        let cfg: DarkmuxConfig = serde_json::from_value(serde_json::json!({
+            "schema_version": "1.0",
+            "runtime": {"injected_context_fraction": 0.3},
+            "fleet": {"identity": {"bin": "~/bin/tailscale"}},
+        }))
+        .unwrap();
+        let _guard = set_config_for_test(cfg);
+        unsafe { std::env::set_var("DARKMUX_INJECTED_CONTEXT_FRACTION", "nan") };
+        let fraction = injected_context_fraction();
+        unsafe { std::env::remove_var("DARKMUX_INJECTED_CONTEXT_FRACTION") };
+        assert_eq!(fraction, 0.3, "config.json, as for any other unreadable env value");
+        let home = dirs::home_dir().expect("home dir");
+        assert_eq!(fleet_identity_bin().unwrap(), home.join("bin/tailscale").to_string_lossy());
     }
 
     #[serial_test::serial]

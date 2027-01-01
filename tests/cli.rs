@@ -1270,6 +1270,38 @@ fn mission_config_list_json_includes_the_two_embedded_builtins() {
     }
 }
 
+/// `DARKMUX_HOME` is the one relocation of the root, and a file under it still overrides a built-in. Why: #3726.
+#[test]
+fn a_relocated_root_reads_no_template_from_the_real_home() {
+    let (home, root) = isolated_roots();
+    let plant = |templates: &std::path::Path, tag: &str| {
+        for (dir, text) in [
+            ("mission-configs", format!(r#"{{"id":"{tag}","name":"{tag}","schema_version":"1.0","phases":[]}}"#)),
+            ("workloads", format!(r#"{{"workload":{{"id":"{tag}","provider":"prompt","prompt":"{tag}"}}}}"#)),
+        ] {
+            fs::create_dir_all(templates.join(dir)).unwrap();
+            fs::write(templates.join(dir).join(format!("{tag}.json")), text).unwrap();
+        }
+    };
+    plant(&home.join(".darkmux/templates/builtin"), "real-home");
+    plant(&root.join("templates/builtin"), "relocated");
+    let shown = |root: Option<&std::path::Path>, args: &[&str]| {
+        let mut cmd = darkmux_std_cmd();
+        cmd.env("HOME", &home).env_remove("DARKMUX_HOME").args(args);
+        if let Some(root) = root {
+            cmd.env("DARKMUX_HOME", root);
+        }
+        let out = cmd.output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    for args in [&["mission", "config", "list"][..], &["lab", "workload", "list"]] {
+        let moved = shown(Some(&root), args);
+        assert!(moved.contains("relocated") && !moved.contains("real-home"), "{args:?}: {moved}");
+        let usual = shown(None, args);
+        assert!(usual.contains("real-home") && !usual.contains("relocated"), "{args:?}: {usual}");
+    }
+}
+
 #[test]
 fn mission_config_show_review_names_every_phase_and_flags_unconstructible_kinds() {
     let tmp = TempDir::new().unwrap();
