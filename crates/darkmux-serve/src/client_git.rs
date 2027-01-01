@@ -133,7 +133,7 @@ pub fn line(wc: &WorkCopy, args: &[&str]) -> Option<String> {
     run(wc, None, args).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// Every stderr line, so a failure names the file it failed on.
+/// Every stderr line but git's hints, so a failure names the file it failed on.
 pub fn run_or_why(
     wc: &WorkCopy,
     index: Option<&Path>,
@@ -150,7 +150,7 @@ pub fn run_or_why(
     let lines: Vec<&str> = err
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.starts_with("hint:"))
         .collect();
     Err(if lines.is_empty() {
         format!("git {} failed", args.join(" "))

@@ -5409,7 +5409,9 @@ pub(crate) fn commit_run(
     let mut add = vec!["--literal-pathspecs", "add", "-A", "--"];
     add.extend(paths.iter().copied());
     git_quiet(wd, &add)?;
-    let mut commit = vec!["--literal-pathspecs", "commit", "--quiet", "-m", message, "--"];
+    // One line: a title or a file name never writes a message's body. Why: #3721.
+    let message = crate::client_edit::normalize(message);
+    let mut commit = vec!["--literal-pathspecs", "commit", "--quiet", "-m", &message, "--"];
     commit.extend(paths.iter().copied());
     git_quiet(wd, &commit)?;
     let sha = git_line(wd, &["rev-parse", "HEAD"]).ok_or("reading the new commit failed")?;
@@ -5499,17 +5501,10 @@ fn undo_run(st: &ClientServerState, headers: &HeaderMap, work_id: &str) -> Respo
             format!("{by} changed the same files later; undo that first"),
         );
     }
-    if let Err(e) = git_quiet(&wd, &["revert", "--no-edit", &commit]) {
-        let _ = git_quiet(&wd, &["revert", "--abort"]);
-        return err(StatusCode::CONFLICT, ClientCode::Conflict, format!("couldn't undo it: {e}"));
+    match crate::client_git_route::revert_commit(st, &wd, &commit) {
+        Ok(revert) => Json(UndoReply { revert: short(&revert), files: w.files }).into_response(),
+        Err(r) => *r,
     }
-    let revert = git_line(&wd, &["rev-parse", "HEAD"]).unwrap_or_default();
-    crate::client_git_route::note_reverted(st, &wd, &commit);
-    Json(UndoReply {
-        revert: short(&revert),
-        files: w.files,
-    })
-    .into_response()
 }
 
 fn changed_later(st: &ClientServerState, wd: &WorkCopy, commit: &str, files: &[String]) -> Option<String> {
