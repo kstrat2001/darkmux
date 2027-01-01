@@ -1045,7 +1045,7 @@ fn l_the_out_dir_records_dispatch_start_and_complete() {
     assert!(run.stderr.contains(&format!("darkmux-runtime: trajectory → {}\n", path.display())), "{run:?}");
 
     let t = trajectory_of(dir.path());
-    assert_eq!(t[0], json!({ "schema_version": "1.2", "type": "trajectory.header" }));
+    assert_eq!(t[0], json!({ "schema_version": "1.3", "type": "trajectory.header" }));
     let start = &t[1];
     assert_eq!(start["type"], "dispatch.start");
     assert_eq!(start["model"], "brain-model");
@@ -1056,6 +1056,26 @@ fn l_the_out_dir_records_dispatch_start_and_complete() {
     assert_eq!(last["type"], "dispatch.complete");
     assert_eq!(last["result"], "stop");
     assert_eq!(of_type(&t, "dispatch.complete").len(), 1);
+}
+
+/// The record is checked against the body the endpoint got. Why: #3395.
+#[test]
+fn dispatch_start_records_what_every_call_asks_for() {
+    for (dialect, flags, want) in [
+        ("chat-completions-max-tokens", &[][..], json!({"max_tokens_per_call": 32000, "reasoning_checkpoint_interval": 1000, "generation_checkpoint_interval": 4000, "temperature": 0.2})),
+        ("chat-completions", &["--max-tokens-per-call", "900"][..], json!({"max_tokens_per_call": 900, "reasoning_checkpoint_interval": 1000, "generation_checkpoint_interval": 4000, "temperature": null})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = Mock::start(|_, _| answer("ok"));
+        let url = mock.url("/v1/chat/completions");
+        let args: Vec<&str> = ["--chat-url", &url, "--dialect", dialect].into_iter().chain(flags.iter().copied()).collect();
+        let run = run_in(dir.path(), dispatch_args(&mock.base_url()), &args);
+        assert_eq!(run.code, Some(0), "{run:?}");
+        let request = trajectory_of(dir.path())[1]["request"].clone();
+        assert_eq!(request, want, "{dialect}");
+        let sent = mock.requests()[0].body["temperature"].as_f64().map(|t| t as f32);
+        assert_eq!(sent, request["temperature"].as_f64().map(|t| t as f32), "{dialect}");
+    }
 }
 
 #[test]

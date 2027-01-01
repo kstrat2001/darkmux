@@ -84,6 +84,7 @@
             execution: None,
             out_dir: Some(tmp.path().to_path_buf()),
             trajectory: Some(darkmux_trajectory::TrajectoryFold::from_lines(&completed(120, 10))),
+            recorded: None,
         };
         let tokens = coder_tokens(&result);
         assert_eq!((tokens.prompt, tokens.completion, tokens.total), (120, 10, 130));

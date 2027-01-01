@@ -258,6 +258,7 @@ pub(crate) fn reply_to_dispatch_result(
                 execution: None,
                 out_dir: None,
                 trajectory: None,
+                recorded: None,
             }
         }
         // Remote output never reaches the terminal raw: #2916.
@@ -271,11 +272,12 @@ pub(crate) fn reply_to_dispatch_result(
                 execution: None,
                 out_dir: None,
                 trajectory: None,
+                recorded: None,
             }
         }
     };
     // The run's bookkeeping lands on the receiving machine.
-    DispatchResult { exit_code: 0, stdout, stderr: String::new(), session_id, runtimes: Default::default(), execution: None, out_dir: None, trajectory: None }
+    DispatchResult { exit_code: 0, stdout, stderr: String::new(), session_id, runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None }
 }
 
 #[cfg(test)]
@@ -407,6 +409,7 @@ mod tests {
                 execution: None,
                 out_dir: None,
                 trajectory: None,
+                recorded: None,
             })
         })
         .unwrap();
@@ -737,7 +740,7 @@ mod tests {
     }
 
     fn local_result() -> Result<DispatchResult> {
-        Ok(DispatchResult { exit_code: 0, stdout: "here".into(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None })
+        Ok(DispatchResult { exit_code: 0, stdout: "here".into(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None })
     }
 
     /// Why: #3016.
@@ -871,7 +874,7 @@ mod tests {
         let mut seen = None;
         dispatch_routed_via(opts, |o| {
             seen = Some((o.profile_name.clone(), o.machine.clone()));
-            Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None })
+            Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None })
         })
         .unwrap();
         assert_eq!(seen, Some((Some("host".to_string()), None)));

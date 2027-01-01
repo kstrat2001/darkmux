@@ -116,6 +116,31 @@ const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
 
 const ESCALATION_UNLISTED: &str = "escalation_unlisted";
 
+/// Every brain call's. Recorded in the trajectory, so a change here shows there. Why: #3395.
+const CALL_TEMPERATURE: f32 = 0.2;
+
+/// What the loop will ask of every call, from the same `Limits` it runs on. Why: #3395.
+pub fn request_settings(
+    client: &LmStudioClient,
+    max_tokens_per_call: Option<u32>,
+    reasoning_checkpoint_interval: Option<u32>,
+    generation_checkpoint_interval: Option<u32>,
+) -> darkmux_trajectory::RequestSettings {
+    let knobs = loop_deciders::Knobs {
+        max_tokens_per_call,
+        reasoning_checkpoint_interval,
+        generation_checkpoint_interval,
+        ..Default::default()
+    };
+    let limits = loop_deciders::Limits::resolve(knobs, 0, 0, true);
+    darkmux_trajectory::RequestSettings {
+        max_tokens_per_call: limits.answer_max_tokens.into(),
+        reasoning_checkpoint_interval: limits.reasoning_interval.into(),
+        generation_checkpoint_interval: limits.generation_interval.into(),
+        temperature: client.temperature_sent(CALL_TEMPERATURE),
+    }
+}
+
 #[derive(Debug)]
 pub struct LoopOutcome {
     pub terminal_reason: TerminalReason,

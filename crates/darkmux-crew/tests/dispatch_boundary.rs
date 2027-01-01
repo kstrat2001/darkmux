@@ -941,6 +941,33 @@ fn a_base_url_override_skips_residency_and_addresses_the_bare_model() {
     assert_eq!(payload(&rig.record("telemetry.tokens"))["endpoint"], "http://127.0.0.1:9/v1", "usage names the override");
 }
 
+/// Why: #3395, #1257.
+#[test]
+#[serial]
+fn a_lab_dispatch_returns_what_it_ran_with() {
+    own_process!();
+    use darkmux_crew::dispatch_record::{ModelSeat, WindowFrom};
+    let rig = Rig::new();
+    rig.resident(&[("darkmux:model-a", "model-a", 131072)]);
+    let started = r#"{"type":"dispatch.start","ts":1,"model":"darkmux:model-a","request":{"max_tokens_per_call":32000,"reasoning_checkpoint_interval":1000,"generation_checkpoint_interval":4000,"temperature":0.2}}"#;
+    rig.container(&format!("{started}\n{ONE_TURN}"), ENVELOPE, "", 0);
+    let mut o = rig.opts();
+    o.lab_inputs = Some(darkmux_crew::dispatch::LabInputs::Builtin);
+    let got = run(&rig, o).0.expect("a clean dispatch").recorded.expect("a container run records what it ran with");
+    let window = &got.models[0];
+    assert_eq!((window.seat, window.model.as_str()), (ModelSeat::Primary, "darkmux:model-a"));
+    assert_eq!((window.n_ctx, window.from), (Some(131072), WindowFrom::Engine), "the engine holds more than the profile's 32000");
+    assert_eq!((got.request.max_tokens, got.request.temperature), (Some(32000), Some(0.2)));
+    assert_eq!(got.engine_args, None, "darkmux started no server");
+    assert_eq!(got.compaction.unwrap().context_window, Some(32000), "compaction is planned by the profile's window");
+    let start = serde_json::to_value(&got.start).unwrap();
+    let wire = payload(&rig.record("dispatch.start")).clone();
+    for key in ["bounds", "system_sha256", "role"] {
+        assert!(wire[key].is_object() || wire[key].is_string(), "{key}: {wire}");
+        assert_eq!(start[key], wire[key], "{key} is the flow record's own");
+    }
+}
+
 #[test]
 #[serial]
 fn a_reuse_reads_no_catalog_and_loads_nothing() {
@@ -1584,12 +1611,17 @@ fn a_tool_less_role_on_a_hosted_endpoint_runs_one_http_call_and_no_container() {
     hosted_profiles(&rig, &server.url("/v1"));
     let mut o = rig.opts();
     o.role_id = "pr-reviewer".into();
+    let call_timeout = o.timeout_seconds;
     let (res, _) = run(&rig, o);
     let res = res.expect("the hosted single-shot");
     mock.assert_hits(1);
     assert!(rig.docker_calls().is_empty(), "no container on the single-shot path: {:?}", rig.docker_verbs());
     assert!(rig.lms_log().is_empty(), "no LM Studio: {:?}", rig.lms_log());
     assert_eq!((res.exit_code, res.out_dir.as_ref(), res.trajectory.as_ref()), (0, None, None));
+    let ran = res.recorded.as_ref().expect("a single call records what it ran with");
+    assert_eq!((ran.request.max_tokens, ran.request.temperature), (Some(4096), None), "the cap nobody set is still sent");
+    assert_eq!(ran.request.timeout_seconds, Some(call_timeout));
+    assert_eq!((ran.models[0].model.as_str(), ran.models[0].n_ctx), ("gpt-remote", Some(100000)));
     let env: Value = serde_json::from_str(&res.stdout).unwrap();
     let label = format!("openai:127.0.0.1:{}/gpt-remote", server.port());
     assert_eq!(env["final_assistant"], "hosted ok");

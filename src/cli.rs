@@ -1672,15 +1672,17 @@ pub(crate) enum LabCmd {
         /// LM Studio's are not found.
         #[arg(long = "weights-dir")]
         weights_dir: Option<String>,
-        /// The darkmux version that ran the runs, for runs from before 5.4
-        /// made by a darkmux since replaced.
+        /// The darkmux version that ran the runs, for runs from before 5.4,
+        /// which did not record it.
         #[arg(long = "darkmux-version")]
         darkmux_version: Option<String>,
         /// Which machine served the runs, for a run on an endpoint darkmux's
         /// provider registry does not list that recorded none (before 5.9) or
         /// the wrong one: `submitting-machine` (this machine) or `unknown`
         /// (another machine). It corrects what the run recorded; it never
-        /// overrides an LM Studio model or a provider's host.
+        /// overrides an LM Studio model or a provider's host. A run that did
+        /// not record its machine takes this machine's chip and memory only
+        /// when you pass `submitting-machine`.
         #[arg(long, value_parser = parse_hardware)]
         hardware: Option<darkmux_types::Hardware>,
     },

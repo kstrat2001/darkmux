@@ -168,6 +168,7 @@ impl Trajectory {
         system_chars: usize,
         prompt_chars: usize,
         tools: &[&str],
+        request: Option<dt::RequestSettings>,
     ) {
         self.write_event(dt::TrajectoryEvent::DispatchStart(dt::DispatchStart {
             ts: unix_ms(),
@@ -175,6 +176,7 @@ impl Trajectory {
             system_chars: system_chars as u64,
             prompt_chars: prompt_chars as u64,
             tools: tools.iter().map(|t| t.to_string()).collect(),
+            request,
         }));
     }
 
@@ -939,7 +941,7 @@ mod tests {
     fn open_writes_the_schema_version_header_first() {
         let ws = tempfile::Builder::new().prefix("traj-test-header").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_dispatch_start("m", 1, 1, &[]);
+        t.append_dispatch_start("m", 1, 1, &[], None);
         drop(t);
         let body = fs::read_to_string(dt::trajectory_path(ws.path())).unwrap();
         let first: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
@@ -967,7 +969,7 @@ mod tests {
     fn dispatch_start_records_the_advertised_tools() {
         let ws = tempfile::Builder::new().prefix("traj-test-tools").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_dispatch_start("m", 1, 1, &["search", "read", "bash", "create_finding"]);
+        t.append_dispatch_start("m", 1, 1, &["search", "read", "bash", "create_finding"], None);
         drop(t);
         let traj_file = ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE);
         let body = fs::read_to_string(&traj_file).unwrap();
@@ -980,7 +982,7 @@ mod tests {
     fn append_events_writes_jsonl() {
         let ws = tempfile::Builder::new().prefix("traj-test-2").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_dispatch_start("test-model", 100, 50, &["read", "search"]);
+        t.append_dispatch_start("test-model", 100, 50, &["read", "search"], None);
         t.append_model_completed(1, "stop", CallTokens::default(), None, None, None);
         drop(t);
 
@@ -1332,7 +1334,7 @@ mod tests {
         // Assumes tests do not run as root.
         let bad = Path::new("/proc/cannot-create-this/please");
         let mut t = Trajectory::open(bad);
-        t.append_dispatch_start("model", 0, 0, &[]);
+        t.append_dispatch_start("model", 0, 0, &[], None);
         t.append_dispatch_complete("stop", 0, None);
     }
 

@@ -139,6 +139,21 @@ pub struct DispatchStart {
     pub prompt_chars: u64,
     /// What the model was offered after the allow-list, not what the host requested.
     pub tools: Vec<String>,
+    /// `None` from an older runtime.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestSettings>,
+}
+
+/// What every call of the execution asks for, the runtime's own defaults applied. Why: #3395.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RequestSettings {
+    /// `0` is no limit.
+    pub max_tokens_per_call: u64,
+    pub reasoning_checkpoint_interval: u64,
+    pub generation_checkpoint_interval: u64,
+    /// `None` when the dialect sends none: the endpoint then decides.
+    pub temperature: Option<f32>,
 }
 
 /// A signal ended the execution: never a reason the loop chose. Why: #3014.

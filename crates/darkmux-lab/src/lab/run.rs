@@ -813,6 +813,8 @@ fn record_model_hardware(run_dir: &Path, snapshot: &[crate::lab::manifest::Model
     }
     let mut manifest = RunManifest::read(run_dir)?;
     manifest.model_hardware = Some(snapshot.to_vec());
+    // Why: #3320.
+    manifest.hardware = Some(crate::lab::ran_with::RunHardware::of(darkmux_platform::current()));
     let trajectory = fs::read_to_string(run_dir.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap_or_default();
     manifest.served_model = crate::lab::manifest::served_model_in(&trajectory);
     manifest.write(run_dir)
@@ -2281,6 +2283,16 @@ mod tests {
             !msg.contains(&bypassed_project_registry.display().to_string()),
             "must not name the project-local registry that was never consulted: {msg}"
         );
+    }
+
+    /// Why: #3320.
+    #[test]
+    fn a_run_records_the_machine_it_ran_on() {
+        let tmp = TempDir::new().unwrap();
+        RunManifest { workload: Some("w".into()), ..Default::default() }.write(tmp.path()).unwrap();
+        record_model_hardware(tmp.path(), &[]).unwrap();
+        let got = RunManifest::read(tmp.path()).unwrap().hardware.expect("recorded with the run, not read at submit");
+        assert_eq!(got, crate::lab::ran_with::RunHardware::of(darkmux_platform::current()));
     }
 
     /// Why: #2494.

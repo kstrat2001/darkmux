@@ -1687,7 +1687,7 @@ fn a_flint_run_is_its_managed_entry_beside_a_hosted_seat() {
         "endpoints": {"fl": {"managed": "flint", "port": 8092}, "anthropic": {"url": "https://api.anthropic.com/v1"}}}));
     let snapshot: Vec<crate::lab::manifest::ModelHardware> = serde_json::from_value(snap.clone()).unwrap();
     assert_eq!(served_hardware(Some(&snapshot), Some("flint")), Some(darkmux_types::Hardware::SubmittingMachine));
-    let by = crate::lab::submit::served_by("r1", "flint", Some(&snapshot), &[], None).unwrap();
+    let by = crate::lab::submit::served_by("r1", "flint", Some(&snapshot), None).unwrap();
     assert_eq!(by.hardware, darkmux_types::Hardware::SubmittingMachine, "run stats and lab submit agree");
     let s = busy_run("flint", Some(snap));
     assert_eq!((s.hardware, s.pkg_w_busy), (Some(darkmux_types::Hardware::SubmittingMachine), Some(47.0)));

@@ -3540,6 +3540,7 @@ fn dispatch_unmanaged(
         ..Default::default()
     };
     crate::role_inputs::stamp_prompt_inputs(&mut start, system_prompt, provenance);
+    let recorded = single_call_record(&start, target);
     bookend.open(
         "dispatch",
         "dispatch",
@@ -3713,7 +3714,25 @@ fn dispatch_unmanaged(
         execution: Some(execution.clone()),
         out_dir: None,
         trajectory: None,
+        recorded: Some(Box::new(crate::dispatch_record::DispatchRecord {
+            request: crate::dispatch_record::CallRequest {
+                timeout_seconds: Some(opts.timeout_seconds),
+                ..crate::dispatch_record::CallRequest::in_body(&req_body)
+            },
+            ..recorded
+        })),
     })
+}
+
+/// Why: #3395.
+fn single_call_record(start: &DispatchStartPayload, target: &crate::target::Target) -> crate::dispatch_record::DispatchRecord {
+    use crate::dispatch_record::{DispatchRecord, ModelSeat, ModelWindow};
+    DispatchRecord {
+        start: start.clone(),
+        models: vec![ModelWindow::of(ModelSeat::Primary, &target.wire_model(), target.n_ctx(), &[])],
+        engine_args: started_server_args(target),
+        ..Default::default()
+    }
 }
 
 fn local_single_shot_system_prompt(
@@ -3952,6 +3971,7 @@ pub fn dispatch_local_single_shot(opts: DispatchOpts) -> Result<DispatchResult> 
         execution: Some(execution.clone()),
         out_dir: None,
         trajectory: None,
+        recorded: None,
     })
 }
 
@@ -5000,6 +5020,8 @@ struct ContainerRun {
     sandbox: darkmux_sandbox::Selection,
     /// (#3236) The workspace right before the sandbox started, what the run's changes are measured against.
     workspace_baseline: Option<crate::workspace_changes::WorkspaceBaseline>,
+    /// Filled as the run starts, for the caller to keep. Why: #3395.
+    recorded: crate::dispatch_record::DispatchRecord,
 }
 
 /// Every later step takes this one read of `runtime.sandbox`, so they agree by construction. An unknown backend
@@ -5077,6 +5099,7 @@ fn prepare_container_run(
         runtimes: Default::default(),
         sandbox,
         workspace_baseline: None,
+        recorded: Default::default(),
     })
 }
 
@@ -5807,6 +5830,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     );
 
     let dispatch_start_payload = container_dispatch_start_payload(opts, &run, session_emitter.as_ref())?;
+    run.recorded = started_record(&dispatch_start_payload, run.brain.agentic_pm.as_ref());
     // (#717, #1230) Through the guard's `open()`, so any `?` or panic before the clean terminal emits a `dispatch.error`.
     let mut dispatch_flow_sink =
         |r: darkmux_flow::FlowRecord| {
@@ -5858,7 +5882,27 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
             crate::dispatch::build_dispatch_record(darkmux_flow::Level::Error, &opts.role_id, &session, execution, Some(&model), phase_id.as_deref(), payload)
         }));
     })?;
+    run.recorded.models = launched.windows.clone();
+    run.recorded.compaction_trigger = effective_compaction_threshold(&launched.compaction);
+    run.recorded.compaction = Some(launched.compaction.clone());
     supervise_container(opts, execution, &mut run, &mut bookend, launched, &mut session_emitter, dispatch_start_instant)
+}
+
+/// Why: #3395.
+fn started_record(start: &darkmux_flow::Payload, brain: Option<&crate::target::Target>) -> crate::dispatch_record::DispatchRecord {
+    crate::dispatch_record::DispatchRecord {
+        start: match start {
+            darkmux_flow::Payload::DispatchStart(p) => p.clone(),
+            _ => Default::default(),
+        },
+        engine_args: brain.and_then(started_server_args),
+        ..Default::default()
+    }
+}
+
+/// `None` for a model on no server darkmux starts.
+fn started_server_args(target: &crate::target::Target) -> Option<Vec<String>> {
+    crate::engine_dispatch::is_engine_server(target).then(|| target.model.engine_args.clone())
 }
 
 /// Closes the bookend `run_container` opened (contract 2): a failed wait and a killed run close it here;
@@ -6082,6 +6126,7 @@ struct LaunchedContainer {
     /// (#3112) The handle every stop, probe and watchdog kill of this dispatch uses.
     sandbox: darkmux_sandbox::SandboxHandle,
     compaction: crate::dispatch::CompactionDispatchArgs,
+    windows: Vec<crate::dispatch_record::ModelWindow>,
     utility_model: Option<String>,
     unmanaged_compactor: Option<crate::target::UtilityTarget>,
     inactivity_timeout_seconds: u64,
@@ -6107,6 +6152,8 @@ fn launch_container(
     let local_compactor = compaction.compactor_model.as_deref().filter(|_| unmanaged_compactor.is_none());
     crate::lms_room::hold_dispatch_models(&run.lease, run.leased_job.as_deref(), local_compactor)?;
     drop(compactor_hold);
+    let asks_engine = opts.lab_inputs.is_some() && (run.leased_job.is_some() || local_compactor.is_some());
+    let windows = crate::dispatch_record::windows(&run.model, &compaction, &resident_windows(asks_engine));
 
     // (#703) Best effort: if create fails, docker creates the mount source and the run is uncached.
     let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref());
@@ -6155,11 +6202,20 @@ fn launch_container(
         child,
         sandbox,
         compaction,
+        windows,
         utility_model,
         unmanaged_compactor,
         inactivity_timeout_seconds,
         inactivity_timeout_seconds_source,
     })
+}
+
+/// Only a lab run asks: its manifest says which window was real. Why: #1257.
+fn resident_windows(ask: bool) -> Vec<darkmux_types::LoadedModel> {
+    if !ask {
+        return Vec::new();
+    }
+    engine::lmstudio().loaded().unwrap_or_default()
 }
 
 /// (#363) Unique per dispatch, so the watchdog can `docker kill` it by name; sanitized to docker's name charset.
@@ -6741,6 +6797,11 @@ fn close_container_run(
         runtimes: used_builds(&run.runtimes, exit_code, &trajectory_summary.fold),
         execution: Some(execution.clone()),
         out_dir: Some(host_out.clone()),
+        recorded: Some(Box::new(crate::dispatch_record::DispatchRecord {
+            request: crate::dispatch_record::CallRequest::of_runtime(trajectory_summary.fold.start.as_ref()),
+            killed_by,
+            ..std::mem::take(&mut run.recorded)
+        })),
         trajectory: Some(trajectory_summary.fold),
     })
 }

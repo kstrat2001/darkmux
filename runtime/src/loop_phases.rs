@@ -695,7 +695,7 @@ impl<'a> AgentLoop<'a> {
             messages: self.turn.as_sent(&self.messages),
             tools: self.tool_defs.clone(),
             tool_choice: Some("auto".into()),
-            temperature: 0.2,
+            temperature: CALL_TEMPERATURE,
             max_tokens: Some(bound.wire_max_tokens),
             response_format: self.response_format.clone(),
         };

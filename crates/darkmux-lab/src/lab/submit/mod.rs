@@ -4,8 +4,10 @@
 pub use darkmux_types::sha256;
 pub(crate) mod content;
 pub mod isolation;
+pub mod ran;
 pub mod upload;
 
+use crate::lab::ran_with::RunHardware;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +16,8 @@ use std::time::UNIX_EPOCH;
 
 pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
 /// Each format is written only when a run carries what it added, so an older site keeps taking the rest.
-/// Why: #3350 (4), #3361 (5), #3386 (6), #3397 (7), #3832 (8).
-pub const BUNDLE_FORMAT_VERSION: u64 = isolation::ISOLATION_SINCE;
+/// Why: #3350 (4), #3361 (5), #3386 (6), #3397 (7), #3832 (8), #3395 (10). 9 added `notGraded`.
+pub const BUNDLE_FORMAT_VERSION: u64 = ran::RAN_SINCE;
 const BUNDLE_FORMAT_VERSION_HARDWARE: u64 = 7;
 const BUNDLE_FORMAT_VERSION_CRITERIA: u64 = 6;
 const BUNDLE_FORMAT_VERSION_WORKLOAD: u64 = 5;
@@ -434,7 +436,8 @@ pub struct RanBy {
 /// No `Default`: which machine served a run is never assumed. Why: #3397.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stack {
-    pub chip: String,
+    /// `None`: the run did not record its machine.
+    pub chip: Option<String>,
     pub ram_gb: Option<u64>,
     pub accelerator: Option<String>,
     pub os: Option<String>,
@@ -453,6 +456,8 @@ pub struct Stack {
     /// As the endpoint said, not as darkmux asked. Why: #3397.
     pub served_model: Option<String>,
     pub effort: Option<String>,
+    /// Why: #3320.
+    pub machine_id: Option<String>,
 }
 
 /// What format 7 adds. Why: #3397.
@@ -482,12 +487,14 @@ impl Stack {
             "hardware": self.hardware.as_str(),
             "servedModel": self.served_model,
             "effort": self.effort,
+            "machineId": self.machine_id,
         })
     }
 
     pub fn unreported(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for (name, missing) in [
+            ("chip", self.chip.is_none()),
             ("ramGb", self.ram_gb.is_none()),
             ("accelerator", self.accelerator.is_none()),
             ("os", self.os.is_none()),
@@ -628,8 +635,15 @@ pub fn assemble(repo: &str, commit_sha: &str, fixture_manifest: &Value, runs: Ve
 
 /// The oldest format that carries what the runs do, so an older site keeps taking them. Why: #3397, #3832.
 fn format_for(runs: Vec<Value>) -> (u64, Vec<Value>) {
-    match without_isolation(runs) {
+    match ran::without_ran_with(runs) {
         Err(runs) => (BUNDLE_FORMAT_VERSION, runs),
+        Ok(runs) => format_before_ran_with(runs),
+    }
+}
+
+fn format_before_ran_with(runs: Vec<Value>) -> (u64, Vec<Value>) {
+    match without_isolation(runs) {
+        Err(runs) => (isolation::ISOLATION_SINCE, runs),
         Ok(runs) => format_before_isolation(runs),
     }
 }
@@ -723,9 +737,10 @@ pub fn site_refusals(bundle: &Value) -> Vec<String> {
         if !keys.insert(run["key"].as_str().unwrap_or_default().to_string()) {
             r.numbers.push(format!("runs[{i}]: the same run twice"));
         }
-        r.run(i, run, &forms);
+        r.run(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
         r.hardware(i, &run["stack"], version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
         r.isolation(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
+        r.ran(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION));
     }
     let mut errs = r.errs;
     errs.extend(r.numbers);
@@ -829,13 +844,13 @@ impl Refusals {
         }
     }
 
-    fn run(&mut self, i: usize, r: &Value, forms: &Forms) {
+    fn run(&mut self, i: usize, r: &Value, version: u64, forms: &Forms) {
         let at = |k: &str| format!("runs[{i}].{k}");
         self.text(&r["darkmuxVersion"], &at("darkmuxVersion"), 200, Some(&forms.semverish), true);
         self.text(&r["darkmuxCommit"], &at("darkmuxCommit"), 200, Some(&forms.commit), true);
         let s = &r["stack"];
         let st = |k: &str| format!("runs[{i}].stack.{k}");
-        self.text(&s["chip"], &st("chip"), 200, Some(&forms.apple), false);
+        self.text(&s["chip"], &st("chip"), 200, Some(&forms.apple), version >= ran::RAN_SINCE);
         self.stack_text(&s["accelerator"], &st("accelerator"), 32, None, forms);
         self.text(&s["os"], &st("os"), 80, Some(&forms.os), true);
         for k in ["engine", "engineBackend"] {
@@ -890,7 +905,7 @@ pub struct Built {
 }
 
 pub fn gather(runs: &[String], stated: &Stated, progress: &mut dyn FnMut(&str)) -> Result<Built> {
-    gather_on(&Machine::here()?, runs, stated, &darkmux_types::config_access::flows_dir(), progress)
+    gather_on(&Machine::here(), runs, stated, &darkmux_types::config_access::flows_dir(), progress)
 }
 
 pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Built> {
@@ -912,7 +927,8 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
 
 fn format_note(bundle: &Value) -> Option<String> {
     let (version, why) = match bundle["formatVersion"].as_u64()? {
-        BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it records where each run's work ran (its sandbox and runtimes)"),
+        BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it says what each run ran with"),
+        isolation::ISOLATION_SINCE => (isolation::ISOLATION_SINCE, "it records where each run's work ran (its sandbox and runtimes)"),
         BUNDLE_FORMAT_VERSION_HARDWARE => (BUNDLE_FORMAT_VERSION_HARDWARE, "a run's hardware is unknown"),
         _ => return None,
     };
@@ -984,40 +1000,16 @@ pub fn served_by(
     run_id: &str,
     dispatched: &str,
     snapshot: Option<&[crate::lab::manifest::ModelHardware]>,
-    current: &[darkmux_types::ProfileModel],
     flag: Option<darkmux_types::Hardware>,
 ) -> std::result::Result<ServedBy, String> {
     let model_id = model_id_from(Some(dispatched)).unwrap_or_default();
     let entries = snapshot.map(|s| crate::lab::manifest::snapshot_matches(s, dispatched)).unwrap_or_default();
-    let answers: Vec<_> = match (entries.is_empty(), current.is_empty()) {
-        (false, _) => entries.iter().map(|e| served_by_entry(run_id, &model_id, Some(e), None, flag)).collect(),
-        (true, false) => current.iter().map(|m| served_by_entry(run_id, &model_id, None, Some(m), flag)).collect(),
-        (true, true) => vec![served_by_entry(run_id, &model_id, None, None, flag)],
+    let answers: Vec<_> = if entries.is_empty() {
+        vec![served_by_entry(run_id, &model_id, known_from_name(dispatched), flag)]
+    } else {
+        entries.iter().map(|e| served_by_entry(run_id, &model_id, known_from_snapshot(e), flag)).collect()
     };
     one_answer(run_id, &model_id, answers, flag.is_some())
-}
-
-fn agreed_n_ctx(models: &[darkmux_types::ProfileModel]) -> Option<u64> {
-    let first = models.first()?.n_ctx;
-    models.iter().all(|m| m.n_ctx == first).then_some(first).flatten().map(u64::from)
-}
-
-/// The same rule as the run's snapshot, so the two pick the same entry. Why: #3644.
-pub fn profile_models_named(models: &[darkmux_types::ProfileModel], dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
-    let managed = |m: &darkmux_types::ProfileModel| m.is_managed();
-    // A managed Flint server answers to `flint` whatever its model's id.
-    let flint = |m: &darkmux_types::ProfileModel| {
-        m.endpoint.as_ref().is_some_and(|e| {
-            e.kind() == Ok(darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Flint))
-        })
-    };
-    let names = |m: &darkmux_types::ProfileModel, id: &str| {
-        m.id == id || m.identifier.as_deref() == Some(id) || (id == darkmux_profiles::engine::flint::SERVED_NAME && flint(m))
-    };
-    crate::lab::manifest::by_wire_name(models, dispatched, names, managed)
-        .into_iter()
-        .cloned()
-        .collect()
 }
 
 /// With a flag, the models it does not contradict decide; without one, all must agree. Why: #3644.
@@ -1070,21 +1062,12 @@ fn ambiguous(run_id: &str, model_id: &str) -> String {
 fn served_by_entry(
     run_id: &str,
     model_id: &str,
-    entry: Option<&crate::lab::manifest::ModelHardware>,
-    current: Option<&darkmux_types::ProfileModel>,
+    known: Known,
     flag: Option<darkmux_types::Hardware>,
 ) -> std::result::Result<ServedBy, String> {
-    let known = match entry {
-        Some(e) => known_from_snapshot(e),
-        None => known_from_registry(current),
-    };
     match known {
         Known::Fixed(fixed) => fixed_against_flag(run_id, model_id, fixed, flag),
         Known::Endpoint { recorded, endpoint } => endpoint_hardware(run_id, model_id, recorded, endpoint, flag),
-        Known::Unreadable(why) => Err(format!(
-            "{run_id}: darkmux cannot read the host of the endpoint that served {model_id} unambiguously ({why}), so \
-             it cannot say which machine served it; fix the endpoint's `url` in profiles.json"
-        )),
     }
 }
 
@@ -1092,8 +1075,6 @@ enum Known {
     /// Not the operator's to change. Why: #3397.
     Fixed(ServedBy),
     Endpoint { recorded: Option<darkmux_types::Hardware>, endpoint: Option<String> },
-    /// No answer is taken for it, not even a flag. Why: #3399.
-    Unreadable(String),
 }
 
 fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
@@ -1106,19 +1087,13 @@ fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
     }
 }
 
-/// For a run from before the snapshot. An endpoint's declaration today was not the run's, so it is not read.
-/// Why: #3397.
-fn known_from_registry(current: Option<&darkmux_types::ProfileModel>) -> Known {
-    use darkmux_types::{Hardware, HardwareBasis};
-    let ep = current.and_then(|m| m.endpoint.as_ref());
-    match ep.map_or(HardwareBasis::Managed, |e| e.hardware_basis()) {
-        HardwareBasis::Managed => Known::Fixed(ServedBy::fixed(Hardware::SubmittingMachine, None, true)),
-        HardwareBasis::Provider(p) => Known::Fixed(ServedBy::fixed(Hardware::Unknown, Some(p.name.to_string()), false)),
-        HardwareBasis::UnreadableHost => Known::Unreadable(ep.and_then(|e| e.host_problem()).unwrap_or_default()),
-        HardwareBasis::Declared(_) | HardwareBasis::Undeclared | HardwareBasis::Unusable => {
-            Known::Endpoint { recorded: None, endpoint: ep.and_then(|e| e.named_id()).map(str::to_string) }
-        }
+/// For a run from before the snapshot. Today's profile is not the run's, so only the name it dispatched speaks:
+/// darkmux loaded every `darkmux:` model itself. Why: #3397, #1257.
+fn known_from_name(dispatched: &str) -> Known {
+    if dispatched.starts_with("darkmux:") {
+        return Known::Fixed(ServedBy::fixed(darkmux_types::Hardware::SubmittingMachine, None, true));
     }
+    Known::Endpoint { recorded: None, endpoint: None }
 }
 
 fn fixed_against_flag(
@@ -1367,14 +1342,8 @@ impl Stated {
 pub type ProvenanceOf = Box<dyn Fn(&str) -> Option<darkmux_profiles::engine::ModelProvenance>>;
 
 pub struct Machine {
-    pub chip: String,
-    pub ram_gb: Option<u64>,
-    pub accelerator: Option<String>,
-    pub config: darkmux_platform::MachineConfig,
-    pub os_release: Option<darkmux_platform::OsRelease>,
-    pub registry: Option<darkmux_types::ProfileRegistry>,
-    pub installed: darkmux_types::BuildInfo,
-    pub installed_at: Option<u64>,
+    /// Stands in for a run that recorded no machine, and only when the submitter says it was this one.
+    pub here: RunHardware,
     pub provenance: ProvenanceOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
@@ -1434,29 +1403,21 @@ fn user_name_from(success: bool, stdout: &[u8]) -> Option<String> {
 }
 
 /// Apple Silicon results are the only ones the site takes.
-pub fn apple_chip(brand: Option<String>) -> Result<String> {
-    match brand {
-        Some(chip) if chip.starts_with("Apple M") => Ok(chip),
-        other => bail!(
-            "darkmux evals take Apple Silicon results only (macOS, or Omarchy Linux); this machine reports {}",
-            other.filter(|c| !c.is_empty()).unwrap_or_else(|| "no Apple chip".to_string())
+pub fn refuse_other_chip(run_id: &str, chip: Option<&str>) -> Result<()> {
+    match chip {
+        Some(chip) if !chip.starts_with("Apple M") => bail!(
+            "{run_id}: darkmux evals take Apple Silicon results only (macOS, or Omarchy Linux); this run ran on {chip}"
         ),
+        _ => Ok(()),
     }
 }
 
 impl Machine {
-    fn here() -> Result<Self> {
+    fn here() -> Self {
         let platform = darkmux_platform::current();
         let lmstudio = darkmux_profiles::engine::lmstudio();
-        Ok(Machine {
-            chip: apple_chip(platform.cpu_brand())?,
-            ram_gb: platform.ram_as_sold_gb(),
-            accelerator: platform.gpu_api().map(str::to_string),
-            config: platform.machine_config(),
-            os_release: platform.os_release(),
-            registry: darkmux_profiles::profiles::load_registry_quiet(None).ok().map(|l| l.registry),
-            installed: darkmux_types::build_info(),
-            installed_at: std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| mtime_ms(&p)),
+        Machine {
+            here: RunHardware::of(platform),
             provenance: Box::new(move |model| lmstudio.provenance(model).ok().flatten()),
             identifying: identifying_here(
                 platform.identifying_strings(),
@@ -1465,7 +1426,7 @@ impl Machine {
                 dirs::home_dir(),
                 git_user_name(),
             ),
-        })
+        }
     }
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
@@ -1477,8 +1438,7 @@ impl Machine {
                 .manifest
                 .get("model_hardware")
                 .and_then(|v| serde_json::from_value::<Vec<crate::lab::manifest::ModelHardware>>(v.clone()).ok());
-            let current = self.profile_models(&input.manifest, dispatched);
-            match served_by(&input.run_id, dispatched, snapshot.as_deref(), &current, stated.hardware) {
+            match served_by(&input.run_id, dispatched, snapshot.as_deref(), stated.hardware) {
                 Ok(by) => served.push(by),
                 Err(why) => refused.push(why),
             }
@@ -1501,8 +1461,8 @@ impl Machine {
         let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
-        let dispatched = input.stats.get("model").and_then(Value::as_str).unwrap_or_default();
-        let profile_n_ctx = agreed_n_ctx(&self.profile_models(&input.manifest, dispatched));
+        let hardware = self.ran_on(&input.manifest, stated, &mut why);
+        refuse_other_chip(&input.run_id, hardware.chip.as_deref())?;
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
         }
@@ -1514,16 +1474,16 @@ impl Machine {
             Some(_) => (None, None, None),
             None => self.model_on_this_side(input, served, stated, caches, &model_id, &mut why, progress)?,
         };
-        let ran_by = self.ran_by(&input.manifest, stated, started, &mut why);
-        let os = self.os_as_of(&input.manifest, started, &mut why);
+        let ran_by = ran_by(&input.manifest, stated, &mut why);
+        let os = recorded_os(&input.manifest, &mut why);
         let engine = match &served.provider {
             Some(p) => EngineFields { engine: Some(p.clone()), ..Default::default() },
             None => engine_of(stated, provenance.as_ref(), weights_changed, started, &mut why),
         };
         let stack = Stack {
-            chip: self.chip.clone(),
-            ram_gb: self.ram_gb,
-            accelerator: self.accelerator.clone(),
+            chip: hardware.chip,
+            ram_gb: hardware.ram_gb,
+            accelerator: hardware.accelerator,
             os,
             engine: engine.engine,
             engine_backend: engine.backend,
@@ -1531,10 +1491,10 @@ impl Machine {
             model: (!model_id.is_empty()).then(|| model_id.clone()),
             weights_hash,
             quant: engine.quant,
-            context_length: recorded_n_ctx(&input.manifest).or(profile_n_ctx),
-            cpu_cores: self.config.cpu_clusters.clone(),
-            gpu_cores: self.config.gpu_cores,
-            model_id: self.config.model_id.clone(),
+            context_length: recorded_n_ctx(&input.manifest, &mut why),
+            cpu_cores: hardware.cpu_cores.into_iter().map(|c| (c.cluster, c.cores)).collect(),
+            gpu_cores: hardware.gpu_cores,
+            model_id: hardware.model_id,
             hardware: served.hardware,
             served_model: stack_string(
                 "servedModel",
@@ -1548,8 +1508,11 @@ impl Machine {
                 MAX_EFFORT,
                 &mut why,
             ),
+            machine_id: hardware.machine_id,
         };
-        let run = bundle_run(&input.run_id, &input.manifest, &input.stats, &ran_by, &stack, &self.identifying);
+        let ran_with = ran::ran_with_from(&input.manifest, &self.identifying, &mut why);
+        let mut run = bundle_run(&input.run_id, &input.manifest, &input.stats, &ran_by, &stack, &self.identifying);
+        run[ran::RAN_WITH] = ran_with;
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
@@ -1583,40 +1546,40 @@ impl Machine {
         Ok((provenance, weights_hash, weights_changed))
     }
 
-    fn profile_models(&self, manifest: &Value, dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
-        let Some(profile) = self.registry.as_ref().and_then(|r| r.profiles.get(manifest.get("profile").and_then(Value::as_str)?)) else {
-            return Vec::new();
-        };
-        profile_models_named(&profile.models, dispatched)
+    /// Why: #3320.
+    fn ran_on(&self, manifest: &Value, stated: &Stated, why: &mut Vec<String>) -> RunHardware {
+        if let Some(recorded) = ran::recorded_hardware(manifest) {
+            return recorded;
+        }
+        if stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine) {
+            why.push("the run did not record its machine; you state it was this one".to_string());
+            return RunHardware { machine_id: None, ..self.here.clone() };
+        }
+        why.push("the run did not record its machine (if it was this one, pass --hardware submitting-machine)".to_string());
+        RunHardware::default()
     }
+}
 
-    fn ran_by(&self, manifest: &Value, stated: &Stated, started: Option<u64>, why: &mut Vec<String>) -> RanBy {
-        if let Some(v) = &stated.darkmux_version {
-            // A stated version says nothing of what built it.
-            return RanBy { version: Some(v.clone()), ..Default::default() };
-        }
-        let recorded = manifest.get("darkmux").and_then(|d| serde_json::from_value::<darkmux_types::BuildInfo>(d.clone()).ok());
-        let Some(b) = recorded.or_else(|| as_of_run(Some(self.installed.clone()), self.installed_at, started)) else {
-            why.push("darkmux was updated after the run (pass --darkmux-version)".to_string());
-            return RanBy::default();
-        };
-        RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
+/// A stated version says nothing of what built it.
+fn ran_by(manifest: &Value, stated: &Stated, why: &mut Vec<String>) -> RanBy {
+    if let Some(v) = &stated.darkmux_version {
+        return RanBy { version: Some(v.clone()), ..Default::default() };
     }
+    let recorded = manifest.get("darkmux").and_then(|d| serde_json::from_value::<darkmux_types::BuildInfo>(d.clone()).ok());
+    let Some(b) = recorded else {
+        why.push("the run did not record which darkmux ran it (pass --darkmux-version)".to_string());
+        return RanBy::default();
+    };
+    RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
+}
 
-    /// A rolling release has no install time, so the run's own record comes first. Why: #3367.
-    fn os_as_of(&self, manifest: &Value, started: Option<u64>, why: &mut Vec<String>) -> Option<String> {
-        if let Some(name) = manifest.get("os").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            return os_the_site_takes(name, why);
-        }
-        let release = self.os_release.as_ref()?;
-        match as_of_run(Some(release.name.clone()), release.installed_at_unix_ms, started) {
-            Some(name) => os_the_site_takes(&name, why),
-            None => {
-                why.push("the OS may have been updated after the run".to_string());
-                None
-            }
-        }
-    }
+/// Why: #3367.
+fn recorded_os(manifest: &Value, why: &mut Vec<String>) -> Option<String> {
+    let Some(name) = manifest.get("os").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        why.push("the run did not record its OS".to_string());
+        return None;
+    };
+    os_the_site_takes(name, why)
 }
 
 /// A value the site refuses would fail the whole bundle; null is allowed. Why: #3399.
@@ -1630,8 +1593,14 @@ fn stack_string(key: &str, value: Option<String>, max: usize, why: &mut Vec<Stri
     ok.then_some(v)
 }
 
-fn recorded_n_ctx(manifest: &Value) -> Option<u64> {
-    manifest.get("n_ctx").and_then(Value::as_u64).filter(|n| *n > 0)
+/// The window the model was served with, else the one a single call planned by. Why: #1257.
+fn recorded_n_ctx(manifest: &Value, why: &mut Vec<String>) -> Option<u64> {
+    let served = ran::recorded_ran_with(manifest).and_then(|r| r.n_ctx_of(darkmux_crew::dispatch_record::ModelSeat::Primary));
+    let n_ctx = served.or_else(|| manifest.get("n_ctx").and_then(Value::as_u64)).filter(|n| *n > 0);
+    if n_ctx.is_none() {
+        why.push("the run did not record its context window".to_string());
+    }
+    n_ctx
 }
 
 /// A name the site refuses would fail the whole bundle; null is allowed. Why: #3372.

@@ -25,6 +25,7 @@ pub mod lifecycle;
 pub mod loop_report;
 pub mod manifest;
 pub mod profile_check;
+pub mod ran_with;
 // Lives in `darkmux-types` so crew can resolve paths without depending on lab. Why: #463.
 pub use darkmux_types::paths;
 pub mod registry;

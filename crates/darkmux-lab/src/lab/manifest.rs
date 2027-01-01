@@ -91,6 +91,15 @@ pub struct RunManifest {
     /// (#3112) A measured variable, so a Seatbelt run is never read as a Docker one.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub isolation: Option<RunIsolation>,
+    /// Absent: the run predates it. Why: #3395.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub ran_with: Option<super::ran_with::RanWith>,
+    /// Absent: the run predates it. Why: #3320.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<super::ran_with::RunHardware>,
+    /// What darkmux itself ended the run for. Why: #3999.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub killed_by: Option<darkmux_flow::payload::KilledBy>,
     #[serde(flatten)]
     pub extras: Map<String, Value>,
 }

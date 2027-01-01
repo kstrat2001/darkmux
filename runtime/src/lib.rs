@@ -217,7 +217,13 @@ impl Dispatch {
 
         // Why the advertised set is recorded: #2268.
         let tool_names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
-        let mut traj = open_trajectory(&model, &initial_messages, &tool_names);
+        let request = loop_runner::request_settings(
+            &client,
+            args.max_tokens_per_call,
+            args.reasoning_checkpoint_interval,
+            args.generation_checkpoint_interval,
+        );
+        let mut traj = open_trajectory(&model, &initial_messages, &tool_names, request);
 
         let compaction_cfg = args.compaction.into_config();
         let response_format = response_format_for(args.response_schema.as_deref());
@@ -686,13 +692,14 @@ fn open_trajectory(
     model: &str,
     initial_messages: &[Message],
     tool_names: &[&str],
+    request: darkmux_trajectory::RequestSettings,
 ) -> trajectory::Trajectory {
     let mut traj = trajectory::Trajectory::open(&trajectory::out_base());
     // Why: #3014.
     interrupt::install_for(&traj);
     let system_chars = initial_messages[0].content.as_deref().map(str::len).unwrap_or(0);
     let prompt_chars = initial_messages[1].content.as_deref().map(str::len).unwrap_or(0);
-    traj.append_dispatch_start(model, system_chars, prompt_chars, tool_names);
+    traj.append_dispatch_start(model, system_chars, prompt_chars, tool_names, Some(request));
     traj
 }
 

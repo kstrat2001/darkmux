@@ -345,6 +345,21 @@ impl LmStudioClient {
         Ok(body)
     }
 
+    /// Read off a built body, so it is what the dialect really sends. Why: #3395.
+    pub fn temperature_sent(&self, asked: f32) -> Option<f32> {
+        let probe = ChatRequest {
+            model: String::new(),
+            messages: vec![Message::system(""), Message::user("")],
+            tools: Vec::new(),
+            tool_choice: None,
+            temperature: asked,
+            max_tokens: Some(1),
+            response_format: None,
+        };
+        let body = self.request_body(&probe).ok()?;
+        serde_json::from_value(body.get("temperature")?.clone()).ok()
+    }
+
     fn speaks_messages(&self) -> bool {
         self.dialect == Some(Dialect::Messages)
     }
