@@ -926,3 +926,107 @@ fn a_whole_restatement_is_delivered_once_though_the_cut_fell_inside_a_word() {
     let banked = "Intro. Alpha beta gamma delta. Epsilon ze";
     assert_eq!(restarted(&[banked], full), format!("{banked}{full}"), "a partial overlap keeps the word rule");
 }
+
+/// (case, the endpoint restarts, the cut slices, the finished one, what is delivered)
+type Sequence = (&'static str, &'static [bool], &'static [(&'static str, &'static str)], (&'static str, &'static str), &'static str);
+
+const BOTH: &[bool] = &[false, true];
+const CONTINUES: &[bool] = &[false];
+const RESTARTS: &[bool] = &[true];
+
+/// Why: #3974.
+#[test]
+#[serial_test::serial]
+fn a_cut_turn_delivers_the_whole_answer_and_only_the_answer() {
+    let rows: &[Sequence] = &[
+        ("a literal opener", BOTH, &[("R", "The `<think>` tag ")], ("", "opens a block."), "The `<think>` tag opens a block."),
+        ("a literal opener, no thought", BOTH, &[("", "The `<think>` tag ")], ("", "opens a block."), "The `<think>` tag opens a block."),
+        ("a template thought cut before its close", BOTH, &[("", "R one ")], ("", "R two\n</think>\n\nAns"), "\n\nAns"),
+        ("a template thought cut twice", BOTH, &[("", "R one "), ("", "R two ")], ("", "R three\n</think>\n\nAns"), "\n\nAns"),
+        ("a template thought closed in a cut reply", BOTH, &[("", "R one "), ("", "R two\n</think>\n\nAns ")], ("", "ends."), "\n\nAns ends."),
+        ("a template thought in each restarted reply", RESTARTS, &[("", "R\n</think>\n\nAns one ")], ("", "R2\n</think>\n\nand two."), "\n\nAns one and two."),
+        ("an inline thought from a template endpoint", RESTARTS, &[("", "R\n</think>\n\nAns one ")], ("", "<think>\nR2\n</think>\n\nand two."), "\n\nAns one and two."),
+        ("a bare tag inside a line of a template endpoint's answer", RESTARTS, &[("", "R\n</think>\n\nAns one ")], ("", "names </think> here."), "\n\nAns one names </think> here."),
+        ("one thought in both channels, in an open fence", RESTARTS, &[("R", "Use:\n```\n")], ("S", "<think>\nS\n</think>\nx\n```\nDone."), "Use:\n```\nx\n```\nDone."),
+        ("a literal opener the answer leads up to", CONTINUES, &[("R", "An example:\n"), ("", "<think>\nplan ")], ("", "more"), "An example:\n<think>\nplan more"),
+        ("blank reasoning and an answer", BOTH, &[("", "<think>\n \n</think>\nAns one ")], ("", "and two."), "Ans one and two."),
+        ("a template endpoint's answer naming the tag", BOTH, &[("", "R\n</think>\n\nUse ")], ("", "`</think>` last."), "\n\nUse `</think>` last."),
+        (
+            "a reopened thought that never closes",
+            CONTINUES,
+            &[("R", "Ans one "), ("", "<think>\nR2 ")],
+            ("", "more"),
+            "Ans one R2 more",
+        ),
+        (
+            "a block that closes inside a line is the answer's own",
+            CONTINUES,
+            &[("R", "Ans one "), ("", "<think>\nx ")],
+            ("", "y</think> z\n</think>\n\nand two."),
+            "Ans one <think>\nx y</think> z\n</think>\n\nand two.",
+        ),
+        (
+            "a reopened thought cut before its close",
+            CONTINUES,
+            &[("", "<think>\nR\n</think>\n\nAns one "), ("", "<think>\nR2 ")],
+            ("", "more\n</think>\n\nand two."),
+            "Ans one and two.",
+        ),
+        (
+            "a reopened thought cut twice, closed in a cut reply",
+            CONTINUES,
+            &[("R", "Ans one "), ("", "<think>\nR2 "), ("", "more "), ("", "still\n</think>\n\nand ")],
+            ("", "two."),
+            "Ans one and two.",
+        ),
+        (
+            "a literal block the answer leads up to, cut inside",
+            CONTINUES,
+            &[("R", "An example:\n"), ("", "<think>\nplan ")],
+            ("", "more\n</think>\n\nis a block."),
+            "An example:\n<think>\nplan more\n</think>\n\nis a block.",
+        ),
+        (
+            "a real close between two quotations",
+            BOTH,
+            &[("", "<think>\nSay \"hi\"</think>\"Hello\" is the greeting. ")],
+            ("", "Bye."),
+            "\"Hello\" is the greeting. Bye.",
+        ),
+        (
+            "a literal block in an open fence",
+            RESTARTS,
+            &[("R", "Use:\n```\n")],
+            ("", "<think>\nplan\n</think>\n```\nDone."),
+            "Use:\n```\n<think>\nplan\n</think>\n```\nDone.",
+        ),
+        (
+            "a fresh thought where thoughts are inline, in an open fence",
+            RESTARTS,
+            &[("", "<think>\nR\n</think>\nUse:\n```\n")],
+            ("", "<think>\nplan\n</think>\nx\n```\nDone."),
+            "Use:\n```\nx\n```\nDone.",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, endpoints, cut, last, delivered) in rows {
+        for &by_note in *endpoints {
+            let got = finish_turn(by_note, cut, *last);
+            if got != *delivered {
+                wrong.push(format!("{case}, restarts={by_note}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Why: #3974.
+#[test]
+fn a_new_turn_forgets_where_the_last_one_reopened_its_thought() {
+    let mut turn = turn_after(false, &[("R", "A long first answer "), ("", "<think>\nR2 ")]);
+    turn.abandon(&mut vec![]);
+    turn.absorb_reply("", "<think>");
+    turn.close_thought();
+    turn.answer.push_str("Ans");
+    assert_eq!(turn.deliverable(), "Ans");
+}

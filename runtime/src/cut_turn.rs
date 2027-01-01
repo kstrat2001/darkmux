@@ -130,10 +130,18 @@ fn is_quoted(before: &str, after: &str) -> bool {
     let in_span = in_code && rest_of_line.matches('`').count() % 2 == 1;
     match after.chars().next() {
         Some('`') => in_code,
-        Some(quote @ ('"' | '\'')) => line.ends_with(quote) || in_span,
+        Some('"') => (line.ends_with('"') && !ends_a_quotation(line)) || in_span,
+        Some('\'') => line.ends_with('\'') || in_span,
         None => in_code && line.ends_with('`'),
         Some(_) => in_span,
     }
+}
+
+/// Whether the quote `line` ends with closes one, as in `Say "hi"`: #3974.
+fn ends_a_quotation(line: &str) -> bool {
+    let quoted = line.trim_end_matches('"');
+    let after_text = quoted.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '!' | '?'));
+    after_text && line.matches('"').count() % 2 == 0
 }
 
 /// Whether `content` ends a thought whose opener never reached us: #3965.
@@ -145,7 +153,18 @@ pub fn closes_unopened_thought(answer: &str, content: &str) -> bool {
     on_a_line_edge && !in_code_block(&written) && !written.contains(crate::budget_request::THINK_OPEN.trim())
 }
 
-fn in_code_block(text: &str) -> bool {
+/// The thought a template opened ahead of a reply: #3974.
+pub fn leading_unopened_thought(content: &str) -> Option<LeadingThink<'_>> {
+    let close = crate::budget_request::THINK_CLOSE.trim();
+    let at = closing_mark(content).filter(|_| closes_unopened_thought("", content))?;
+    Some(LeadingThink {
+        reasoning: &content[..at],
+        closed: true,
+        rest: content[at + close.len()..].trim_start_matches(['\n', '\r']),
+    })
+}
+
+pub fn in_code_block(text: &str) -> bool {
     text.matches("```").count() % 2 == 1
 }
 
@@ -157,6 +176,12 @@ pub fn reopened_think<'a>(answer: &str, content: &'a str) -> Option<LeadingThink
     }
     let before = &content[..closing_mark(content)?];
     leading_think(content).filter(|t| t.closed && before.ends_with('\n'))
+}
+
+/// `reopened_think` for a block that has not closed yet: #3974.
+pub fn reopens_think(answer: &str, content: &str) -> bool {
+    let starts_a_block = content.trim_start().starts_with(crate::budget_request::THINK_OPEN);
+    starts_a_block && !shows_a_literal_block(answer) && closing_mark(content).is_none()
 }
 
 fn shows_a_literal_block(answer: &str) -> bool {
@@ -415,10 +440,10 @@ mod tests {
     /// Why: #3965.
     #[test]
     fn a_quoted_close_is_not_a_mark() {
-        for quoted in ["the `</think>` tag", "say \"</think>\" here", "a '</think>' b", "`<think>x</think>` pair", "cut at `</think>", "`the </think> tag` ends", "`a </think>\" b`"] {
+        for quoted in ["the `</think>` tag", "say \"</think>\" here", "a '</think>' b", "`<think>x</think>` pair", "cut at `</think>", "`the </think> tag` ends", "`a </think>\" b`", "a \"b\", \"</think>\" c", "a \"b\" + f\"</think>\" c", "f\"</think>\"", "a 5\" \"</think>\" c", "don't split(f'</think>')"] {
             assert_eq!(closing_mark(quoted), None, "{quoted}");
         }
-        for (text, at) in [("done</think>The `x`", 4), ("`x`</think>`y`", 3), ("a `b` c\n</think>\n", 8), ("`</think>` ends\n</think>\n", 16), ("a `b </think>Use `x` now", 5), ("a `b </think> c\nthen `d", 5), ("b </think>Use `x now", 2)] {
+        for (text, at) in [("done</think>The `x`", 4), ("`x`</think>`y`", 3), ("a `b` c\n</think>\n", 8), ("`</think>` ends\n</think>\n", 16), ("a `b </think>Use `x` now", 5), ("a `b </think> c\nthen `d", 5), ("b </think>Use `x now", 2), ("Say \"hi\"</think>\"Hello\"", 8), ("\"Hi.\"</think>\"Hello\"", 5)] {
             assert_eq!(closing_mark(text), Some(at), "{text}");
         }
     }

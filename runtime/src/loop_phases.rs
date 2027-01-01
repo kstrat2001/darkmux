@@ -145,6 +145,7 @@ impl<'a> AgentLoop<'a> {
                 rereads_in_a_row: 0,
                 marks: None,
                 last_reply: ReplyShape::NoField,
+                reopened_at: None,
             },
             None => TurnAccum::default(),
         };

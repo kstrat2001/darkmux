@@ -334,6 +334,8 @@ struct TurnAccum {
     /// The endpoint's, so it outlives the turn: #3965.
     marks: Option<crate::cut_turn::ThinkMarks>,
     last_reply: ReplyShape,
+    /// Where the answer holds a think block a reply reopened and has not closed: #3974.
+    reopened_at: Option<usize>,
 }
 
 impl TurnAccum {
@@ -438,7 +440,7 @@ impl TurnAccum {
                 ..Stitched::default()
             };
         }
-        let opened = crate::cut_turn::leading_think(content);
+        let opened = self.leading_thought(content);
         let (inline, closed, rest) = opened.map_or(("", false, content), |t| (t.reasoning, t.closed, t.rest));
         let joined = crate::cut_turn::join_reasoning(reasoning, inline);
         let new_reasoning = crate::cut_turn::trim_overlap(&self.thought, &joined);
@@ -448,6 +450,18 @@ impl TurnAccum {
             closes_thought: closed || self.starts_answer(reasoning, rest),
             reasoning: new_reasoning.to_string(),
             content: new_content.to_string(),
+        }
+    }
+
+    /// The thought a restarted reply opens with, unless its think block is the answer's own text: #3974.
+    fn leading_thought<'a>(&self, content: &'a str) -> Option<crate::cut_turn::LeadingThink<'a>> {
+        use crate::cut_turn::{in_code_block, leading_think, leading_unopened_thought, ThinkMarks};
+        match self.marks {
+            Some(ThinkMarks::Template) if self.think_closed => {
+                leading_unopened_thought(content).or_else(|| leading_think(content))
+            }
+            Some(ThinkMarks::Field) if self.last_reply == ReplyShape::NoField && in_code_block(&self.answer) => None,
+            _ => leading_think(content),
         }
     }
 
@@ -547,12 +561,17 @@ impl TurnAccum {
 
     /// Why reasoning after the close stays in the thought: #1221, #3965.
     fn absorb_after_close(&mut self, reasoning: &str, content: &str) {
-        let reopened = crate::cut_turn::reopened_think(&self.answer, content).filter(|_| !self.continues_by_note);
+        let from = self.reopened_at.take().unwrap_or(self.answer.len());
+        let text = format!("{}{content}", &self.answer[from..]);
+        let written = &self.answer[..from];
+        let reopened = crate::cut_turn::reopened_think(written, &text).filter(|_| !self.continues_by_note);
         let Some(block) = reopened else {
+            self.reopened_at = crate::cut_turn::reopens_think(written, &text).then_some(from);
             self.thought.push_str(reasoning);
             self.answer.push_str(content);
             return;
         };
+        self.answer.truncate(from);
         self.bank_closing(&crate::cut_turn::join_reasoning(reasoning, block.reasoning), block.rest);
     }
 
@@ -575,6 +594,8 @@ impl TurnAccum {
     /// Why a bare close ends a thought whose opener the template or the prefill wrote: #1221.
     fn absorb_unmarked(&mut self, content: &str) {
         if let Some(at) = self.end_of_thought(content) {
+            // Why the earlier slices were thought too: the template opened it before them, #3974.
+            self.thought.push_str(&std::mem::take(&mut self.answer));
             self.bank_closing(&content[..at], &content[at + crate::budget_request::THINK_CLOSE.trim().len()..]);
         } else if self.is_reasoning {
             self.thought.push_str(content);
@@ -739,7 +760,7 @@ impl TurnAccum {
         if !message.tool_calls.as_ref().is_some_and(|t| !t.is_empty()) {
             self.say_if_unanswered();
         }
-        message.content = Some(self.deliverable(""));
+        message.content = Some(self.deliverable());
         self.remove_prefill(messages);
         self.clear();
     }
@@ -751,7 +772,8 @@ impl TurnAccum {
         }
         let closes = self.closing_mark(tail).is_some();
         if self.continues_by_note {
-            return !(self.carries_own_opener && closes);
+            let opened = self.carries_own_opener || self.marks == Some(crate::cut_turn::ThinkMarks::Template);
+            return !(opened && closes);
         }
         // Why a promoted reply goes on with the thought here: #3966.
         self.writing_thought()
@@ -805,7 +827,7 @@ impl TurnAccum {
         if ended.ends_on_unmarked_text("") {
             ended.close_as_answered();
         }
-        let d = ended.deliverable("");
+        let d = ended.deliverable();
         if d.trim().is_empty() {
             None
         } else {
@@ -821,14 +843,11 @@ impl TurnAccum {
 
     /// Why one rule for `fold` and `pending_answer`, and the whole thought when
     /// it never closed: #1221.
-    fn deliverable(&self, tail: &str) -> String {
-        let mut out = String::new();
-        if !self.think_closed && !self.thought.trim().is_empty() {
-            out.push_str(&self.thought);
-        }
-        out.push_str(&self.answer);
-        out.push_str(tail);
-        as_deliverable_text(&out)
+    fn deliverable(&self) -> String {
+        let thought = if self.think_closed { String::new() } else { as_deliverable_text(&self.thought) };
+        // Why only a reopened block is stripped here: an answer can name the tag, #3974.
+        let (answer, reopened) = self.answer.split_at(self.reopened_at.unwrap_or(self.answer.len()));
+        format!("{thought}{answer}{}", as_deliverable_text(reopened))
     }
 
     fn has_prefill(&self) -> bool {
@@ -855,6 +874,7 @@ impl TurnAccum {
         self.unmarked.clear();
         self.rereads_in_a_row = 0;
         self.last_reply = ReplyShape::NoField;
+        self.reopened_at = None;
     }
 }
 
