@@ -457,7 +457,7 @@ pub struct RanBy {
 /// No `Default`: which machine served a run is never assumed. Why: #3397.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stack {
-    /// `None`: the run did not record its machine.
+    /// `None`: the run recorded its machine, and that had no name for its chip.
     pub chip: Option<String>,
     pub ram_gb: Option<u64>,
     pub accelerator: Option<String>,
@@ -477,8 +477,6 @@ pub struct Stack {
     /// As the endpoint said, not as darkmux asked. Why: #3397.
     pub served_model: Option<String>,
     pub effort: Option<String>,
-    /// Why: #3320.
-    pub machine_id: Option<String>,
 }
 
 /// What format 7 adds. Why: #3397.
@@ -509,7 +507,6 @@ impl Stack {
             "hardware": self.hardware.as_str(),
             "servedModel": self.served_model,
             "effort": self.effort,
-            "machineId": self.machine_id,
         })
     }
 
@@ -965,11 +962,25 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     name_eval_workloads(&mut bundled, &workloads);
     notes.extend(share_criteria(&mut bundled, &inputs, &workloads));
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
+    let marks: Vec<Vec<String>> = bundled.iter().map(ran::marks_of).collect();
     let mut bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
+    notes.extend(mark_notes(&bundle, &inputs, &marks));
     notes.extend(unshared::add(&mut bundle, unshared::count(&machine.ledger, flows_dir, &inputs)));
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
+}
+
+/// A mark an older format has no key for is said to the submitter only. Why: #1257.
+fn mark_notes(bundle: &Value, inputs: &[Input], marks: &[Vec<String>]) -> Vec<String> {
+    let said = match bundle["formatVersion"].as_u64().unwrap_or_default() {
+        ran::RAN_SINCE => "the bundle marks that".to_string(),
+        version => format!("a format {version} bundle has no mark for that"),
+    };
+    let of_run = |(input, marks): (&Input, &Vec<String>)| {
+        (!marks.is_empty()).then(|| format!("{}: {}: {said}", input.run_id, marks.join("; ")))
+    };
+    inputs.iter().zip(marks).filter_map(of_run).collect()
 }
 
 fn format_note(bundle: &Value) -> Option<String> {
@@ -1297,6 +1308,7 @@ struct Input {
     manifest: Value,
     stats: Value,
     ending: Ending,
+    broken_replies: u32,
 }
 
 impl Input {
@@ -1316,9 +1328,13 @@ impl Input {
             .collect();
         if names.len() > 1 {
             let list = names.iter().cloned().collect::<Vec<_>>().join(", ");
-            why.push(format!("MORE THAN ONE MODEL answered this run: {list}. The site shows that"));
+            why.push(format!("MORE THAN ONE MODEL answered this run: {list}"));
         }
         (!names.is_empty()).then(|| names.into_iter().collect())
+    }
+
+    fn completed(&self) -> bool {
+        self.manifest.get("ok") == Some(&Value::Bool(true))
     }
 
     fn started(&self) -> Option<u64> {
@@ -1377,10 +1393,11 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         Ok(s) => s,
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
-    let ending = Ending::of(&EndRecord::read(&dir, &manifest, stats.get("result").and_then(Value::as_str)));
+    let end = EndRecord::read(&dir, &manifest, stats.get("result").and_then(Value::as_str));
+    let (ending, broken_replies) = (Ending::of(&end), end.broken_replies);
     Ok(match refusal_of(&ending, &manifest, &stats) {
         Some(why) => Err(format!("{run_id}: {why}")),
-        None => Ok(Input { run_id, dir, roles, manifest, stats, ending }),
+        None => Ok(Input { run_id, dir, roles, manifest, stats, ending, broken_replies }),
     })
 }
 
@@ -1458,7 +1475,7 @@ impl Stated {
 pub type ProvenanceOf = Box<dyn Fn(&str) -> Option<darkmux_profiles::engine::ModelProvenance>>;
 
 pub struct Machine {
-    /// Stands in for a run that recorded no machine, and only when the submitter says it was this one.
+    /// Stands in for a run that recorded no machine, as no format before 10 can leave it out. Why: #1257.
     pub here: RunHardware,
     pub provenance: ProvenanceOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
@@ -1583,7 +1600,9 @@ impl Machine {
         let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
-        let hardware = self.ran_on(&input.manifest, stated, &mut why);
+        let recorded = ran::recorded_hardware(&input.manifest);
+        let read_here = recorded.is_none() && stated.hardware != Some(darkmux_types::Hardware::SubmittingMachine);
+        let hardware = recorded.unwrap_or_else(|| self.here.clone());
         refuse_other_chip(&input.run_id, hardware.chip.as_deref())?;
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
@@ -1626,17 +1645,20 @@ impl Machine {
                 MAX_EFFORT,
                 &mut why,
             ),
-            machine_id: hardware.machine_id,
         };
         let ran_with = ran::ran_with_from(&input.manifest, &self.identifying, &mut why);
         let mut run = bundle_run(&input.run_id, &input.manifest, &input.stats, &ran_by, &stack, &self.identifying);
         run["passed"] = json!(input.passed());
-        run[ran::ENDING] = ran::ending_json(&input.ending, !ran_with.is_null());
+        run[ran::ENDING] = ran::ending_json(&input.ending, !ran_with.is_null(), input.completed());
+        run[ran::BROKEN_REPLIES] = json!((!ran_with.is_null()).then_some(input.broken_replies));
+        if input.broken_replies > 0 {
+            why.push(format!("the model server broke off {} of its replies, and the run went on", input.broken_replies));
+        }
         run[ran::RAN_WITH] = ran_with;
         run[ran::SERVED_MODELS] = json!(answered);
-        let typed = said_by_the_user(input, served, stated);
-        run[ran::STATED] = json!(typed);
-        Ok((run, note_for(input, &model_id, &stack, &typed, &why)))
+        run[ran::STATED] = json!(said_by_the_user(input, served, stated));
+        run[ran::READ_AT_SUBMIT] = json!(if read_here { vec!["machine"] } else { Vec::new() });
+        Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
     /// Only a managed model's provenance is read (contract 1). Why: #3342.
@@ -1667,19 +1689,6 @@ impl Machine {
             }
         };
         Ok((provenance, weights_hash, weights_changed))
-    }
-
-    /// Why: #3320.
-    fn ran_on(&self, manifest: &Value, stated: &Stated, why: &mut Vec<String>) -> RunHardware {
-        if let Some(recorded) = ran::recorded_hardware(manifest) {
-            return recorded;
-        }
-        if stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine) {
-            why.push("the run did not record its machine; you state it was this one".to_string());
-            return RunHardware { machine_id: None, ..self.here.clone() };
-        }
-        why.push("the run did not record its machine (if it was this one, pass --hardware submitting-machine)".to_string());
-        RunHardware::default()
     }
 }
 
@@ -1763,13 +1772,12 @@ fn how_it_ended(input: &Input) -> String {
     }
 }
 
-fn note_for(input: &Input, model_id: &str, stack: &Stack, stated: &[&str], why: &[String]) -> String {
+fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> String {
     format!(
-        "{}: {}, {model_id}; not reported: {}{}{}",
+        "{}: {}, {model_id}; not reported: {}{}",
         input.run_id,
         how_it_ended(input),
         stack.unreported().join(", "),
-        if stated.is_empty() { String::new() } else { format!("; marked as stated by you: {}", stated.join(", ")) },
         if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) }
     )
 }

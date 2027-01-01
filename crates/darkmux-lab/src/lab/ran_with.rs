@@ -150,8 +150,6 @@ pub struct RunHardware {
     /// As the machine reports it (`Mac16,5`).
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub model_id: Option<String>,
-    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
-    pub machine_id: Option<String>,
     #[serde(flatten)]
     pub extras: Map<String, Value>,
 }
@@ -172,16 +170,9 @@ impl RunHardware {
             cpu_cores: config.cpu_clusters.into_iter().map(|(cluster, cores)| CpuCores { cluster, cores }).collect(),
             gpu_cores: config.gpu_cores,
             model_id: config.model_id,
-            machine_id: platform.machine_uid().as_deref().and_then(machine_id_of),
             extras: Map::new(),
         }
     }
-}
-
-/// Of the random hardware id only. A hash of the serial number could be turned back by trying every serial.
-pub fn machine_id_of(uid: &str) -> Option<String> {
-    let uid = uid.trim().to_ascii_lowercase();
-    (!uid.is_empty()).then(|| darkmux_types::sha256::hex(format!("darkmux-evals-machine-v1\n{uid}").as_bytes()))
 }
 
 #[cfg(test)]

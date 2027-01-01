@@ -5,7 +5,7 @@ use super::{looks_like_path, looks_personal, names_any, stack_string, Refusals};
 use crate::lab::ending::Ending;
 use crate::lab::ran_with::{CompactionRan, ModelRan, RanWith, RequestSent, RunHardware};
 use darkmux_flow::payload::{Knob, KnobSource, RuntimeBounds};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 pub(super) const RAN_SINCE: u64 = 10;
 pub(super) const RAN_WITH: &str = "ranWith";
@@ -18,9 +18,12 @@ pub(super) const SERVED_MODELS: &str = "servedModels";
 pub(super) const NETWORK: &str = "network";
 /// The keys whose value the user typed.
 pub(super) const STATED: &str = "stated";
-pub(super) const MACHINE_ID: &str = "machineId";
+/// The facts that are this machine's as of the submit, since the run recorded none. Why: #1257.
+pub(super) const READ_AT_SUBMIT: &str = "readAtSubmit";
+/// Replies the server broke off while the run went on. Why: #3999.
+pub(super) const BROKEN_REPLIES: &str = "brokenReplies";
 /// Every run carries each of them from format 10 on.
-const RUN_KEYS: [&str; 6] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED, NETWORK];
+const RUN_KEYS: [&str; 8] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED, NETWORK, BROKEN_REPLIES, READ_AT_SUBMIT];
 /// What `isolation.network` may say.
 const REACHES: [&str; 2] = ["model-endpoint", "open"];
 const MAX_MODEL: usize = 200;
@@ -59,10 +62,10 @@ pub(super) fn network_from(manifest: &Value) -> Value {
     json!(said.filter(|w| REACHES.contains(w)))
 }
 
-/// `null` when the run is an older one that just stopped: it recorded no more than that.
-pub(super) fn ending_json(ending: &Ending, recorded: bool) -> Value {
+/// `null` for an older run that completed, which every format can carry.
+pub(super) fn ending_json(ending: &Ending, recorded: bool, completed: bool) -> Value {
     match ending {
-        Ending::Broke { reason, by, .. } => json!({ "reason": reason, "causedBy": word(by) }),
+        Ending::Broke { reason, by, .. } if recorded || !completed => json!({ "reason": reason, "causedBy": word(by) }),
         _ if recorded => json!({ "reason": "stop", "causedBy": null }),
         _ => Value::Null,
     }
@@ -187,11 +190,27 @@ fn engine_args_json(args: &[String], names: &[String], why: &mut Vec<String>) ->
     out
 }
 
-/// What only format 10 can say of a run: a machine nobody recorded is one of them.
+fn answered_by_several(run: &Value) -> bool {
+    run[SERVED_MODELS].as_array().is_some_and(|names| names.len() > 1)
+}
+
+/// What a reader of the run should know that only format 10 has a key for.
+pub(super) fn marks_of(run: &Value) -> Vec<String> {
+    let listed = |key: &str| run[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+    let (stated, read_here) = (listed(STATED), listed(READ_AT_SUBMIT));
+    [
+        (!stated.is_empty(), format!("you stated {stated}")),
+        (!read_here.is_empty(), "the run did not record its machine, so this one is named as it is now".to_string()),
+        (answered_by_several(run), "more than one model answered it, so none is named".to_string()),
+    ]
+    .into_iter()
+    .filter_map(|(there, what)| there.then_some(what))
+    .collect()
+}
+
+/// Only what the released darkmux cannot share: its site reads up to 9, and must keep taking the rest. Why: #3395.
 fn needs_ten(run: &Value) -> bool {
-    let has = |v: &Value| !v.is_null();
-    let several = run[SERVED_MODELS].as_array().is_some_and(|names| names.len() > 1);
-    several || has(&run[RAN_WITH]) || has(&run[ENDING]) || has(&run["stack"][MACHINE_ID]) || run["stack"]["chip"].is_null()
+    !run[RAN_WITH].is_null() || !run[ENDING].is_null()
 }
 
 /// `Err` hands the runs back as they are: format 10.
@@ -201,9 +220,6 @@ pub(super) fn without_ran_with(mut runs: Vec<Value>) -> Result<Vec<Value>, Vec<V
     }
     for run in runs.iter_mut().filter_map(Value::as_object_mut) {
         run.retain(|key, _| !RUN_KEYS.contains(&key.as_str()));
-        if let Some(stack) = run.get_mut("stack").and_then(Value::as_object_mut) {
-            stack.remove(MACHINE_ID);
-        }
     }
     Ok(runs)
 }
@@ -211,14 +227,10 @@ pub(super) fn without_ran_with(mut runs: Vec<Value>) -> Result<Vec<Value>, Vec<V
 impl Refusals {
     /// Every run carries each key from format 10 on, and none below it.
     pub(super) fn ran(&mut self, i: usize, run: &Value, version: u64) {
-        let none = Map::new();
-        let of = |v: &Value| v.as_object().unwrap_or(&none).clone();
-        let (held, stack) = (of(run), of(&run["stack"]));
-        let keys = RUN_KEYS.iter().map(|k| ("", *k, held.contains_key(*k)));
-        for (at, key, there) in keys.chain([("stack.", MACHINE_ID, stack.contains_key(MACHINE_ID))]) {
-            match (there, version >= RAN_SINCE) {
-                (true, false) => self.errs.push(format!("runs[{i}].{at}{key}: unknown key below format {RAN_SINCE}")),
-                (false, true) => self.errs.push(format!("runs[{i}].{at}{key}: missing (use null when not recorded)")),
+        for key in RUN_KEYS {
+            match (run.get(key).is_some(), version >= RAN_SINCE) {
+                (true, false) => self.errs.push(format!("runs[{i}].{key}: unknown key below format {RAN_SINCE}")),
+                (false, true) => self.errs.push(format!("runs[{i}].{key}: missing (use null when not recorded)")),
                 _ => {}
             }
         }

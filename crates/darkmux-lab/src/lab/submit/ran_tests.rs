@@ -106,16 +106,18 @@ fn a_reply_cap_nobody_recorded_is_null_never_no_limit() {
 fn a_new_run_is_shared_as_it_recorded_itself() {
     let b = bench();
     let id = "a".repeat(64);
-    let hardware = json!({ "chip": "Apple M2", "ram_gb": 8, "accelerator": "Vulkan", "machine_id": id });
+    let hardware = json!({ "chip": "Apple M2", "ram_gb": 8, "accelerator": "Vulkan" });
     let new = b.run("new", "darkmux:m1", json!({ "ran_with": with_tools(), "hardware": hardware,
         "verify": { "passed": true, "details": "d", "grade": { "passed": true, "checks": [], "grader_sha256": id } } }));
-    let old = b.run("old", "darkmux:m1", json!({}));
+    let old = b.run("old", "darkmux:m1", json!({ "hardware": null }));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[new, old], &Stated::default()).unwrap();
     assert_eq!(built.bundle["formatVersion"], 10);
     let (a, o) = (&built.bundle["runs"][0], &built.bundle["runs"][1]);
     assert_eq!(a["stack"]["contextLength"], 131072, "not the 65536 the profile asked for");
-    assert_eq!((a["stack"]["chip"].as_str(), a["stack"]["machineId"].as_str()), (Some("Apple M2"), Some(id.as_str())));
-    assert!(o.get(RAN_WITH).is_some_and(Value::is_null) && o["stack"][MACHINE_ID].is_null(), "an old run beside it says so: {o}");
+    assert_eq!(a["stack"]["chip"], "Apple M2");
+    assert_eq!((o.get(RAN_WITH), o.get(BROKEN_REPLIES)), (Some(&Value::Null), Some(&Value::Null)), "an old run beside it says so");
+    assert_eq!((&o["stack"]["chip"], &o[READ_AT_SUBMIT]), (&json!("Apple M4 Max"), &json!(["machine"])), "and whose machine that is");
+    assert_eq!((&a[READ_AT_SUBMIT], &a[BROKEN_REPLIES]), (&json!([]), &json!(0)));
     assert_eq!((&a["graderSha256"], &o["graderSha256"]), (&json!(id), &Value::Null));
     assert!(built.notes.iter().any(|n| n.contains("format 10, since it says what each run ran with")), "{:?}", built.notes);
     assert_eq!(site_refusals(&built.bundle), Vec::<String>::new());
@@ -132,7 +134,7 @@ fn the_site_takes_the_new_keys_only_in_format_10_and_then_every_run_has_them() {
         site_refusals(&v)
     };
     let below = refused(&|v| v["formatVersion"] = json!(8));
-    for key in ["runs[0].ranWith: unknown key below format 10", "runs[0].stack.machineId: unknown key below format 10"] {
+    for key in ["runs[0].ranWith: unknown key below format 10", "runs[0].brokenReplies: unknown key below format 10"] {
         assert!(below.iter().any(|e| e == key), "{below:?}");
     }
     let gone = refused(&|v| {
@@ -167,8 +169,8 @@ fn what_the_user_typed_is_marked_and_what_the_run_recorded_cannot_be_typed() {
     };
     let (built, _) = b.gather(&machine, &[old], &typed).unwrap();
     assert_eq!(built.bundle["runs"][0]["stated"], json!(["darkmuxVersion", "machine", "engine", "engineVersion", "quant"]));
-    let marked = "marked as stated by you: darkmuxVersion, machine, engine, engineVersion, quant";
-    assert!(built.notes[0].contains(marked), "{}", built.notes[0]);
+    let marked = "old: you stated darkmuxVersion, machine, engine, engineVersion, quant: the bundle marks that";
+    assert!(built.notes.iter().any(|n| n == marked), "{:?}", built.notes);
 
     let new = b.run("new", "darkmux:flint", flint(json!({})));
     let e = b.gather(&machine, std::slice::from_ref(&new), &typed).unwrap_err().to_string();
@@ -194,11 +196,9 @@ fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
     let machine = b.machine(Some(b.provenance()));
     let answered_by = |name: &str, models: &[&str]| {
         let run = b.run(name, "darkmux:m1", json!({}));
-        let mut lines = std::fs::read_to_string(std::path::Path::new(&run).join("trajectory.jsonl")).unwrap();
         for m in models {
-            lines += &format!("{}\n", json!({"type": "model.completed", "seq": 1, "ts": b.start + 1, "finish_reason": "stop", "reported_model": m}));
+            b.records(&run, json!({"type": "model.completed", "seq": 1, "ts": b.start + 1, "finish_reason": "stop", "reported_model": m}));
         }
-        std::fs::write(std::path::Path::new(&run).join("trajectory.jsonl"), lines).unwrap();
         run
     };
     let one = answered_by("one", &["darkmux:m1", "darkmux:m1"]);
@@ -206,7 +206,12 @@ fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
     assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["stack"]["servedModel"]), (&json!(7), &json!("m1")));
 
     let two = answered_by("two", &["darkmux:m1", "other"]);
-    let (built, _) = b.gather(&machine, &[two], &Stated::default()).unwrap();
+    let (built, _) = b.gather(&machine, std::slice::from_ref(&two), &Stated::default()).unwrap();
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["stack"]["servedModel"]), (&json!(5), &Value::Null));
+    assert!(built.notes.iter().any(|n| n == "two: more than one model answered it, so none is named: a format 5 bundle has no mark for that"), "{:?}", built.notes);
+
+    let new = b.run("new", "darkmux:m1", json!({ "ran_with": with_tools() }));
+    let (built, _) = b.gather(&machine, &[two, new], &Stated::default()).unwrap();
     let run = &built.bundle["runs"][0];
     assert_eq!((&built.bundle["formatVersion"], &run["servedModels"]), (&json!(10), &json!(["m1", "other"])));
     assert_eq!(run["stack"]["servedModel"], Value::Null, "one name for it would be a guess");
@@ -223,4 +228,26 @@ fn what_the_sandbox_could_reach_is_the_runs_own_record() {
     let run = b.run("r", "darkmux:m1", json!({ "ran_with": with_tools() }));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
     assert!(built.bundle["runs"][0].get("network").is_some_and(Value::is_null), "said to be not recorded, never left out");
+}
+
+/// Why: #3999, #3746.
+#[test]
+fn a_reply_the_server_broke_off_is_counted_when_the_run_went_on_and_refused_when_it_was_the_last() {
+    let b = bench();
+    let machine = b.machine(Some(b.provenance()));
+    let with_replies = |name: &str, faults: &[Value]| {
+        let run = b.run(name, "darkmux:m1", json!({ "ran_with": with_tools() }));
+        for f in faults {
+            b.records(&run, json!({"type": "model.completed", "seq": 1, "ts": b.start + 1, "finish_reason": "stop", "stream_fault": f}));
+        }
+        run
+    };
+    let went_on = with_replies("went-on", &[json!("closed_early"), Value::Null]);
+    let (built, _) = b.gather(&machine, &[went_on], &Stated::default()).unwrap();
+    assert_eq!((&built.bundle["runs"][0][BROKEN_REPLIES], &built.bundle["runs"][0]["passed"]), (&json!(1), &json!(true)));
+    assert!(built.notes[0].contains("the model server broke off 1 of its replies, and the run went on"), "{}", built.notes[0]);
+
+    let last = with_replies("last", &[Value::Null, json!("closed_early")]);
+    let e = b.gather(&machine, &[last], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("last: it broke before the model could finish") && e.contains("broke off the last reply"), "{e}");
 }

@@ -62,23 +62,9 @@ fn a_request_nothing_described_is_absent_not_empty() {
     assert_eq!(RanWith::of(&r).request, None);
 }
 
-/// The same machine reads the same whatever case its id is printed in, and the id itself is in no field.
+/// Not even a hash of one: whoever knows an id could look it up. Why: #3320.
 #[test]
-fn a_machine_id_is_a_hash_of_the_hardware_id() {
-    let uid = "00000000-0000-4000-8000-ABCDEF000001";
-    let id = machine_id_of(uid).unwrap();
-    assert_eq!(id.len(), 64);
-    assert_eq!(machine_id_of(&format!(" {} ", uid.to_lowercase())).as_deref(), Some(id.as_str()));
-    assert_ne!(id, darkmux_types::sha256::hex(uid.as_bytes()), "never the plain hash another product could publish");
-    assert_eq!(machine_id_of("  "), None);
-}
-
-#[test]
-fn hardware_is_read_from_the_platform_and_never_names_the_machine() {
-    let fake = darkmux_platform::FakePlatform { machine_uid: Some("UID-1".into()), ..Default::default() };
-    let hw = RunHardware::of(&fake);
-    assert_eq!(hw.machine_id, machine_id_of("uid-1"));
-    assert!(!serde_json::to_string(&hw).unwrap().to_lowercase().contains("uid-1"));
-    let silent = RunHardware::of(&darkmux_platform::FakePlatform { machine_uid: None, ..Default::default() });
-    assert_eq!(silent.machine_id, None);
+fn hardware_is_read_from_the_platform_and_holds_no_id_of_the_machine() {
+    let fake = |uid: Option<&str>| darkmux_platform::FakePlatform { machine_uid: uid.map(str::to_string), ..Default::default() };
+    assert_eq!(RunHardware::of(&fake(Some("UID-1"))), RunHardware::of(&fake(None)));
 }

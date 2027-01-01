@@ -54,7 +54,6 @@ fn stack() -> Stack {
         hardware: darkmux_types::Hardware::SubmittingMachine,
         served_model: None,
         effort: None,
-        machine_id: None,
     }
 }
 
@@ -519,6 +518,13 @@ impl Bench {
         dir.display().to_string()
     }
 
+    /// Puts an event at the end of what the run recorded.
+    pub(super) fn records(&self, run: &str, event: Value) {
+        let path = Path::new(run).join("trajectory.jsonl");
+        let held = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{held}{event}\n")).unwrap();
+    }
+
     pub(super) fn provenance(&self) -> ModelProvenance {
         ModelProvenance {
             backend: Some("MLX".into()),
@@ -532,7 +538,7 @@ impl Bench {
     /// Another machine than the one the runs recorded, so a value read here instead of from the run shows.
     pub(super) fn machine(&self, provenance: Option<ModelProvenance>) -> Machine {
         Machine {
-            here: RunHardware { chip: Some("Apple M4 Max".into()), ram_gb: Some(64), machine_id: Some("f".repeat(64)), ..Default::default() },
+            here: RunHardware { chip: Some("Apple M4 Max".into()), ram_gb: Some(64), ..Default::default() },
             provenance: Box::new(move |m| (m == "m1").then(|| provenance.clone()).flatten()),
             identifying: Vec::new(),
             ledger: unshared::Ledger { runs_dir: self.root.path().join("runs"), site: DEFAULT_SITE.into() },
@@ -594,32 +600,48 @@ fn a_recorded_os_the_site_does_not_take_stays_null() {
     assert!(built.notes[0].contains("os is not in the form the site takes (Arch Linux)"), "{}", built.notes[0]);
 }
 
-/// Why: #1257, #3320.
+/// Why: #1257, #3320. An old run goes out in a format today's site reads, which must name a machine.
 #[test]
-fn what_an_old_run_did_not_record_is_null_with_a_note_never_this_machines() {
+fn an_old_run_is_shared_in_an_old_format_and_the_submitter_is_told_what_it_cannot_say() {
     let b = bench();
     let old = json!({"hardware": null, "os": null, "n_ctx": null, "darkmux": null});
     let run = b.run("old", "darkmux:m1", old);
     let machine = b.machine(Some(b.provenance()));
     let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &Stated::default()).unwrap();
     let r = &built.bundle["runs"][0];
-    for k in ["chip", "ramGb", "accelerator", "os", "contextLength", "cpuCores", "gpuCores", "modelId", "machineId"] {
+    assert_eq!(built.bundle["formatVersion"], 5);
+    assert_eq!((r["stack"]["chip"].as_str(), r["stack"]["ramGb"].as_u64()), (Some("Apple M4 Max"), Some(64)));
+    for k in ["os", "contextLength"] {
         assert_eq!(r["stack"][k], Value::Null, "{k}");
     }
-    assert_eq!((&r["darkmuxVersion"], &r["ranWith"]), (&Value::Null, &Value::Null));
-    assert_eq!(built.bundle["formatVersion"], 10, "no older format can say the machine is not known");
-    for why in ["did not record its machine (if it was this one, pass --hardware submitting-machine)", "did not record its OS",
-        "did not record its context window", "did not record which darkmux ran it (pass --darkmux-version)"] {
+    assert!(r["darkmuxVersion"].is_null() && r.get(ran::READ_AT_SUBMIT).is_none() && r.get(ran::STATED).is_none(), "{r}");
+    for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it (pass --darkmux-version)"] {
         assert!(built.notes[0].contains(why), "{why}: {}", built.notes[0]);
     }
+    let unmarked = "old: the run did not record its machine, so this one is named as it is now: a format 5 bundle has no mark for that";
+    assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
 
-    let said = Stated { hardware: Some(SubmittingMachine), ..Default::default() };
-    let (built, _) = b.gather(&machine, &[run], &said).unwrap();
-    let stack = &built.bundle["runs"][0]["stack"];
-    assert_eq!((stack["chip"].as_str(), stack["ramGb"].as_u64()), (Some("Apple M4 Max"), Some(64)), "the submitter said it was this machine");
-    assert!(stack.get("machineId").is_none_or(Value::is_null), "never recorded: {stack}");
-    assert_eq!(built.bundle["formatVersion"], 5, "a site that reads only older formats still takes it");
-    assert!(built.notes[0].contains("you state it was this one"), "{}", built.notes[0]);
+    let typed = Stated { hardware: Some(SubmittingMachine), darkmux_version: Some("5.3.0".into()), ..Default::default() };
+    let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &typed).unwrap();
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["darkmuxVersion"]), (&json!(5), &json!("5.3.0")));
+    let unmarked = "old: you stated darkmuxVersion, machine: a format 5 bundle has no mark for that";
+    assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
+
+    let mut linux = b.machine(Some(b.provenance()));
+    linux.here.chip = Some("AMD Ryzen 9".into());
+    assert!(b.gather(&linux, &[run], &Stated::default()).unwrap_err().to_string().contains("Apple Silicon results only"));
+}
+
+/// Why: #3999. The released darkmux shares one that only reached its turn limit, so this one does too, as a fail.
+#[test]
+fn an_old_run_that_reached_its_turn_limit_keeps_its_format() {
+    let b = bench();
+    let run = b.run("old", "darkmux:m1", json!({}));
+    let path = Path::new(&run).join("trajectory.jsonl");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\"stop\"", "\"max_turns\"")).unwrap();
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["passed"]), (&json!(5), &json!(false)));
+    assert!(built.notes[0].contains("failed (it used all its turns)"), "{}", built.notes[0]);
 }
 
 #[test]
@@ -761,7 +783,6 @@ fn small_readers_say_none_rather_than_guess() {
         hardware: darkmux_types::Hardware::Unknown,
         served_model: None,
         effort: None,
-        machine_id: None,
     };
     assert_eq!(none.unreported().len(), 14);
 }
@@ -977,6 +998,7 @@ fn a_run_the_model_broke_is_shared_as_a_fail_with_its_reason() {
     let machine = b.machine(Some(b.provenance()));
     let looped = of("looped", json!({"escalation": "escalation_cycle_unbroken"}));
     let memory = of("memory", json!({"killed_by": "memory_limit"}));
+    b.records(&memory, json!({"type": "tool.completed", "seq": 1, "tool_name": "bash", "ok": true}));
     let (built, _) = b.gather(&machine, &[looped, memory], &Stated::default()).unwrap();
     assert_eq!(built.bundle["formatVersion"], 10);
     for (run, reason) in [(0, "cycle_unbroken"), (1, "memory_limit")] {
