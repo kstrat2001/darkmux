@@ -129,6 +129,58 @@ fn only_so_many_connections_are_carried_at_once() {
     assert!(carried_again, "a closed connection still counts");
 }
 
+/// An endpoint that answers each call and then keeps its side of the connection.
+fn a_server_that_never_closes() -> (std::sync::mpsc::Receiver<TcpStream>, String) {
+    let (server, to) = a_server();
+    let (keep, kept) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for s in server.incoming() {
+            let mut s = s.unwrap();
+            s.read_exact(&mut [0; 1]).unwrap();
+            s.write_all(b"a").unwrap();
+            let _ = keep.send(s);
+        }
+    });
+    (kept, to)
+}
+
+fn answered(relay: &EndpointRelay) -> std::io::Result<TcpStream> {
+    let mut c = dial(relay.port);
+    c.write_all(b"q")?;
+    c.read_exact(&mut [0; 1])?;
+    Ok(c)
+}
+
+/// Why: #3312. The 17th call of a run found every slot taken by calls that had ended.
+#[test]
+fn an_endpoint_that_never_closes_holds_no_slot_and_no_connection() {
+    let (kept, to) = a_server_that_never_closes();
+    let dir = tempfile::tempdir().unwrap();
+    let relay = EndpointRelay::start(&to, anybody(), dir.path()).unwrap();
+    let mut kept: Vec<TcpStream> = (1..=MAX_CARRIED * 2)
+        .map(|n| {
+            answered(&relay).unwrap_or_else(|e| panic!("call {n}: {e}"));
+            kept.recv().unwrap()
+        })
+        .collect();
+    let ended = |s: &mut TcpStream| (0..500).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        s.write_all(b"more").is_err()
+    });
+    assert!(kept.iter_mut().all(ended), "the endpoint's side is still open long after the runtime closed");
+}
+
+/// Why: #3312. A client that only stopped sending reads a break, never a short answer that looks whole.
+#[test]
+fn an_answer_cut_at_the_grace_reads_as_a_break() {
+    let (_kept, to) = a_server_that_never_closes();
+    let dir = tempfile::tempdir().unwrap();
+    let relay = EndpointRelay::start(&to, anybody(), dir.path()).unwrap();
+    let mut c = answered(&relay).unwrap();
+    c.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(c.read(&mut [0; 1]).unwrap_err().kind(), ErrorKind::ConnectionReset);
+}
+
 /// The launcher's child is the runtime; the runtime's own is a command of the model's. Why: #3312.
 #[test]
 fn only_a_connection_the_launchers_own_child_holds_is_the_runtimes() {

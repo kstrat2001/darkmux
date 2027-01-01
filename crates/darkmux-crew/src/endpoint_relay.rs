@@ -6,6 +6,7 @@ use darkmux_platform::Platform;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CARRIED: usize = 16;
 /// How long a connection waits for its sandbox's launcher to be known.
 const LAUNCH_BOUND: Duration = Duration::from_secs(5);
+/// How long an endpoint may go on once its client has closed.
+const CLOSED_GRACE: Duration = Duration::from_secs(1);
 
 /// Of `(the caller's end, the relay's)`: whether it may pass.
 type Admits = Arc<dyn Fn(SocketAddr, SocketAddr) -> bool + Send + Sync>;
@@ -115,10 +118,7 @@ fn serve(listener: &TcpListener, endpoint: &Arc<Endpoint>, admits: &Admits, stop
         // Judged here, one at a time: what may not pass never holds more than one connection.
         let Some(client) = client.ok().filter(|c| may_pass(c, admits) && carried.load(Ordering::SeqCst) < MAX_CARRIED) else { continue };
         let (endpoint, held) = (endpoint.clone(), Held::one_more(&carried));
-        std::thread::spawn(move || {
-            carry(client, &endpoint);
-            drop(held);
-        });
+        std::thread::spawn(move || carry(client, &endpoint, held));
     }
 }
 
@@ -141,11 +141,11 @@ impl Drop for Held {
     }
 }
 
-fn carry(client: TcpStream, endpoint: &Endpoint) {
+fn carry(client: TcpStream, endpoint: &Endpoint, slot: Held) {
     match connect(&endpoint.to) {
         Ok(server) => {
             let _ = std::fs::remove_file(&endpoint.notice);
-            both_ways(client, server);
+            both_ways(client, server, slot);
         }
         // Written before the connection closes, so the runtime finds it.
         Err(e) => {
@@ -165,25 +165,44 @@ fn connect(to: &str) -> std::io::Result<TcpStream> {
     Err(last)
 }
 
-fn both_ways(client: TcpStream, server: TcpStream) {
+/// The slot is the client's: it is free once the client closes, whatever the endpoint does. Why: #3312.
+fn both_ways(client: TcpStream, server: TcpStream, slot: Held) {
     let _ = (client.set_nodelay(true), server.set_nodelay(true));
     let (Ok(from_client), Ok(to_server)) = (client.try_clone(), server.try_clone()) else { return };
-    let sending = std::thread::spawn(move || copy(from_client, to_server));
-    copy(server, client);
-    let _ = sending.join();
-}
-
-/// An end of `from` is passed on as an end, and a break as a break: half an answer must not read as a whole one.
-fn copy(mut from: TcpStream, mut to: TcpStream) {
-    if std::io::copy(&mut from, &mut to).is_err() {
-        break_off(&to);
-        break_off(&from);
-        return;
+    let (answered, until_answered) = std::sync::mpsc::channel();
+    let asking = std::thread::spawn(move || {
+        let asked = pass(&from_client, &to_server);
+        drop(slot);
+        let over = asked && until_answered.recv_timeout(CLOSED_GRACE) != Err(RecvTimeoutError::Timeout);
+        drop(until_answered);
+        if !over {
+            break_off(&to_server);
+            break_off(&from_client);
+        }
+    });
+    let whole = std::io::copy(&mut &server, &mut &client).is_ok();
+    // A send that fails: the other side gave up on this answer.
+    if whole && answered.send(()).is_ok() {
+        let _ = client.shutdown(Shutdown::Write);
+    } else {
+        break_off(&client);
+        break_off(&server);
     }
-    let _ = to.shutdown(Shutdown::Write);
+    drop(answered);
+    let _ = asking.join();
 }
 
-/// Its last close sends a reset. The shutdown ends the other direction's read.
+/// An end of `from` is passed on as an end.
+fn pass(mut from: &TcpStream, mut to: &TcpStream) -> bool {
+    let whole = std::io::copy(&mut from, &mut to).is_ok();
+    if whole {
+        let _ = to.shutdown(Shutdown::Write);
+    }
+    whole
+}
+
+/// A break is passed on as a break: half an answer must not read as a whole one. The last close sends a reset, and
+/// the shutdown ends the other direction's read.
 fn break_off(stream: &TcpStream) {
     use std::os::fd::AsRawFd;
     let now = libc::linger { l_onoff: 1, l_linger: 0 };
