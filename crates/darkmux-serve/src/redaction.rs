@@ -1140,6 +1140,36 @@ mod tests {
         assert!(get(app(), &day, LOCAL).await.1.contains("/Volumes/FakeWork/findings/f1.json"));
     }
 
+    /// Only paths, as given and resolved, and only outside a home, which has its own name. Why: #3752.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn what_a_remote_reader_sees_of_the_configured_paths() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        let [home, real, links] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let config = serde_json::json!({"old_root": "/Volumes/FakeOld/runs", "a_word": "bundle"});
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let link = links.path().join("audit");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        for (k, v) in [
+            ("DARKMUX_HOME", home.path().display().to_string()),
+            ("DARKMUX_AUDIT_DIR", link.display().to_string()),
+            ("DARKMUX_MODS_DIR", format!("{HOME}/my-mods")),
+        ] {
+            unsafe { std::env::set_var(k, v) };
+        }
+        let resolved = real.path().canonicalize().unwrap();
+        let r = Redaction::derive();
+        for (given, shown) in [
+            (format!("read {}/day.jsonl", resolved.display()), format!("read {WITHHELD}/day.jsonl")),
+            ("in /Volumes/FakeOld/runs/r1".to_string(), format!("in {WITHHELD}/r1")),
+            (format!("at {HOME}/my-mods/m.json"), "at ~/my-mods/m.json".to_string()),
+            ("ran the bundle step.".to_string(), "ran the bundle step.".to_string()),
+        ] {
+            assert_eq!(r.line(&given), shown);
+        }
+    }
+
     fn seed_flows() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let today = darkmux_flow::day_utc_now();

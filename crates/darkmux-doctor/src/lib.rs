@@ -8009,6 +8009,19 @@ mod tests {
         assert!(row.message.contains("C library (musl"), "{}", row.message);
     }
 
+    /// Why: #3782.
+    #[test]
+    #[serial_test::serial]
+    fn the_whole_doctor_says_a_preview_runs_in_the_sandbox_it_was_given() {
+        darkmux_types::run_in_own_process!();
+        unsafe { std::env::set_var("DARKMUX_CLIENTS_PREVIEW_ENABLED", "true") };
+        for kind in [darkmux_sandbox::BackendKind::Landlock, darkmux_sandbox::BackendKind::Seatbelt] {
+            let r = with_isolated_darkmux_home(|| run_with((Ok(kind), darkmux_types::config_access::Source::Config)));
+            let row = r.checks.iter().find(|c| c.name == "clients.preview.enabled").unwrap();
+            assert!(row.message.ends_with(&format!("in {}", darkmux_sandbox::placed_in(kind))), "{}", row.message);
+        }
+    }
+
     /// Why: #3112.
     #[test]
     fn the_whole_doctor_under_seatbelt_asks_nothing_of_docker() {
