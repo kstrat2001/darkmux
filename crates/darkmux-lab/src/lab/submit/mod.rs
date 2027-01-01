@@ -185,6 +185,16 @@ pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     None
 }
 
+/// Its eval's page shows one grader, and this verdict is not that one's. Why: #3776.
+fn regraded_by_another(manifest: &Value) -> Option<String> {
+    let why = manifest.pointer("/verify/grade/regraded_because")?.as_str().unwrap_or_default();
+    Some(format!(
+        "its verdict is another grader's than the run's own (recorded with `lab grade --regrade`: {why}). Record its own \
+         grader's again (`darkmux lab grade <run> --record --fixture <the eval at the run's commit>`), or publish the \
+         changed eval as a new version and run that"
+    ))
+}
+
 /// Why: #3775.
 fn loop_changed(manifest: &Value) -> Option<String> {
     let mark = manifest.get(crate::lab::manifest::LOOP_CHANGES).filter(|v| !v.is_null())?;
@@ -546,6 +556,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "stack": with_reply_cap(stack.to_json(), manifest),
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
+        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256"),
     })
 }
 
@@ -1324,6 +1335,7 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
     let ending = Ending::of(&Facts::read(&dir, &manifest, stats.get("result").and_then(Value::as_str)));
     let refused = end_refusal(&ending, &manifest, &stats)
         .or_else(|| loop_changed(&manifest))
+        .or_else(|| regraded_by_another(&manifest))
         .or_else(|| isolation::regrade_moved(&manifest));
     Ok(match refused {
         Some(why) => Err(format!("{run_id}: {why}")),

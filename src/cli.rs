@@ -1626,6 +1626,12 @@ pub(crate) enum LabCmd {
         /// suite elsewhere than the run's tests ran.
         #[arg(long)]
         record: bool,
+        /// For an eval's author: with `--record`, record what a changed
+        /// grader says of these runs, with this reason. The manifest says so,
+        /// and `lab submit` refuses such a run until its own grader records
+        /// a verdict again.
+        #[arg(long, value_name = "REASON", requires = "record", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        regrade: Option<String>,
     },
     /// Share lab runs on the darkmux evals site (evals.darkmux.com). Builds
     /// one bundle of the runs, with no paths and nothing it cannot vouch for

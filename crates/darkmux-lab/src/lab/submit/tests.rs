@@ -242,6 +242,21 @@ fn refusals_name_why() {
     assert!(!passed_from(&failed));
 }
 
+/// Why: #3776.
+#[test]
+fn a_verdict_of_another_grader_is_refused() {
+    let b = bench();
+    let graded = |extra: Value| {
+        let mut grade = json!({"passed": true, "checks": [], "grader_sha256": "ab"});
+        grade.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"verify": {"passed": true, "details": "d", "grade": grade}})
+    };
+    let machine = b.machine(Some(b.provenance()));
+    let other = b.run("other", "darkmux:m1", graded(json!({"regraded_because": "a better suite"})));
+    let e = b.gather(&machine, &[other], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("other: its verdict is another grader's than the run's own") && e.contains("a better suite"), "{e}");
+}
+
 /// Why: #3775.
 #[test]
 #[serial_test::serial]

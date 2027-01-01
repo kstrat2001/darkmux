@@ -287,6 +287,12 @@ pub struct GradeRecord {
     /// (#3832) In `isolation.tests`'s words. `lab submit` refuses a run graded elsewhere than its tests ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_in: Option<String>,
+    /// (#3776) SHA-256 of the eval document that graded; absent for a workload of no eval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grader_sha256: Option<String>,
+    /// (#3776) Its author's reason, when another grader than the run's own recorded this verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regraded_because: Option<String>,
     #[serde(flatten)]
     pub extras: Map<String, Value>,
 }

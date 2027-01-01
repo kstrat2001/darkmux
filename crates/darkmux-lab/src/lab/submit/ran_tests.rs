@@ -107,7 +107,8 @@ fn a_new_run_is_shared_as_it_recorded_itself() {
     let b = bench();
     let id = "a".repeat(64);
     let hardware = json!({ "chip": "Apple M2", "ram_gb": 8, "accelerator": "Vulkan", "machine_id": id });
-    let new = b.run("new", "darkmux:m1", json!({ "ran_with": with_tools(), "hardware": hardware }));
+    let new = b.run("new", "darkmux:m1", json!({ "ran_with": with_tools(), "hardware": hardware,
+        "verify": { "passed": true, "details": "d", "grade": { "passed": true, "checks": [], "grader_sha256": id } } }));
     let old = b.run("old", "darkmux:m1", json!({}));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[new, old], &Stated::default()).unwrap();
     assert_eq!(built.bundle["formatVersion"], 10);
@@ -115,6 +116,7 @@ fn a_new_run_is_shared_as_it_recorded_itself() {
     assert_eq!(a["stack"]["contextLength"], 131072, "not the 65536 the profile asked for");
     assert_eq!((a["stack"]["chip"].as_str(), a["stack"]["machineId"].as_str()), (Some("Apple M2"), Some(id.as_str())));
     assert!(o.get(RAN_WITH).is_some_and(Value::is_null) && o["stack"][MACHINE_ID].is_null(), "an old run beside it says so: {o}");
+    assert_eq!((&a["graderSha256"], &o["graderSha256"]), (&json!(id), &Value::Null));
     assert!(built.notes.iter().any(|n| n.contains("format 10, since it says what each run ran with")), "{:?}", built.notes);
     assert_eq!(site_refusals(&built.bundle), Vec::<String>::new());
 }
@@ -139,6 +141,7 @@ fn the_site_takes_the_new_keys_only_in_format_10_and_then_every_run_has_them() {
     assert_eq!(gone, vec!["runs[0].ranWith: missing (use null when not recorded)"]);
     assert_eq!(built.bundle["runs"][0]["ending"], json!({ "reason": "stop", "causedBy": null }));
     assert!(below.iter().any(|e| e == "runs[0].ending: unknown key below format 10"), "{below:?}");
+    assert!(below.iter().any(|e| e == "runs[0].graderSha256: unknown key below format 10"), "{below:?}");
     assert!(refused(&|v| v["runs"][0]["stack"]["chip"] = Value::Null).is_empty(), "format 10 may say the machine is not known");
     assert!(refused(&|v| v["formatVersion"] = json!(11)).iter().any(|e| e.contains("reads versions 1 to 10")));
 }

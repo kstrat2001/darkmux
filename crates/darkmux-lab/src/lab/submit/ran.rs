@@ -10,7 +10,11 @@ use serde_json::{json, Map, Value};
 pub(super) const RAN_SINCE: u64 = 10;
 pub(super) const RAN_WITH: &str = "ranWith";
 pub(super) const ENDING: &str = "ending";
+/// (#3776) The eval document that graded, which the site can hash itself.
+pub(super) const GRADER: &str = "graderSha256";
 pub(super) const MACHINE_ID: &str = "machineId";
+/// Every run carries each of them from format 10 on.
+const RUN_KEYS: [&str; 3] = [RAN_WITH, ENDING, GRADER];
 const MAX_MODEL: usize = 200;
 const MAX_ARGS: usize = 64;
 const MAX_ARG: usize = 200;
@@ -181,8 +185,7 @@ pub(super) fn without_ran_with(mut runs: Vec<Value>) -> Result<Vec<Value>, Vec<V
         return Err(runs);
     }
     for run in runs.iter_mut().filter_map(Value::as_object_mut) {
-        run.remove(RAN_WITH);
-        run.remove(ENDING);
+        run.retain(|key, _| !RUN_KEYS.contains(&key.as_str()));
         if let Some(stack) = run.get_mut("stack").and_then(Value::as_object_mut) {
             stack.remove(MACHINE_ID);
         }
@@ -195,8 +198,10 @@ impl Refusals {
     pub(super) fn ran(&mut self, i: usize, run: &Value, version: u64) {
         let none = Map::new();
         let of = |v: &Value| v.as_object().unwrap_or(&none).clone();
-        for (at, held, key) in [("", of(run), RAN_WITH), ("", of(run), ENDING), ("stack.", of(&run["stack"]), MACHINE_ID)] {
-            match (held.contains_key(key), version >= RAN_SINCE) {
+        let (held, stack) = (of(run), of(&run["stack"]));
+        let keys = RUN_KEYS.iter().map(|k| ("", *k, held.contains_key(*k)));
+        for (at, key, there) in keys.chain([("stack.", MACHINE_ID, stack.contains_key(MACHINE_ID))]) {
+            match (there, version >= RAN_SINCE) {
                 (true, false) => self.errs.push(format!("runs[{i}].{at}{key}: unknown key below format {RAN_SINCE}")),
                 (false, true) => self.errs.push(format!("runs[{i}].{at}{key}: missing (use null when not recorded)")),
                 _ => {}
