@@ -133,6 +133,7 @@ fn run_short_command(dir: &Path, url: &str, records: usize, security: &str) {
         .env(COMMAND_URL, url)
         .env("DARKMUX_TEST_4022_RECORDS", records.to_string())
         .env("DARKMUX_FLOWS_DIR", dir.join("flows"))
+        .env("DARKMUX_HOME", dir.join("state"))
         .status()
         .unwrap();
     assert!(ended.success());
@@ -230,6 +231,7 @@ fn a_secret_that_is_not_text_is_named_and_not_used() {
             .env("PATH", path_with_security(dir.path(), &format!("echo '{wrote}' >&2")))
             .env("USER", "nobody")
             .env("DARKMUX_TEST_4026_READ", "1")
+            .env("DARKMUX_HOME", dir.path().join("state"))
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
