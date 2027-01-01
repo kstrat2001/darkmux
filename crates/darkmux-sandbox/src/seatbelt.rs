@@ -66,7 +66,7 @@ const IPC_SHARED_MEMORY_PREFIXES: &[&str] = &["/psm_"];
 /// `$1` the directory, `$2` the profile, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
 /// The profile first, so `remove` knows a directory whose prepare was killed: #3854.
 pub(crate) const PREPARE: &str = r#"d=$1
-mkdir -m 700 "$d" 2>/dev/null || { echo "seatbelt: sandbox $d exists" >&2; exit 125; }
+why=$(LC_ALL=C mkdir -m 700 "$d" 2>&1) || { if [ -e "$d" ] || [ -L "$d" ]; then echo "seatbelt: sandbox $d exists"; else echo "seatbelt: could not make the sandbox's directory: $why"; fi >&2; exit 125; }
 printf '%s' "$2" > "$d/profile.sb" && mkdir -m 700 "$d/tmp" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
@@ -779,7 +779,7 @@ fi
     /// (#3848) The environment rides in the command's own environment ([`CREATED_ENV`]), never on its argv.
     fn create_command(policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: policy.name.clone() };
-        let (dir, limits) = match Self::planned(policy) {
+        let (dir, limits) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
@@ -854,11 +854,10 @@ impl SandboxBackend for SeatbeltBackend {
 
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: policy.name.clone() };
-        let (dir, limits) = match Self::planned(policy) {
+        let (dir, limits) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
-        let _ = std::fs::create_dir_all(state_root());
         let mut args = vec![
             dir.to_string_lossy().into_owned(),
             Self::profile(policy, &dir),
@@ -876,7 +875,6 @@ impl SandboxBackend for SeatbeltBackend {
     }
 
     fn create(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
-        let _ = std::fs::create_dir_all(state_root());
         Self::create_command(policy)
     }
 

@@ -45,7 +45,7 @@ pub use crate::seatbelt::STATE_DIR_ENV;
 /// `$1` the directory, `$2` the rules, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
 /// The rules first, so `remove` knows a directory whose prepare was killed: #3854.
 pub(crate) const PREPARE: &str = r#"d=$1
-mkdir -m 700 "$d" 2>/dev/null || { echo "landlock: sandbox $d exists" >&2; exit 125; }
+why=$(LC_ALL=C mkdir -m 700 "$d" 2>&1) || { if [ -e "$d" ] || [ -L "$d" ]; then echo "landlock: sandbox $d exists"; else echo "landlock: could not make the sandbox's directory: $why"; fi >&2; exit 125; }
 printf '%s' "$2" > "$d/rules" && mkdir -m 700 "$d/tmp" "$d/root" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
@@ -374,11 +374,10 @@ impl SandboxBackend for LandlockBackend {
 
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
-        let (dir, rules) = match Self::planned(policy) {
+        let (dir, rules) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
-        let _ = std::fs::create_dir_all(state_root());
         let mut args = vec![dir.to_string_lossy().into_owned(), rules, Self::labels(policy)];
         args.extend(Self::program(policy));
         let mut cmd = Self::script(&format!("{PREPARE}shift 3\n{LAUNCH}"), &args, &Self::environment(policy, &dir));
@@ -390,11 +389,10 @@ impl SandboxBackend for LandlockBackend {
 
     fn create(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
-        let (dir, rules) = match Self::planned(policy) {
+        let (dir, rules) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
-        let _ = std::fs::create_dir_all(state_root());
         // (#3848) The environment rides in this command's own environment into the sandbox's file, never on an argv.
         let env = env_file(&Self::environment(policy, &dir));
         let launch_args: Vec<String> = std::iter::once(dir.to_string_lossy().into_owned()).chain(Self::program(policy)).collect();

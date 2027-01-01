@@ -133,6 +133,12 @@ pub(crate) fn layered(policy: &SandboxPolicy) -> Vec<(PathBuf, Access)> {
 }
 
 /// 125, Docker's "could not make it".
+/// `plan`, once the folder that holds a host backend's sandboxes is there: #3786.
+pub(crate) fn with_state_root<T>(root: &std::path::Path, plan: T) -> Result<T, Box<Command>> {
+    let why = |e| Box::new(failing(&format!("darkmux could not make {}, the folder its sandboxes' directories go in: {e}. Nothing was started", root.display())));
+    std::fs::create_dir_all(root).map_err(why).map(|()| plan)
+}
+
 pub(crate) fn failing(message: &str) -> Command {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c").arg(r#"echo "$1" >&2; exit 125"#).arg("sh").arg(message);
@@ -681,6 +687,40 @@ mod tests {
         assert!(!ended(BackendKind::Docker, "125", &conflict.replace("darkmux-a", "darkmux-ab")));
         let handle = SandboxHandle { backend: BackendKind::Docker, id: "darkmux-a".into() };
         assert!(says_name_taken(&handle, conflict), "a `docker create` says it with another exit code (#3971)");
+    }
+
+    /// Why: #3786. Neither a folder that cannot be made nor one that cannot be written is called a taken name.
+    #[test]
+    #[serial_test::serial]
+    fn a_sandbox_directory_that_cannot_be_made_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::TempDir::new().unwrap();
+        let (file, locked) = (root.path().join("a-file"), root.path().join("locked"));
+        std::fs::write(&file, "").unwrap();
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let prev = std::env::var_os(seatbelt::STATE_DIR_ENV);
+        let mut wrong = Vec::new();
+        for (state, name, why) in [(file.join("state"), "darkmux-a", "Not a directory"), (locked, "darkmux-a", "Permission denied"), (root.path().join("s"), &"a".repeat(300), "File name too long")] {
+            unsafe { std::env::set_var(seatbelt::STATE_DIR_ENV, &state) };
+            let p = SandboxPolicy {
+                name: name.into(), image: "unused".into(), network: Network::None, limits: Limits::default(), labels: Vec::new(), mounts: Vec::new(),
+                ports: Vec::new(), host_services: Vec::new(), refused_ports: Vec::new(), stdin: false, host_alias: None, user: None, env: Vec::new(),
+                workdir: None, entrypoint: Some("/usr/bin/true".into()), command: Vec::new(), local_server: false,
+            };
+            for backend in [&SeatbeltBackend as &dyn SandboxBackend, &LandlockBackend] {
+                for (mut cmd, handle) in [backend.run(&p), backend.create(&p)] {
+                    let out = cmd.output().unwrap();
+                    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                    let named = stderr.contains(&*state.file_name().unwrap().to_string_lossy());
+                    if out.status.code() != Some(125) || !stderr.contains(why) || !named || refused_for_taken_name(&handle, &out.status, &stderr) {
+                        wrong.push(format!("{:?} {why}: {stderr}", backend.kind()));
+                    }
+                }
+            }
+        }
+        unsafe { prev.map_or_else(|| std::env::remove_var(seatbelt::STATE_DIR_ENV), |v| std::env::set_var(seatbelt::STATE_DIR_ENV, v)) };
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// The scripts' own words, so rewording one breaks this. Why: #3972.
