@@ -1869,14 +1869,16 @@
     #[serial_test::serial]
     fn a_key_with_a_line_break_inside_is_refused_and_never_sent_changed_or_shown() {
         darkmux_types::run_in_own_process!();
-        let of_keychain = |v: &str| secret_or_why(darkmux_flow::KeychainRead::Found(v.into()), "my-item", "");
-        let auth: darkmux_types::EndpointAuth = serde_json::from_value(serde_json::json!({"type": "bearer", "key_env": "DARKMUX_TEST_4026_KEY"})).unwrap();
-        let of_env = |v: &str| {
-            unsafe { std::env::set_var("DARKMUX_TEST_4026_KEY", v) };
-            resolve_endpoint_secret(&auth)
-        };
-        let sources: [(&str, &dyn Fn(&str) -> Result<String>); 2] = [("Keychain item `my-item`", &of_keychain), ("`DARKMUX_TEST_4026_KEY`", &of_env)];
-        for (named, read) in sources {
+        const VAR: &str = "DARKMUX_TEST_4026_KEY";
+        let auth: darkmux_types::EndpointAuth = serde_json::from_value(serde_json::json!({"type": "bearer", "key_env": VAR})).unwrap();
+        for named in ["Keychain item `my-item`", "environment variable `DARKMUX_TEST_4026_KEY`"] {
+            let read = |v: &str| {
+                if named.contains(VAR) {
+                    unsafe { std::env::set_var(VAR, v) };
+                    return resolve_endpoint_secret(&auth);
+                }
+                secret_or_why(darkmux_flow::KeychainRead::Found(v.into()), "my-item", "")
+            };
             for ends in ["", "\n", "\r\n"] {
                 assert_eq!(read(&format!("two{ends}")).unwrap(), "two", "the break an editor leaves at the end is no part of a key");
             }
