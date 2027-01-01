@@ -276,21 +276,25 @@ def make_handler(inner, fx, hero, demo_uids, home):
                 if self.headers.get(k):
                     req.add_header(k, self.headers[k])
             try:
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    data, ctype = r.read(), r.headers.get("Content-Type", "application/json")
-                    base = self.path.split("?")[0]
-                    if base.startswith("/flow/"):
-                        data = self._filter_flow(data)
-                    else:
-                        # Every OTHER passthrough route gets the same scrub —
-                        # see `_scrub_passthrough`'s own doc for why this
-                        # cannot be scoped to `/panel/*` alone any more.
-                        data = self._scrub_passthrough(data)
-                    return self._send(r.status, data, ctype)
-            except urllib.error.HTTPError as e:
-                return self._send(e.code, e.read(), e.headers.get("Content-Type", "text/plain"))
+                code, data, ctype = self._ask_daemon(req)
+                if code < 400 and self.path.startswith("/flow/"):
+                    data = self._filter_flow(data)
+                else:
+                    # Every OTHER passthrough route gets the same scrub —
+                    # see `_scrub_passthrough`'s own doc for why this
+                    # cannot be scoped to `/panel/*` alone any more.
+                    data = self._scrub_passthrough(data)
+                return self._send(code, data, ctype)
             except Exception as e:                        # noqa: BLE001
                 return self._send(502, str(e).encode(), "text/plain")
+
+        def _ask_daemon(self, req):
+            """(status, body, content type); an error is an answer too. Why: #3807."""
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    return r.status, r.read(), r.headers.get("Content-Type", "application/json")
+            except urllib.error.HTTPError as e:
+                return e.code, e.read(), e.headers.get("Content-Type", "text/plain")
 
         def _idle_stream(self):
             """The live tail, as an open stream that carries nothing.
@@ -410,6 +414,50 @@ def main():
         daemon.terminate()
 
 
+def error_body_self_test(leak):
+    """An error the daemon answers is scrubbed like a 2xx body. Why: #3807."""
+    import threading
+
+    replies = {"/path": (404, "no run at /Users/someone/x"), "/flow/2026-01-01": (500, "cannot read /Users/someone/x"),
+               "/leak": (404, f"owner {leak}"), "/plain": (404, "no such run")}
+
+    class Inner(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            code, text = replies[self.path]
+            self.send_response(code)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(text.encode())
+
+    def start(handler):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_port}"
+
+    def get(url):
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                return r.status, r.read().decode()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode()
+
+    inner, inner_url = start(Inner)
+    proxy, url = start(make_handler(inner_url, pathlib.Path("/nonexistent"), "demo", set(), pathlib.Path("/nonexistent")))
+    try:
+        assert get(url + "/plain") == (404, "no such run"), "a clean error keeps its status and text"
+        for route, want in (("/path", 404), ("/flow/2026-01-01", 500)):
+            code, text = get(url + route)
+            assert code == want and "/Users/someone" not in text, f"{route}: an error body must be scrubbed, got {text!r}"
+        code, text = get(url + "/leak")
+        assert code == 502 and leak not in text, f"an error body the scrub cannot clear must be withheld, got {text!r}"
+    finally:
+        proxy.shutdown()
+        inner.shutdown()
+
+
 def self_test():
     """The three payload shapes the scrub backstop must get right."""
     Handler = make_handler("http://127.0.0.1:1", {}, "demo", set(), pathlib.Path("/nonexistent"))
@@ -432,6 +480,7 @@ def self_test():
         pass
     clean = json.dumps({"runs": [{"id": "r1", "dir": "/home/demo/darkmux"}]}).encode()
     assert json.loads(scrubber(None, clean)) == json.loads(clean), "a clean payload passes through unchanged"
+    error_body_self_test(leak)
     print("serve.py self-test: all checks passed")
 
 

@@ -1194,10 +1194,11 @@ jobs:
         run: python3 scripts/ci-rerun-dropped.py --self-test
       - name: Nightly mutation sweep choice self-test (#3710)
         run: python3 scripts/ci-mutants-nightly.py --self-test
-      - name: Demo world build and export self-tests (#3806)
-        # What a rebuild deletes, and which exports are refused. The live half needs a daemon.
+      - name: Demo world build, serve and export self-tests (#3806, #3807)
+        # What a rebuild deletes, what the proxy scrubs, and which exports are refused. The live half needs a daemon.
         run: |
           python3 scripts/demo-env/build.py --self-test
+          python3 scripts/demo-env/serve.py --self-test
           python3 scripts/demo-env/export_static.py --self-test
       - name: No tracked file is one .gitignore says to ignore
         # Self-maintaining: it needs no list of its own, so it cannot drift
