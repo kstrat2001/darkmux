@@ -209,6 +209,18 @@ fn loop_changed(manifest: &Value) -> Option<String> {
     ))
 }
 
+fn grader_of(manifest: &Value) -> Option<&str> {
+    manifest.pointer("/verify/grade/grader_sha256").and_then(Value::as_str).filter(|s| ran::is_sha256(s))
+}
+
+/// `own` are the run's document as its checkout and as the commit hold it. Why: #3776.
+fn graded_by_another_document(manifest: &Value, own: [&str; 2]) -> Option<&'static str> {
+    grader_of(manifest).filter(|grader| !own.contains(grader)).map(|_| {
+        "was graded by another document than the one it ran. Record its own grader's verdict again \
+         (`darkmux lab grade <run> --record --fixture <the eval at the run's commit>`) and share that"
+    })
+}
+
 /// The `grader` row is written for nothing else. Why: #3774.
 fn grader_did_not_finish(manifest: &Value) -> bool {
     let checks = manifest.pointer("/verify/grade/checks").and_then(Value::as_array);
@@ -555,7 +567,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
         ran::NETWORK: ran::network_from(manifest),
-        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256").filter(|v| v.as_str().is_some_and(ran::is_sha256)),
+        ran::GRADER: grader_of(manifest),
     })
 }
 
@@ -1282,6 +1294,10 @@ fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
     for (run, w) in bundled.iter_mut().zip(workloads) {
         run["workloadPath"] = json!(w.path);
         run["workloadSha256"] = json!(w.sha256);
+        // The same document, whatever line ends the grader read.
+        if !run[ran::GRADER].is_null() {
+            run[ran::GRADER] = json!(w.sha256);
+        }
     }
 }
 
@@ -2022,7 +2038,9 @@ fn eval_workload(source: &Path, commit_sha: &str, copy: &content::CommitCopy, in
     if sha256 != ran && copy.hash_of(&path).as_deref() != Some(ran.as_str()) {
         return Err(format!("its workload {path} is not the one at {short} (it was changed)"));
     }
-    match ungraded_refusal(&doc, &input.manifest, &input.ending) {
+    let refused = ungraded_refusal(&doc, &input.manifest, &input.ending)
+        .or_else(|| graded_by_another_document(&input.manifest, [&ran, &sha256]));
+    match refused {
         Some(why) => Err(format!("its workload {path} {why}")),
         None => Ok(EvalWorkload { path, sha256, doc }),
     }

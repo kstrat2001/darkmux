@@ -435,7 +435,7 @@ pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
+pub(super) const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
 
 fn profile_model(json: Value) -> darkmux_types::ProfileModel {
     registry_of(json).unwrap().profiles["p"].models[0].clone()

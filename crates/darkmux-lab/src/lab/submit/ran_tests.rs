@@ -1,5 +1,5 @@
 use super::*;
-use crate::lab::submit::tests::bench;
+use crate::lab::submit::tests::{bench, WORKLOAD_DOC};
 use crate::lab::submit::{site_refusals, Stated};
 
 fn knob(value: Value, source: &str) -> Value {
@@ -117,7 +117,7 @@ fn a_reply_cap_nobody_recorded_is_null_never_no_limit() {
 #[test]
 fn a_new_run_is_shared_as_it_recorded_itself() {
     let b = bench();
-    let id = "a".repeat(64);
+    let id = crate::lab::submit::sha256::hex(WORKLOAD_DOC);
     let hardware = json!({ "chip": "Apple M2", "ram_gb": 8, "accelerator": "Vulkan" });
     let new = b.run("new", "darkmux:m1", json!({ "ran_with": with_tools(), "hardware": hardware,
         "verify": { "passed": true, "details": "d", "grade": { "passed": true, "checks": [], "grader_sha256": id } } }));
@@ -158,6 +158,16 @@ fn the_site_takes_the_new_keys_only_in_format_10_and_then_every_run_has_them() {
     assert!(below.iter().any(|e| e == "runs[0].graderSha256: unknown key below format 10"), "{below:?}");
     assert!(refused(&|v| v["runs"][0]["stack"]["chip"] = Value::Null).is_empty(), "format 10 may say the machine is not known");
     assert!(refused(&|v| v["formatVersion"] = json!(11)).iter().any(|e| e.contains("reads versions 1 to 10")));
+}
+
+/// Why: #3776. The site takes no verdict of another document than the run's own.
+#[test]
+fn a_verdict_of_another_document_is_refused() {
+    let b = bench();
+    let run = b.run("other", "darkmux:m1", json!({ "ran_with": with_tools(),
+        "verify": { "passed": true, "details": "d", "grade": { "passed": true, "checks": [], "grader_sha256": "a".repeat(64) } } }));
+    let e = b.gather(&b.machine(None), &[run], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("other: its workload eval/workloads/pg.json was graded by another document than the one it ran") && e.contains("lab grade <run> --record"), "{e}");
 }
 
 /// Why: #1257.
