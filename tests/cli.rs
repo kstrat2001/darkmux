@@ -5514,6 +5514,36 @@ fn aborting_the_phase_of_a_hosted_call_ends_the_call() {
     assert!(failed.to_string().contains("interrupted by `darkmux mission abort --phase`: the request to"), "{failed}");
 }
 
+/// The waits are 30, 60 and 120 s, and an abort waits 30 s for the launch. Why: #4039.
+#[test]
+fn aborting_the_phase_of_a_rate_limited_call_ends_its_wait() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let profiles = hanging_endpoint_profiles_json(listener.local_addr().unwrap().port());
+    let (refused, was_refused) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            use std::io::Write;
+            read_http_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            let _ = refused.send(());
+        }
+    });
+    let task = serde_json::json!({
+        "id": "a", "role_id": "pr-reviewer",
+        "steps": [{ "id": "a-step", "kind": "dispatch.internal", "config": { "message": "wait" } }],
+    });
+    let phases = serde_json::json!([{ "id": "one", "tasks": [task] }]);
+    let launch = AbortableLaunch::launching(phases, |_, home| fs::write(home.join("profiles.json"), profiles).unwrap());
+    was_refused.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    let mut launch = launch.minted();
+    let asked = std::time::Instant::now();
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &launch.phase_id("one")]);
+    launch.exit_code();
+    assert!(asked.elapsed() < std::time::Duration::from_secs(20), "{:?}", asked.elapsed());
+    assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+    assert!(was_refused.try_recv().is_err(), "no retry was sent");
+}
+
 /// Waits for the stub's connection first, so the bound provably fires mid-dispatch. Why: #2678.
 /// The bound sits far above the mint time of a loaded host. Why: #3100.
 #[test]
