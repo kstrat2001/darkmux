@@ -136,16 +136,32 @@ macro_rules! sweep {
     };
 }
 
-/// Perl ending each `postgres` working under the sandbox's `tmp`, both as the kernel says (`proc_info` is system
-/// call 336), never by a pid the sandbox wrote; with a second argument, only those running now. At most 4 s, twice
-/// within the orphan reaper's 10. No single quote: it runs inside one. Why: #3977.
+/// A file only a local server's own sandbox may write: how [`END!`] knows its processes: #3979.
+const OWN: &str = "own";
+
+/// Perl deciding whether process `$p` runs under the profile in `$d`, as the kernel says (`sandbox_check` is
+/// `__mac_syscall`, 381): it may write [`OWN`] and not the profile, exactly; any other answer is not ours: #3979.
+macro_rules! HELD {
+    () => {
+        concat!(
+            r#"sub may { my ($p, $f) = map { "$_" } @_; my ($r, $op, $n) = ("\0" x 40, "file-write-data\0", "Sandbox\0"); $f .= "\0"; "#,
+            r#"my $a = pack("PQPQPQ14", $r, $p, $op, 1, $f, 1, (0) x 13); syscall(381, $n, 2, $a) == 0 ? unpack("q", $r) : -1 } "#,
+            r#"sub held { my $p = shift; may($p, "$d/own") == 0 && may($p, "$d/profile.sb") == 1 } "#
+        )
+    };
+}
+
+/// Perl ending each `postgres` working under the sandbox's `tmp` or [`HELD!`] by its profile, as the kernel says
+/// (`proc_info` is system call 336), never by a pid the sandbox wrote; with a second argument, only those running
+/// now. At most 4 s, twice within the orphan reaper's 10. No single quote: it runs inside one. Why: #3977, #3979.
 macro_rules! END {
     () => {
         concat!(
             r#"/usr/bin/perl -e 'use Time::HiRes qw(time); my ($d, $once) = @ARGV; "#,
             r#"sub ask { my ($p, $flavor, $size, $at) = @_; my $b = "\0" x $size; syscall(336, 2, $p + 0, $flavor, 0, $b, $size) < 0 ? "" : unpack("Z*", substr($b, $at)) } "#,
+            HELD!(),
             r#"sub servers { my %s; for (`/bin/ps -A -o pid=,ppid=,uid=,stat=`) { my ($p, $parent, $u, $st) = split; next if $u != $< || $st =~ /^Z/; "#,
-            r#"$s{$p} = $parent if ask($p, 11, 4096, 0) =~ m{/postgres$} && index(ask($p, 9, 2352, 152) . "/", "$d/tmp/") == 0 } %s } "#,
+            r#"$s{$p} = $parent if ask($p, 11, 4096, 0) =~ m{/postgres$} && (index(ask($p, 9, 2352, 152) . "/", "$d/tmp/") == 0 || held($p)) } %s } "#,
             r#"my ($until, %asked) = (time + 3); my %first = servers(); while (my %s = servers()) { "#,
             r#"if ($once) { delete @s{grep { !exists $first{$_} } keys %s}; last unless %s } "#,
             r#"if (time < $until) { kill("QUIT", $_) for grep { !exists $s{$s{$_}} && !$asked{$_}++ } keys %s } else { kill("KILL", keys %s); last if time > $until + 1 } "#,
@@ -354,9 +370,10 @@ impl SeatbeltBackend {
         let link = shared.join(Path::new(&short).file_name().unwrap_or_default());
         let way = ["/tmp".into(), shared, link].map(|p: PathBuf| format!("(literal {})", quote(&p.to_string_lossy())));
         format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n(allow file-write-data (literal {}))\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n",
-            way.join(" ")
+            way.join(" "),
+            quote(&canonical(&dir.join(OWN)).to_string_lossy())
         )
     }
 
@@ -749,7 +766,8 @@ impl SeatbeltBackend {
             return String::new();
         }
         format!(
-            r#"l={}; ln -sn "$d/tmp" "$l" 2>/dev/null
+            r#": > "$d/{OWN}" || {{ rm -rf "$d"; exit 125; }}
+l={}; ln -sn "$d/tmp" "$l" 2>/dev/null
 if [ -L "$l" ] && [ "$(/usr/bin/stat -f %u "$l")" = "$(/usr/bin/id -u)" ] && [ "$(readlink "$l")" = "$d/tmp" ]; then printf '%s' "$l" > "$d/link" || {{ rm -f "$l"; rm -rf "$d"; exit 125; }}
 else rm -rf "$d"; echo "seatbelt: could not link $l to the sandbox's tmp, its local server's TMPDIR: something else is there" >&2; exit 125
 fi
