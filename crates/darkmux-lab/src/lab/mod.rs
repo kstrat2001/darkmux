@@ -16,6 +16,7 @@ pub mod characterize;
 pub mod compare;
 pub mod cow_clone;
 pub mod dispatch_end;
+pub mod ending;
 pub mod doctor;
 pub mod fixture;
 pub mod grade;

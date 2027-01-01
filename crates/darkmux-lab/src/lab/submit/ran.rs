@@ -2,12 +2,14 @@
 //! config or this machine. Why: #3395, #1257, #3320.
 
 use super::{looks_like_path, looks_personal, names_any, stack_string, Refusals};
+use crate::lab::ending::Ending;
 use crate::lab::ran_with::{CompactionRan, ModelRan, RanWith, RequestSent, RunHardware};
 use darkmux_flow::payload::{Knob, KnobSource, RuntimeBounds};
 use serde_json::{json, Map, Value};
 
 pub(super) const RAN_SINCE: u64 = 10;
 pub(super) const RAN_WITH: &str = "ranWith";
+pub(super) const ENDING: &str = "ending";
 pub(super) const MACHINE_ID: &str = "machineId";
 const MAX_MODEL: usize = 200;
 const MAX_ARGS: usize = 64;
@@ -37,6 +39,15 @@ pub fn ran_with_from(manifest: &Value, names: &[String], why: &mut Vec<String>) 
         "systemSha256": ran.system_sha256,
         "role": ran.role.as_ref().map(|r| role_json(r, why)),
     })
+}
+
+/// `null` when the run is an older one that just stopped: it recorded no more than that.
+pub(super) fn ending_json(ending: &Ending, recorded: bool) -> Value {
+    match ending {
+        Ending::Broke { reason, by, .. } => json!({ "reason": reason, "causedBy": word(by) }),
+        _ if recorded => json!({ "reason": "stop", "causedBy": null }),
+        _ => Value::Null,
+    }
 }
 
 fn word<T: serde::Serialize>(v: T) -> Value {
@@ -161,7 +172,7 @@ fn engine_args_json(args: &[String], names: &[String], why: &mut Vec<String>) ->
 /// What only format 10 can say of a run: a machine nobody recorded is one of them.
 fn needs_ten(run: &Value) -> bool {
     let has = |v: &Value| !v.is_null();
-    has(&run[RAN_WITH]) || has(&run["stack"][MACHINE_ID]) || run["stack"]["chip"].is_null()
+    has(&run[RAN_WITH]) || has(&run[ENDING]) || has(&run["stack"][MACHINE_ID]) || run["stack"]["chip"].is_null()
 }
 
 /// `Err` hands the runs back as they are: format 10.
@@ -171,6 +182,7 @@ pub(super) fn without_ran_with(mut runs: Vec<Value>) -> Result<Vec<Value>, Vec<V
     }
     for run in runs.iter_mut().filter_map(Value::as_object_mut) {
         run.remove(RAN_WITH);
+        run.remove(ENDING);
         if let Some(stack) = run.get_mut("stack").and_then(Value::as_object_mut) {
             stack.remove(MACHINE_ID);
         }
@@ -183,7 +195,7 @@ impl Refusals {
     pub(super) fn ran(&mut self, i: usize, run: &Value, version: u64) {
         let none = Map::new();
         let of = |v: &Value| v.as_object().unwrap_or(&none).clone();
-        for (at, held, key) in [("", of(run), RAN_WITH), ("stack.", of(&run["stack"]), MACHINE_ID)] {
+        for (at, held, key) in [("", of(run), RAN_WITH), ("", of(run), ENDING), ("stack.", of(&run["stack"]), MACHINE_ID)] {
             match (held.contains_key(key), version >= RAN_SINCE) {
                 (true, false) => self.errs.push(format!("runs[{i}].{at}{key}: unknown key below format {RAN_SINCE}")),
                 (false, true) => self.errs.push(format!("runs[{i}].{at}{key}: missing (use null when not recorded)")),

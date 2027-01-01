@@ -226,10 +226,10 @@ fn refusals_name_why() {
     let m = manifest();
     let s = stats();
     assert_eq!(refusal_for(&m, &s), None);
-    assert_eq!(refusal_for(&m, &json!({})), Some("it never reached a model"));
-    let mut harness = m.clone();
-    harness["ok"] = json!(false);
-    assert_eq!(refusal_for(&harness, &s), Some("the dispatch did not complete cleanly (a harness failure)"));
+    assert_eq!(end_refusal(&Ending::Finished, &m, &json!({})).as_deref(), Some("it never reached a model"));
+    let broke = Ending::of(&Facts { result: Some("escalation_empty_tool_calls".into()), ..Default::default() });
+    assert_eq!(end_refusal(&broke, &json!({}), &s), None, "a fail needs no verdict");
+    assert_eq!(end_refusal(&broke, &m, &json!({})).as_deref(), Some("it never reached a model"));
     let mut no_verdict = m.clone();
     no_verdict["verify"] = json!("pass");
     assert_eq!(refusal_for(&no_verdict, &s), Some("it has no verdict to share"));
@@ -682,8 +682,10 @@ fn gather_refuses_what_it_cannot_share() {
     let gone = b.root.path().join("runs/gone").display().to_string();
     std::fs::create_dir_all(&gone).unwrap();
     let harness = b.run("harness", "darkmux:m1", json!({"ok": false}));
+    std::fs::write(Path::new(&gone).join("lifecycle.json"), json!({"schema_version": "1.1", "run_id": "gone", "kind": "lab", "workload": "pg",
+        "profile": "p", "started_at_ms": 1, "status": "error", "error": "the model server is unreachable"}).to_string()).unwrap();
     let e = err(&[gone, harness], &Stated::default());
-    assert!(e.contains("gone: no manifest.json") && e.contains("harness: the dispatch did not complete cleanly"), "{e}");
+    assert!(e.contains("gone: no manifest.json, so it ended before the eval ran: the model server is unreachable") && e.contains("harness: darkmux cannot tell what ended it"), "{e}");
 
     let empty = b.root.path().join("runs/empty");
     std::fs::create_dir_all(&empty).unwrap();
@@ -944,28 +946,64 @@ fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
     assert_eq!(built.bundle["runs"][0]["passed"], false, "a graded fail is a result about the model");
 }
 
+/// Why: #3999.
+#[test]
+fn a_run_the_model_broke_is_shared_as_a_fail_with_its_reason() {
+    let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"raw-body"},{"id":"nonce"}]}}}}"#;
+    let b = bench_with(&[("eval/workloads/graded.json", doc)]);
+    let of = |name: &str, extra: Value| {
+        let mut m = json!({"ok": false, "verify": {"passed": true, "details": "raw ok"}, "fixture": b.fixture_record("eval/workloads/graded.json", doc)});
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        b.run(name, "darkmux:m1", m)
+    };
+    let machine = b.machine(Some(b.provenance()));
+    let looped = of("looped", json!({"escalation": "escalation_cycle_unbroken"}));
+    let memory = of("memory", json!({"killed_by": "memory_limit"}));
+    let (built, _) = b.gather(&machine, &[looped, memory], &Stated::default()).unwrap();
+    assert_eq!(built.bundle["formatVersion"], 10);
+    for (run, reason) in [(0, "cycle_unbroken"), (1, "memory_limit")] {
+        let run = &built.bundle["runs"][run];
+        assert_eq!(run["passed"], false, "{reason}: whatever the workload's own command said");
+        assert_eq!(run["ending"], json!({"reason": reason, "causedBy": "model"}));
+        assert_eq!(run["criteria"], json!([{"id": "raw-body", "passed": false, "notGraded": true}, {"id": "nonce", "passed": false, "notGraded": true}]));
+    }
+    assert!(built.notes.iter().any(|n| n.starts_with("looped: failed (the model repeated the same steps in a loop), m1")), "{:?}", built.notes);
+
+    let server = of("server", json!({}));
+    std::fs::write(Path::new(&server).join("qa-reply.err"), "dispatch failed: HTTP 503\n").unwrap();
+    std::fs::write(
+        Path::new(&server).join("trajectory.jsonl"),
+        format!("{}\n{}\n", json!({"type": "dispatch.start", "ts": b.start, "model": "darkmux:m1"}), json!({"type": "dispatch.complete", "ts": b.start + 1, "result": "error", "wall_ms": 1})),
+    )
+    .unwrap();
+    let e = b.gather(&machine, &[server], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("server: the model did not cause its end") && e.contains("dispatch failed: HTTP 503"), "{e}");
+}
+
 /// Why: #3774.
 #[test]
 fn a_graded_workloads_run_needs_its_grade() {
     let graded_doc = br#"{"workload":{"id":"pg","verify":{"command":"true","grade":{"reply":{}}}}}"#;
     let ungraded = json!({"verify": {"passed": true, "details": "raw ok"}});
     let graded = json!({"verify": {"passed": false, "grade": {"passed": false, "checks": []}}});
-    assert_eq!(ungraded_refusal(graded_doc, &ungraded), Some("declares a grader, but it was not graded"));
-    assert_eq!(ungraded_refusal(graded_doc, &graded), None);
+    assert_eq!(ungraded_refusal(graded_doc, &ungraded, &Ending::Finished), Some("declares a grader, but it was not graded"));
+    assert_eq!(ungraded_refusal(graded_doc, &graded, &Ending::Finished), None);
     let criteria = |ids: &[&str]| json!({"verify": {"passed": true, "grade": {"passed": true, "checks": [],
         "criteria": ids.iter().map(|id| json!({"id": id, "passed": true})).collect::<Vec<_>>()}}});
     let declares = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"a"},{"id":"b"}]}}}}"#;
     let other = Some("was graded by another version of its grader: the grade's criteria are not the ones it declares. \
         Run it again from a clean clone of the eval and share that run");
-    assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"])), other, "a grader that declares none");
-    assert_eq!(ungraded_refusal(declares, &criteria(&["a"])), other);
-    assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"])), None);
-    assert_eq!(ungraded_refusal(declares, &graded), None, "a result that broke the suite has no criteria");
+    assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"]), &Ending::Finished), other, "a grader that declares none");
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a"]), &Ending::Finished), other);
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"]), &Ending::Finished), None);
+    assert_eq!(ungraded_refusal(declares, &graded, &Ending::Finished), None, "a result that broke the suite has no criteria");
     for doc in [&br#"{"workload":{"id":"pg"}}"#[..], br#"{"workload":{"id":"pg","verify":{"grade":null}}}"#] {
-        assert_eq!(ungraded_refusal(doc, &ungraded), None, "{}", String::from_utf8_lossy(doc));
+        assert_eq!(ungraded_refusal(doc, &ungraded, &Ending::Finished), None, "{}", String::from_utf8_lossy(doc));
     }
     let null_grade = json!({"verify": {"passed": true, "grade": null}});
-    assert!(ungraded_refusal(graded_doc, &null_grade).is_some(), "a null grade is no grade");
+    assert!(ungraded_refusal(graded_doc, &null_grade, &Ending::Finished).is_some(), "a null grade is no grade");
 }
 
 /// Why: #3774.
@@ -1564,13 +1602,13 @@ fn a_criterion_not_graded_is_shared_as_not_passed_and_said() {
     let mut m = manifest();
     m["verify"] = json!({"passed": false, "details": "d", "grade": {"passed": false, "checks": [],
         "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}, {"id": "nonce", "passed": false}]}});
-    assert_eq!(criteria_from(&m), json!([{"id": "raw-body", "passed": false}, {"id": "nonce", "passed": false}]));
-    let note = ungraded_criteria_note("r-1", &m).unwrap();
-    assert!(note.starts_with("r-1: 1 criterion was not graded (raw-body)") && note.contains("shown as missed"), "{note}");
+    let sent = criteria_from(&m);
+    assert_eq!(sent, json!([{"id": "raw-body", "passed": false, "notGraded": true}, {"id": "nonce", "passed": false}]));
+    assert_eq!(ungraded_criteria_note("r-1", &sent).unwrap(), "r-1: 1 criterion was not graded (raw-body)");
     m["verify"]["grade"]["criteria"][1]["not_graded"] = json!(true);
-    assert!(ungraded_criteria_note("r-1", &m).unwrap().contains("2 criteria were not graded (raw-body, nonce)"));
+    assert!(ungraded_criteria_note("r-1", &criteria_from(&m)).unwrap().contains("2 criteria were not graded (raw-body, nonce)"));
     m["verify"]["grade"]["criteria"] = json!([{"id": "raw-body", "passed": true}]);
-    assert_eq!(ungraded_criteria_note("r-1", &m), None);
+    assert_eq!(ungraded_criteria_note("r-1", &criteria_from(&m)), None);
 }
 
 /// Why: #3994.
@@ -1582,6 +1620,7 @@ fn sharing_a_run_with_ungraded_criteria_says_so() {
         "verify": {"passed": false, "details": "d", "grade": {"passed": false, "checks": [], "ran_in": "seatbelt",
             "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}]}}}));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
-    assert_eq!(built.bundle["runs"][0]["criteria"], json!([{"id": "raw-body", "passed": false}]));
+    assert_eq!(built.bundle["runs"][0]["criteria"], json!([{"id": "raw-body", "passed": false, "notGraded": true}]));
+    assert_eq!(built.bundle["formatVersion"], 9);
     assert_eq!(built.notes.iter().filter(|n| n.contains("not graded (raw-body)")).count(), 1, "{:?}", built.notes);
 }

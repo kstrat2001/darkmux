@@ -7,6 +7,7 @@ pub mod isolation;
 pub mod ran;
 pub mod upload;
 
+use crate::lab::ending::{Ending, Facts};
 use crate::lab::ran_with::RunHardware;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
@@ -18,6 +19,8 @@ pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
 /// Each format is written only when a run carries what it added, so an older site keeps taking the rest.
 /// Why: #3350 (4), #3361 (5), #3386 (6), #3397 (7), #3832 (8), #3395 (10). 9 added `notGraded`.
 pub const BUNDLE_FORMAT_VERSION: u64 = ran::RAN_SINCE;
+const BUNDLE_FORMAT_VERSION_NOT_GRADED: u64 = 9;
+const NOT_GRADED: &str = "notGraded";
 const BUNDLE_FORMAT_VERSION_HARDWARE: u64 = 7;
 const BUNDLE_FORMAT_VERSION_CRITERIA: u64 = 6;
 const BUNDLE_FORMAT_VERSION_WORKLOAD: u64 = 5;
@@ -155,14 +158,21 @@ pub fn passed_from(manifest: &Value) -> bool {
     manifest.get("verify").and_then(|v| v.get("passed")) == Some(&Value::Bool(true))
 }
 
-/// Only a run that reached a model, completed cleanly and carries a gated verdict is shared. Why: #3342.
-pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
+/// Only a run that reached a model and ended by what the model did is shared. Why: #3342, #3999.
+fn end_refusal(ending: &Ending, manifest: &Value, stats: &Value) -> Option<String> {
     if stats.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return Some("it never reached a model");
+        return Some("it never reached a model".to_string());
     }
-    if manifest.get("ok") != Some(&Value::Bool(true)) {
-        return Some("the dispatch did not complete cleanly (a harness failure)");
+    match ending {
+        // It is a fail whatever a verify or a grader says, so it needs no verdict of theirs.
+        Ending::Broke { .. } => None,
+        Ending::Finished => refusal_for(manifest, stats).map(str::to_string),
+        _ => ending.refusal(),
     }
+}
+
+/// Only a gated verdict is shared. Why: #3342.
+pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     if !manifest.get("verify").and_then(|v| v.get("passed")).is_some_and(Value::is_boolean) {
         return Some("it has no verdict to share");
     }
@@ -196,11 +206,11 @@ fn grader_did_not_finish(manifest: &Value) -> bool {
 }
 
 /// A run with no grade was never graded, however its verify reads. Why: #3774.
-pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
+pub fn ungraded_refusal(doc: &[u8], manifest: &Value, ending: &Ending) -> Option<&'static str> {
     let doc: Value = serde_json::from_slice(doc).ok()?;
     let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
     let graded = manifest.pointer("/verify/grade").is_some_and(|g| !g.is_null());
-    if declares && !graded {
+    if declares && !graded && *ending == Ending::Finished {
         return Some("declares a grader, but it was not graded");
     }
     let recorded = criterion_ids(manifest, "/verify/grade/criteria");
@@ -549,7 +559,11 @@ pub fn criteria_from(manifest: &Value) -> Value {
         .map(|c| {
             let id = c.get("id").and_then(Value::as_str)?;
             let passed = c.get("passed").and_then(Value::as_bool)?;
-            Some(json!({ "id": id, "passed": passed }))
+            let mut result = json!({ "id": id, "passed": passed });
+            if !passed && c.get("not_graded") == Some(&Value::Bool(true)) {
+                result[NOT_GRADED] = json!(true);
+            }
+            Some(result)
         })
         .collect();
     match results {
@@ -558,26 +572,28 @@ pub fn criteria_from(manifest: &Value) -> Value {
     }
 }
 
-/// Bundle format 8 has no word for a criterion that was not graded, and the site refuses a run that leaves a
-/// declared one out. Why: #3994.
-fn ungraded_criteria_note(run_id: &str, manifest: &Value) -> Option<String> {
-    let ids: Vec<&str> = manifest
-        .pointer("/verify/grade/criteria")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter(|c| c["not_graded"] == true)
-        .filter_map(|c| c["id"].as_str())
-        .collect();
+/// Why: #3994.
+fn ungraded_criteria_note(run_id: &str, criteria: &Value) -> Option<String> {
+    let ids: Vec<&str> = criteria.as_array()?.iter().filter(|c| c[NOT_GRADED] == true).filter_map(|c| c["id"].as_str()).collect();
     let were = match ids.len() {
         0 => return None,
         1 => "criterion was",
         _ => "criteria were",
     };
-    Some(format!(
-        "{run_id}: {} {were} not graded ({}); the evals site cannot say so yet, so they are shown as missed there",
-        ids.len(),
-        ids.join(", ")
-    ))
+    Some(format!("{run_id}: {} {were} not graded ({})", ids.len(), ids.join(", ")))
+}
+
+/// The site takes every criterion the workload declares or none, so those a broken run never got graded are said to
+/// be that. Why: #3999, #3994.
+fn say_what_was_not_graded(run: &mut Value, doc: &Value) {
+    if !run["criteria"].is_null() {
+        return;
+    }
+    let declared = doc.pointer("/workload/verify/grade/criteria").and_then(Value::as_array);
+    let ids: Vec<Value> = declared.into_iter().flatten().filter_map(|c| c.get("id").filter(|id| id.is_string()).cloned()).collect();
+    if !ids.is_empty() {
+        run["criteria"] = ids.into_iter().map(|id| json!({ "id": id, "passed": false, NOT_GRADED: true })).collect();
+    }
 }
 
 fn with_reply_cap(mut stack: Value, manifest: &Value) -> Value {
@@ -641,7 +657,15 @@ fn format_for(runs: Vec<Value>) -> (u64, Vec<Value>) {
     }
 }
 
+/// Why: #3994.
+fn has_not_graded(runs: &[Value]) -> bool {
+    runs.iter().filter_map(|r| r["criteria"].as_array()).flatten().any(|c| c[NOT_GRADED] == true)
+}
+
 fn format_before_ran_with(runs: Vec<Value>) -> (u64, Vec<Value>) {
+    if has_not_graded(&runs) {
+        return (BUNDLE_FORMAT_VERSION_NOT_GRADED, runs);
+    }
     match without_isolation(runs) {
         Err(runs) => (isolation::ISOLATION_SINCE, runs),
         Ok(runs) => format_before_isolation(runs),
@@ -918,6 +942,7 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     let (workloads, proved) = proven_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?;
     notes.extend(proved);
     name_eval_workloads(&mut bundled, &workloads);
+    notes.extend(share_criteria(&mut bundled, &inputs, &workloads));
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
     let bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
@@ -928,6 +953,7 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
 fn format_note(bundle: &Value) -> Option<String> {
     let (version, why) = match bundle["formatVersion"].as_u64()? {
         BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it says what each run ran with"),
+        BUNDLE_FORMAT_VERSION_NOT_GRADED => (BUNDLE_FORMAT_VERSION_NOT_GRADED, "a criterion was not graded"),
         isolation::ISOLATION_SINCE => (isolation::ISOLATION_SINCE, "it records where each run's work ran (its sandbox and runtimes)"),
         BUNDLE_FORMAT_VERSION_HARDWARE => (BUNDLE_FORMAT_VERSION_HARDWARE, "a run's hardware is unknown"),
         _ => return None,
@@ -970,7 +996,6 @@ fn bundle_all(
         out.starts.push(input.started());
         out.runs.push(run);
         out.notes.push(note);
-        out.notes.extend(ungraded_criteria_note(&input.run_id, &input.manifest));
         // Said for the submitter to weigh, never refused. Why: #3397.
         if let Some(check) = hardware_check(by.hardware, &input.stats) {
             out.notes.push(format!("{}: check the hardware: {check}", input.run_id));
@@ -1175,6 +1200,16 @@ fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
     }
 }
 
+/// Why: #3994.
+fn share_criteria(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWorkload]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for ((run, input), w) in bundled.iter_mut().zip(inputs).zip(workloads) {
+        say_what_was_not_graded(run, &serde_json::from_slice(&w.doc).unwrap_or_default());
+        notes.extend(ungraded_criteria_note(&input.run_id, &run["criteria"]));
+    }
+    notes
+}
+
 /// Why: #3832.
 fn share_isolation(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWorkload]) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1239,9 +1274,15 @@ struct Input {
     roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
     manifest: Value,
     stats: Value,
+    ending: Ending,
 }
 
 impl Input {
+    /// A run the model or a limit broke is never a pass. Why: #3999.
+    fn passed(&self) -> bool {
+        self.ending == Ending::Finished && passed_from(&self.manifest)
+    }
+
     fn started(&self) -> Option<u64> {
         self.stats.get("started_at_unix_ms").and_then(Value::as_u64)
     }
@@ -1271,7 +1312,8 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
     let dir = crate::lab::inspect::resolve_run_dir(run);
     let run_id = dir.file_name().map_or_else(|| run.to_string(), |n| n.to_string_lossy().into_owned());
     let Ok(text) = std::fs::read_to_string(dir.join(crate::lab::manifest::MANIFEST_FILE)) else {
-        return Ok(Err(format!("{run_id}: no manifest.json, so it ended before the eval ran")));
+        let error = crate::lab::lifecycle::read(&dir).and_then(|l| l.error).map_or_else(String::new, |e| format!(": {e}"));
+        return Ok(Err(format!("{run_id}: no manifest.json, so it ended before the eval ran{error}")));
     };
     let manifest: Value = serde_json::from_str(&text).with_context(|| format!("{run_id}: reading manifest.json"))?;
     let (roles, stats) = match crate::lab::stats::compute_from_dir(&dir, flows_dir) {
@@ -1279,13 +1321,13 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
     // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
-    let refused = refusal_for(&manifest, &stats)
-        .map(str::to_string)
+    let ending = Ending::of(&Facts::read(&dir, &manifest, stats.get("result").and_then(Value::as_str)));
+    let refused = end_refusal(&ending, &manifest, &stats)
         .or_else(|| loop_changed(&manifest))
         .or_else(|| isolation::regrade_moved(&manifest));
     Ok(match refused {
         Some(why) => Err(format!("{run_id}: {why}")),
-        None => Ok(Input { run_id, dir, roles, manifest, stats }),
+        None => Ok(Input { run_id, dir, roles, manifest, stats, ending }),
     })
 }
 
@@ -1512,6 +1554,8 @@ impl Machine {
         };
         let ran_with = ran::ran_with_from(&input.manifest, &self.identifying, &mut why);
         let mut run = bundle_run(&input.run_id, &input.manifest, &input.stats, &ran_by, &stack, &self.identifying);
+        run["passed"] = json!(input.passed());
+        run[ran::ENDING] = ran::ending_json(&input.ending, !ran_with.is_null());
         run[ran::RAN_WITH] = ran_with;
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
@@ -1614,11 +1658,19 @@ fn os_the_site_takes(name: &str, why: &mut Vec<String>) -> Option<String> {
     }
 }
 
+fn how_it_ended(input: &Input) -> String {
+    match &input.ending {
+        Ending::Broke { says, .. } => format!("failed ({says})"),
+        _ if input.passed() => "passed".to_string(),
+        _ => "failed".to_string(),
+    }
+}
+
 fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> String {
     format!(
         "{}: {}, {model_id}; not reported: {}{}",
         input.run_id,
-        if passed_from(&input.manifest) { "passed" } else { "failed" },
+        how_it_ended(input),
         stack.unreported().join(", "),
         if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) }
     )
@@ -1777,7 +1829,7 @@ fn eval_workload(source: &Path, commit_sha: &str, copy: &content::CommitCopy, in
     if sha256 != ran && copy.hash_of(&path).as_deref() != Some(ran.as_str()) {
         return Err(format!("its workload {path} is not the one at {short} (it was changed)"));
     }
-    match ungraded_refusal(&doc, &input.manifest) {
+    match ungraded_refusal(&doc, &input.manifest, &input.ending) {
         Some(why) => Err(format!("its workload {path} {why}")),
         None => Ok(EvalWorkload { path, sha256, doc }),
     }

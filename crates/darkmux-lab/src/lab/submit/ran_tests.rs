@@ -137,6 +137,8 @@ fn the_site_takes_the_new_keys_only_in_format_10_and_then_every_run_has_them() {
         v["runs"][0].as_object_mut().unwrap().remove(RAN_WITH);
     });
     assert_eq!(gone, vec!["runs[0].ranWith: missing (use null when not recorded)"]);
+    assert_eq!(built.bundle["runs"][0]["ending"], json!({ "reason": "stop", "causedBy": null }));
+    assert!(below.iter().any(|e| e == "runs[0].ending: unknown key below format 10"), "{below:?}");
     assert!(refused(&|v| v["runs"][0]["stack"]["chip"] = Value::Null).is_empty(), "format 10 may say the machine is not known");
     assert!(refused(&|v| v["formatVersion"] = json!(11)).iter().any(|e| e.contains("reads versions 1 to 10")));
 }
