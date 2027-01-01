@@ -4834,6 +4834,88 @@ mod tests {
         assert!(report.chain_valid && !report.chain_restarted, "{report:?}");
     }
 
+    /// Every cut of a real record, a multibyte character's middle included, with nothing appended since. Why: #3737.
+    #[test]
+    fn a_last_line_cut_anywhere_is_torn_not_a_break() {
+        let (_t, path) = torn_chain(2);
+        let before = std::fs::read(&path).unwrap();
+        append_one(&path, "caf\u{e9} \u{1f980} \"q\" \\ ");
+        let whole = std::fs::read(&path).unwrap();
+        for end in before.len() + 1..whole.len() - 1 {
+            std::fs::write(&path, &whole[..end]).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert!(report.chain_valid && !report.chain_restarted, "cut at {end}: {report:?}");
+            assert_eq!((report.records_checked, report.torn_last_line), (2, Some(4)), "cut at {end}");
+        }
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        let report = integrity_check_file(&path).unwrap();
+        assert_eq!((report.chain_valid, report.records_checked, report.torn_last_line), (true, 3, None), "only its newline is missing");
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn a_real_break_is_still_a_break_when_the_file_has_no_last_newline() {
+        let (_t, path) = torn_chain(3);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let edited = lines[3].replace("rec-2", "rec-X");
+        let half = &lines[3][..lines[3].len() / 2];
+        let broken_at = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert!(!report.chain_valid && report.torn_last_line.is_none(), "{report:?}");
+            report.break_at_line
+        };
+        let head = lines[..3].join("\n");
+        assert_eq!(broken_at(format!("{head}\n{edited}")), Some(4), "an edited last record, its newline taken off");
+        assert_eq!(broken_at(format!("{head}\n{half}\n")), Some(4), "a half line something wrote past");
+        assert_eq!(broken_at(format!("{head}\n{half}\n  ")), Some(4), "blank text after it is no tear of it");
+        assert_eq!(broken_at(format!("{}\n{half}\n{}\n", lines[..2].join("\n"), lines[3])), Some(3), "a half line in the middle");
+        assert_eq!(broken_at(format!("{}\n{half}\n{}", lines[..2].join("\n"), lines[3])), Some(3), "the same with no last newline");
+        assert_eq!(broken_at(format!("{head}\nnot a record")), Some(4), "text darkmux never writes");
+        assert_eq!(broken_at(format!("{head}\n{} [1,", &lines[3][..64])), Some(4), "no record starts so");
+        assert_eq!(broken_at(format!("{head}\n{} {{}} x", &lines[3][..64])), Some(4));
+        assert_eq!(broken_at(format!("{}\n{}\n{half}", lines[0], lines[2])), Some(2), "a removed record before a tear");
+        let mut bytes = format!("{head}\n{half}").into_bytes();
+        *bytes.last_mut().unwrap() = 0xff;
+        bytes.extend_from_slice(b"x");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(!integrity_check_file(&path).unwrap().chain_valid, "a byte no cut leaves behind");
+    }
+
+    /// A first write cut in its header reads as the restart the next write makes of it. Why: #3737.
+    #[test]
+    fn a_header_cut_at_rest_is_a_restart_with_nothing_verified() {
+        let (_t, path) = torn_chain(1);
+        let header = std::fs::read_to_string(&path).unwrap().lines().next().unwrap().to_string();
+        std::fs::write(&path, &header[..header.len() / 2]).unwrap();
+        let report = integrity_check_file(&path).unwrap();
+        assert!(report.chain_valid && report.chain_restarted, "{report:?}");
+        assert_eq!((report.records_checked, report.torn_last_line), (0, Some(1)));
+    }
+
+    /// A folder where a day file should be, so the case holds for root too. Why: #3737.
+    #[test]
+    #[serial_test::serial]
+    fn a_day_file_that_cannot_be_read_fails_by_itself_and_hides_no_other() {
+        let (dir, path) = torn_chain(2);
+        std::fs::rename(&path, dir.path().join("2026-08-11.jsonl")).unwrap();
+        std::fs::create_dir(dir.path().join("2026-08-10.jsonl")).unwrap();
+        let prev = env::var("DARKMUX_AUDIT_DIR").ok();
+        unsafe { env::set_var("DARKMUX_AUDIT_DIR", dir.path()) };
+        let reports = integrity_check_all();
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("DARKMUX_AUDIT_DIR", v),
+                None => env::remove_var("DARKMUX_AUDIT_DIR"),
+            }
+        }
+        let reports = reports.unwrap();
+        assert_eq!(reports.iter().map(|r| r.chain_valid).collect::<Vec<_>>(), [false, true]);
+        assert!(reports[0].break_reason.as_deref().unwrap().contains("could not be read"), "{reports:?}");
+        assert_eq!(crate::integrity::integrity_exit_code(&reports, &[]), 2);
+    }
+
     /// Why: #899.
     #[test]
     fn headerless_record_without_newline_is_refused_not_set_aside() {
@@ -5064,6 +5146,7 @@ mod tests {
             writer_schema_version: None,
             torn_tails: Vec::new(),
             chain_restarted: false,
+            torn_last_line: None,
         }
     }
 

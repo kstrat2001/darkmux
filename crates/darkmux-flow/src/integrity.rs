@@ -454,157 +454,113 @@ pub fn integrity_check_file(path: &Path) -> Result<IntegrityReport> {
 }
 
 fn walk_chain(path: &Path) -> Result<IntegrityReport> {
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("reading audit log {}", path.display()))?;
-    let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
-
-    if lines.is_empty() {
-        return Ok(IntegrityReport {
-            path: path.display().to_string(),
-            records_checked: 0,
-            chain_valid: true,
-            break_at_line: None,
-            break_reason: None,
-            writer_schema_version: None,
-            torn_tails: Vec::new(),
-            chain_restarted: lineless_file_is_cut(path),
-        });
+    let contents = fs::read(path).with_context(|| format!("reading audit log {}", path.display()))?;
+    let mut report = IntegrityReport::valid(path);
+    let lines: Vec<&[u8]> = contents.split(|b| *b == b'\n').map(without_cr).filter(|l| !l.trim_ascii().is_empty()).collect();
+    let Some((header_line, records)) = lines.split_first() else {
+        report.chain_restarted = lineless_file_is_cut(path);
+        return Ok(report);
+    };
+    let ends_mid_line = contents.rsplit(|b| *b == b'\n').next().is_some_and(|tail| !tail.trim_ascii().is_empty());
+    if records.is_empty() && ends_mid_line && header_shaped(header_line) && !tail_is_whole_line(header_line, true) {
+        (report.torn_last_line, report.chain_restarted) = (Some(1), true);
+        return Ok(report);
     }
-
-    let header_line = lines[0];
-    let writer_schema_version = header_schema_version(header_line);
-
-    if !header_is_byte_hash_format(header_line) {
+    let header_line = String::from_utf8_lossy(header_line);
+    report.writer_schema_version = header_schema_version(&header_line);
+    if !header_is_byte_hash_format(&header_line) {
         // Not byte-hash format: nothing is recomputed, and it reports as a break at the header: #1769.
-        let reason = match header_hash_format(header_line).as_deref() {
-            None => format!(
-                "the header names no `hash_format` (a file from before 2.6.0, or its marker was \
-                 removed); this binary verifies only \"{AUDIT_HASH_FORMAT}\" files, so nothing \
-                 in this file was verified. Archive it so a fresh chain can start."
-            ),
-            Some(other) => format!(
-                "the header names hash_format \"{other}\", which this binary does not recognize \
-                 (expected \"{AUDIT_HASH_FORMAT}\"); nothing in this file was verified. \
-                 Archive it so a fresh chain can start."
-            ),
-        };
-        return Ok(IntegrityReport {
-            path: path.display().to_string(),
-            records_checked: 0,
-            chain_valid: false,
-            break_at_line: Some(1),
-            break_reason: Some(reason),
-            writer_schema_version,
-            torn_tails: Vec::new(),
-            chain_restarted: false,
-        });
+        return Ok(report.broken_at(1, unverified_format_reason(&header_line)));
     }
+    Ok(walk_records(report, audit_seed_hash(&header_line), records, ends_mid_line))
+}
 
-    let mut expected_prev = audit_seed_hash(header_line);
-    let mut records_checked = 0u64;
+/// As `str::lines` splits.
+fn without_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
 
-    for (idx, line) in lines.iter().enumerate().skip(1) {
-        records_checked += 1;
-
-        let Some((stored_hash, record_json)) = line.split_once(' ') else {
-            return Ok(IntegrityReport {
-                path: path.display().to_string(),
-                records_checked,
-                chain_valid: false,
-                break_at_line: Some((idx + 1) as u64), // 1-indexed
-                break_reason: Some(
-                    "line has no `<hash> <json>` prefix — not produced by AuditFileSink under \
-                     the byte-hash format, or the chain is corrupted"
-                        .to_string(),
-                ),
-                writer_schema_version,
-                torn_tails: Vec::new(),
-                chain_restarted: false,
-            });
-        };
-
-        if !is_blake3_hex(stored_hash) {
-            return Ok(IntegrityReport {
-                path: path.display().to_string(),
-                records_checked,
-                chain_valid: false,
-                break_at_line: Some((idx + 1) as u64),
-                break_reason: Some(
-                    "line's prefix is not a valid BLAKE3 hash — audit log corrupted or contains \
-                     foreign content"
-                        .to_string(),
-                ),
-                writer_schema_version,
-                torn_tails: Vec::new(),
-                chain_restarted: false,
-            });
-        }
-
-        let parsed: serde_json::Value = match serde_json::from_str(record_json) {
-            Ok(v) => v,
-            Err(e) => {
-                return Ok(IntegrityReport {
-                    path: path.display().to_string(),
-                    records_checked,
-                    chain_valid: false,
-                    break_at_line: Some((idx + 1) as u64),
-                    break_reason: Some(format!("unparseable JSON: {e}")),
-                    writer_schema_version,
-                    torn_tails: Vec::new(),
-                    chain_restarted: false,
-                });
-            }
-        };
-        let stored_prev = parsed
-            .get("prev_hash")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if stored_prev != expected_prev {
-            return Ok(IntegrityReport {
-                path: path.display().to_string(),
-                records_checked,
-                chain_valid: false,
-                break_at_line: Some((idx + 1) as u64),
-                break_reason: Some(format!(
-                    "prev_hash mismatch: stored `{stored_prev}` != expected `{expected_prev}` (audit log has been edited or a write was interleaved)"
-                )),
-                writer_schema_version,
-                torn_tails: Vec::new(),
-                chain_restarted: false,
-            });
-        }
-
-        // THE content check: the literal bytes, and no excused-mismatch path, ever: #1769.
-        let recomputed = audit_hash_of_bytes(record_json.as_bytes());
-        if recomputed != stored_hash {
-            return Ok(IntegrityReport {
-                path: path.display().to_string(),
-                records_checked,
-                chain_valid: false,
-                break_at_line: Some((idx + 1) as u64),
-                break_reason: Some(format!(
-                    "hash mismatch: stored `{stored_hash}` != recomputed `{recomputed}` (record content has been edited)"
-                )),
-                writer_schema_version,
-                torn_tails: Vec::new(),
-                chain_restarted: false,
-            });
-        }
-
-        expected_prev = stored_hash.to_string();
+fn unverified_format_reason(header_line: &str) -> String {
+    match header_hash_format(header_line).as_deref() {
+        None => format!(
+            "the header names no `hash_format` (a file from before 2.6.0, or its marker was \
+             removed); this binary verifies only \"{AUDIT_HASH_FORMAT}\" files, so nothing \
+             in this file was verified. Archive it so a fresh chain can start."
+        ),
+        Some(other) => format!(
+            "the header names hash_format \"{other}\", which this binary does not recognize \
+             (expected \"{AUDIT_HASH_FORMAT}\"); nothing in this file was verified. \
+             Archive it so a fresh chain can start."
+        ),
     }
+}
 
-    Ok(IntegrityReport {
-        path: path.display().to_string(),
-        records_checked,
-        chain_valid: true,
-        break_at_line: None,
-        break_reason: None,
-        writer_schema_version,
-        torn_tails: Vec::new(),
-        chain_restarted: false,
-    })
+fn walk_records(mut report: IntegrityReport, seed: String, records: &[&[u8]], ends_mid_line: bool) -> IntegrityReport {
+    let mut expected_prev = seed;
+    for (n, line) in records.iter().enumerate() {
+        let at_line = n as u64 + 2; // 1-indexed, after the header
+        if ends_mid_line && n + 1 == records.len() && is_cut_record(line) {
+            report.torn_last_line = Some(at_line);
+            return report;
+        }
+        report.records_checked += 1;
+        match verified_hash(line, &expected_prev) {
+            Ok(hash) => expected_prev = hash,
+            Err(reason) => return report.broken_at(at_line, reason),
+        }
+    }
+    report
+}
+
+/// The start of a record a write never finished. A last line that is whole but for its newline is judged as any
+/// other, so an edited record never reads as cut: #3737.
+fn is_cut_record(tail: &[u8]) -> bool {
+    const HASH_LEN: usize = 64;
+    let (hash, rest) = tail.split_at(tail.len().min(HASH_LEN));
+    let hex = hash.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    hex && match rest {
+        [] => true,
+        [b' ', json @ ..] => json.is_empty() || (json[0] == b'{' && ends_inside_its_json(json)),
+        _ => false,
+    }
+}
+
+fn ends_inside_its_json(json: &[u8]) -> bool {
+    let text = match std::str::from_utf8(json) {
+        Ok(_) => json,
+        Err(cut) if cut.error_len().is_none() => &json[..cut.valid_up_to()],
+        Err(_) => return false,
+    };
+    serde_json::from_slice::<serde_json::Value>(text).is_err_and(|e| e.is_eof())
+}
+
+/// The record's own hash once it links and holds, or why it does not.
+fn verified_hash(line: &[u8], expected_prev: &str) -> std::result::Result<String, String> {
+    let line = std::str::from_utf8(line).map_err(|e| format!("line is not UTF-8 text: {e}"))?;
+    let (stored_hash, record_json) = line.split_once(' ').ok_or(
+        "line has no `<hash> <json>` prefix — not produced by AuditFileSink under \
+         the byte-hash format, or the chain is corrupted",
+    )?;
+    if !is_blake3_hex(stored_hash) {
+        return Err("line's prefix is not a valid BLAKE3 hash — audit log corrupted or contains \
+                    foreign content"
+            .to_string());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(record_json).map_err(|e| format!("unparseable JSON: {e}"))?;
+    let stored_prev = parsed.get("prev_hash").and_then(|v| v.as_str()).unwrap_or_default();
+    if stored_prev != expected_prev {
+        return Err(format!(
+            "prev_hash mismatch: stored `{stored_prev}` != expected `{expected_prev}` (audit log has been edited or a write was interleaved)"
+        ));
+    }
+    // THE content check: the literal bytes, and no excused-mismatch path, ever: #1769.
+    let recomputed = audit_hash_of_bytes(record_json.as_bytes());
+    if recomputed != stored_hash {
+        return Err(format!(
+            "hash mismatch: stored `{stored_hash}` != recomputed `{recomputed}` (record content has been edited)"
+        ));
+    }
+    Ok(stored_hash.to_string())
 }
 
 /// Exit 0 clean, 2 a chain break, 3 an incomplete trail: #1775, #3650. A whole-file rewrite
@@ -691,7 +647,7 @@ pub fn integrity_check_all() -> Result<Vec<IntegrityReport>> {
     let paths = audit_files_in(&dir, entries.map(|entry| entry.map(|e| e.path())))?;
     let mut reports = Vec::with_capacity(paths.len());
     for p in paths {
-        reports.push(integrity_check_file(&p)?);
+        reports.push(integrity_check_file(&p).unwrap_or_else(|e| IntegrityReport::unread(&p, &e)));
     }
     Ok(reports)
 }
@@ -748,4 +704,37 @@ pub struct IntegrityReport {
     /// aside and is not flagged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chain_restarted: bool,
+    /// (#3737) The 1-indexed file line of a last line a write never finished
+    /// (the machine or darkmux stopped mid-write, and nothing was written to
+    /// that day file since). It is in no count and was not verified; the
+    /// lines before it were. Not a break.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torn_last_line: Option<u64>,
+}
+
+impl IntegrityReport {
+    fn valid(path: &Path) -> Self {
+        Self {
+            path: path.display().to_string(),
+            records_checked: 0,
+            chain_valid: true,
+            break_at_line: None,
+            break_reason: None,
+            writer_schema_version: None,
+            torn_tails: Vec::new(),
+            chain_restarted: false,
+            torn_last_line: None,
+        }
+    }
+
+    fn broken_at(mut self, line: u64, reason: String) -> Self {
+        (self.chain_valid, self.break_at_line, self.break_reason) = (false, Some(line), Some(reason));
+        self
+    }
+
+    /// One unreadable file never hides the others, and never passes: #3737.
+    fn unread(path: &Path, why: &anyhow::Error) -> Self {
+        let reason = format!("the file could not be read, so nothing in it was verified: {}", why.root_cause());
+        Self { chain_valid: false, break_reason: Some(reason), ..Self::valid(path) }
+    }
 }

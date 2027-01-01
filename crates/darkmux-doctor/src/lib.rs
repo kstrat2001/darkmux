@@ -452,18 +452,20 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
     if !broken.is_empty() {
         let first = broken[0];
         let summary = format!(
-            "{}/{} file(s) BROKEN — {} at line {} ({})",
+            "{}/{} file(s) BROKEN — {}{} ({})",
             broken.len(),
             reports.len(),
             first.path,
-            first.break_at_line.unwrap_or(0),
+            first.break_at_line.map(|n| format!(" at line {n}")).unwrap_or_default(),
             first
                 .break_reason
                 .clone()
                 .unwrap_or_else(|| "no reason captured".into()),
         );
         let unrecognized = first.break_at_line == Some(1) && first.records_checked == 0;
-        let hint = if unrecognized {
+        let hint = if first.break_at_line.is_none() {
+            "Nothing in that file was verified, and this is not evidence of editing. Make it a file you can read (its permissions, its disk), then run `darkmux flow integrity-check`."
+        } else if unrecognized {
             "A file from before 2.6.0 (or in an unrecognized format), not verified: nothing in it was checked, and this is not evidence of editing. Archive it (move it aside) so a fresh chain starts. Run `darkmux flow integrity-check` for the full per-file breakdown."
         } else {
             "Audit log has been edited or a write was interleaved. Run `darkmux flow integrity-check` for the full per-file breakdown. If tampering is suspected, the chain break locates the affected line; records before that line link consistently, which is evidence they are unmodified — not proof."
@@ -492,11 +494,21 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
         status: Status::Pass,
         // "at this check": verification is a point in time, not a lasting property. Why: #189.
         message: format!(
-            "{} file(s), {total_records} record(s), all chains pass the integrity walk at this check",
-            reports.len()
+            "{} file(s), {total_records} record(s), all chains pass the integrity walk at this check{}",
+            reports.len(),
+            torn_last_lines_note(reports)
         ),
         hint: None,
     }
+}
+
+/// Said, never warned about: the only way to clear it would be to edit the audit log. Why: #3737.
+fn torn_last_lines_note(reports: &[darkmux_flow::IntegrityReport]) -> String {
+    let torn: Vec<&str> = reports.iter().filter(|r| r.torn_last_line.is_some()).map(|r| r.path.as_str()).collect();
+    if torn.is_empty() {
+        return String::new();
+    }
+    format!("; the last write of {} day file(s) was interrupted, so its record is not verified: {}", torn.len(), torn.join(", "))
 }
 
 /// A `restarted` day file was emptied, or had its first line set aside.
@@ -8656,6 +8668,7 @@ mod tests {
             writer_schema_version: Some("1.19.0".into()),
             torn_tails: Vec::new(),
             chain_restarted: false,
+            torn_last_line: None,
         }
     }
 
@@ -8673,6 +8686,32 @@ mod tests {
             "the sidecar must be named: {}",
             check.message
         );
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn a_torn_last_line_passes_and_is_named_and_a_break_beside_it_still_fails() {
+        let torn = darkmux_flow::IntegrityReport { torn_last_line: Some(5), ..mk_clean_report(3) };
+        let check = summarize_audit_reports(&[torn.clone()]);
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        assert!(check.message.contains("interrupted") && check.message.contains("2026-08-11.jsonl"), "{}", check.message);
+        let broken = darkmux_flow::IntegrityReport { chain_valid: false, break_at_line: Some(4), ..mk_clean_report(3) };
+        assert_eq!(summarize_audit_reports(&[torn, broken]).status, Status::Fail);
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn an_audit_file_that_cannot_be_read_fails_without_calling_it_edited() {
+        let unread = darkmux_flow::IntegrityReport {
+            chain_valid: false,
+            break_reason: Some("the file could not be read, so nothing in it was verified: denied".into()),
+            ..mk_clean_report(0)
+        };
+        let check = summarize_audit_reports(&[mk_clean_report(2), unread]);
+        assert_eq!(check.status, Status::Fail);
+        assert!(!check.message.contains("at line") && check.message.contains("could not be read"), "{}", check.message);
+        let hint = check.hint.unwrap();
+        assert!(hint.contains("not evidence of editing") && !hint.contains("has been edited"), "{hint}");
     }
 
     #[test]

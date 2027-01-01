@@ -500,6 +500,14 @@ fn print_torn_tails(r: &flow::IntegrityReport) {
             darkmux_types::style::warn(&format!("       torn tail set aside after an interrupted write: {sidecar}"))
         );
     }
+    if let Some(line) = r.torn_last_line {
+        println!("{}", darkmux_types::style::warn(&torn_last_line_text(line)));
+    }
+}
+
+/// Why: #3737.
+fn torn_last_line_text(line: u64) -> String {
+    format!("       torn last line: line {line} is the start of a record whose write was interrupted, so it is not verified; this is not a chain break")
 }
 
 fn integrity_walk(path: Option<&std::path::Path>) -> Result<(Vec<flow::IntegrityReport>, Vec<flow::DroppedAuditWrites>)> {
