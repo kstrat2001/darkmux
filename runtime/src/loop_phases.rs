@@ -145,6 +145,7 @@ impl<'a> AgentLoop<'a> {
                 rereads_in_a_row: 0,
                 marks: None,
                 last_reply: ReplyShape::NoField,
+                reopened_at: None,
             },
             None => TurnAccum::default(),
         };
@@ -177,6 +178,7 @@ impl<'a> AgentLoop<'a> {
         if let Some(w) = &turn_delay_warning {
             eprintln!("{w}");
         }
+        let tool_defs: Vec<_> = w.tools.iter().map(|t| t.to_tool_def()).collect();
         let limits = Limits::resolve(knobs, inactivity_budget_secs, turn_delay_ms, streaming);
         turn.note_tail_bytes = limits.one_call_bytes();
         Self {
@@ -189,7 +191,8 @@ impl<'a> AgentLoop<'a> {
             out_dir: w.out_dir,
             role_id: w.role_id,
             sleeper: w.sleeper,
-            tool_defs: w.tools.iter().map(|t| t.to_tool_def()).collect(),
+            unproductive_compactions: crate::unproductive_compactions::UnproductiveCompactions::new(schema_chars(&tool_defs)),
+            tool_defs,
             // A promoted plain-text call naming any other tool is rejected: #406.
             allowed_tool_names: w.tools.iter().map(|t| t.name().to_string()).collect(),
             limits,
@@ -212,7 +215,6 @@ impl<'a> AgentLoop<'a> {
             // templates: #457.
             feedback_injector: FeedbackInjector::with_templates(w.feedback_templates),
             // Why no latch: #2793, #2805.
-            unproductive_compactions: crate::unproductive_compactions::UnproductiveCompactions::new(),
             compaction_repeat: crate::compaction_repeat::CompactionRepeat::new(),
             // Read on demand, since the pace file changes mid-dispatch: #2114.
             pace_reader: pace::PaceReader::new(),
@@ -512,9 +514,8 @@ impl<'a> AgentLoop<'a> {
         if warns_of_inactivity(&self.state, elapsed_secs, budget) {
             eprintln!(
                 "darkmux-runtime: ⚠ inactivity-approach — {}s elapsed without a \
-                 proof-of-work signal, approaching {}. Queueing soft warning before \
-                 the host-side hard kill.",
-                elapsed_secs, self.inactivity_bound.describe()
+                 proof-of-work signal, approaching {}, where the host ends the run. {}",
+                elapsed_secs, self.inactivity_bound.describe(), self.feedback_injector.effect()
             );
             self.feedback_injector.queue_inactivity_approach(elapsed_secs, budget);
             self.state.soft_warning_fired = true;
@@ -598,7 +599,7 @@ impl<'a> AgentLoop<'a> {
         // Why a pre-send bound, and why it counts the tool schemas: #2792.
         let window = self.cfg.context_window?;
         // Serialized only when a window is declared: #2792.
-        let tools_bytes = serde_json::to_string(&self.tool_defs).map(|t| t.len()).unwrap_or(0);
+        let tools_bytes = schema_chars(&self.tool_defs);
         let sent = self.turn.sent_chars(&self.messages);
         // Why the endpoint's own count, carried forward: #2792.
         let before_tokens = estimate_prompt_tokens(sent, tools_bytes, self.state.prompt_anchor);
@@ -821,7 +822,10 @@ impl<'a> AgentLoop<'a> {
         // An uncounted cut call's tokens count at the runtime's estimate; the trajectory keeps
         // the two apart: #3018.
         self.state.fold_completion(this_turn_completion_tokens, spent_estimate);
-        if let Some(prompt_tokens) = usage.and_then(|u| u.prompt).map(saturating_u32) {
+        let prompt_tokens = usage.and_then(|u| u.prompt).map(saturating_u32);
+        let counted = prompt_tokens.map(|tokens| PromptAnchor { chars: request_message_chars, tokens });
+        self.unproductive_compactions.replied(counted, self.cfg.effective_trigger_tokens());
+        if let Some(prompt_tokens) = prompt_tokens {
             // Why a usage-less turn neither counts nor resets the staleness run: #854. Why
             // the reported count anchors the next estimate: #2792.
             self.state.fold_prompt_count(prompt_tokens, request_message_chars);
@@ -915,8 +919,8 @@ impl<'a> AgentLoop<'a> {
         {
             eprintln!(
                 "darkmux-runtime: ⚠ reasoning-loop suspected — same reasoning content \
-                 appeared {} times in {} turns. Queueing feedback nudge.",
-                count, window_size
+                 appeared {} times in {} turns. {}",
+                count, window_size, self.feedback_injector.effect()
             );
             self.trajectory.append_reasoning_loop_suspected(self.state.turns, count, window_size);
             self.feedback_injector.queue_reasoning_loop(count, window_size);
@@ -1176,12 +1180,7 @@ impl<'a> AgentLoop<'a> {
         else {
             return;
         };
-        eprintln!(
-            "darkmux-runtime: ⟳ cycle suspected — tool `{}` called {} times in \
-             the last {} turns with the same canonical args. Operator-visible \
-             only; no behavior change.",
-            tool_name, count, window_size
-        );
+        eprintln!("{}", cycle_line(&tool_name, count, window_size, self.feedback_injector.effect()));
         // Why the target file's hash at firing time: #1001.
         let code_hash = detector_code_hash(&canonical_args);
         self.trajectory.append_cycle_suspected(
@@ -1225,8 +1224,8 @@ impl<'a> AgentLoop<'a> {
             eprintln!(
                 "darkmux-runtime: ⚠ test-cadence drift — {} \
                  consecutive edits to `{}` without a bash \
-                 verification call. Queueing feedback nudge.",
-                TEST_CADENCE_DRIFT_THRESHOLD, fired_path
+                 verification call. {}",
+                TEST_CADENCE_DRIFT_THRESHOLD, fired_path, self.feedback_injector.effect()
             );
             self.feedback_injector.queue_test_cadence_drift(
                 TEST_CADENCE_DRIFT_THRESHOLD,
@@ -1249,12 +1248,7 @@ impl<'a> AgentLoop<'a> {
         else {
             return;
         };
-        eprintln!(
-            "darkmux-runtime: ✕ tool-failure cascade — `{}` failed {} times \
-             since it last succeeded. The tool or its environment may need operator attention. \
-             Operator-visible only; no behavior change.",
-            tool_name, failure_count
-        );
+        eprintln!("{}", failure_cascade_line(&tool_name, failure_count as usize, self.feedback_injector.effect()));
         // Why the args and the firing-time hash: #1001.
         let code_hash = detector_code_hash(&call.function.arguments);
         self.trajectory.append_tool_repeated_failure(
@@ -1291,6 +1285,10 @@ impl<'a> AgentLoop<'a> {
             // A turn that needed no compaction ends the unproductive episode: #2793.
             self.unproductive_compactions.end_episode();
             return None;
+        }
+        // Why before another compaction: #3764.
+        if let Some(outcome) = self.stop_if_unproductive() {
+            return Some(outcome);
         }
         self.compact_thread(effective_prompt_tokens)
     }
@@ -1453,12 +1451,10 @@ impl<'a> AgentLoop<'a> {
             return Some(self.escalate(EscalationReason::CompactionRereadLoop, final_answer));
         }
         // Why a compaction that stays above its trigger is unproductive: #2793.
-        let trigger = self.cfg.effective_trigger_tokens();
-        let consecutive_unproductive_compactions =
-            self.unproductive_compactions.record(compacted(&self.messages, tokens_after), trigger);
-        // Why no latch: #2805.
-        if unproductive_compactions_escalate(consecutive_unproductive_compactions) {
-            return Some(self.escalate_unproductive_compaction(consecutive_unproductive_compactions, tokens_after, trigger));
+        self.unproductive_compactions
+            .record(compacted(&self.messages, tokens_after), self.cfg.effective_trigger_tokens());
+        if let Some(outcome) = self.stop_if_unproductive() {
+            return Some(outcome);
         }
         // Why staleness tracking restarts: #854.
         self.state.frozen_prompt_turns = 0;
@@ -1468,7 +1464,14 @@ impl<'a> AgentLoop<'a> {
         None
     }
 
-    fn escalate_unproductive_compaction(&mut self, consecutive_unproductive_compactions: u32, tokens_after: u32, trigger: u32) -> LoopOutcome {
+    /// Why no latch: #2805.
+    fn stop_if_unproductive(&mut self) -> Option<LoopOutcome> {
+        let consecutive_unproductive_compactions = self.unproductive_compactions.consecutive();
+        if !unproductive_compactions_escalate(consecutive_unproductive_compactions) {
+            return None;
+        }
+        let tokens_after = self.unproductive_compactions.left_tokens();
+        let trigger = self.cfg.effective_trigger_tokens();
         eprintln!(
             "darkmux-runtime: {consecutive_unproductive_compactions} \
              compactions in a row have left the thread at \
@@ -1489,7 +1492,7 @@ impl<'a> AgentLoop<'a> {
         );
         // Why escalate rather than report, as a graceful terminal: #2805.
         let final_answer = self.turn.pending_answer();
-        self.escalate(EscalationReason::CompactionUnproductive, final_answer)
+        Some(self.escalate(EscalationReason::CompactionUnproductive, final_answer))
     }
 
 
@@ -1659,17 +1662,11 @@ impl<'a> AgentLoop<'a> {
     /// Run the degeneracy gate over the carried region and record the
     /// checkpoint. Returns whether the verdict is to conclude.
     fn judge_slice(&mut self, call: &Call, carried: &str, governing_interval: u32) -> bool {
-        let tail_ratio = crate::reasoning_loop::tail_repetition_ratio(
-            carried,
-            crate::reasoning_loop::TAIL_WINDOW_TOKENS,
-            crate::reasoning_loop::tail_sample_tokens(governing_interval),
-        );
         // Detection applies to any output; only the remedy differs: #1221. Why measuring
         // and obeying are split: #2846.
         let policy = crate::detection::degeneracy_policy();
-        let would_conclude = policy
-            .measures()
-            .then(|| crate::reasoning_loop::slice_is_degenerate(carried, governing_interval));
+        let measured = policy.measures().then(|| crate::reasoning_loop::measure_and_judge(carried, governing_interval));
+        let (tail_ratio, would_conclude) = (measured.and_then(|(ratio, _)| ratio), measured.map(|(_, judged)| judged));
         let degenerate = would_conclude.unwrap_or(false) && policy.acts();
         // Every continuation is the same logical turn, a conclude included: #1221.
         self.state.resuming_after_checkpoint = true;
@@ -1813,9 +1810,36 @@ fn stall_recovered_line(empty: bool, turns: u32, budget: &str, hit: &str) -> Str
     )
 }
 
+fn schema_chars(tool_defs: &[crate::lmstudio::ToolDef]) -> usize {
+    serde_json::to_string(tool_defs).map_or(0, |schemas| schemas.len())
+}
+
+fn cycle_line(tool_name: &str, count: usize, window_size: usize, effect: &str) -> String {
+    format!(
+        "darkmux-runtime: ⟳ cycle suspected — tool `{tool_name}` called {count} times in \
+         the last {window_size} turns with the same canonical args. {effect}"
+    )
+}
+
+fn failure_cascade_line(tool_name: &str, failure_count: usize, effect: &str) -> String {
+    format!(
+        "darkmux-runtime: ✕ tool-failure cascade — `{tool_name}` failed {failure_count} times \
+         since it last succeeded. The tool or its environment may need operator attention. {effect}"
+    )
+}
+
 #[cfg(test)]
 mod line_tests {
     use super::*;
+
+    /// Why: #3766.
+    #[test]
+    fn a_detector_line_ends_with_what_it_did() {
+        let effect = FeedbackInjector::new().effect();
+        for line in [cycle_line("read", 3, 10, effect), failure_cascade_line("edit", 3, effect)] {
+            assert!(line.ends_with(effect) && !line.contains("  "), "{line}");
+        }
+    }
 
     /// (#3142 item 3) The line reads as one sentence: no run of spaces where
     /// a source line break used to be.

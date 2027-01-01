@@ -73,6 +73,7 @@ pub struct CheckpointRuling {
     pub verdict: Verdict,
     /// What the detector found, whatever the policy did about it.
     pub judged_degenerate: bool,
+    pub contradicts_its_ratio: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -334,6 +335,7 @@ impl TrajectoryFold {
             tail_ratio: c.tail_ratio,
             verdict: c.verdict,
             judged_degenerate: c.judged_degenerate(),
+            contradicts_its_ratio: c.contradicts_its_ratio(),
         });
     }
 

@@ -6,6 +6,7 @@ pub mod workspace;
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -582,7 +583,9 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
 
     let stdout = capped_text(&bounded.stdout, "stdout");
     let stderr = capped_text(&bounded.stderr, "stderr");
-    let exit_code = bounded.exit_code.unwrap_or(-1);
+    let signal = bounded.signal.filter(|_| !bounded.forced_timeout);
+    let exit_code = bounded.exit_code.or(signal.map(|s| 128 + s)).unwrap_or(-1);
+    let killed_by = signal.map(|s| format!(" (killed by {})", signal_name(s))).unwrap_or_default();
 
     // A timeout and a killed leftover mean opposite things to the model: #2215.
     let limit = Duration::from_secs(timeout_secs);
@@ -599,10 +602,46 @@ fn execute_bash(raw_args: &str, workspace_root: &Path) -> Result<String> {
     };
 
     Ok(format!(
-        "exit: {exit_code}{timed_out_marker}\n\
+        "exit: {exit_code}{killed_by}{timed_out_marker}\n\
          --- stdout ---\n{stdout}\n\
          --- stderr ---\n{stderr}"
     ))
+}
+
+#[cfg(unix)]
+fn death_signal(status: std::process::ExitStatus) -> Option<i32> {
+    std::os::unix::process::ExitStatusExt::signal(&status)
+}
+
+#[cfg(not(unix))]
+fn death_signal(_status: std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// A signal's number can differ between systems, so the ones a crash or a kill uses are named.
+fn signal_name(signal: i32) -> String {
+    #[cfg(unix)]
+    const NAMED: &[(i32, &str)] = &[
+        (libc::SIGHUP, "SIGHUP"),
+        (libc::SIGINT, "SIGINT"),
+        (libc::SIGQUIT, "SIGQUIT"),
+        (libc::SIGILL, "SIGILL"),
+        (libc::SIGTRAP, "SIGTRAP"),
+        (libc::SIGABRT, "SIGABRT"),
+        (libc::SIGBUS, "SIGBUS"),
+        (libc::SIGFPE, "SIGFPE"),
+        (libc::SIGKILL, "SIGKILL"),
+        (libc::SIGSEGV, "SIGSEGV"),
+        (libc::SIGPIPE, "SIGPIPE"),
+        (libc::SIGALRM, "SIGALRM"),
+        (libc::SIGTERM, "SIGTERM"),
+        (libc::SIGXCPU, "SIGXCPU"),
+        (libc::SIGXFSZ, "SIGXFSZ"),
+    ];
+    #[cfg(not(unix))]
+    const NAMED: &[(i32, &str)] = &[];
+    let named = NAMED.iter().find(|(number, _)| *number == signal);
+    named.map_or_else(|| format!("signal {signal}"), |(_, name)| name.to_string())
 }
 
 /// A command can exit 124 on its own, so the code counts only once the limit is up. Why: #3783.
@@ -642,6 +681,8 @@ fn capped_text(stream: &CappedStream, name: &str) -> String {
 
 struct BoundedBash {
     exit_code: Option<i32>,
+    /// The signal that ended it, when no exit code did: #3784.
+    signal: Option<i32>,
     /// From before the spawn to the exit, so never shorter than `timeout`'s own clock: #3783.
     elapsed: Duration,
     stdout: CappedStream,
@@ -763,6 +804,7 @@ fn run_bash_bounded(mut cmd: Command, deadline: Duration) -> Result<BoundedBash>
     let stderr = take(&err_buf);
     Ok(BoundedBash {
         exit_code: exit_status.and_then(|s| s.code()),
+        signal: exit_status.and_then(death_signal),
         elapsed,
         stdout,
         stderr,
@@ -922,28 +964,44 @@ struct WriteArgs {
     content: String,
 }
 
-/// Why consecutive numbered lines mark a pasted `read` result: #2267.
-fn looks_like_read_echo(text: &str) -> bool {
-    let mut expected: Option<u64> = None;
-    let mut seen = 0usize;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
+/// The shape of `read`'s output, which real text can share: #2267, #3784.
+fn numbered_lines(text: &str) -> Option<Vec<(u64, &str)>> {
+    let mut lines: Vec<(u64, &str)> = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let (number, rest) = numbered_line(line)?;
+        if lines.last().is_some_and(|(last, _)| last + 1 != number) {
+            return None;
         }
-        let Some((num, rest)) = line.split_once(':') else { return false };
-        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) || !(rest.is_empty() || rest.starts_with(' ')) {
-            return false;
-        }
-        let n: u64 = match num.parse() { Ok(n) => n, Err(_) => return false };
-        match expected {
-            Some(e) if e != n => return false,
-            _ => {}
-        }
-        expected = Some(n + 1);
-        seen += 1;
+        lines.push((number, rest));
     }
-    seen >= 2
+    (lines.len() >= 2).then_some(lines)
 }
+
+fn numbered_line(line: &str) -> Option<(u64, &str)> {
+    let (number, rest) = line.split_once(':')?;
+    if !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = if rest.is_empty() { rest } else { rest.strip_prefix(' ')? };
+    Some((number.parse().ok()?, rest))
+}
+
+/// Whether numbered `text` may be pasted from `read`: the file holds no numbered line of its own,
+/// or has one of these lines without its number, wherever it has moved to: #3784.
+fn may_be_pasted(text: &str, file: &str) -> bool {
+    let Some(lines) = numbered_lines(text) else { return false };
+    let held = |(_, rest): &(u64, &str)| !rest.trim().is_empty() && file.lines().any(|line| line == *rest);
+    !file.lines().any(|line| numbered_line(line).is_some()) || lines.iter().any(held)
+}
+
+/// A new or empty file can hold numbered lines; one that cannot be read may not be one.
+fn write_may_be_pasted(content: &str, path: &Path) -> bool {
+    let in_place_of = |file: String| file.trim().is_empty() || !may_be_pasted(content, &file);
+    path.exists() && !read_whole_regular(path, WHOLE_FILE_MAX_BYTES).is_ok_and(in_place_of)
+}
+
+const NUMBERED_TEXT: &str = "starts with a number and `: `. If those are `read`'s line numbers, they are now part \
+    of the file: take them out of it. If they belong in the file, there is nothing to do.";
 
 fn execute_write(raw_args: &str, workspace_root: &Path) -> Result<String> {
     execute_write_hooked(raw_args, workspace_root, &|_| {})
@@ -957,16 +1015,19 @@ fn execute_write_hooked(
 ) -> Result<String> {
     let args: WriteArgs = serde_json::from_str(raw_args)
         .with_context(|| format!("parsing write arguments: {raw_args}"))?;
-    if looks_like_read_echo(&args.content) {
+    let path = resolve_write(&args.path, workspace_root)?;
+    let numbered = numbered_lines(&args.content).is_some();
+    if numbered && write_may_be_pasted(&args.content, &path) {
         return Ok("NOT WRITTEN — `content` still carries `read`'s `N: ` line-number prefix on every line. \
                    The prefix is not part of the file; remove it from each line and call `write` again. \
-                   The file was not changed."
+                   The file was not changed. If the numbers belong in the file, call `write` with an empty \
+                   `content`, then call this `write` again."
             .to_string());
     }
 
-    let path = resolve_write(&args.path, workspace_root)?;
     after_resolve(&path);
-    write_resolved(&path, &args.content)
+    let wrote = write_resolved(&path, &args.content)?;
+    Ok(if numbered { format!("{wrote}\nEvery line of that `content` {NUMBERED_TEXT}") } else { wrote })
 }
 
 /// The open is `O_NOFOLLOW`, so a symlink planted after the resolve is refused: #3073.
@@ -1008,12 +1069,6 @@ fn execute_edit_hooked(
 ) -> Result<String> {
     let args: EditArgs = serde_json::from_str(raw_args)
         .with_context(|| format!("parsing edit arguments: {raw_args}"))?;
-    if args.edits.iter().any(|e| looks_like_read_echo(&e.new_string) || looks_like_read_echo(&e.old_string)) {
-        return Ok("NOT EDITED — an `old_string`/`new_string` still carries `read`'s `N: ` line-number prefix on every line. \
-                   The prefix is not part of the file; remove it and call `edit` again. The file was not changed."
-            .to_string());
-    }
-
     if args.edits.is_empty() {
         return Err(anyhow!("edit: edits[] must contain at least one entry"));
     }
@@ -1029,14 +1084,24 @@ fn edit_resolved(path: &Path, edits: &[EditOp]) -> Result<String> {
     let original = read_whole_regular(&path, WHOLE_FILE_MAX_BYTES)
         .with_context(|| format!("reading file for edit: {:?}", workspace::shown(&path)))?;
 
+    if let Some(refusal) = refuse_pasted(edits, &original) {
+        return Ok(refusal);
+    }
+
     let (content, total_replacements) = apply_edits(original, edits, &path)?;
 
     write_file_nofollow(&path, content.as_bytes())
         .with_context(|| format!("writing edited file: {:?}", workspace::shown(&path)))?;
 
     let edit_count = edits.len();
+    let numbered = |op: &EditOp| numbered_lines(&op.new_string).is_some() && numbered_lines(&op.old_string).is_none();
+    let note = if edits.iter().any(numbered) {
+        format!("\nEvery line of that `new_string` {NUMBERED_TEXT}")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "Edited {} ({edit_count} edit{} applied; {total_replacements} replacement{} total)",
+        "Edited {} ({edit_count} edit{} applied; {total_replacements} replacement{} total){note}",
         workspace::shown(&path),
         if edit_count == 1 { "" } else { "s" },
         if total_replacements == 1 { "" } else { "s" }
@@ -1052,44 +1117,107 @@ fn apply_edits(
     let mut total_replacements: usize = 0;
 
     for (idx, op) in edits.iter().enumerate() {
-        if op.old_string.is_empty() {
+        check_edit(op, idx)?;
+        let (old, new) = in_the_files_line_endings(&content, op);
+        let count = content.matches(old.as_ref()).count();
+        if count == 1 && !op.replace_all && overlaps_differ(&content, &old, &new) {
             return Err(anyhow!(
-                "edit: edits[{idx}].old_string cannot be empty"
-            ));
-        }
-        if op.old_string == op.new_string {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string and new_string are identical — no change to apply"
-            ));
-        }
-
-        let count = content.matches(&op.old_string).count();
-        if count == 0 {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string not found in {:?} \
-                 (checked against the current state after prior edits in this call). \
-                 Did you mean to use `write` to create a new file?",
+                "edit: edits[{idx}].old_string appears more than once in {:?}, at overlapping places. \
+                 Provide more surrounding context to make old_string unique.",
                 workspace::shown(path)
             ));
         }
-        if count > 1 && !op.replace_all {
-            return Err(anyhow!(
-                "edit: edits[{idx}].old_string appears {count} times in {:?}. \
-                 Pass replace_all=true to replace every occurrence, or \
-                 provide more surrounding context to make old_string unique.",
-                workspace::shown(path)
-            ));
-        }
-
+        check_placement(count, op.replace_all, idx, path)?;
         let replacements = if op.replace_all { count } else { 1 };
-        content = if op.replace_all {
-            content.replace(&op.old_string, &op.new_string)
-        } else {
-            content.replacen(&op.old_string, &op.new_string, 1)
-        };
+        content = content.replacen(old.as_ref(), &new, replacements);
         total_replacements += replacements;
     }
     Ok((content, total_replacements))
+}
+
+/// Why the file decides: #3784.
+fn refuse_pasted(edits: &[EditOp], file: &str) -> Option<String> {
+    const REFUSED: &str = "NOT EDITED — an `old_string`/`new_string` still carries `read`'s `N: ` line-number prefix on every line. \
+        The prefix is not part of the file; remove it and call `edit` again. The file was not changed.";
+    let old_is_pasted = |op: &EditOp| {
+        numbered_lines(&op.old_string).is_some() && !file.contains(in_the_files_line_endings(file, op).0.as_ref())
+    };
+    if edits.iter().any(old_is_pasted) {
+        return Some(REFUSED.to_string());
+    }
+    let new_is_pasted = |op: &EditOp| !keeps_a_numbered_line(op) && may_be_pasted(&op.new_string, file);
+    edits.iter().any(new_is_pasted).then(|| {
+        format!(
+            "{REFUSED} If the numbers belong in the file, call `edit` with only the first numbered line as `new_string`, \
+             then call `edit` again with that line as `old_string` and all the lines as `new_string`."
+        )
+    })
+}
+
+/// A numbered line the edit replaces is the file's own, so the ones around it are too.
+fn keeps_a_numbered_line(op: &EditOp) -> bool {
+    op.new_string.lines().any(|line| numbered_line(line).is_some() && op.old_string.lines().any(|old| old == line))
+}
+
+fn check_edit(op: &EditOp, idx: usize) -> Result<()> {
+    if op.old_string.is_empty() {
+        return Err(anyhow!("edit: edits[{idx}].old_string cannot be empty"));
+    }
+    if op.old_string == op.new_string {
+        return Err(anyhow!(
+            "edit: edits[{idx}].old_string and new_string are identical — no change to apply"
+        ));
+    }
+    Ok(())
+}
+
+fn check_placement(count: usize, replace_all: bool, idx: usize, path: &Path) -> Result<()> {
+    if count == 0 {
+        return Err(anyhow!(
+            "edit: edits[{idx}].old_string not found in {:?} \
+             (checked against the current state after prior edits in this call). \
+             Did you mean to use `write` to create a new file?",
+            workspace::shown(path)
+        ));
+    }
+    if count > 1 && !replace_all {
+        return Err(anyhow!(
+            "edit: edits[{idx}].old_string appears {count} times in {:?}. \
+             Pass replace_all=true to replace every occurrence, or \
+             provide more surrounding context to make old_string unique.",
+            workspace::shown(path)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the one place `matches` counts hides another, starting inside it, whose edit gives a
+/// different file: #3784.
+fn overlaps_differ(content: &str, old: &str, new: &str) -> bool {
+    let Some(first) = content.find(old) else { return false };
+    let edited = |at: usize| [&content[..at], new, &content[at + old.len()..]].concat();
+    (first + 1..first + old.len())
+        .filter(|&at| content.is_char_boundary(at) && content[at..].starts_with(old))
+        .any(|at| edited(at) != edited(first))
+}
+
+/// `read` shows a CRLF file without its `\r`, so an edit that names none gets the file's: #3747.
+fn in_the_files_line_endings<'a>(content: &str, op: &'a EditOp) -> (Cow<'a, str>, Cow<'a, str>) {
+    let as_sent = (Cow::Borrowed(op.old_string.as_str()), Cow::Borrowed(op.new_string.as_str()));
+    if op.old_string.contains('\r') || op.new_string.contains('\r') {
+        return as_sent;
+    }
+    let (old, new) = (op.old_string.replace('\n', "\r\n"), op.new_string.replace('\n', "\r\n"));
+    let only_crlf_matches = !content.contains(&op.old_string) && content.contains(&old);
+    if only_crlf_matches || every_line_ends_in_crlf(content) {
+        return (Cow::Owned(old), Cow::Owned(new));
+    }
+    as_sent
+}
+
+fn every_line_ends_in_crlf(content: &str) -> bool {
+    let crlf = content.matches("\r\n").count();
+    crlf > 0 && crlf == content.matches('\n').count()
 }
 
 
@@ -1179,11 +1307,12 @@ impl Found {
     }
 }
 
-fn searchable_text(start: &workspace::FileStart) -> Option<&str> {
+/// `None` for a binary file. Text in another encoding is decoded as `read` decodes it: #3784.
+fn searchable_text(start: &workspace::FileStart) -> Option<Cow<'_, str>> {
     match std::str::from_utf8(&start.bytes) {
-        Ok(text) => Some(text),
-        Err(e) if !start.whole && e.error_len().is_none() => std::str::from_utf8(&start.bytes[..e.valid_up_to()]).ok(),
-        Err(_) => None,
+        Ok(text) => Some(Cow::Borrowed(text)),
+        Err(_) if start.bytes.contains(&0) => None,
+        Err(_) => Some(String::from_utf8_lossy(&start.bytes)),
     }
 }
 
@@ -1441,6 +1570,26 @@ mod tests {
         assert!(!is_timeout_exit(1, limit, limit), "another code at the limit is the command's own");
     }
 
+    /// A lone command replaces the shell, so its signal is the shell's own: #3784.
+    #[test]
+    #[cfg(unix)]
+    fn a_command_killed_by_a_signal_names_the_signal() {
+        use crate::failure_rate::{classify_outcome, ToolOutcome};
+        let ws = fresh_workspace();
+        let run = |command: &str| execute_bash(&serde_json::json!({"command": command}).to_string(), ws.path()).unwrap();
+        let rows = [
+            ("kill -SEGV $$", 139, "exit: 139 (killed by SIGSEGV)\n"),
+            ("kill -KILL $$", 137, "exit: 137 (killed by SIGKILL)\n"),
+            ("kill -USR1 $$", 128 + libc::SIGUSR1, &format!("exit: {} (killed by signal {})\n", 128 + libc::SIGUSR1, libc::SIGUSR1)),
+            ("exit 139", 139, "exit: 139\n"),
+        ];
+        for (command, exit_code, first_line) in rows {
+            let out = run(command);
+            assert!(out.starts_with(first_line), "{command}: {out}");
+            assert_eq!(classify_outcome("bash", &out), ToolOutcome::Reported { exit_code }, "{command}");
+        }
+    }
+
     /// Bites where a `timeout` is on PATH, as in the runtime image. Why: #3783.
     #[test]
     fn a_nested_timeout_is_the_commands_result_and_ours_is_a_failure() {
@@ -1542,7 +1691,7 @@ mod tests {
         let _ = Command::new("pkill").args(["-f", &format!("sleep {m}")]).status();
         eprintln!("--- returned in {elapsed:?} ---\n{out}\n---");
         assert!(elapsed < Duration::from_secs(10), "the deadline must bound it, took {elapsed:?}");
-        assert!(out.contains("TIMED OUT"), "and say so: {out}");
+        assert!(out.starts_with("exit: -1 (TIMED OUT after 1s)\n"), "and say so, not name darkmux's own kill: {out}");
         assert!(left.is_empty(), "the command survived its own deadline: {left}");
     }
 
@@ -1716,6 +1865,111 @@ y = 2
         let raw = serde_json::json!({"path": "list.md", "content": "1: apples\n1: pears\n7: plums\n"}).to_string();
         let r = execute_write(&raw, ws.path()).unwrap();
         assert!(!r.starts_with("NOT WRITTEN"), "{r}");
+    }
+
+    const MAYBE_PASTED: &str = "starts with a number and `: `";
+
+    /// Only the file itself can tell `read`'s prefix from text that looks like it: #3784.
+    #[test]
+    fn write_refuses_numbered_lines_that_may_be_pasted_from_read() {
+        // (case, the file before, the content sent, written, and written with a note)
+        let rows = [
+            ("a new file", None, "200: OK\n201: Created\n", true, true),
+            ("an empty file", Some("\n"), "1: one\n2: two\n", true, true),
+            ("over a file with no numbered line", Some("x = 1\ny = 2\n"), "1: x = 10\n2: y = 20\n", false, false),
+            ("a line added on top, renumbered", Some("def a():\n    return 1\n"), "1: import os\n2: def a():\n3:     return 1\n", false, false),
+            ("the file grew since it was read", Some("import os\ndef a():\n    return 1\n"), "1: def a():\n2:     return 3\n", false, false),
+            ("a numbered file as read shows it", Some("7: one\n8: two\n"), "2: 7: one\n3: 8: zwei\n", false, false),
+            ("over a file with one numbered line", Some("ok\n200: OK\n"), "200: OK\n201: Created\n", true, true),
+            ("over a file that is numbered itself", Some("1: one\n2: two\n"), "1: one\n2: zwei\n", true, true),
+            ("one line kept from the file", Some("x = 1\ny = 2\n"), "1: x = 1\n2: y = 3\n", false, false),
+            ("read from the middle of the file", Some("a\nb\nc\n"), "2: b\n3: z\n", false, false),
+            ("a CRLF file", Some("a\r\nb\r\n"), "1: a\n2: z\n", false, false),
+            ("only a blank line in common", Some("9: a\n\n"), "1: x\n2: \n3: y\n", true, true),
+            ("a numbered Latin-1 file, which cannot be read", Some("caf\u{e9}\n200: OK\n"), "200: OK\n201: Created\n", false, false),
+            ("a single numbered line", Some("x = 1\n"), "1: y = 1\n", true, false),
+            ("not numbered", Some("a\n"), "a\nb\n", true, false),
+        ];
+        for (name, before, content, written, noted) in rows {
+            let ws = fresh_workspace();
+            let file = ws.path().join("f.txt");
+            // One byte for each character, so a row can hold a Latin-1 file.
+            let latin1 = |text: &str| text.chars().map(|c| u8::try_from(c).unwrap()).collect::<Vec<u8>>();
+            if let Some(before) = before {
+                fs::write(&file, latin1(before)).unwrap();
+            }
+            let raw = serde_json::json!({"path": "f.txt", "content": content}).to_string();
+            let said = execute_write(&raw, ws.path()).unwrap();
+            assert_eq!(said.starts_with("Wrote"), written, "{name}: {said}");
+            assert_eq!(said.contains(MAYBE_PASTED), noted, "{name}: {said}");
+            let expected = if written { content } else { before.unwrap() };
+            assert_eq!(fs::read(&file).unwrap(), latin1(expected), "{name}");
+        }
+    }
+
+    /// The way out each refusal names, done to the letter: #3784.
+    #[test]
+    fn numbered_lines_that_belong_in_the_file_can_be_written_as_the_refusal_says() {
+        let numbered = "200: OK\n201: Created";
+        for before in ["# statuses go here\n", "OK\nCreated\n", "caf\u{e9} OK\nOK\n"] {
+            let ws = fresh_workspace();
+            let file = ws.path().join("f.txt");
+            fs::write(&file, before).unwrap();
+            let write = |content: &str| execute_write(&serde_json::json!({"path": "f.txt", "content": content}).to_string(), ws.path()).unwrap();
+            let refused = write(numbered);
+            assert!(refused.ends_with("If the numbers belong in the file, call `write` with an empty `content`, then call this `write` again."), "{refused}");
+            write("");
+            assert!(write(numbered).starts_with("Wrote"), "{before:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), numbered);
+        }
+        for (before, old) in [("# statuses go here\n", "# statuses go here"), ("OK\nCreated\nOK\n", "OK\nCreated")] {
+            let ws = fresh_workspace();
+            let file = ws.path().join("f.txt");
+            fs::write(&file, before).unwrap();
+            let edit = |old: &str, new: &str| {
+                let edits = serde_json::json!([{"old_string": old, "new_string": new}]);
+                execute_edit(&serde_json::json!({"path": "f.txt", "edits": edits}).to_string(), ws.path()).unwrap()
+            };
+            let refused = edit(old, numbered);
+            assert!(refused.ends_with(
+                "If the numbers belong in the file, call `edit` with only the first numbered line as `new_string`, \
+                 then call `edit` again with that line as `old_string` and all the lines as `new_string`."
+            ), "{refused}");
+            edit(old, "200: OK");
+            assert!(edit("200: OK", numbered).starts_with("Edited"), "{before:?}");
+            assert_eq!(fs::read_to_string(&file).unwrap(), before.replacen(old, numbered, 1));
+        }
+    }
+
+    /// Why: #3784.
+    #[test]
+    fn edit_refuses_numbered_lines_only_where_they_are_not_the_files_own() {
+        let statuses = "ok:\n200: OK\n201: Created\n";
+        // (case, the file, old_string, new_string, edited, and edited with a note)
+        let rows = [
+            ("the file's own numbered lines", statuses, "200: OK\n201: Created", "200: OK\n201: Made", true, false),
+            ("its own lines, numbered like the file", "1: a\n2: b\n", "1: a\n2: b", "1: A\n2: B", true, false),
+            ("numbered lines are new to the file", "map:\nTODO\n", "TODO", "200: OK\n201: Created", false, false),
+            ("more lines for a numbered file", "1: a\nTODO\n", "TODO", "2: b\n3: c", true, true),
+            ("numbered from another line, one changed", "import os\nx = 1\ny = 2\n", "x = 1\ny = 2", "7: x = 10\n8: y = 2", false, false),
+            ("pasted around a blank line", "x = 1\n\ny = 2\n", "x = 1\n\ny = 2", "7: x = 10\n\n8: y = 20", false, false),
+            ("numbered from another line, all changed", "import os\nx = 1\ny = 2\n", "x = 1\ny = 2", "7: x = 10\n8: y = 20", false, false),
+            ("old_string pasted from read", "a\nb\n", "1: a\n2: b", "c\nd", false, false),
+            ("a numbered file as read shows it", "7: one\n8: two\n", "7: one\n8: two", "1: 7: one\n2: 8: zwei", false, false),
+            ("new_string numbered from where old_string starts", "x\ny = 2\nz = 3\n", "y = 2\nz = 3", "2: y = 20\n3: z = 30", false, false),
+            ("new_string repeats a line of the file", "x\n5: y\nz\n", "z", "2: x\n3: w", false, false),
+        ];
+        for (name, before, old, new, edited, noted) in rows {
+            let ws = fresh_workspace();
+            let file = ws.path().join("f.txt");
+            fs::write(&file, before).unwrap();
+            let raw = serde_json::json!({"path": "f.txt", "edits": [{"old_string": old, "new_string": new}]}).to_string();
+            let said = execute_edit(&raw, ws.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(said.starts_with("Edited"), edited, "{name}: {said}");
+            assert_eq!(said.contains(MAYBE_PASTED), noted, "{name}: {said}");
+            let expected = if edited { before.replace(old, new) } else { before.to_string() };
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected, "{name}");
+        }
     }
 
     #[test]
@@ -2556,6 +2810,36 @@ y = 2
         assert_eq!(after, "foo foo foo");
     }
 
+    /// Why: #3784.
+    #[test]
+    fn edit_rejects_an_old_string_that_overlaps_itself() {
+        for (body, old) in [("---\n---\n---\n", "---\n---"), ("a\n\n\nb", "\n\n"), ("ééé", "éé")] {
+            let ws = fresh_workspace();
+            fs::write(ws.path().join("a.txt"), body).unwrap();
+            let edit = |replace_all: bool| {
+                let edits = serde_json::json!([{"old_string": old, "new_string": "x", "replace_all": replace_all}]);
+                execute_edit(&serde_json::json!({"path": "a.txt", "edits": edits}).to_string(), ws.path())
+            };
+            let err = edit(false).unwrap_err().to_string();
+            assert!(err.contains("at overlapping places") && err.contains("Provide more surrounding context"), "{err}");
+            assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), body);
+            assert!(edit(true).unwrap().contains("1 replacement total"), "{body:?}");
+        }
+    }
+
+    /// Why: #3784.
+    #[test]
+    fn edit_applies_an_overlapping_old_string_when_every_place_gives_the_same_file() {
+        let rows = [("a\n\n\nb", "\n\n", "\n", Some("a\n\nb")), ("ééé", "éé", "", Some("é")), ("a\n\n\nb", "\n\n", "\n#", None)];
+        for (body, old, new, after) in rows {
+            let ws = fresh_workspace();
+            fs::write(ws.path().join("a.txt"), body).unwrap();
+            let raw = serde_json::json!({"path": "a.txt", "edits": [{"old_string": old, "new_string": new}]}).to_string();
+            assert_eq!(execute_edit(&raw, ws.path()).is_ok(), after.is_some(), "{body:?} -> {new:?}");
+            assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), after.unwrap_or(body));
+        }
+    }
+
     #[test]
     fn edit_replace_all_replaces_every_occurrence() {
         let ws = fresh_workspace();
@@ -2582,6 +2866,42 @@ y = 2
         .to_string();
         let err = execute_edit(&raw, ws.path()).unwrap_err();
         assert!(err.to_string().contains("not found"));
+    }
+
+    /// `read` shows no `\r`, so the model cannot send one: #3747.
+    #[test]
+    fn edit_matches_and_keeps_the_files_line_endings() {
+        let rows = [
+            ("several lines", "a\r\nb\r\nc\r\n", "a\nb", "A\nB", "A\r\nB\r\nc\r\n"),
+            ("one line becomes two", "a\r\nb\r\n", "b", "b\nb2", "a\r\nb\r\nb2\r\n"),
+            ("the model sends the \\r itself", "a\r\nb\r\n", "a\r\nb", "a\nb", "a\nb\r\n"),
+            ("a file with \\n endings", "a\nb\nc\n", "a\nb", "A\nB", "A\nB\nc\n"),
+            ("the CRLF part of a mixed file", "a\nb\r\nc\r\nd\n", "b\nc", "B\nC", "a\nB\r\nC\r\nd\n"),
+            ("one line of a mixed file", "a\nb\r\n", "a", "a\nx", "a\nx\nb\r\n"),
+            ("a file with no line ending", "a", "a", "a\nb", "a\nb"),
+            ("the LF part of a mixed file", "a\nb\r\nc\r\na\nd\n", "a\nd", "A\nD", "a\nb\r\nc\r\nA\nD\n"),
+        ];
+        for (name, before, old, new, after) in rows {
+            let ws = fresh_workspace();
+            fs::write(ws.path().join("a.txt"), before).unwrap();
+            let raw = serde_json::json!({"path": "a.txt", "edits": [{"old_string": old, "new_string": new}]}).to_string();
+            execute_edit(&raw, ws.path()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), after, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_batch_edits_a_crlf_file_step_by_step() {
+        let ws = fresh_workspace();
+        fs::write(ws.path().join("a.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        let edits = serde_json::json!([
+            {"old_string": "a\nb", "new_string": "x\ny"},
+            {"old_string": "y\nc", "new_string": "y\nz\nz"},
+            {"old_string": "z", "new_string": "w\n", "replace_all": true},
+        ]);
+        execute_edit(&serde_json::json!({"path": "a.txt", "edits": edits}).to_string(), ws.path()).unwrap();
+        let after = fs::read_to_string(ws.path().join("a.txt")).unwrap();
+        assert_eq!(after, "x\r\ny\r\nw\r\n\r\nw\r\n\r\n");
     }
 
     #[test]
@@ -2917,6 +3237,19 @@ y = 2
             result.contains("..."),
             "expected truncation marker, got: {result}"
         );
+    }
+
+    /// Why: #3784.
+    #[test]
+    fn search_reads_a_text_file_that_is_not_utf8_as_read_does() {
+        let ws = fresh_workspace();
+        fs::write(ws.path().join("old.c"), b"/* by Andr\xE9 */\nint needle;\n").unwrap();
+        for path in [".", "old.c"] {
+            for (pattern, found) in [("needle", "old.c:2:int needle;"), ("Andr", "old.c:1:/* by Andr\u{FFFD} */")] {
+                let raw = serde_json::json!({"pattern": pattern, "path": path}).to_string();
+                assert_eq!(execute_search(&raw, ws.path()).unwrap(), found);
+            }
+        }
     }
 
     #[test]

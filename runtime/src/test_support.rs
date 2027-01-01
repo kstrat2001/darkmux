@@ -177,13 +177,20 @@ pub(crate) fn within<T: Send + 'static>(limit: std::time::Duration, f: impl FnOn
 pub(crate) fn json_server_sequenced(
     script: Vec<(std::time::Duration, &'static str, String)>,
 ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let mut replies = script.into_iter();
+    json_server(move |_| replies.next())
+}
+
+/// Answers each request with what `reply` makes of its body, and records every body: #3764.
+pub(crate) fn json_server(
+    mut reply: impl FnMut(&str) -> Option<(std::time::Duration, &'static str, String)> + Send + 'static,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = requests.clone();
     std::thread::spawn(move || {
-        let mut replies = script.into_iter();
         for stream in listener.incoming() {
             let Ok(mut sock) = stream else { return };
             let mut head = std::io::BufReader::new(sock.try_clone().unwrap());
@@ -199,8 +206,9 @@ pub(crate) fn json_server_sequenced(
             }
             let mut body = vec![0u8; content_length];
             let _ = head.read_exact(&mut body);
-            seen.lock().unwrap().push(String::from_utf8_lossy(&body).to_string());
-            let (status, content_type, payload) = match replies.next() {
+            let body = String::from_utf8_lossy(&body).to_string();
+            seen.lock().unwrap().push(body.clone());
+            let (status, content_type, payload) = match reply(&body) {
                 Some((delay, ct, b)) => {
                     std::thread::sleep(delay);
                     ("200 OK", ct, b)
