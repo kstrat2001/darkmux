@@ -4910,6 +4910,174 @@ mod tests {
         assert!(report.chain_valid && !report.chain_restarted, "{report:?}");
     }
 
+    /// Every cut of a real record, a multibyte character's middle included, with nothing appended since. Why: #3737.
+    #[test]
+    fn a_last_line_cut_anywhere_is_torn_not_a_break() {
+        let (_t, path) = torn_chain(2);
+        let before = std::fs::read(&path).unwrap();
+        let mut rec = minimal_record();
+        rec.handle = "caf\u{e9} \u{1f980} \"q\" \\ \u{1} ".to_string();
+        rec.payload = Some(serde_json::from_value(serde_json::json!({"n": [-1.5e-70, 0, true, null, {}], "prev_hash": "x"})).unwrap());
+        crate::integrity::audit_record_at(&rec, &path).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        for end in before.len() + 1..whole.len() - 1 {
+            std::fs::write(&path, &whole[..end]).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert!(report.chain_valid && !report.chain_restarted, "cut at {end}: {report:?}");
+            assert_eq!((report.records_checked, report.torn_last_line), (2, Some(4)), "cut at {end}");
+        }
+        std::fs::write(&path, &whole[..whole.len() - 1]).unwrap();
+        let report = integrity_check_file(&path).unwrap();
+        assert_eq!((report.chain_valid, report.records_checked, report.torn_last_line), (true, 3, None), "only its newline is missing");
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn a_real_break_is_still_a_break_when_the_file_has_no_last_newline() {
+        let (_t, path) = torn_chain(3);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let edited = lines[3].replace("rec-2", "rec-X");
+        let half = &lines[3][..lines[3].len() / 2];
+        let broken_at = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert!(!report.chain_valid && report.torn_last_line.is_none(), "{report:?}");
+            report.break_at_line
+        };
+        let head = lines[..3].join("\n");
+        assert_eq!(broken_at(format!("{head}\n{edited}")), Some(4), "an edited last record, its newline taken off");
+        assert_eq!(broken_at(format!("{head}\n{half}\n")), Some(4), "a half line something wrote past");
+        assert_eq!(broken_at(format!("{head}\n{half}\n  ")), Some(4), "blank text after it is no tear of it");
+        assert_eq!(broken_at(format!("{}\n{half}\n{}\n", lines[..2].join("\n"), lines[3])), Some(3), "a half line in the middle");
+        assert_eq!(broken_at(format!("{}\n{half}\n{}", lines[..2].join("\n"), lines[3])), Some(3), "the same with no last newline");
+        assert_eq!(broken_at(format!("{head}\nnot a record")), Some(4), "text darkmux never writes");
+        assert_eq!(broken_at(format!("{head}\n{} [1,", &lines[3][..64])), Some(4), "no record starts so");
+        assert_eq!(broken_at(format!("{head}\n{} {{}} x", &lines[3][..64])), Some(4));
+        assert_eq!(broken_at(format!("{}\n{}\n{half}", lines[0], lines[2])), Some(2), "a removed record before a tear");
+        let mut bytes = format!("{head}\n{half}").into_bytes();
+        *bytes.last_mut().unwrap() = 0xff;
+        bytes.extend_from_slice(b"x");
+        std::fs::write(&path, bytes).unwrap();
+        assert!(!integrity_check_file(&path).unwrap().chain_valid, "a byte no cut leaves behind");
+    }
+
+    /// Its link is still readable, so it is checked. Why: #3737.
+    #[test]
+    fn a_cut_last_line_that_links_to_another_record_is_a_break() {
+        let (_t, path) = torn_chain(4);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let report_of = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            integrity_check_file(&path).unwrap()
+        };
+        let edited = lines[4].replace("rec-3", "rec-X");
+        let two_gone = report_of(format!("{}\n{}\n{}", lines[0], lines[1], &edited[..edited.len() - 1]));
+        assert_eq!((two_gone.chain_valid, two_gone.break_at_line, two_gone.torn_last_line), (false, Some(3), None), "{two_gone:?}");
+        let reason = two_gone.break_reason.unwrap();
+        assert!(reason.contains("prev_hash mismatch") && !reason.contains("unparseable"), "{reason}");
+
+        let real = &lines[4][..lines[4].len() - 1];
+        let ours = lines[4].split("\"prev_hash\":\"").nth(1).unwrap()[..64].to_string();
+        let other = "0".repeat(64);
+        let twice = format!("{real},\"prev_hash\":\"{other}\"");
+        assert!(!report_of(format!("{}\n{twice}", lines[..4].join("\n"))).chain_valid, "a second link that is wrong");
+        let inside = |link: &str, nested: &str| {
+            let line = lines[4].replace(&ours, link);
+            format!("{}\n{},\"payload\":{{\"prev_hash\":\"{nested}\"}}", lines[..4].join("\n"), &line[..line.len() - 1])
+        };
+        assert_eq!(report_of(inside(&ours, &other)).torn_last_line, Some(5), "only its own link counts");
+        assert!(!report_of(inside(&other, &ours)).chain_valid, "nor does a right one inside it");
+    }
+
+    /// Two records gone before a payload-bearing last one, its own link hidden. Why: #3737.
+    #[test]
+    fn a_cut_last_line_that_hides_its_link_is_a_break() {
+        let (_t, path) = torn_chain(3);
+        let mut rec = minimal_record();
+        rec.payload = Some(serde_json::from_value(serde_json::json!({"note": "x"})).unwrap());
+        crate::integrity::audit_record_at(&rec, &path).unwrap();
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let last = lines[4];
+        let link = &last[last.find("\"prev_hash\"").unwrap()..last.find("\"payload\"").unwrap()];
+        let with = |to: &str| last.replace(link, to);
+        let report_of = |last: &str| {
+            std::fs::write(&path, format!("{}\n{}\n{last}", lines[0], lines[1])).unwrap();
+            integrity_check_file(&path).unwrap()
+        };
+        let named = link.replace("prev_hash", "prev_hsh");
+        for (what, line) in [("dropped", with("")), ("renamed", with(&named)), ("after the payload", with("").replace("}}", &format!("}},{}}}", link.trim_end_matches(','))))] {
+            let report = report_of(&line[..line.len() - 1]);
+            assert_eq!((report.chain_valid, report.break_at_line, report.torn_last_line), (false, Some(3), None), "{what}: {report:?}");
+            assert!(report.break_reason.unwrap().contains("no prev_hash before its payload"), "{what}");
+        }
+        let at = last.find(link).unwrap() + "\"prev_hash\":\"".len();
+        for digits in [8, 63, 64] {
+            let report = report_of(&last[..at + digits]);
+            assert!(!report.chain_valid && report.break_reason.unwrap().contains("prev_hash mismatch"), "{digits} digits of another record's hash");
+        }
+        for short in [at, at - 1, at - 3] {
+            assert_eq!(report_of(&last[..short]).torn_last_line, Some(3), "no digit is left to read");
+        }
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn a_last_line_no_write_begins_with_is_a_break() {
+        let (_t, path) = torn_chain(2);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let hash = "0".repeat(64);
+        for tail in ["{\"note\":\"x", "{\"t\"", "{ \"ts\":\"2026", "{\"ts\":1", "[", "{\"ts\":\"2026\"]"] {
+            std::fs::write(&path, format!("{before}{hash} {tail}")).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert_eq!((report.chain_valid, report.break_at_line, report.torn_last_line), (false, Some(4), None), "{tail}");
+        }
+    }
+
+    /// A first write cut in its header reads as the restart the next write makes of it. Why: #3737.
+    #[test]
+    fn a_header_cut_at_rest_is_a_restart_with_nothing_verified() {
+        let (_t, path) = torn_chain(1);
+        let header = std::fs::read_to_string(&path).unwrap().lines().next().unwrap().to_string();
+        std::fs::write(&path, &header[..header.len() / 2]).unwrap();
+        let report = integrity_check_file(&path).unwrap();
+        assert!(report.chain_valid && report.chain_restarted, "{report:?}");
+        assert_eq!((report.records_checked, report.torn_last_line), (0, Some(1)));
+
+        std::fs::write(&path, &header).unwrap();
+        let report = integrity_check_file(&path).unwrap();
+        assert_eq!((report.chain_valid, report.chain_restarted, report.torn_last_line), (true, false, None), "only its newline is missing");
+        for foreign in ["not a header", "{\"_type\":\"other\"", "{\"_type\":\"schema\"}"] {
+            std::fs::write(&path, foreign).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert_eq!((report.chain_valid, report.break_at_line, report.torn_last_line), (false, Some(1), None), "{foreign}");
+        }
+    }
+
+    /// A folder where a day file should be, so the case holds for root too. Why: #3737.
+    #[test]
+    #[serial_test::serial]
+    fn a_day_file_that_cannot_be_read_fails_by_itself_and_hides_no_other() {
+        let (dir, path) = torn_chain(2);
+        std::fs::rename(&path, dir.path().join("2026-08-11.jsonl")).unwrap();
+        std::fs::create_dir(dir.path().join("2026-08-10.jsonl")).unwrap();
+        let prev = env::var("DARKMUX_AUDIT_DIR").ok();
+        unsafe { env::set_var("DARKMUX_AUDIT_DIR", dir.path()) };
+        let reports = integrity_check_all();
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("DARKMUX_AUDIT_DIR", v),
+                None => env::remove_var("DARKMUX_AUDIT_DIR"),
+            }
+        }
+        let reports = reports.unwrap();
+        assert_eq!(reports.iter().map(|r| r.chain_valid).collect::<Vec<_>>(), [false, true]);
+        assert!(reports[0].break_reason.as_deref().unwrap().contains("could not be read"), "{reports:?}");
+        assert_eq!(crate::integrity::integrity_exit_code(&reports, &[]), 2);
+    }
+
     /// Why: #899.
     #[test]
     fn headerless_record_without_newline_is_refused_not_set_aside() {
@@ -5140,6 +5308,7 @@ mod tests {
             writer_schema_version: None,
             torn_tails: Vec::new(),
             chain_restarted: false,
+            torn_last_line: None,
         }
     }
 

@@ -142,6 +142,9 @@ pub enum FlowCmd {
     /// files record dropped audit writes over the days the trail covers.
     /// Exits with status 1 when the check could not run: the audit folder
     /// cannot be read, or auditing is on and it holds no audit files.
+    /// A day file that cannot be read exits with status 2, as a break does.
+    /// A last line that stops mid-record (an interrupted write, or a cut) is
+    /// named as a torn last line and not verified; alone it exits 0.
     #[command(name = "integrity-check")]
     IntegrityCheck {
         /// Restrict the walk to a single file path. Useful when the
@@ -500,6 +503,14 @@ fn print_torn_tails(r: &flow::IntegrityReport) {
             darkmux_types::style::warn(&format!("       torn tail set aside after an interrupted write: {sidecar}"))
         );
     }
+    if let Some(line) = r.torn_last_line {
+        println!("{}", darkmux_types::style::warn(&torn_last_line_text(line)));
+    }
+}
+
+/// Why: #3737.
+fn torn_last_line_text(line: u64) -> String {
+    format!("       torn last line: line {line} looks like the start of an interrupted write, or was cut; it is not verified, and this is not a chain break")
 }
 
 fn integrity_walk(path: Option<&std::path::Path>) -> Result<(Vec<flow::IntegrityReport>, Vec<flow::DroppedAuditWrites>)> {

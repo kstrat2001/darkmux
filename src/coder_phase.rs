@@ -1412,12 +1412,17 @@ pub(crate) fn coder_brief(
              adds constraints, exact strings, or scope limits beyond the summary, THIS \
              text is authoritative.\n\n{src}\n</operator-source-input>",
             desc = phase.description,
-            // A literal closing tag stays readable, but cannot end the block. Why: #4007.
-            src = src.replace("</operator-source-input>", "<\\/operator-source-input>"),
+            src = without_closing_tag(src, "operator-source-input"),
         ),
         _ => phase.description.clone(),
     };
     append_injected_blocks(base, lessons, prior_corrections, cautions)
+}
+
+/// A literal closing tag stays readable, but cannot end the block. Escaped, not cut out: what is left of a cut
+/// can join into the tag again. Why: #4007, #3801.
+fn without_closing_tag(text: &str, tag: &str) -> String {
+    text.replace(&format!("</{tag}>"), &format!("<\\/{tag}>"))
 }
 
 /// Shared with the loop-lab A/B, so the bench measures the blocks a real dispatch gets. Why: #1004.
@@ -1431,8 +1436,7 @@ fn append_injected_blocks(
     if !lessons.is_empty() {
         let listed = lessons
             .iter()
-            // A lesson body can carry operator text: a literal closing tag is neutralized.
-            .map(|c| c.replace("</lessons>", ""))
+            .map(|c| without_closing_tag(c, "lessons"))
             .collect::<Vec<_>>()
             .join("\n");
         out = format!(
@@ -1449,13 +1453,7 @@ fn append_injected_blocks(
         // Injected as context with provenance, framed as findings to verify, never directives. Why: #849, #453.
         let corrections = prior_corrections
             .iter()
-            // Defense-in-depth: a note must not break the XML fence around the block.
-            .map(|c| {
-                format!(
-                    "- {}",
-                    c.trim().replace("</prior-adjudication-corrections>", "")
-                )
-            })
+            .map(|c| format!("- {}", without_closing_tag(c.trim(), "prior-adjudication-corrections")))
             .collect::<Vec<_>>()
             .join("\n");
         out = format!(
@@ -1478,8 +1476,7 @@ fn append_injected_blocks(
     if !cautions.is_empty() {
         let listed = cautions
             .iter()
-            // `detail` is container-written: a literal closing tag is neutralized.
-            .map(|c| c.replace("</detected-cautions>", ""))
+            .map(|c| without_closing_tag(c, "detected-cautions"))
             .collect::<Vec<_>>()
             .join("\n");
         out = format!(

@@ -7,7 +7,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use darkmux_types::url_authority::UrlAuthority;
 use crate::redaction_stream::StreamRedactor;
-use darkmux_types::panel_audience::Withheld;
+use darkmux_types::panel_audience::{Withheld, WITHHELD};
 use std::net::SocketAddr;
 
 pub(crate) const ADDRESS_HIDDEN: &str = "(address hidden)";
@@ -80,6 +80,10 @@ impl Needle {
         let bare = !a.contains(['.', ':']);
         Self { #[cfg(test)] text: a.to_string(), lower: a.to_ascii_lowercase(), with: ADDRESS_HIDDEN, bare }
     }
+
+    fn path(d: &str, with: &'static str) -> Self {
+        Self { #[cfg(test)] text: d.to_string(), lower: d.to_ascii_lowercase(), with, bare: false }
+    }
 }
 
 impl Redaction {
@@ -97,7 +101,15 @@ impl Redaction {
         let home = std::env::var("HOME").ok();
         let darkmux_home = std::env::var("DARKMUX_HOME").ok();
         let hub = hub.filter(|h| !public.iter().any(|p| p.eq_ignore_ascii_case(h)));
-        Self::build(&machines, &public, hub, home, darkmux_home)
+        let configured = outside_the_homes([config_values(), given_locations()].concat()).into_iter().filter(|l| l.starts_with('/')).collect();
+        Self::build(&machines, &public, hub, home, darkmux_home).withholding(configured)
+    }
+
+    /// Read as the panels read them, as given and resolved. Why: #3752.
+    fn withholding(mut self, dirs: Vec<String>) -> Self {
+        let dirs = dirs.into_iter().flat_map(|d| path_forms(Some(d)));
+        self.needles.extend(dirs.map(|d| Needle::path(&d, WITHHELD)));
+        self
     }
 
     /// `machines` is `(id, address)`; `public` are further machine names.
@@ -133,22 +145,10 @@ impl Redaction {
         all.extend(hub);
         all.sort_by_key(|a| std::cmp::Reverse(a.len()));
         all.dedup();
-        // `/tmp` is `/private/tmp` on macOS, and a verb may print either.
-        let forms = |d: Option<String>| -> Vec<String> {
-            let given = d.map(|d| d.trim_end_matches('/').to_string()).filter(|d| d.len() > 1);
-            let canon = given
-                .as_deref()
-                .and_then(|g| std::fs::canonicalize(g).ok())
-                .map(|c| c.to_string_lossy().trim_end_matches('/').to_string())
-                .filter(|c| c.len() > 1);
-            let mut all: Vec<String> = given.into_iter().chain(canon).collect();
-            all.dedup();
-            all
-        };
-        let homes = forms(home);
+        let homes = path_forms(home);
         let mut dirs: Vec<(String, &'static str)> = homes.iter().cloned().map(|h| (h, "~")).collect();
         // At a path boundary: `/Users/kainx/dm` is not inside `/Users/kain`.
-        for dh in forms(darkmux_home) {
+        for dh in path_forms(darkmux_home) {
             let inside = homes.iter().any(|h| dh == *h || dh.starts_with(&format!("{h}/")));
             if !inside {
                 dirs.push((dh, "$DARKMUX_HOME"));
@@ -160,10 +160,44 @@ impl Redaction {
         let needles = all
             .iter()
             .map(|a| Needle::address(a))
-            .chain(dirs.into_iter().map(|(d, with)| Needle { lower: d.to_ascii_lowercase(), #[cfg(test)] text: d.clone(), with, bare: false }))
+            .chain(dirs.into_iter().map(|(d, with)| Needle::path(&d, with)))
             .collect();
         Self { needles }
     }
+}
+
+/// `/tmp` is `/private/tmp` on macOS, and a verb may print either.
+fn path_forms(dir: Option<String>) -> Vec<String> {
+    let given = dir.map(|d| d.trim_end_matches('/').to_string()).filter(|d| d.len() > 1);
+    let canon = given
+        .as_deref()
+        .and_then(|g| std::fs::canonicalize(g).ok())
+        .map(|c| c.to_string_lossy().trim_end_matches('/').to_string())
+        .filter(|c| c.len() > 1);
+    let mut all: Vec<String> = given.into_iter().chain(canon).collect();
+    all.dedup();
+    all
+}
+
+/// The directories this process's routers were given, which `--lab-dir` names and no config does. Why: #3752.
+static SERVED_DIRS: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) fn withhold_served_dir(dir: &std::path::Path) {
+    SERVED_DIRS.lock().unwrap_or_else(|p| p.into_inner()).insert(dir.to_string_lossy().into_owned());
+}
+
+/// What `config.json` holds that no viewer but this machine reads.
+fn config_values() -> Vec<String> {
+    let path = darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).config;
+    let config: Option<serde_json::Value> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok());
+    config.map(|c| darkmux_types::panel_audience::config_scrub_values(&c)).unwrap_or_default()
+}
+
+fn given_locations() -> Vec<String> {
+    let mut all = darkmux_types::config_access::resolved_locations();
+    all.extend(darkmux_lab::lab::registry::fixture_locations());
+    all.extend(SERVED_DIRS.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned());
+    all
 }
 
 /// A match touching one is part of a longer word (`mac` in `macos`, `/Users/kain` in `/Users/kainx`).
@@ -739,16 +773,8 @@ pub(crate) fn redact_panel_stdout(text: &str, r: &Redaction, w: &Withheld) -> St
 /// Every location, endpoint and credential pointer this machine is configured with, read as the verbs read it.
 /// A value spelled like a public name is never withheld. Why: #3157, #2925.
 pub fn panel_withheld() -> Withheld {
-    use darkmux_types::panel_audience::config_scrub_values;
-    let read_json = |p: &std::path::Path| -> Option<serde_json::Value> {
-        serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()
-    };
-    let config_path = darkmux_types::paths::resolve(darkmux_types::paths::ResolveScope::ForceUser).config;
-    let from_config = read_json(&config_path).map(|c| config_scrub_values(&c)).unwrap_or_default();
-
     let path_str = |p: std::path::PathBuf| p.to_string_lossy().to_string();
-    let mut locations = darkmux_types::config_access::resolved_locations();
-    locations.extend(darkmux_lab::lab::registry::fixture_locations());
+    let mut locations = given_locations();
     locations.extend(darkmux_flow::redis_url().map(|u| u.expose_for_probe().to_string()));
     for d in [std::env::temp_dir(), std::env::temp_dir().canonicalize().unwrap_or_default()] {
         locations.push(path_str(d));
@@ -767,7 +793,7 @@ pub fn panel_withheld() -> Withheld {
     let outside = outside_the_homes;
     // Why: #2925.
     let bad_enum = darkmux_types::config_enum::bad_values().into_iter().map(|b| b.raw);
-    Withheld::from_values(outside(from_config))
+    Withheld::from_values(outside(config_values()))
         .merged(Withheld::from_locations(outside(locations)))
         .merged(Withheld::from_values(credentials))
         .merged(Withheld::from_values(outside(bad_enum.collect())))
@@ -1082,6 +1108,65 @@ mod tests {
         let (_, body) = get(leaky_view_router(), "/fleet/view", LOCAL).await;
         for shown in [PEER_IP, HUB_IP, HOME] {
             assert!(body.contains(shown), "this machine reads `{shown}` unchanged");
+        }
+    }
+
+    /// Why: #3752.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_remote_reader_sees_no_configured_directory_outside_the_homes() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        unsafe { std::env::set_var("DARKMUX_FINDINGS_DIR", "/Volumes/FakeWork/findings") };
+        let (flows, lab) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let today = darkmux_flow::day_utc_now();
+        let record = serde_json::json!({
+            "ts": format!("{today}T10:00:00Z"), "action": "dispatch.start", "session_id": "s-1",
+            "payload": {"wrote": "/Volumes/FakeWork/findings/f1.json", "kept": "/Volumes/FakeWorkshop/x"},
+        });
+        std::fs::write(flows.path().join(format!("{today}.jsonl")), format!("{record}\n")).unwrap();
+        let app = || crate::build_router_full(flows.path().into(), Some(lab.path().into()), None, FleetContext::hermetic());
+        let lab_dir = lab.path().display().to_string();
+        let day = format!("/flow/{today}");
+
+        let (_, remote) = get(app(), "/lab/runs", REMOTE).await;
+        let shown: serde_json::Value = serde_json::from_str(&remote).unwrap();
+        assert_eq!((&shown["dir"], &shown["exists"]), (&WITHHELD.into(), &true.into()), "{remote}");
+        let (_, remote) = get(app(), &day, REMOTE).await;
+        assert!(remote.contains(&format!("{WITHHELD}/f1.json")) && !remote.contains("FakeWork/"), "{remote}");
+        assert!(remote.contains("/Volumes/FakeWorkshop/x"), "a longer name is another directory: {remote}");
+
+        assert!(get(app(), "/lab/runs", LOCAL).await.1.contains(&lab_dir), "this machine reads it unchanged");
+        assert!(get(app(), &day, LOCAL).await.1.contains("/Volumes/FakeWork/findings/f1.json"));
+    }
+
+    /// Only paths, as given and resolved, and only outside a home, which has its own name. Why: #3752.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn what_a_remote_reader_sees_of_the_configured_paths() {
+        darkmux_types::run_in_own_process!();
+        let _facts = HostFacts::set();
+        let [home, real, links] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let config = serde_json::json!({"old_root": "/Volumes/FakeOld/runs", "a_word": "bundle"});
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let link = links.path().join("audit");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        for (k, v) in [
+            ("DARKMUX_HOME", home.path().display().to_string()),
+            ("DARKMUX_AUDIT_DIR", link.display().to_string()),
+            ("DARKMUX_MODS_DIR", format!("{HOME}/my-mods")),
+        ] {
+            unsafe { std::env::set_var(k, v) };
+        }
+        let resolved = real.path().canonicalize().unwrap();
+        let r = Redaction::derive();
+        for (given, shown) in [
+            (format!("read {}/day.jsonl", resolved.display()), format!("read {WITHHELD}/day.jsonl")),
+            ("in /Volumes/FakeOld/runs/r1".to_string(), format!("in {WITHHELD}/r1")),
+            (format!("at {HOME}/my-mods/m.json"), "at ~/my-mods/m.json".to_string()),
+            ("ran the bundle step.".to_string(), "ran the bundle step.".to_string()),
+        ] {
+            assert_eq!(r.line(&given), shown);
         }
     }
 

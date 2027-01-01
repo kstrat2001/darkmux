@@ -354,7 +354,7 @@ const KIT_DID_NOT_APPLY: &str = "kit did not apply";
 /// `Ok(Ok(expected))` when all hold, `Ok(Err(why))` when refused, `Err` an infra skip.
 fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Result<Result<ExpectedFiles, String>, String> {
     let kit = std::fs::read_to_string(patch_path).map_err(|e| format!("could not read the kit back: {e}"))?;
-    if let Some(refused) = kit_paths_refusal(&kit) {
+    if let Some(refused) = kit_mode_refusal(&kit).or_else(|| kit_paths_refusal(&kit)) {
         return Ok(Err(refused));
     }
     // `-N` first: it is what delivery anchors on and what every later
@@ -378,6 +378,19 @@ fn check_kit(scratch_checkout: &Path, patch_path: &Path, ceiling: &str) -> Resul
         return Ok(Err(KIT_DID_NOT_APPLY.to_string()));
     }
     Ok(expected_files(scratch_checkout, &canonical).ok_or_else(|| KIT_DID_NOT_APPLY.to_string()))
+}
+
+/// Why a kit whose change is a symlink, or only a file's mode, is refused: the gate applies lines. Why: #3759.
+fn kit_mode_refusal(kit: &str) -> Option<String> {
+    let header = |names: &[&str]| kit.lines().any(|l| names.iter().any(|n| l.starts_with(n)));
+    let what = if header(&["new file mode 120000", "new mode 120000"]) {
+        "adds a symbolic link"
+    } else if header(&["new mode "]) && !header(&["@@ "]) {
+        "changes only a file's mode"
+    } else {
+        return None;
+    };
+    Some(format!("the kit {what}; the gate applies changed lines only, so it did not apply it and says nothing of whether it works"))
 }
 
 /// (#3758) Why the kit's paths are refused: not a plain relative path, or two sections naming one file as written or
@@ -1684,6 +1697,15 @@ mod tests {
         let fresh = "--- /dev/null\n+++ b/fresh.txt\n@@ -0,0 +1,1 @@\n+new\n";
         assert_eq!(canonical_patch(dir.path(), fresh).unwrap(), fresh);
         assert!(canonical_patch(dir.path(), "no diff here").unwrap_err().contains("no hunk of the kit"));
+        // Why: #3759.
+        let mode = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+        assert!(kit_mode_refusal(mode).is_some_and(|why| why.contains("only a file's mode")));
+        let link = "diff --git a/l b/l\nnew file mode 120000\n--- /dev/null\n+++ b/l\n@@ -0,0 +1 @@\n+run.sh\n\\ No newline at end of file\n";
+        assert!(kit_mode_refusal(link).is_some_and(|why| why.contains("symbolic link")));
+        let lines = "--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-x\n+y\n";
+        for plain in [lines.to_string(), format!("{mode}{lines}"), format!("{lines}@@ -5,0 +6 @@\n+new mode 120000\n")] {
+            assert_eq!(kit_mode_refusal(&plain), None, "{plain}");
+        }
         let disorder = "--- a/answer.txt\n+++ b/answer.txt\n@@ -10,3 +10,3 @@\n p\n-wrong\n+right\n q\n@@ -11,1 +11,1 @@\n-wrong\n+right\n";
         assert!(canonical_patch(dir.path(), disorder).unwrap_err().starts_with("hunk 2 of the kit starts at old line 11, before"));
         assert_eq!((canonical_new_start(5, 0, 2), canonical_new_start(5, 1, 0), canonical_new_start(5, 3, 3)), (6, 4, 5));
@@ -1696,6 +1718,16 @@ mod tests {
         let (gate, _) = gate_kit_with("mod-delete", kit, OFFSET_FIXTURE, "! grep -qx y answer.txt");
         assert_eq!(gate.applied, Some(true), "{gate:?}");
         assert!(gate.passed, "{gate:?}");
+    }
+
+    /// Why: #3759.
+    #[test]
+    #[serial_test::serial]
+    fn a_mode_only_kit_says_the_gate_did_not_apply_it() {
+        let kit = "diff --git a/answer.txt b/answer.txt\nold mode 100644\nnew mode 100755\n";
+        let (gate, _) = gate_kit_with("mod-mode", kit, OFFSET_FIXTURE, "true");
+        assert_eq!((gate.passed, gate.applied), (false, Some(false)), "{gate:?}");
+        assert!(gate.reason.as_deref().is_some_and(|why| why.contains("only a file's mode")), "{gate:?}");
     }
 
     /// (#3758) Gate `kit` on `app/<rel>` = `base` for a mod recorded under `source`, then render it as delivery does:

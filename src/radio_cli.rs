@@ -47,6 +47,10 @@ pub fn run(text: &str, dry_run: bool) -> Result<i32> {
         }
     };
 
+    if let Some(report) = dry_run.then(|| dry_run_report(&decision)).flatten() {
+        println!("{report}");
+        return Ok(0);
+    }
     match decision {
         // A refusal goes to the answering seat first; the bare reason and listing print only when that seat fails.
         // The CLI has no session, so it answers against an empty shelf. Why: #1698.
@@ -74,18 +78,38 @@ pub fn run(text: &str, dry_run: bool) -> Result<i32> {
             Ok(crate::launch_guard::failure_exit_code(1))
         }
         RouteDecision::Route { command, args } => {
-            println!("radio: routing to `mission launch {command}`: from your text");
-            if dry_run {
-                if args.trim().is_empty() {
-                    println!("radio: --dry-run — would invoke `{command}` with no arguments");
-                } else {
-                    println!("radio: --dry-run — would invoke `{command}` with args: {args:?}");
-                }
-                return Ok(0);
-            }
+            println!("{}", routing_line(&command));
             execute(&command, &args)
         }
     }
+}
+
+fn routing_line(command: &str) -> String {
+    format!("radio: routing to `mission launch {command}`: from your text")
+}
+
+/// What would run, and nothing run. `None` when the router itself could not be reached.
+fn dry_run_report(decision: &RouteDecision) -> Option<String> {
+    match decision {
+        RouteDecision::Refuse { .. } => {
+            let seat = crate::radio_answer::answering_seat_provenance(&Default::default());
+            Some(shown(&dry_run_answer_line(seat, darkmux_flow::presence::now_ms())))
+        }
+        RouteDecision::Unavailable { .. } => None,
+        RouteDecision::Route { command, args } => {
+            let with = if args.trim().is_empty() { "no arguments".to_string() } else { format!("args: {args:?}") };
+            Some(format!("{}\nradio: --dry-run — would invoke `{command}` with {with}", routing_line(command)))
+        }
+    }
+}
+
+/// Names a fleet peer's seat too: the question would go there. Why: #3733.
+fn dry_run_answer_line(seat: Result<crate::radio_answer::SeatProvenance, String>, now_ms: u64) -> String {
+    let would = match seat {
+        Ok(seat) => format!("would send it to the answering seat ({})", seat.describe(now_ms)),
+        Err(why) => format!("would ask the answering seat, which does not resolve: {why}"),
+    };
+    format!("radio: --dry-run — your text names no mission config to launch; {would}")
 }
 
 struct AnswerFailureOutput {
@@ -448,6 +472,21 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn a_dry_run_reports_the_route_and_leaves_an_unreachable_router_to_the_error() {
+        let route = |args: &str| dry_run_report(&RouteDecision::Route { command: "review".into(), args: args.into() }).unwrap();
+        assert_eq!(route(" "), "radio: routing to `mission launch review`: from your text\nradio: --dry-run — would invoke `review` with no arguments");
+        assert!(route("--pr 7").ends_with("would invoke `review` with args: \"--pr 7\""));
+        assert!(dry_run_report(&RouteDecision::Unavailable { error: "no model".into() }).is_none());
+    }
+
+    /// Why: #3733.
+    #[test]
+    fn a_dry_run_names_an_answering_seat_that_does_not_resolve() {
+        let line = dry_run_answer_line(Err("no profile `deep`".into()), 0);
+        assert!(line.contains("does not resolve: no profile `deep`"), "{line}");
+    }
 
     struct NoRead;
     impl std::io::Read for NoRead {

@@ -1925,6 +1925,10 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* A long label leaves less than that: the session gives way. Why: #3773. */
+.eventlog__rec--lean .eventlog__recsession {
+  flex-shrink: 1;
+}
 .eventlog__chip {
   flex: none;
   font: 600 calc(10px * var(--fs-scale))/1 var(--font-mono);

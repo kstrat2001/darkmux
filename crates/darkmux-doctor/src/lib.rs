@@ -183,7 +183,7 @@ fn run_on(
     checks.push(checks_sandbox::check_sandbox_memory());
     checks.extend(check_thermal_governor());
     checks.extend(checks_sandbox::check_undecided_sandboxes());
-    checks.extend(checks_clients::check_clients_settings());
+    checks.extend(checks_clients::check_clients_settings(&sandbox));
     checks.push(checks_clients::check_clients_remote());
     checks.extend(vec![
         check_host_probe(),
@@ -452,18 +452,20 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
     if !broken.is_empty() {
         let first = broken[0];
         let summary = format!(
-            "{}/{} file(s) BROKEN — {} at line {} ({})",
+            "{}/{} file(s) BROKEN — {}{} ({})",
             broken.len(),
             reports.len(),
             first.path,
-            first.break_at_line.unwrap_or(0),
+            first.break_at_line.map(|n| format!(" at line {n}")).unwrap_or_default(),
             first
                 .break_reason
                 .clone()
                 .unwrap_or_else(|| "no reason captured".into()),
         );
         let unrecognized = first.break_at_line == Some(1) && first.records_checked == 0;
-        let hint = if unrecognized {
+        let hint = if first.break_at_line.is_none() {
+            "Nothing in that file was verified, and this is not evidence of editing. Make it a file you can read (its permissions, its disk), then run `darkmux flow integrity-check`."
+        } else if unrecognized {
             "A file from before 2.6.0 (or in an unrecognized format), not verified: nothing in it was checked, and this is not evidence of editing. Archive it (move it aside) so a fresh chain starts. Run `darkmux flow integrity-check` for the full per-file breakdown."
         } else {
             "Audit log has been edited or a write was interleaved. Run `darkmux flow integrity-check` for the full per-file breakdown. If tampering is suspected, the chain break locates the affected line; records before that line link consistently, which is evidence they are unmodified — not proof."
@@ -492,11 +494,21 @@ fn summarize_audit_reports(reports: &[darkmux_flow::IntegrityReport]) -> Check {
         status: Status::Pass,
         // "at this check": verification is a point in time, not a lasting property. Why: #189.
         message: format!(
-            "{} file(s), {total_records} record(s), all chains pass the integrity walk at this check",
-            reports.len()
+            "{} file(s), {total_records} record(s), all chains pass the integrity walk at this check{}",
+            reports.len(),
+            torn_last_lines_note(reports)
         ),
         hint: None,
     }
+}
+
+/// Said, never warned about: the only way to clear it would be to edit the audit log. Why: #3737.
+fn torn_last_lines_note(reports: &[darkmux_flow::IntegrityReport]) -> String {
+    let torn: Vec<&str> = reports.iter().filter(|r| r.torn_last_line.is_some()).map(|r| r.path.as_str()).collect();
+    if torn.is_empty() {
+        return String::new();
+    }
+    format!("; the last line of {} day file(s) looks like the start of an interrupted write, or was cut, so it is not verified: {}", torn.len(), torn.join(", "))
 }
 
 /// A `restarted` day file was emptied, or had its first line set aside.
@@ -5677,10 +5689,10 @@ fn classify_version_vs_latest(installed: &str, latest: &str, name: &str) -> Chec
                 status,
                 message: format!("v{installed} → v{latest} ({label})"),
                 hint: Some(
-                    "update with `git pull && cargo install --path . --force` in your darkmux checkout, \
-                     or grab the latest release tarball from \
+                    "Installed with Homebrew: `brew upgrade darkmux`. Built from a checkout: `git pull && cargo \
+                     install --path . --force` in it. Otherwise: \
                      https://github.com/kstrat2001/darkmux/releases/latest. \
-                     (set DARKMUX_CHECK_UPDATES=0 to silence this check.)"
+                     (Set DARKMUX_CHECK_UPDATES=0 to silence this check.)"
                         .to_string(),
                 ),
             }
@@ -7994,6 +8006,19 @@ mod tests {
         assert!(row.message.contains("C library (musl"), "{}", row.message);
     }
 
+    /// Why: #3782.
+    #[test]
+    #[serial_test::serial]
+    fn the_whole_doctor_says_a_preview_runs_in_the_sandbox_it_was_given() {
+        darkmux_types::run_in_own_process!();
+        unsafe { std::env::set_var("DARKMUX_CLIENTS_PREVIEW_ENABLED", "true") };
+        for kind in [darkmux_sandbox::BackendKind::Landlock, darkmux_sandbox::BackendKind::Seatbelt] {
+            let r = with_isolated_darkmux_home(|| run_with((Ok(kind), darkmux_types::config_access::Source::Config)));
+            let row = r.checks.iter().find(|c| c.name == "clients.preview.enabled").unwrap();
+            assert!(row.message.ends_with(&format!("in {}", darkmux_sandbox::placed_in(kind))), "{}", row.message);
+        }
+    }
+
     /// Why: #3112.
     #[test]
     fn the_whole_doctor_under_seatbelt_asks_nothing_of_docker() {
@@ -8653,6 +8678,7 @@ mod tests {
             writer_schema_version: Some("1.19.0".into()),
             torn_tails: Vec::new(),
             chain_restarted: false,
+            torn_last_line: None,
         }
     }
 
@@ -8670,6 +8696,32 @@ mod tests {
             "the sidecar must be named: {}",
             check.message
         );
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn a_torn_last_line_passes_and_is_named_and_a_break_beside_it_still_fails() {
+        let torn = darkmux_flow::IntegrityReport { torn_last_line: Some(5), ..mk_clean_report(3) };
+        let check = summarize_audit_reports(std::slice::from_ref(&torn));
+        assert_eq!(check.status, Status::Pass, "{}", check.message);
+        assert!(check.message.contains("interrupted write, or was cut") && check.message.contains("2026-08-11.jsonl"), "{}", check.message);
+        let broken = darkmux_flow::IntegrityReport { chain_valid: false, break_at_line: Some(4), ..mk_clean_report(3) };
+        assert_eq!(summarize_audit_reports(&[torn, broken]).status, Status::Fail);
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn an_audit_file_that_cannot_be_read_fails_without_calling_it_edited() {
+        let unread = darkmux_flow::IntegrityReport {
+            chain_valid: false,
+            break_reason: Some("the file could not be read, so nothing in it was verified: denied".into()),
+            ..mk_clean_report(0)
+        };
+        let check = summarize_audit_reports(&[mk_clean_report(2), unread]);
+        assert_eq!(check.status, Status::Fail);
+        assert!(!check.message.contains("at line") && check.message.contains("could not be read"), "{}", check.message);
+        let hint = check.hint.unwrap();
+        assert!(hint.contains("not evidence of editing") && !hint.contains("has been edited"), "{hint}");
     }
 
     #[test]
@@ -12335,7 +12387,7 @@ mod tests {
         assert_eq!(c.status, Status::Warn);
         assert!(c.message.contains("minor/patch"));
         let hint = c.hint.as_deref().unwrap_or("");
-        assert!(hint.contains("git pull"));
+        assert!(hint.contains("brew upgrade darkmux") && hint.contains("git pull"), "{hint}");
         assert!(hint.contains("DARKMUX_CHECK_UPDATES=0"));
     }
 

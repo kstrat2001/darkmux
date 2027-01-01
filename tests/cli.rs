@@ -6956,6 +6956,37 @@ fn write_fake_lms_ps(dir: &std::path::Path, ps_json: &str) -> std::path::PathBuf
     fake
 }
 
+/// Without the flag the same text reaches the answering seat, so its second request is what the flag withholds.
+/// Why: #3733.
+#[test]
+fn radio_dry_run_names_the_answering_seat_and_sends_it_nothing() {
+    let asked = |flags: &[&str]| {
+        let (port, connections) = start_counting_refusal_stub();
+        let home = TempDir::new().unwrap();
+        let profiles_path = home.path().join("profiles.json");
+        fs::write(&profiles_path, utility_binding_profiles_json()).unwrap();
+        let output = darkmux_std_cmd()
+            .env("HOME", home.path())
+            .env("DARKMUX_HOME", home.path())
+            .env("DARKMUX_FLOWS_DIR", home.path().join("flows"))
+            .env("DARKMUX_PROFILES", &profiles_path)
+            .env("DARKMUX_LMSTUDIO_URL", format!("http://127.0.0.1:{port}"))
+            .env("DARKMUX_LMS_BIN", "/usr/bin/true")
+            .env("DARKMUX_RADIO_ANSWERER_PROFILE", "work")
+            .arg("radio")
+            .args(flags)
+            .arg("what's the weather like on mars?")
+            .output()
+            .expect("running darkmux radio");
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        (connections.load(std::sync::atomic::Ordering::SeqCst), output.status.code(), said)
+    };
+    let (requests, code, said) = asked(&["--dry-run"]);
+    assert_eq!((requests, code), (1, Some(0)), "only the router is asked:\n{said}");
+    assert!(said.contains("--dry-run") && said.contains("would send it to the answering seat (work, "), "{said}");
+    assert!(asked(&[]).0 > 1, "the fixture must reach the answering seat without the flag");
+}
+
 /// Only the `answerer_profile` instance is busy; the default profile's is idle. Why: #2917.
 #[test]
 fn the_busy_check_reads_the_instance_radio_answerer_profile_points_at() {
@@ -7374,6 +7405,38 @@ fn integrity_check_reports_a_header_without_the_marker_as_a_break_at_line_1() {
     let out = darkmux_cmd().env("DARKMUX_AUDIT_DIR", audit.path()).args(["flow", "integrity-check", "--strict"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--strict"));
+}
+
+/// Why: #3737.
+#[test]
+fn integrity_check_names_a_torn_last_line_and_exits_0_while_a_break_beside_it_exits_2() {
+    // A test build writes the audit trail only under a fixed temp root, which a runner's is not. Why: #2730.
+    let (audit, flows) = (tempfile::Builder::new().tempdir_in("/tmp").unwrap(), TempDir::new().unwrap());
+    let run = |args: &[&str]| {
+        let mut cmd = darkmux_cmd();
+        cmd.env("DARKMUX_AUDIT_DIR", audit.path()).env("DARKMUX_FLOWS_DIR", flows.path()).arg("flow").args(args).output().unwrap()
+    };
+    let note = ["record", "--level", "info", "--category", "work", "--tier", "operator", "--stage", "ship", "--action", "operator.note", "--handle"];
+    for handle in ["first", "second"] {
+        assert!(run(&[&note[..], &[handle]].concat()).status.success());
+    }
+    let day = fs::read_dir(audit.path()).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "jsonl")).unwrap();
+    let whole = fs::read_to_string(&day).unwrap();
+    fs::remove_file(&day).unwrap();
+    fs::write(audit.path().join("2026-01-01.jsonl"), &whole[..whole.len() - 20]).unwrap();
+
+    let out = run(&["integrity-check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("torn last line: line 3 looks like the start of an interrupted write, or was cut") && !stdout.contains("BROKEN"), "{stdout}");
+    let v: serde_json::Value = serde_json::from_slice(&run(&["integrity-check", "--json"]).stdout).unwrap();
+    assert_eq!((&v["reports"][0]["torn_last_line"], &v["reports"][0]["records_checked"]), (&3.into(), &1.into()), "{v}");
+
+    fs::write(audit.path().join("2026-01-02.jsonl"), whole.replace("second", "edited")).unwrap();
+    let out = run(&["integrity-check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("torn last line: line 3 ") && stdout.contains("chain break at line 3"), "{stdout}");
 }
 
 /// Why: #3650.
