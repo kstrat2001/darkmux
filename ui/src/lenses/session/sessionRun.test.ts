@@ -473,16 +473,25 @@ describe("runRegions — pure-logic unit coverage beyond the one recorded corpus
     expect(wall?.sub).toBe("errored (exit 1)");
   });
 
-  it("a watchdog-killed dispatch (exit 137) reads ERROR on the pill, like the board; the tile says how it ended", () => {
+  // Why: #3772. Exit 137 is any SIGKILL (a time limit, a memory limit, an outside `kill -9`), and a killed sandbox
+  // on the host can read -1: only the record's own cause says which.
+  it.each([
+    [{ exit_code: 137, killed_by: "inactivity_timeout" }, "killed (timeout)"],
+    [{ exit_code: -1, killed_by: "inactivity_timeout" }, "killed (timeout)"],
+    [{ exit_code: 137, killed_by: "memory_limit" }, "killed (memory limit)"],
+    [{ exit_code: 137 }, "killed (exit 137)"],
+    [{ exit_code: 137, killed_by: "a_later_cause" }, "killed (exit 137)"],
+    [{ exit_code: 139 }, "errored (exit 139)"],
+  ])("a killed dispatch reads ERROR on the pill, and the tile says what its record says ended it: %j", (payload, says) => {
     const data: RawRecord[] = [
       { ts: BASE_TS, session_id: "s1", action: "dispatch.start", handle: "coder" },
-      { ts: "2026-01-01T00:01:00Z", session_id: "s1", action: "dispatch.error", payload: { exit_code: 137 } },
+      { ts: "2026-01-01T00:01:00Z", session_id: "s1", action: "dispatch.error", payload },
     ];
     const view = runRegions(flowToRenderModel(data), "s1");
     expect(view.header.pillLabel).toBe("ERROR");
     const wall = view.metrics.find((m) => m.label === "ACTIVE TIME");
     expect(wall?.value).toBe("1:00");
-    expect(wall?.sub).toBe("killed (timeout)");
+    expect(wall?.sub).toBe(says);
   });
 
   // ── (#2011) the wall clock reads the RECORD, not a subtraction ──────

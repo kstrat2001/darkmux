@@ -577,6 +577,43 @@ fn vm_stat_page_counts_ignore_separators() {
     assert_eq!(macos::parse_pages_field("        ."), None);
 }
 
+/// Why: #3767. Never the file pages: `MemAvailable` already counts a mapped model's as free.
+#[test]
+fn a_linux_footprint_is_what_ending_the_process_would_free() {
+    let status = "Name:\tserver\nVmPeak:\t40000000 kB\nVmRSS:\t32000000 kB\nRssAnon:\t 30000000 kB\nRssFile:\t  1500000 kB\nRssShmem:\t   500000 kB\nVmSwap:\t 1000 kB\n";
+    assert_eq!(linux::footprint_from(None, Some(status)), Some(30_500_000 * 1024));
+    // Shares of the pages other processes hold too, as the forked workers of one server do.
+    let rollup = "55a000000000-7ffd00000000 ---p 00000000 00:00 0                          [rollup]\nRss:            32000000 kB\nPss:            16700000 kB\nPss_Anon:       15000000 kB\nPss_File:        1500000 kB\nPss_Shmem:        200000 kB\n";
+    assert_eq!(linux::footprint_from(Some(rollup), Some(status)), Some(15_200_000 * 1024));
+    // Another user's process, or a kernel that gives no split.
+    for unread in [None, Some(""), Some("Rss: 32000000 kB\nPss: 16700000 kB\n")] {
+        assert_eq!(linux::footprint_from(unread, Some(status)), Some(30_500_000 * 1024), "{unread:?}");
+    }
+    assert_eq!(linux::footprint_from(None, None), None);
+    // A kernel thread, a zombie, or a kernel before 4.5.
+    for unread in ["Name:\tkthreadd\n", "Name:\told\nVmRSS:\t32000000 kB\n", "RssAnon:\t 30000000 kB\n", ""] {
+        assert_eq!(linux::footprint_from(None, Some(unread)), None, "{unread}");
+    }
+}
+
+/// Why: #3767. A group's figure is the sum over its processes.
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_a_forked_worker_shares_is_counted_once() {
+    use std::io::BufRead;
+    let script = "$| = 1; my $mib = 64; my $x = q(a) x ($mib << 20); my $p = fork(); if ($p) { print qq($p\\n) } sleep 20;";
+    let mut parent = std::process::Command::new("perl").args(["-e", script]).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(parent.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let worker: u32 = line.trim().parse().unwrap();
+    let both = [parent.id(), worker].map(|pid| current().process_footprint(pid).unwrap());
+    let _ = std::process::Command::new("kill").arg(worker.to_string()).status();
+    let _ = parent.kill();
+    let _ = parent.wait();
+    let sum: u64 = both.iter().sum();
+    assert!((60 << 20..100 << 20).contains(&sum), "64 MiB shared by two: {both:?}");
+}
+
 #[test]
 fn linux_reclaimable_is_memavailable() {
     let meminfo = "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    9000000 kB\n";
@@ -837,15 +874,18 @@ fn other_platforms_report_no_machine_config() {
 
 /// A wrong field offset would read as 0 or an absurd figure.
 #[test]
-fn the_current_strategy_reads_this_process_footprint_on_macos_and_nothing_elsewhere() {
-    let own = current().process_footprint(std::process::id());
-    if current().id() != "macos" {
-        assert_eq!(own, None);
+fn the_current_strategy_reads_this_process_footprint_where_it_has_a_reader() {
+    let own = || current().process_footprint(std::process::id());
+    if !matches!(current().id(), "macos" | "linux") {
+        assert_eq!(own(), None);
         return;
     }
-    let fp = own.expect("own footprint is readable");
-    assert!(fp > 1_000_000, "implausibly small: {fp} bytes; struct offset likely wrong");
+    let before = own().expect("own footprint is readable");
+    let held = std::hint::black_box(vec![7u8; 64 << 20]);
+    let fp = own().unwrap();
+    assert!(fp >= before + (60 << 20), "64 MiB held and {before} became {fp}");
     assert!(fp < 100 * (1u64 << 30), "implausibly large: {fp} bytes; struct offset likely wrong");
+    drop(held);
     assert_eq!(current().process_footprint(i32::MAX as u32), None, "no such process");
 }
 

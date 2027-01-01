@@ -69,6 +69,7 @@ Gate this on `engines` in `capabilities`.
 6. Whatever a run changed is committed when it ends, however it ends. To take a finished run's changes back, `POST /client/work/{work_id}/undo` reverts them in a new commit; it is refused while a later run changed the same files, or another run works in the same workspace. A change undone and then restored (its undo reverted with the git route's `revert`) can be undone again. When `new_task` carries a run's commit onto the next branch, the run's `commit` is the carried copy from then on, so its Undo keeps working. `POST /client/work/{work_id}/keep` and `POST /client/work/{work_id}/discard` are for older apps: keep only reports the commit, and discard is an Undo.
 7. A follow-up run in the same workspace names the run it `continues` from.
 8. Read the result while `darkmux client serve` still holds it: a run is forgotten an hour after it ends, and at once if `darkmux client serve` restarts. A `not_found` for a run you started means it was forgotten.
+9. For an answer that needs no project, send the advisor role as `role`, with everything it needs in the `message`, and no `workspace`. It has no tools. Gate it on `advisor_role` in `capabilities`.
 
 ## Workspaces and previews
 

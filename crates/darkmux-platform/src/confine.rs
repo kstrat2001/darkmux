@@ -141,6 +141,19 @@ mod imp {
     }
 }
 
+/// Ends at the first number past the kernel's last one, which it answers with EINVAL.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn each_capability(mut drop: impl FnMut(u64) -> Result<(), std::io::Error>) -> Result<(), std::io::Error> {
+    for cap in 0..64 {
+        match drop(cap) {
+            Ok(()) => {}
+            Err(e) if cap > 0 && e.raw_os_error() == Some(libc::EINVAL) => break,
+            Err(e) => return Err(std::io::Error::new(e.kind(), format!("dropping capability {cap}: {e}"))),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{Bind, Confinement, ConfineSupport};
@@ -518,12 +531,30 @@ mod imp {
             // SAFETY: a flag on this process.
             .and_then(|()| check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } as libc::c_long, "no_new_privs"))
             .and_then(|()| restrict(c, abi))
+            .and_then(|()| drop_capabilities())
             .and_then(|()| filter_syscalls())
             .map(|()| {
                 signals_at_default();
                 exec(argv)
             })
             .unwrap_or_else(failed)
+    }
+
+    /// `linux/capability.h`'s, for both halves of the sets.
+    const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    /// `SECBIT_NOROOT` and its lock: uid 0 gains nothing at exec.
+    const NO_ROOT_LOCKED: libc::c_ulong = 0b11;
+
+    /// Root keeps its capabilities across exec where another user loses them, and one is enough to make a read-only
+    /// mount writable. A step that fails starts nothing. Why: #3785.
+    fn drop_capabilities() -> Result<(), Error> {
+        // SAFETY: flags on this process, then a live header and two live, empty sets.
+        super::each_capability(|cap| {
+            let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+            if rc == 0 { Ok(()) } else { Err(Error::last_os_error()) }
+        })
+        .and_then(|()| check(unsafe { libc::prctl(libc::PR_SET_SECUREBITS, NO_ROOT_LOCKED, 0, 0, 0) } as libc::c_long, "locking root's capabilities out"))
+        .and_then(|()| check(unsafe { libc::syscall(libc::SYS_capset, &[CAPABILITY_VERSION_3, 0], &[0u32; 6]) }, "dropping every capability"))
     }
 
     fn into_workdir(c: &Confinement) -> Result<(), Error> {
@@ -587,8 +618,12 @@ mod imp {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     const AUDIT_ARCH: Option<u32> = None;
 
-    /// Docker's default seccomp profile refuses these too. Why: #3556.
-    const REFUSED: [libc::c_long; 8] = [
+    /// Linux 6.15's, not in libc.
+    const SYS_OPEN_TREE_ATTR: libc::c_long = 467;
+
+    /// Docker's default seccomp profile refuses these too. Why: #3556, and #3785 for the mount calls, which Landlock
+    /// does not all hold.
+    const REFUSED: [libc::c_long; 16] = [
         libc::SYS_unshare,
         libc::SYS_setns,
         libc::SYS_keyctl,
@@ -597,6 +632,14 @@ mod imp {
         libc::SYS_bpf,
         libc::SYS_perf_event_open,
         libc::SYS_userfaultfd,
+        libc::SYS_mount_setattr,
+        libc::SYS_open_tree,
+        SYS_OPEN_TREE_ATTR,
+        libc::SYS_move_mount,
+        libc::SYS_fsopen,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
     ];
 
     const NAMESPACE_FLAGS: libc::c_int = libc::CLONE_NEWNS
@@ -975,6 +1018,14 @@ mod imp {
             assert_eq!(exec_failed(None), 126);
         }
 
+        /// Why: #3785.
+        #[test]
+        fn the_calls_that_change_a_mounts_attributes_are_refused() {
+            for nr in [libc::SYS_mount_setattr, libc::SYS_open_tree, 467, libc::SYS_move_mount, libc::SYS_fsopen, libc::SYS_fsconfig, libc::SYS_fsmount, libc::SYS_fspick] {
+                assert!(REFUSED.contains(&nr), "{nr}");
+            }
+        }
+
         /// Why: #3556.
         #[test]
         fn the_syscall_filter_refuses_what_it_says() {
@@ -1192,6 +1243,27 @@ mod tests {
     fn off_linux_the_refusal_says_landlock_needs_linux() {
         let why = ConfineSupport::default().refusal().unwrap();
         assert_eq!(why, "Landlock is part of the Linux kernel, and this host is not running Linux");
+    }
+
+    /// Why: #3785. A capability the kernel would not drop starts no sandbox.
+    #[test]
+    fn every_capability_up_to_the_kernels_last_is_dropped_or_nothing_starts() {
+        let run = |refuses: u64, errno| {
+            let mut dropped = Vec::new();
+            let said = each_capability(|cap| {
+                if cap == refuses {
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+                dropped.push(cap);
+                Ok(())
+            });
+            (dropped.len(), said.map_err(|e| e.to_string()))
+        };
+        assert_eq!(run(41, libc::EINVAL), (41, Ok(())), "0 to 40");
+        let (dropped, said) = run(7, libc::EPERM);
+        assert!(dropped == 7 && said.as_ref().is_err_and(|e| e.contains("capability 7")), "{said:?}");
+        assert!(run(0, libc::EINVAL).1.is_err(), "no capability at all is no answer");
+        assert_eq!(run(99, 0), (64, Ok(())));
     }
 
     #[test]
