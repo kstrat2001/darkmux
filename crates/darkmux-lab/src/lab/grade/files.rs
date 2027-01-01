@@ -51,6 +51,7 @@ pub(crate) fn compare(fixture: &Path, result: &Path) -> Result<Changes> {
     let mut before = walk(fixture).map_err(|u| anyhow::Error::from(u).context("the fixture cannot be read"))?;
     drop_eval_dir(fixture, &mut before);
     let mut after = walk(result).map_err(|u| super::on_result(u.into(), "the result cannot be read"))?;
+    take_manifest_as_shown(fixture, &mut before, &after);
     let mut changes = Changes::default();
     for (path, old) in before {
         match after.remove(&path) {
@@ -66,6 +67,18 @@ pub(crate) fn compare(fixture: &Path, result: &Path) -> Result<Changes> {
         changes.added.push(path);
     }
     Ok(changes)
+}
+
+const MANIFEST: &str = ".fixture.json";
+
+/// A run's copy of the manifest names nothing of the eval's folder, which is no change of the model's. Why: #3312.
+fn take_manifest_as_shown(fixture: &Path, before: &mut BTreeMap<String, Entry>, after: &BTreeMap<String, Entry>) {
+    let Some(Entry::File(raw)) = before.get(MANIFEST) else { return };
+    let eval_dir = crate::lab::fixture::eval_dir_of(fixture);
+    let shown = eval_dir.and_then(|dir| crate::lab::fixture::without_eval(raw, &dir)).map(Entry::File);
+    if let Some(shown) = shown.filter(|shown| after.get(MANIFEST) == Some(shown)) {
+        before.insert(MANIFEST.to_string(), shown);
+    }
 }
 
 /// Over the files [`compare`] reads of a fixture, `node_modules` included, which `baseline_hash` leaves out.

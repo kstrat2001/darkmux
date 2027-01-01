@@ -177,6 +177,39 @@ pub(crate) fn eval_dir_of(fixture_dir: &Path) -> Option<String> {
     FixtureManifest::load_from_dir(fixture_dir).ok()?.eval_dir
 }
 
+/// (#3312) The manifest the model's copy holds: no `eval_dir`, and no value naming a path in it. `None` when `raw` is
+/// not a JSON object.
+pub(crate) fn without_eval(raw: &[u8], eval_dir: &str) -> Option<Vec<u8>> {
+    let mut doc: serde_json::Value = serde_json::from_slice(raw).ok()?;
+    doc.as_object_mut()?.remove("eval_dir");
+    drop_eval_paths(&mut doc, eval_dir);
+    let mut text = serde_json::to_vec_pretty(&doc).ok()?;
+    text.push(b'\n');
+    Some(text)
+}
+
+fn drop_eval_paths(value: &mut serde_json::Value, eval_dir: &str) {
+    use serde_json::Value;
+    let named = |v: &Value| v.as_str().is_some_and(|s| names_eval_path(s, eval_dir));
+    match value {
+        Value::Object(map) => map.retain(|_, v| !named(v)),
+        Value::Array(items) => items.retain(|v| !named(v)),
+        _ => return,
+    }
+    let inner: Box<dyn Iterator<Item = &mut Value>> = match value {
+        Value::Object(map) => Box::new(map.values_mut()),
+        Value::Array(items) => Box::new(items.iter_mut()),
+        _ => return,
+    };
+    inner.for_each(|v| drop_eval_paths(v, eval_dir));
+}
+
+fn names_eval_path(text: &str, eval_dir: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=')).any(|word| {
+        word.trim_start_matches("./").strip_prefix(eval_dir).is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 impl FixtureManifest {
     /// (#3363) `validate` already refused a 1.2 manifest without `eval_dir`.
     pub(crate) fn role_layout(&self) -> darkmux_crew::dispatch::RoleLayout {
@@ -228,6 +261,20 @@ mod tests {
         assert_eq!(m.language.as_deref(), Some("nodejs"));
         assert_eq!(m.required_files.len(), 1);
         assert_eq!(m.baseline["test_count"], 14);
+    }
+
+    /// Why: #3312.
+    #[test]
+    fn the_models_copy_names_nothing_of_the_evals_folder() {
+        let raw = br#"{"name": "x", "verify_command": "npm test", "baseline": {"test_count": 7, "spec": "node ./eval/check.js", "at": ["eval/a", "evaluation/b"]},
+            "required_files": ["src/a.ts", "eval/workloads/x.json", "./eval/roles/coder.md"], "schema_version": "1.2", "eval_dir": "eval"}"#;
+        let shown: serde_json::Value = serde_json::from_slice(&without_eval(raw, "eval").unwrap()).unwrap();
+        assert_eq!(
+            shown,
+            serde_json::json!({"name": "x", "verify_command": "npm test", "baseline": {"test_count": 7, "at": ["evaluation/b"]},
+                "required_files": ["src/a.ts"], "schema_version": "1.2"})
+        );
+        assert_eq!(without_eval(b"[]", "eval"), None);
     }
 
     #[test]
