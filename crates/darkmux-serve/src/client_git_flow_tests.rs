@@ -1461,6 +1461,11 @@ async fn a_run_reads_as_undone_after_each_undo_of_an_undo() {
     }
     assert_eq!(undo(&h, &token, &run).await.0, 200);
     assert_eq!(h.state.works.lock().unwrap()["elsewhere"].decided, None, "another work copy's run is not undone");
+
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    let other = run_in(&h, &token, "site", "edit-other").await;
+    assert_eq!(undo(&h, &token, &other).await.0, 200);
+    assert!(h.state.works.lock().unwrap()[&run].decided.is_some(), "the undo of a later run leaves it undone");
 }
 
 /// A carried undo names the copy of what it undid. Why: #3721.
