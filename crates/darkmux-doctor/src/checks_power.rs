@@ -80,16 +80,9 @@ fn describe(p: PowerPosture, is_macos: bool) -> Check {
         facts.push("thermal: unreadable on this Mac".into());
     }
 
-    if let Some(e) = &p.recent_thermal_emergency {
-        if e.within_24h {
-            warnings.push(format!("thermal emergency at {}", e.at));
-        } else {
-            facts.push(format!("last thermal emergency at {} (>24h ago)", e.at));
-        }
-    } else if p.thermal_log_unreadable {
-        warnings.push("recent thermal emergencies: unknown (`pmset -g log` could not be read)".into());
-    } else {
-        facts.push("no recent thermal emergency".into());
+    match emergency_entry(&p) {
+        Ok(fact) => facts.push(fact),
+        Err(warning) => warnings.push(warning),
     }
 
     let status = if warnings.is_empty() { Status::Pass } else { Status::Warn };
@@ -113,13 +106,8 @@ fn describe(p: PowerPosture, is_macos: bool) -> Check {
         } else if p.thermal.as_ref().is_some_and(|t| t.state != "nominal") {
             remedies.push("let the machine cool");
         }
-        // Not an `else if` on the thermal branch: a machine that has cooled since still needs this remedy: #2112.
-        if p.recent_thermal_emergency.as_ref().is_some_and(|e| e.within_24h) {
-            remedies.push("improve airflow before a sustained mission — a thermal-emergency forced sleep happened within the last 24h");
-        }
-        if p.thermal_log_unreadable {
-            remedies.push("run `pmset -g log | tail` to see why it fails");
-        }
+        // Whatever the thermal state now: a machine that has cooled since still needs this remedy: #2112.
+        remedies.extend(emergency_remedy(&p));
         let mut lines = vec![format!("{}.", remedies.join("; "))];
         if thermal_serious_or_worse {
             lines.push(
@@ -132,6 +120,25 @@ fn describe(p: PowerPosture, is_macos: bool) -> Check {
     });
 
     Check { name: name.into(), status, message, hint }
+}
+
+/// `Err` is a warning. A log that could not be read is unknown, never "none". Why: #3782.
+fn emergency_entry(p: &PowerPosture) -> Result<String, String> {
+    match &p.recent_thermal_emergency {
+        Some(e) if e.within_24h => Err(format!("thermal emergency at {}", e.at)),
+        Some(e) => Ok(format!("last thermal emergency at {} (>24h ago)", e.at)),
+        None if p.thermal_log_unreadable => {
+            Err("recent thermal emergencies: unknown (`pmset -g log` could not be read)".into())
+        }
+        None => Ok("no recent thermal emergency".into()),
+    }
+}
+
+fn emergency_remedy(p: &PowerPosture) -> Option<&'static str> {
+    if p.recent_thermal_emergency.as_ref().is_some_and(|e| e.within_24h) {
+        return Some("improve airflow before a sustained mission — a thermal-emergency forced sleep happened within the last 24h");
+    }
+    p.thermal_log_unreadable.then_some("run `pmset -g log | tail` to see why it fails")
 }
 
 #[cfg(test)]
