@@ -2,6 +2,7 @@
 //! by, and the one verified read of such a file from a commit. Why: #4056.
 
 use crate::host_git::HostGit;
+use std::path::{Path, PathBuf};
 
 /// Where a project's roles live in its repository: `<id>.json` and `<id>.md`.
 pub const ROLES_DIR: &str = ".darkmux/roles";
@@ -32,6 +33,32 @@ impl std::fmt::Display for CommittedRefusal {
                 f.write_str(m)
             }
         }
+    }
+}
+
+/// The git dir darkmux recorded for a work copy (`<base>/.<name>.gitdir`), as (git dir, work tree), both
+/// canonical: a real directory outside the work tree, never found through the tree's own `.git`. Why: #4056.
+pub fn recorded_git_dir(record: &Path, work_tree: &Path) -> Option<(PathBuf, PathBuf)> {
+    if !std::fs::symlink_metadata(record).ok()?.is_file() {
+        return None;
+    }
+    let git_dir = PathBuf::from(std::fs::read_to_string(record).ok()?.trim_end_matches('\n'));
+    if !std::fs::symlink_metadata(&git_dir).ok()?.is_dir() {
+        return None;
+    }
+    let (canon_git, canon_tree) = (git_dir.canonicalize().ok()?, work_tree.canonicalize().ok()?);
+    (!canon_git.starts_with(&canon_tree)).then_some((canon_git, canon_tree))
+}
+
+/// How a project's committed files are read: through the git dir darkmux holds for a workspace it made,
+/// else the operator's own checkout at `workdir`. Why: #4056.
+pub fn project_git(workdir: &Path) -> HostGit {
+    let held = workdir.parent().zip(workdir.file_name().and_then(|n| n.to_str())).and_then(|(base, name)| {
+        recorded_git_dir(&base.join(format!(".{name}.gitdir")), workdir)
+    });
+    match held {
+        Some((git_dir, _)) => HostGit::held_git_dir(git_dir),
+        None => HostGit::trusted(workdir),
     }
 }
 

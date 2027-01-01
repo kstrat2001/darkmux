@@ -995,7 +995,7 @@ fn project_role_profile(
     profile: Option<String>,
 ) -> Result<Option<String>> {
     let (Some(commit), Some(workdir)) = (commit, workdir) else { return Ok(profile) };
-    if let Some(machine) = machine {
+    if let Some(machine) = machine.or(profile.as_deref().and_then(|p| p.split_once('@').map(|(_, m)| m))) {
         anyhow::bail!("darkmux dispatch: a project role runs on the machine that holds its project, never on {machine}");
     }
     let project = darkmux_crew::project_roles::load(workdir, commit, role)?;

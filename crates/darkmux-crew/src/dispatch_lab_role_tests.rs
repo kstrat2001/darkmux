@@ -728,13 +728,13 @@ fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// A project folder named `desk` whose commit holds `market-analyst`, extending the home folder's `web-probe`.
+/// A project folder named `desk` whose commit holds `market-analyst`, extending the built-in `advisor`.
 fn desk_project(md: &str) -> (TempDir, std::path::PathBuf, String) {
     let holder = TempDir::new().unwrap();
     let desk = holder.path().join("desk");
     let roles = desk.join(".darkmux/roles");
     std::fs::create_dir_all(&roles).unwrap();
-    let manifest = serde_json::json!({"id": "market-analyst", "description": "reads the market", "extends": ROLE});
+    let manifest = serde_json::json!({"id": "market-analyst", "description": "reads the market", "extends": "advisor"});
     std::fs::write(roles.join("market-analyst.json"), manifest.to_string()).unwrap();
     std::fs::write(roles.join("market-analyst.md"), md).unwrap();
     git_in(&desk, &["init", "-q"]);
@@ -757,7 +757,7 @@ fn a_project_role_runs_its_committed_prompt_over_its_base_and_records_where_it_c
     o.project_role_commit = Some(head.clone());
     let resolved = crate::role_inputs::resolve_role(&o).unwrap().expect("the project role");
     assert_eq!(resolved.role.id, "market-analyst");
-    assert_eq!(resolved.role.tool_palette.allow, vec!["read".to_string()], "the base's palette");
+    assert!(resolved.role.tool_palette.allow.is_empty() && !resolved.role.tool_palette.deny.is_empty(), "the base's palette");
     let (prompt, prov) = resolved.role_and_preamble("").unwrap();
     assert!(prompt.contains("COMMITTED-DESK-PROMPT") && !prompt.contains("EDITED-IN-THE-WORK-COPY"), "{prompt}");
     assert!(prompt.contains(HOME_PREAMBLE), "a project role is not a lab run: the operator's preamble stands");

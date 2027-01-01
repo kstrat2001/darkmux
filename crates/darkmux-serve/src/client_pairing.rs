@@ -2638,6 +2638,9 @@ fn admitted_role(state: &ClientServerState, req: &WorkBody, workdir: Option<&Pat
 /// Read from the work copy's `HEAD` commit, and run only in a version that was approved. Why: #4056.
 fn project_role(state: &ClientServerState, name: &str, dir: &Path, id: &str) -> Result<AdmittedRole, Refused> {
     let bad = |e: anyhow::Error| refuse(StatusCode::BAD_REQUEST, ClientCode::BadRequest, format!("{e:#}"));
+    if (state.role_known)(id).map_err(|e| Box::new(internal(anyhow!(e))))? {
+        return Err(bad(anyhow!(darkmux_crew::project_roles::taken(name, id))));
+    }
     let wc = work_copy_for(state, dir)
         .ok_or_else(|| refuse(StatusCode::CONFLICT, ClientCode::Conflict, "darkmux holds no repository for this workspace"))?;
     let head = git_line(&wc, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
@@ -2661,6 +2664,7 @@ fn project_role(state: &ClientServerState, name: &str, dir: &Path, id: &str) -> 
         }
     }
     check_role(state, &base)?;
+    darkmux_crew::project_roles::check_base_here(name, id, &base).map_err(bad)?;
     Ok(AdmittedRole { id: id.to_string(), base, project_commit: Some(head) })
 }
 
@@ -3490,6 +3494,7 @@ fn place_clone(
     // A clone is no checkout of the user's: no source record, whatever an earlier one had. Why: #3496.
     crate::client_workspace::forget_source(base, name);
     crate::client_workspace::forget_template_commit(base, name);
+    crate::client_workspace::forget_approved_roles(base, name);
     cg::record_git_dir(base, name, &git_dir)
         .and_then(|()| crate::client_workspace::record_bot(base, name, made.bot.exact))
         .and_then(|()| crate::client_workspace::record_owner(base, name, made.client))

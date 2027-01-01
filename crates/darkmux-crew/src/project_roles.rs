@@ -61,8 +61,38 @@ pub fn read_files(git: &HostGit, commit: &str, id: &str) -> Result<(String, Stri
 }
 
 /// The role its base becomes: the base's palette, family and limits, the project's id, description and prompt.
+/// A project's prompt runs only over a base with no tools, so repo text never drives edits or commands. Why: #4056.
+fn check_base(base: &Role, shown: &str) -> Result<()> {
+    if !crate::dispatch_internal::palette_has_no_tools(&base.tool_palette) {
+        bail!(
+            "project role `{shown}` extends `{}`, which has tools. A project role extends a role with no tools, \
+             such as `advisor`",
+            base.id
+        );
+    }
+    Ok(())
+}
+
+/// The daemon's check before it admits a run: the base is on this machine and has no tools. Why: #4056.
+pub fn check_base_here(project: &str, id: &str, base: &str) -> Result<()> {
+    let roles = crate::loader::load_roles()?;
+    let found = roles.iter().find(|r| r.id == base).ok_or_else(|| anyhow!("role {base} is not defined on this machine"))?;
+    check_base(found, &display_name(project, id))
+}
+
+/// A project role never shares an id with a machine's role: records, usage and bindings key on the id. Why: #4056.
+pub fn taken(project: &str, id: &str) -> String {
+    format!(
+        "project role `{}` has the id of a role on this machine; give the project's role its own id",
+        display_name(project, id)
+    )
+}
+
 pub fn resolve(project: &str, commit: &str, json: String, md: String, id: &str, roles: &[Role]) -> Result<ProjectRole> {
     let manifest = manifest(&json, id)?;
+    if roles.iter().any(|r| r.id == id) {
+        bail!("{}", taken(project, id));
+    }
     let Some(base) = roles.iter().find(|r| r.id == manifest.extends) else {
         bail!(
             "project role `{}` extends `{}`, which is not a role on this machine. A project role extends one of \
@@ -71,6 +101,7 @@ pub fn resolve(project: &str, commit: &str, json: String, md: String, id: &str, 
             manifest.extends
         );
     };
+    check_base(base, &display_name(project, id))?;
     let mut role = base.clone();
     role.id = manifest.id;
     role.description = manifest.description;
@@ -84,7 +115,7 @@ pub fn load(workdir: &Path, commit: &str, id: &str) -> Result<ProjectRole> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("{} names no project folder", workdir.display()))?;
-    let (json, md) = read_files(&HostGit::trusted(workdir), commit, id)?;
+    let (json, md) = read_files(&darkmux_types::project_files::project_git(workdir), commit, id)?;
     let roles = crate::loader::load_roles()?;
     resolve(project, commit, json, md, id, &roles)
 }
@@ -141,7 +172,7 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "id": "analyst",
             "description": "base",
-            "tool_palette": {"allow": ["read"], "deny": ["write"]},
+            "tool_palette": {"allow": [], "deny": ["read", "search", "write", "edit", "bash"]},
             "escalation_contract": "bail-with-explanation",
             "role_family": "specialist"
         }))
@@ -157,8 +188,7 @@ mod tests {
         let got = resolve("desk", "c0", manifest_json(""), "You read prices.".into(), "market-analyst", &[base()]).unwrap();
         assert_eq!(got.role.id, "market-analyst");
         assert_eq!(got.role.description, "Reads the market");
-        assert_eq!(got.role.tool_palette.allow, vec!["read".to_string()]);
-        assert_eq!(got.role.tool_palette.deny, vec!["write".to_string()]);
+        assert_eq!((got.role.tool_palette.allow, got.role.tool_palette.deny), (base().tool_palette.allow, base().tool_palette.deny));
         assert_eq!(got.role.role_family.as_deref(), Some("specialist"));
         assert_eq!((got.base.as_str(), got.md.as_str()), ("analyst", "You read prices."));
         assert_eq!(got.display_name(), "desk/market-analyst");
@@ -171,6 +201,27 @@ mod tests {
             let err = resolve("desk", "c0", json, String::new(), "market-analyst", &[base()]).unwrap_err().to_string();
             assert!(err.contains(&format!("`{key}`")) && err.contains("extends"), "{key}: {err}");
         }
+    }
+
+    #[test]
+    fn a_project_role_with_a_machine_roles_id_is_refused() {
+        let mut same = base();
+        same.id = "market-analyst".into();
+        let err = resolve("desk", "c0", manifest_json(""), String::new(), "market-analyst", &[base(), same]).unwrap_err().to_string();
+        assert!(err.contains("its own id") && err.contains("desk/market-analyst"), "{err}");
+    }
+
+    #[test]
+    fn a_base_with_any_tool_is_refused() {
+        for allow in [vec!["read"], vec!["create_finding"]] {
+            let mut tooled = base();
+            tooled.tool_palette.allow = allow.iter().map(|t| t.to_string()).collect();
+            let err = resolve("desk", "c0", manifest_json(""), String::new(), "market-analyst", &[tooled]).unwrap_err().to_string();
+            assert!(err.contains("which has tools") && err.contains("`advisor`"), "{allow:?}: {err}");
+        }
+        let mut open = base();
+        open.tool_palette.deny.clear();
+        assert!(resolve("desk", "c0", manifest_json(""), String::new(), "market-analyst", &[open]).is_err(), "two empty lists grant every tool");
     }
 
     #[test]

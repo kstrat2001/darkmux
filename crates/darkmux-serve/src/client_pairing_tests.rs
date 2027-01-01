@@ -197,7 +197,7 @@ fn harness() -> Harness {
     let state = ClientServerState {
         store: store.clone(),
         now: Arc::new(move || c.load(Ordering::SeqCst)),
-        role_known: Arc::new(|role| Ok(["coder", "radio-host", "researcher"].contains(&role))),
+        role_known: Arc::new(|role| Ok(["coder", "radio-host", "researcher", "advisor"].contains(&role))),
         // `fast@studio` resolves on purpose, so the `@` guard in `admit` is the only thing refusing it.
         resolve_profile: Arc::new(|role, profile| match profile {
             Some(p) if ["fast", "deep", "hosted", "fast@studio"].contains(&p) => Ok(p.to_string()),
@@ -11694,7 +11694,7 @@ async fn git_push_to_another_remote_or_with_no_remote_is_refused_plainly() {
 
 // ─── A project's own role (#4056) ───────────────────────────────────────
 
-const ANALYST_JSON: &[u8] = b"{\"id\": \"market-analyst\", \"description\": \"Reads the market\", \"extends\": \"coder\"}\n";
+const ANALYST_JSON: &[u8] = b"{\"id\": \"market-analyst\", \"description\": \"Reads the market\", \"extends\": \"advisor\"}\n";
 
 async fn approve_analyst(h: &Harness, token: &str) {
     for (path, data) in [
@@ -11758,7 +11758,26 @@ async fn a_project_role_is_reached_only_through_its_project() {
         let (code, v) = call(&h, post("/client/work", Some(&token), body.clone())).await;
         assert_eq!(code, 400, "{body}: {v}");
     }
+    let (code, v) = call(&h, post("/client/work", Some(&token), serde_json::json!({"project_role": "coder", "message": "hi", "workspace": "site"}))).await;
+    assert_eq!(code, 400, "a machine role's id is never a project's: {v}");
+    assert!(v["error"].as_str().unwrap().contains("its own id"), "{v}");
     let (code, v) = call(&h, post("/client/work", Some(&token), serde_json::json!({"role": "market-analyst", "message": "hi", "workspace": "site"}))).await;
     assert_ne!(code, 202, "a plain name never reaches a project's role: {v}");
+    assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");
+}
+
+#[tokio::test]
+async fn a_project_role_over_a_base_with_tools_is_refused() {
+    let h = harness();
+    let token = paired(&h).await;
+    git_remote_workspace(&h, "site");
+    let json = b"{\"id\": \"market-analyst\", \"description\": \"Reads the market\", \"extends\": \"coder\"}\n";
+    for (path, data) in [(".darkmux/roles/market-analyst.json", json.as_slice()), (".darkmux/roles/market-analyst.md", b"Edit it all.\n")] {
+        let (code, v) = call(&h, file_call("site", &token, path, data)).await;
+        assert_eq!(code, 200, "{v}");
+    }
+    let (code, v) = call(&h, post("/client/work", Some(&token), analyst_work())).await;
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("which has tools"), "{v}");
     assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");
 }

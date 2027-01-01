@@ -690,6 +690,7 @@ pub fn record_source(base: &Path, name: &str, checkout: &Path) -> Result<(), Str
     crate::client_unsaved::forget_copied(base, name);
     forget_template_commit(base, name);
     forget_cloned(base, name);
+    forget_approved_roles(base, name);
     let path = source_record(base, name);
     let _ = std::fs::remove_file(&path);
     std::fs::OpenOptions::new()
