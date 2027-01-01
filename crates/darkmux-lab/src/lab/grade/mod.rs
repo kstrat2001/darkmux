@@ -69,8 +69,12 @@ impl<'a> Copies<'a> {
 
     /// The copies before it are deleted first: one at a time is on the disk, and none waits for a later run to read.
     fn fresh(&self) -> Result<PathBuf> {
-        use std::hash::BuildHasher;
         let _ = self.delete_all();
+        self.another()
+    }
+
+    fn another(&self) -> Result<PathBuf> {
+        use std::hash::BuildHasher;
         let n = self.next.get();
         self.next.set(n + 1);
         let at = self.work.join(format!("{:016x}", self.seed.hash_one(n)));
@@ -78,23 +82,28 @@ impl<'a> Copies<'a> {
         Ok(at)
     }
 
+    /// Tries each one; the error is the first.
     fn delete_all(&self) -> Result<()> {
-        for entry in fs::read_dir(self.work).with_context(|| format!("reading {}", self.work.display()))? {
-            delete_copy::delete_copy(&entry?.path())?;
-        }
-        Ok(())
+        let copies = fs::read_dir(self.work).with_context(|| format!("reading {}", self.work.display()))?;
+        let deleted: Vec<Result<()>> = copies.map(|copy| delete_copy::delete_copy(&copy?.path())).collect();
+        deleted.into_iter().collect()
     }
 
     /// An error of darkmux's own copying and starting is the machine's only until the result's code ran: after that,
     /// its tests can cause it. Why: #3774.
     fn blamed<T>(&self, done: Result<T>) -> Result<T> {
-        done.map_err(|e| {
+        done.map_err(or_stop).map_err(|e| {
             if !self.result_ran.get() || e.is::<Interrupted>() || e.is::<ResultFault>() {
                 return e;
             }
             ResultFault(format!("after the result's tests ran, the grader could not run the suite again: {}", reason(&e))).into()
         })
     }
+}
+
+/// A stop also kills the child that runs then (`cp`, `docker`), so its error is no finding. Why: #3774.
+fn or_stop(e: anyhow::Error) -> anyhow::Error {
+    if darkmux_types::interrupt::is_set() { Interrupted.into() } else { e }
 }
 
 fn reason(e: &anyhow::Error) -> String {
@@ -327,7 +336,7 @@ fn suite_row<'s>(
         bail!("the fixture's own suite run left no readable report: cannot tell which tests must still pass");
     }
     copies.fixture_first.set(Some(before.ending()));
-    let run = run_result_suite(input, spec, copies, "", None)?;
+    let run = judged(input, spec, copies, run_result_suite(input, spec, copies, "", None)?)?;
     let check = suite_check(spec, &run, &before, input.baseline_test_count)?;
     Ok((check, run, spec))
 }
@@ -341,7 +350,7 @@ fn portable_row(
     let Some(portable) = &input.spec.portable else {
         return Ok(None);
     };
-    let elsewhere = run_result_suite(input, spec, copies, "elsewhere", None)?;
+    let elsewhere = judged(input, spec, copies, run_result_suite(input, spec, copies, "elsewhere", None)?)?;
     let same =
         elsewhere.counts.as_ref().map(|c| c.passed()) == suite.counts.as_ref().map(|c| c.passed());
     let problems = match (elsewhere.green(), same) {
@@ -509,8 +518,8 @@ struct SuiteRun {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AskedAgain {
     GraderWorks,
-    /// Why it could not be started.
-    NotRun(String),
+    /// Why it shows nothing: it could not be started, or failed beside a copy of the result that is left.
+    Unknown(String),
 }
 
 /// An exit code alone is no answer: the result's tests can end the grader with any. Why: #3774.
@@ -569,7 +578,7 @@ impl SuiteRun {
 
     fn no_verdict_because(&self) -> String {
         match (&self.asked_again, self.ending()) {
-            (Some(AskedAgain::NotRun(why)), _) => format!(": could not check the grader again: {why}"),
+            (Some(AskedAgain::Unknown(why)), _) => format!(": could not check the grader again: {why}"),
             (_, Ending::NoFailingTest) => ": the suite ends red and names no failing test".to_string(),
             (Some(AskedAgain::GraderWorks), _) => STOPS_GRADER.to_string(),
             _ => String::new(),
@@ -610,19 +619,24 @@ fn judged(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, mut ran: Suit
     Ok(ran)
 }
 
-/// `Err` when the untouched fixture's suite ran and no longer ends as it did at the start. One that cannot start
-/// shows nothing, since the result's tests can cause that.
+/// `Err` when the untouched fixture's suite ran with no copy of the result left, and no longer ends as it did at the
+/// start. A copy that is left can hold the disk, and a suite that cannot start can be the result's doing too.
 fn ask_again(input: &GradeInput, suite: &SuiteGrade, copies: &Copies) -> Result<AskedAgain> {
-    let ran = copies.delete_all().and_then(|()| run_suite(input.runner, suite, input.fixture, &copies.fresh()?, ""));
-    let now = match ran {
+    let left = copies.delete_all().err();
+    let ran = copies.another().and_then(|at| run_suite(input.runner, suite, input.fixture, &at, ""));
+    let now = match ran.map_err(or_stop) {
         Ok(now) => now,
         Err(e) if e.is::<Interrupted>() => return Err(e),
-        Err(e) => return Ok(AskedAgain::NotRun(reason(&e))),
+        Err(e) => return Ok(AskedAgain::Unknown(reason(&e))),
     };
-    if now.ending() != Ending::Verdict && Some(now.ending()) != copies.fixture_first.get() {
-        bail!("the grader stopped working: the untouched fixture's own suite, which ran at the start, now ends with {}", now.describe());
+    if now.ending() == Ending::Verdict || Some(now.ending()) == copies.fixture_first.get() {
+        return Ok(AskedAgain::GraderWorks);
     }
-    Ok(AskedAgain::GraderWorks)
+    let ends = format!("the untouched fixture's own suite, which ran at the start, now ends with {}", now.describe());
+    match left {
+        Some(left) => Ok(AskedAgain::Unknown(format!("{ends}, but {left:#}"))),
+        None => bail!("the grader stopped working: {ends}"),
+    }
 }
 
 /// `rel` moves the copy to another path, inside a container too.
@@ -644,7 +658,7 @@ fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, copies: &Copies, rel:
     };
     let ran = copies.blamed(run())?;
     copies.result_ran.set(true);
-    judged(input, spec, copies, ran)
+    Ok(ran)
 }
 
 fn write_into_result(dir: &Path, file: &str, content: &str) -> Result<()> {
@@ -857,22 +871,43 @@ fn is_red_control(copy: &EditedCopy, run: &SuiteRun) -> bool {
     !matches!(copy.edit, Edit::Bug(_)) && !run.green()
 }
 
-/// Aligned with `edited`. Once a control is red no bug can be graded, so from then on only the controls the report
-/// would name before it still run. Why: #4066.
+/// Aligned with `edited`. The first red control or error in the report's order decides, so once there is one, only the
+/// copies before it still run. Why: #4066.
 fn run_mixed(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, edited: &[EditedCopy]) -> Result<Vec<Option<SuiteRun>>> {
     let mut runs: Vec<Option<SuiteRun>> = edited.iter().map(|_| None).collect();
+    let mut decides = Ok(edited.len());
     let mut needed = edited.len();
     for i in mixed(edited) {
         if i >= needed {
             continue;
         }
-        let run = run_planted(input, suite, copies, edited[i].file, &edited[i].content)?;
-        if is_red_control(&edited[i], &run) {
-            needed = i;
+        match run_result_suite(input, suite, copies, "", Some((edited[i].file, &edited[i].content))) {
+            Err(e) if e.is::<Interrupted>() => return Err(e),
+            Err(e) => (needed, decides) = (i, Err(e)),
+            Ok(run) => {
+                if is_red_control(&edited[i], &run) {
+                    (needed, decides) = (i, Ok(i + 1));
+                }
+                runs[i] = Some(run);
+            }
         }
-        runs[i] = Some(run);
     }
-    Ok(runs)
+    let named = decides?;
+    runs[named..].fill_with(|| None);
+    judged_last(input, suite, copies, runs)
+}
+
+/// Asks the fixture only after the last copy, since the grader can stop working between two of them. Red counts as
+/// caught, so a run whose lack of a verdict nobody could explain must not read as red. Why: #3774.
+fn judged_last(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, runs: Vec<Option<SuiteRun>>) -> Result<Vec<Option<SuiteRun>>> {
+    let judge = |run: SuiteRun| {
+        let run = judged(input, suite, copies, run)?;
+        if matches!(run.asked_again, Some(AskedAgain::Unknown(_))) {
+            return Err(ResultFault(format!("the suite gives no verdict on an edited copy of the source: {}", run.describe())).into());
+        }
+        Ok(run)
+    };
+    runs.into_iter().map(|run| run.map(judge).transpose()).collect()
 }
 
 /// The order to run them in, picked anew for each grading, so a test that counts its runs learns nothing. A spaced
@@ -1037,21 +1072,6 @@ fn edited_files(fixture: &Path, spec: &BehaviorsGrade) -> Result<std::collection
     Ok(originals)
 }
 
-/// Red counts as caught, so a run whose lack of a verdict nobody could explain must not read as red.
-fn run_planted(
-    input: &GradeInput,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    file: &str,
-    content: &str,
-) -> Result<SuiteRun> {
-    let run = run_result_suite(input, suite, copies, "", Some((file, content)))?;
-    if matches!(run.asked_again, Some(AskedAgain::NotRun(_))) {
-        return Err(ResultFault(format!("the suite gives no verdict on an edited copy of the source: {}", run.describe())).into());
-    }
-    Ok(run)
-}
-
 fn write_planted(target: &Path, content: &str) -> Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -1211,9 +1231,14 @@ pub(crate) fn grade_run(
 ) -> (GradeRecord, Option<anyhow::Error>) {
     match try_grade_run(run_dir, spec, prompt, fixture, result, dispatch, runner).or_else(fault_graded) {
         Ok(record) => (record, None),
-        Err(e) if e.downcast_ref::<Interrupted>().is_some() => (cannot_grade(run_dir, &e), Some(e)),
-        Err(e) => (cannot_grade(run_dir, &e), None),
+        Err(e) => no_grading(run_dir, e),
     }
+}
+
+/// The record, and the stop to pass on when that is why there is no grading.
+fn no_grading(run_dir: &Path, e: anyhow::Error) -> (GradeRecord, Option<anyhow::Error>) {
+    let e = or_stop(e);
+    (cannot_grade(run_dir, &e), e.is::<Interrupted>().then_some(e))
 }
 
 /// What a stopped grading recorded, or would have: the terminal and the record say the same. Why: #3774.
@@ -1412,8 +1437,8 @@ pub(crate) fn apply(
     let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
         _ if fixture_moved(fixture, fixture_print) => (not_graded(FIXTURE_MOVED.into()), None),
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
-        (Err(e), _) => (cannot_grade(run_dir, &anyhow!("resolving the prompt: {e:#}")), None),
-        (_, Err(e)) => (cannot_grade(run_dir, e), None),
+        (Err(e), _) => no_grading(run_dir, anyhow!("resolving the prompt: {e:#}")),
+        (_, Err(e)) => no_grading(run_dir, anyhow!("{e:#}")),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     graded.grader_sha256 = grader_hash(loaded);

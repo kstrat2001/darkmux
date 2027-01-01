@@ -131,3 +131,38 @@ fn the_report_keeps_its_order() {
         }
     }
 }
+
+/// Each copy the result blocks says something else, and the first in the report's order is named.
+#[test]
+fn an_error_on_an_edited_copy_keeps_the_reports_order_too() {
+    let mut s = spec();
+    let b = s.behaviors.as_mut().unwrap();
+    let bug = b.mutants[0].clone();
+    let files = ["src/b.txt", "src/c.txt", "src/d.txt"];
+    b.mutants = files.iter().map(|f| Mutant { file: f.to_string(), ..bug.clone() }).collect();
+    for (tests, want) in [("other=2", ("result", "src/b.txt through a symlink")), ("exact", ("behaviors", "the end of src/a.txt"))] {
+        let mut s = s.clone();
+        if tests == "exact" {
+            s.behaviors.as_mut().unwrap().mutants.push(bug.clone());
+        }
+        for i in 0..12 {
+            let tmp = TempDir::new().unwrap();
+            let fixture = fixture(tmp.path());
+            write(&fixture, "src/a.txt", SOURCE);
+            files.iter().for_each(|f| write(&fixture, f, "value=1\n"));
+            let result = result_from(tmp.path(), &fixture);
+            write(&result, "test/b.t", tests);
+            write(&result, "test/exact.copy", SOURCE);
+            for f in files {
+                fs::remove_file(result.join(f)).unwrap();
+                std::os::unix::fs::symlink("a.txt", result.join(f)).unwrap();
+            }
+            write(tmp.path(), "run/qa-reply.json", r#"{"result":"stop","final_assistant":"done"}"#);
+            let mut s = s.clone();
+            s.suite.as_mut().unwrap().more_than_baseline = false;
+            let run_dir = tmp.path().join("run");
+            let record = grade_run(&run_dir, &s, PROMPT, &fixture, &result, &DispatchEnd::Completed, &Runner::host()).0;
+            assert!(evidence(&record, want.0).contains(want.1), "{i}: {record:?}");
+        }
+    }
+}

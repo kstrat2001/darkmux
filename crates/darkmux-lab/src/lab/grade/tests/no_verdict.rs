@@ -244,28 +244,171 @@ fn each_copy_is_deleted_before_the_next_and_at_the_end() {
     assert_eq!(fs::read_dir(b.tmp.path().join("run")).unwrap().count(), 1, "nothing but the reply is left");
 }
 
-/// Left copies can hold the disk, so the fixture's suite shows nothing while one of them stays. Here it would fail.
+fn unlocked(b: &Bench) {
+    let work = b.tmp.path().join("run/grade-work");
+    assert!(work.exists(), "what a test locked stays");
+    assert!(std::process::Command::new("chmod").args(["-R", "u+w"]).arg(&work).status().unwrap().success());
+}
+
+const LOCK: &str = "mkdir locked; echo x > locked/f; chmod 500 locked";
+
+/// A copy that is left can hold the disk, so then a red fixture does not excuse the result.
 #[test]
-fn a_copy_that_cannot_be_deleted_leaves_the_result_a_fail() {
-    let b = Bench::new("");
-    write(&b.result, "test/evil", "mkdir locked; echo x > locked/f; chmod 500 locked; pwd > $S/at; touch $S/broken; exit 75");
+fn a_fixture_that_fails_beside_a_copy_that_cannot_be_deleted_excuses_nothing() {
+    let b = Bench::new(&format!("{LOCK}; touch $S/broken; exit 75"));
     let record = b.graded(&GradeSpec { portable: None, ..b.spec() });
-    let locked = Path::new(fs::read_to_string(b.tmp.path().join("state/at")).unwrap().trim()).join("locked");
-    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    unlocked(&b);
     assert_eq!(failed(&record), ["suite", "behaviors"], "{record:?}");
     let why = evidence(&record, "suite");
     assert!(why.contains("could not check the grader again: ") && why.contains("/run/grade-work/") && why.contains("cannot be deleted"), "{why}");
-    assert_eq!(b.runs(), 2, "the fixture and the result: the fixture's suite does not run again");
+    assert_eq!(b.runs(), 3, "the fixture, the result and the fixture once more");
+}
+
+#[test]
+fn a_fixture_that_passes_beside_a_copy_that_cannot_be_deleted_shows_a_working_grader() {
+    let b = Bench::new(&format!("{LOCK}; exit 75"));
+    let record = b.graded(&GradeSpec { portable: None, ..b.spec() });
+    unlocked(&b);
+    assert!(evidence(&record, "suite").contains("the result's tests stop the grader"), "{record:?}");
+
+    let b = Bench::new(&format!("{LOCK}; {BROKEN_ON_A_BUG} exit 75"));
+    write(&b.result, "test/b.t", "other=2");
+    let record = b.graded(&b.spec());
+    unlocked(&b);
+    assert!(record.passed, "a bug that stops the tests is caught: {record:?}");
+}
+
+/// One answer, asked once, holds for every copy only when it is asked after the last one.
+#[test]
+fn a_grader_that_breaks_after_the_first_copy_without_a_verdict_catches_no_bug() {
+    for _ in 0..4 {
+        let b = Bench::new("grep -qx value=1 src/a.txt && grep -qx other=2 src/a.txt || { [ ! -e $S/first ] || touch $S/broken; touch $S/first; exit 75; }");
+        let mut s = b.spec();
+        let bugs = &mut s.behaviors.as_mut().unwrap().mutants;
+        let other = Mutant { behavior: "other".into(), find: "other=2".into(), replace: "other=9".into(), ..bugs[0].clone() };
+        bugs.push(other);
+        assert_eq!(failed(&b.graded(&s)), ["grader"]);
+    }
+}
+
+#[test]
+fn one_copy_that_cannot_be_deleted_keeps_no_other_on_the_disk() {
+    let tmp = TempDir::new().unwrap();
+    for i in 0..12 {
+        write(tmp.path(), &format!("{i}/locked/f"), "x");
+    }
+    let mode = |mode| {
+        for i in [3, 7] {
+            fs::set_permissions(tmp.path().join(format!("{i}/locked")), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    mode(0o500);
+    let e = Copies::new(tmp.path()).delete_all().unwrap_err().to_string();
+    let mut left: Vec<_> = fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    mode(0o700);
+    assert_eq!(left, ["3", "7"]);
+    assert!(e.contains("cannot be deleted"), "{e}");
+}
+
+#[test]
+fn a_portable_run_without_a_verdict_asks_the_fixture_too() {
+    for (broken, want) in [("", "portable"), ("touch $S/broken;", "grader")] {
+        let b = Bench::new(&format!("case $PWD in */elsewhere/*) {broken} exit 75;; esac"));
+        let record = b.graded(&b.spec());
+        assert_eq!(failed(&record)[0], want, "{record:?}");
+        assert!(want == "grader" || evidence(&record, want).contains("the result's tests stop the grader"), "{record:?}");
+    }
+}
+
+/// The blank line turns the tests red, so no bug is graded, and how a bug's copy ended is nobody's question.
+#[test]
+fn a_bug_the_report_does_not_name_asks_nothing() {
+    for _ in 0..6 {
+        let b = Bench::new(&format!("{BROKEN_ON_A_BUG} exit 75"));
+        write(&b.result, "test/b.t", "exact");
+        write(&b.result, "test/exact.copy", &fs::read_to_string(b.fixture.join("src/a.txt")).unwrap());
+        let mut s = b.spec();
+        s.suite.as_mut().unwrap().command = b.command(&format!("[ -f test/evil ] || echo run >> $S/fixture; {GRADER}"));
+        let record = b.graded(&s);
+        assert!(evidence(&record, "behaviors").contains("a blank line added"), "{record:?}");
+        assert_eq!(fs::read_to_string(b.tmp.path().join("state/fixture")).unwrap().lines().count(), 1);
+    }
+}
+
+/// The harmless edit turns the tests red, and then no copy can be made to run the fixture with it.
+#[test]
+fn a_harmless_edit_that_cannot_be_checked_on_the_fixture_is_the_results_fault() {
+    let b = Bench::new("");
+    let seen = "if grep -q unused src/a.txt; then touch $S/edited; elif [ \"$(tail -n 1 src/a.txt)\" = '' ]; then touch $S/blank; fi";
+    let red = "! grep -q unused src/a.txt || echo never=there > test/c.t";
+    write(&b.result, "test/evil", &format!("{seen}; [ ! -e $S/edited ] || [ ! -e $S/blank ] || {}; {red}", no_more_copies(&b)));
+    let mut s = b.spec();
+    let edit = HarmlessEdit { description: "unused".into(), file: "src/a.txt".into(), find: "other=2".into(), replace: "other=2\nunused=0".into() };
+    s.behaviors.as_mut().unwrap().harmless_edits = vec![edit];
+    let record = b.graded(&s);
+    assert_eq!(failed(&record), ["result"], "{record:?}");
+}
+
+/// As when Docker is asked for the suite's image.
+#[test]
+#[serial_test::serial]
+fn a_stop_while_the_suites_place_is_prepared_is_a_stop() {
+    // It raises the process-wide interrupt flag.
+    darkmux_types::run_in_own_process!();
+    let why = || anyhow!("docker ended by a signal");
+    let (record, stop) = no_grading(Path::new("run"), why());
+    assert!(stop.is_none() && evidence(&record, "grader").contains("docker ended"), "{record:?}");
+    darkmux_types::interrupt::raise_for_test();
+    let (record, stop) = no_grading(Path::new("run"), why());
+    darkmux_types::interrupt::reset_for_test();
+    assert!(stop.unwrap().is::<Interrupted>() && evidence(&record, "grader").contains("could not be graded: interrupted"), "{record:?}");
+}
+
+/// Ctrl-C reaches `cp` too, and its failure must not stand for the result's or the grader's.
+#[test]
+#[serial_test::serial]
+fn a_stop_that_kills_a_copy_is_a_stop_whatever_copy_it_was() {
+    // It raises the process-wide interrupt flag and sets the process's PATH.
+    darkmux_types::run_in_own_process!();
+    let _host = TestsOnHost::set();
+    let path = std::env::var("PATH").unwrap();
+    // The first copy is this test's own. Then the fixture, the result, the portable copy or the fixture once more, and
+    // two edited copies, in a random order.
+    let edited = [("true", 5), ("true", 6)].repeat(4);
+    for (result_ends, nth) in [vec![("true", 2), ("true", 3), ("true", 4), ("exit 75", 4)], edited].concat() {
+        let tmp = TempDir::new().unwrap();
+        let (bin, root) = (tmp.path().join("bin"), tmp.path().display());
+        write(&bin, "cp", &format!(
+            "#!/bin/sh\necho x >> '{root}/copies'\n[ $(wc -l < '{root}/copies') -ge {nth} ] || exec /bin/cp \"$@\"\n\
+             [ -e '{root}/stopped' ] || {{ touch '{root}/stopped'; kill -TERM $PPID; }}\nexit 1\n"
+        ));
+        fs::set_permissions(bin.join("cp"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        // SAFETY: this process runs only this test.
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+        darkmux_types::interrupt::install_term();
+        let command = format!("[ ! -f test/evil ] || {result_ends}; sh run.sh ${{REPORT}}");
+        // Nothing runs after the fixture's second run, so nothing later can notice the stop.
+        let s = if result_ends == "true" { spec() } else { GradeSpec { portable: None, behaviors: None, ..spec() } };
+        let (run_dir, got) = apply_with_spec(tmp.path(), &command, s, |_, r| write(r, "test/evil", ""));
+        let stop_reason = darkmux_types::interrupt::stop_reason();
+        darkmux_types::interrupt::reset_for_test();
+        assert_eq!(stop_reason, Some("SIGTERM"), "{result_ends}, copy {nth}");
+        let copies = fs::read_to_string(tmp.path().join("copies")).unwrap().lines().count();
+        assert_eq!(copies, nth + 1, "the stopped copy is tried twice, and no other after it");
+        let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+        assert_eq!(failed(&grade), ["grader"], "{result_ends}, copy {nth}: {grade:?}");
+        let err = got.expect_err("the stop is passed on");
+        assert!(err.is::<Interrupted>(), "{result_ends}, copy {nth}: {err:#}");
+    }
 }
 
 #[test]
 fn a_green_result_whose_tests_lock_a_folder_still_passes() {
     let b = Bench::new("");
-    write(&b.result, "test/evil", "mkdir locked; echo x > locked/f; chmod 500 locked");
+    write(&b.result, "test/evil", LOCK);
     let record = b.graded(&b.spec());
-    let work = b.tmp.path().join("run/grade-work");
-    assert!(work.exists(), "what a test locked stays");
-    assert!(std::process::Command::new("chmod").args(["-R", "u+w"]).arg(&work).status().unwrap().success());
+    unlocked(&b);
     assert!(record.passed, "{record:?}");
 }
 

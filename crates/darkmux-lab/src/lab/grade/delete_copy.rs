@@ -3,8 +3,8 @@
 
 use anyhow::{bail, Result};
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -17,13 +17,30 @@ fn deleted_by(mut rm: Command, at: &Path, limit: Duration) -> Result<()> {
     if is_gone(at) {
         return Ok(());
     }
-    rm.arg("-rf").arg("--").arg(at);
-    let ended = darkmux_platform::output_within(rm, limit).is_some();
+    let why = match ended_within(rm.arg("-rf").arg("--").arg(at), limit) {
+        Ok(true) => String::new(),
+        Ok(false) => ": `rm` did not end in time".to_string(),
+        Err(e) => format!(": `rm` could not start: {e}"),
+    };
     if is_gone(at) {
         return Ok(());
     }
-    let why = if ended { "" } else { ": `rm` did not end in time" };
     bail!("{} cannot be deleted{why}", at.display())
+}
+
+/// `false` when it was killed at `limit`.
+fn ended_within(rm: &mut Command, limit: Duration) -> std::io::Result<bool> {
+    let mut child = rm.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let until = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(true)
 }
 
 fn is_gone(at: &Path) -> bool {
@@ -33,7 +50,6 @@ fn is_gone(at: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn an_rm_that_does_not_end_is_stopped_at_the_limit_and_the_folder_is_named() {
@@ -44,6 +60,13 @@ mod tests {
         let e = deleted_by(slow, tmp.path(), Duration::from_millis(200)).unwrap_err().to_string();
         assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
         assert_eq!(e, format!("{} cannot be deleted: `rm` did not end in time", tmp.path().display()));
+    }
+
+    #[test]
+    fn an_rm_that_cannot_start_is_not_called_slow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = deleted_by(Command::new(tmp.path().join("no-rm")), tmp.path(), LIMIT).unwrap_err().to_string();
+        assert!(e.contains("cannot be deleted: `rm` could not start: ") && !e.contains("in time"), "{e}");
     }
 
     #[test]
