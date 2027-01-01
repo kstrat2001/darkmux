@@ -2,7 +2,7 @@
 //! is sent. Why: #3395.
 
 use super::{fixture_field, ran, refusal_of, sha256, Input, Stats};
-use crate::lab::ending::{Ending, Facts};
+use crate::lab::ending::{EndRecord, Ending};
 use crate::lab::lifecycle::{self, LifecycleStatus};
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
@@ -233,7 +233,7 @@ fn ended_left(dir: &Path, manifest: &Value, stats: Option<Stats>, key: String) -
     let stats = stats.map(|s| s.value).unwrap_or_default();
     let started = stats.get("started_at_unix_ms").and_then(Value::as_u64);
     let model = super::model_id_from(stats.get("model").and_then(Value::as_str));
-    let ending = Ending::of(&Facts::read(dir, manifest, stats.get("result").and_then(Value::as_str)));
+    let ending = Ending::of(&EndRecord::read(dir, manifest, stats.get("result").and_then(Value::as_str)));
     let passed = ending == Ending::Finished && super::passed_from(manifest);
     let outcome = match (refusal_of(&ending, manifest, &stats), passed) {
         (Some(_), _) => Outcome::Refused,

@@ -1,7 +1,7 @@
 use super::*;
 
 fn ended(result: &str) -> Ending {
-    Ending::of(&Facts { ok: false, result: Some(result.into()), error: Some("dispatch failed: HTTP 503".into()), ..Default::default() })
+    Ending::of(&EndRecord { ok: false, result: Some(result.into()), error: Some("dispatch failed: HTTP 503".into()), ..Default::default() })
 }
 
 fn broke(result: &str) -> (&'static str, CausedBy) {
@@ -13,8 +13,8 @@ fn broke(result: &str) -> (&'static str, CausedBy) {
 
 #[test]
 fn a_stop_of_the_models_own_is_finished() {
-    assert_eq!(Ending::of(&Facts { ok: true, result: Some("stop".into()), ..Default::default() }), Ending::Finished);
-    assert_eq!(Ending::of(&Facts { ok: true, ..Default::default() }), Ending::Finished, "a run that recorded no word, and completed");
+    assert_eq!(Ending::of(&EndRecord { ok: true, result: Some("stop".into()), ..Default::default() }), Ending::Finished);
+    assert_eq!(Ending::of(&EndRecord { ok: true, ..Default::default() }), Ending::Finished, "a run that recorded no word, and completed");
     assert!(matches!(ended("stop"), Ending::Unknown(_)), "a stop in a run that did not complete is not explained");
 }
 
@@ -62,7 +62,7 @@ fn a_limit_the_run_was_given_is_named_as_a_limit() {
     ] {
         assert_eq!(broke(word), (reason, CausedBy::Limit));
     }
-    let clean = Ending::of(&Facts { ok: true, result: Some("max_turns".into()), ..Default::default() });
+    let clean = Ending::of(&EndRecord { ok: true, result: Some("max_turns".into()), ..Default::default() });
     assert!(matches!(clean, Ending::Broke { by: CausedBy::Limit, .. }), "the runtime exits cleanly at its turn limit: {clean:?}");
 }
 
@@ -75,7 +75,7 @@ fn a_compaction_that_makes_no_room_is_darkmuxs_own() {
 /// Why: #3999.
 #[test]
 fn the_memory_limit_is_the_models_and_a_silent_server_is_not() {
-    let killed = |by| Ending::of(&Facts { killed_by: Some(by), error: Some("exit 137".into()), ..Default::default() });
+    let killed = |by| Ending::of(&EndRecord { killed_by: Some(by), error: Some("exit 137".into()), ..Default::default() });
     assert!(matches!(killed(KilledBy::MemoryLimit), Ending::Broke { reason: "memory_limit", by: CausedBy::Model, .. }));
     assert!(matches!(killed(KilledBy::InactivityTimeout), Ending::Infrastructure(c) if c.contains("inactivity timeout")));
     assert!(matches!(killed(KilledBy::Unknown), Ending::Unknown(_)));
@@ -89,7 +89,7 @@ fn an_error_is_infrastructure_with_its_cause() {
 #[test]
 fn an_operators_stop_is_never_the_models_whatever_the_run_said_first() {
     assert!(matches!(ended("interrupted"), Ending::Infrastructure(_)));
-    let stopped = Facts { result: Some("escalation_cycle_unbroken".into()), status: Some(LifecycleStatus::Interrupted), ..Default::default() };
+    let stopped = EndRecord { result: Some("escalation_cycle_unbroken".into()), status: Some(LifecycleStatus::Interrupted), ..Default::default() };
     assert!(matches!(Ending::of(&stopped), Ending::Infrastructure(_)));
 }
 
@@ -100,7 +100,7 @@ fn what_is_not_known_is_refused_not_guessed() {
         assert!(matches!(&e, Ending::Unknown(w) if w.contains(word)), "{e:?}");
         assert!(e.refusal().unwrap().contains("does not guess"));
     }
-    let silent = Ending::of(&Facts { error: Some("exit 137".into()), ..Default::default() });
+    let silent = Ending::of(&EndRecord { error: Some("exit 137".into()), ..Default::default() });
     assert!(matches!(&silent, Ending::Unknown(w) if w.contains("did not record why: exit 137")), "{silent:?}");
 }
 
@@ -121,9 +121,9 @@ fn a_run_folders_facts_are_read_from_what_it_recorded() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("qa-reply.err"), "a line\ndispatch failed: endpoint returned HTTP 503\nmetrics\n").unwrap();
     let manifest = serde_json::json!({ "ok": false, "killed_by": "memory_limit" });
-    let f = Facts::read(tmp.path(), &manifest, Some("error"));
+    let f = EndRecord::read(tmp.path(), &manifest, Some("error"));
     assert_eq!((f.ok, f.result.as_deref(), f.killed_by), (false, Some("error"), Some(KilledBy::MemoryLimit)));
     assert_eq!(f.error.as_deref(), Some("dispatch failed: endpoint returned HTTP 503"));
-    let escalated = Facts::read(tmp.path(), &serde_json::json!({ "escalation": "escalation_cycle_unbroken" }), None);
+    let escalated = EndRecord::read(tmp.path(), &serde_json::json!({ "escalation": "escalation_cycle_unbroken" }), None);
     assert_eq!(escalated.result.as_deref(), Some("escalation_cycle_unbroken"));
 }

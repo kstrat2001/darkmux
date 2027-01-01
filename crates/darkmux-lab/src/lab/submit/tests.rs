@@ -227,7 +227,7 @@ fn refusals_name_why() {
     let s = stats();
     assert_eq!(refusal_for(&m, &s), None);
     assert_eq!(end_refusal(&Ending::Finished, &m, &json!({})).as_deref(), Some("it never reached a model"));
-    let broke = Ending::of(&Facts { result: Some("escalation_empty_tool_calls".into()), ..Default::default() });
+    let broke = Ending::of(&EndRecord { result: Some("escalation_empty_tool_calls".into()), ..Default::default() });
     assert_eq!(end_refusal(&broke, &json!({}), &s), None, "a fail needs no verdict");
     assert_eq!(end_refusal(&broke, &m, &json!({})).as_deref(), Some("it never reached a model"));
     let mut no_verdict = m.clone();

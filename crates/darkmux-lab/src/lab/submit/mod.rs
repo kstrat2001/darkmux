@@ -8,7 +8,7 @@ pub mod ran;
 pub mod unshared;
 pub mod upload;
 
-use crate::lab::ending::{Ending, Facts};
+use crate::lab::ending::{EndRecord, Ending};
 use crate::lab::ran_with::RunHardware;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
@@ -1377,7 +1377,7 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         Ok(s) => s,
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
-    let ending = Ending::of(&Facts::read(&dir, &manifest, stats.get("result").and_then(Value::as_str)));
+    let ending = Ending::of(&EndRecord::read(&dir, &manifest, stats.get("result").and_then(Value::as_str)));
     Ok(match refusal_of(&ending, &manifest, &stats) {
         Some(why) => Err(format!("{run_id}: {why}")),
         None => Ok(Input { run_id, dir, roles, manifest, stats, ending }),

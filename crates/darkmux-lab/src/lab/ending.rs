@@ -25,7 +25,7 @@ pub enum Ending {
 
 /// What the run recorded of its end.
 #[derive(Debug, Clone, Default)]
-pub struct Facts {
+pub struct EndRecord {
     pub ok: bool,
     /// The runtime's terminal word, or the escalation the manifest names.
     pub result: Option<String>,
@@ -59,7 +59,7 @@ const REASONS: [(&str, Verdict); 11] = [
 ];
 
 impl Ending {
-    pub fn of(f: &Facts) -> Self {
+    pub fn of(f: &EndRecord) -> Self {
         if let Some(killed) = f.killed_by {
             return Self::killed(killed);
         }
@@ -113,7 +113,7 @@ impl Ending {
     }
 }
 
-impl Facts {
+impl EndRecord {
     fn was_stopped(&self) -> bool {
         self.status == Some(LifecycleStatus::Interrupted) || self.result.as_deref() == Some(darkmux_trajectory::RESULT_INTERRUPTED)
     }
@@ -121,7 +121,7 @@ impl Facts {
     pub fn read(run_dir: &std::path::Path, manifest: &serde_json::Value, result: Option<&str>) -> Self {
         let text = |k: &str| manifest.get(k).and_then(|v| v.as_str()).map(str::to_string);
         let life = super::lifecycle::read(run_dir);
-        Facts {
+        EndRecord {
             ok: manifest.get("ok").and_then(|v| v.as_bool()) == Some(true),
             result: text("escalation").or_else(|| result.map(str::to_string)),
             killed_by: manifest.get("killed_by").and_then(|v| serde_json::from_value(v.clone()).ok()),
