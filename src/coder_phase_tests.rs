@@ -1868,6 +1868,24 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(mission_status_now(mid), crew::types::MissionStatus::Finalized);
     }
 
+    /// Why: #3951.
+    #[test]
+    #[serial_test::serial]
+    fn a_finalize_cues_the_debrief_and_an_abort_does_not() {
+        let cued = |end: fn(&str, Option<&str>) -> Result<i32>| {
+            let g = CrewEnvGuard::new();
+            let _cwd = NonGitCwdGuard::new();
+            seed_finalize_mission("m", &[("p1", PhaseStatus::Planned)]);
+            assert_eq!(end("m", None).unwrap(), 0);
+            let days = std::fs::read_dir(g._flows.path()).unwrap().map(|e| e.unwrap().path());
+            let records: String = days.filter(|p| p.extension().is_some_and(|x| x == "jsonl")).map(|p| std::fs::read_to_string(p).unwrap()).collect();
+            assert!(records.contains(r#""action":"mission."#), "the end was recorded: {records}");
+            records.contains(r#""action":"mission.debrief.prompt""#)
+        };
+        assert!(cued(finalize));
+        assert!(!cued(abort));
+    }
+
     #[test]
     #[serial_test::serial]
     fn terminating_a_mission_that_does_not_exist_is_refused_by_name() {
@@ -1879,8 +1897,11 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(err, "mission `no-such-mission` not found");
     }
 
+    /// Why: #3951.
     #[test]
+    #[serial_test::serial]
     fn finalizing_an_invalid_mission_id_is_refused_before_any_state_is_read() {
+        let _g = CrewEnvGuard::new();
         let err = finalize("Not/An-Id", None).unwrap_err().to_string();
         assert!(err.starts_with("mission_id contains invalid char 'N'"), "{err}");
     }

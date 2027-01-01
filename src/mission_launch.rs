@@ -7049,6 +7049,8 @@ mod tests {
         reconcile_and_finalize_on_error(mid, &config, &real, &[], &mut no_steps, &err);
 
         assert_eq!(mission_status_on_disk(mid), MissionStatus::Finalized, "no stranded Active mission");
+        let warnings = crew::lifecycle::load_envelope(mid).unwrap().unwrap().warnings;
+        assert!(!warnings.iter().any(|w| w.contains("reconciled")), "no step was running: {warnings:?}");
         for rp in [&rp1, &rp2, &rp3] {
             assert_eq!(
                 phase_status_on_disk(mid, rp),
@@ -7180,10 +7182,14 @@ mod tests {
         assert_eq!(on_disk(&rp3, "p3-step"), stopped, "the step the run never reached");
         assert_eq!(on_disk(&rp1, "p1-step"), (NodeStatus::Complete, None), "the completed step");
         let persisted = crew::lifecycle::load_envelope(mid).unwrap().expect("envelope.json persisted");
-        assert!(
-            persisted.warnings.iter().any(|w| w.contains("stopped by the operator (SIGTERM)")),
-            "{:?}",
-            persisted.warnings
+        // Each step counted once. Why: #3710.
+        assert_eq!(
+            persisted.warnings,
+            [
+                "1 running step(s) reconciled to abandoned (the operator stopped the run) on the failure path",
+                "1 of 3 step(s) never ran (abandoned) during launch execution",
+                "1 of 3 step(s) stopped by the operator (SIGTERM)",
+            ]
         );
     }
 
@@ -7211,6 +7217,8 @@ mod tests {
         reconcile_and_finalize_on_error(mid, &config, &real, &tasks, &mut steps, &err);
 
         let persisted = crew::lifecycle::load_envelope(mid).unwrap().expect("envelope.json persisted");
+        // Why: #3710.
+        assert_eq!(persisted.warnings[0], "1 running step(s) reconciled to error on the failure path");
         let payload = persisted.payload;
         let abandoned: Vec<&str> = payload["abandoned_steps"]
             .as_array()

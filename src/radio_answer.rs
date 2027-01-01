@@ -1990,6 +1990,55 @@ mod tests {
         assert!(sections.deep_artifact.is_some());
     }
 
+    #[test]
+    fn a_bundle_exactly_at_the_cap_drops_nothing() {
+        let mut sections = Sections { catalog: Some("x".repeat(HARD_CAP_CHARS - 1)), board: Some("b".into()), ..Default::default() };
+        sections.enforce_budget();
+        assert_eq!(sections.board.as_deref(), Some("b"));
+        sections.surface = Some("s".into());
+        sections.enforce_budget();
+        assert_eq!(sections.board, None, "one character over, the board goes");
+    }
+
+    /// Every block renders what this machine holds, not only its heading. Why: #3710.
+    #[test]
+    #[serial_test::serial]
+    fn full_grounding_carries_the_catalog_the_config_the_board_and_the_named_mission() {
+        use crate::crew::types::{MissionStatus, Phase, PhaseStatus};
+        let home = tempfile::TempDir::new().unwrap();
+        let _home = EnvGuard::set("DARKMUX_HOME", home.path().to_str().unwrap());
+        std::fs::write(home.path().join("config.json"), r#"{"runtime":{"max_turns":4242}}"#).unwrap();
+        let mut mission = board_mission("tidy-docs", MissionStatus::Active, 1, None);
+        mission.description = "Tidy the docs".into();
+        crate::crew::lifecycle::save_mission(&mission).unwrap();
+        for (id, status) in [("read", PhaseStatus::Complete), ("write", PhaseStatus::Complete), ("check", PhaseStatus::Running)] {
+            let phase: Phase = serde_json::from_value(serde_json::json!({
+                "id": id, "mission_id": "tidy-docs", "description": id, "status": status, "created_ts": 1
+            }))
+            .unwrap();
+            crate::crew::lifecycle::save_phase(&phase).unwrap();
+        }
+        let catalog = vec![CatalogEntry { id: "pr-list".into(), description: "list PRs".into(), hint: Some("a repo".into()), accepts_args: true }];
+
+        let bundle = assemble_grounding(
+            "how is mission tidy-docs doing?", &catalog, &ArtifactShelf::default(), None, GroundingScope::Full, RadioSurface::Cli,
+        );
+
+        assert!(bundle.contains("- pr-list: list PRs (hint: a repo)\n"), "the catalog: {bundle}");
+        assert!(bundle.contains("\"max_turns\": 4242"), "the config: {bundle}");
+        assert!(bundle.contains("1 mission(s) total"), "the board: {bundle}");
+        assert!(bundle.contains("mission `tidy-docs` \u{2014} status: Active, 3 phase(s).\nTidy the docs\n"), "the mission: {bundle}");
+        assert!(bundle.contains("phase `check` (Running)") && bundle.contains("  2/3 phases complete.\n"), "its phases: {bundle}");
+    }
+
+    #[test]
+    fn a_shelf_entry_carries_the_time_it_was_written() {
+        let clock = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let before = clock();
+        let written = shelf_entry("review", "", "ok").timestamp_unix;
+        assert!((before..=clock()).contains(&written), "{written} is not now ({before})");
+    }
+
     // Against the pure core, so these run on CI without reading a real board. Why: #1714.
 
     fn board_mission(

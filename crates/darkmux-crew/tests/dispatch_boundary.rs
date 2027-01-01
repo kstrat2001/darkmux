@@ -1977,8 +1977,9 @@ fn the_first_lms_sample_is_a_baseline_tagged_by_seat() {
     .unwrap();
     rig.resident(&[("darkmux:model-a", "model-a", 32000), ("darkmux:util-m", "util-m", 16384), ("users-own", "users-own", 4096)]);
     rig.container(ONE_TURN, ENVELOPE, "", 0);
-    rig.fake("run-script", "sleep 1\n");
+    let watcher = rig.hold_open_until(|flows| lms_events(flows).len() >= 3);
     let (res, _) = run(&rig, rig.opts());
+    watcher.join().unwrap();
     res.unwrap();
     assert_eq!(
         telemetry_lms(&rig),
@@ -2242,8 +2243,9 @@ fn a_dispatch_emits_the_machine_curve_only_when_no_one_else_holds_the_sampler_lo
     assert!(!rig.actions().contains(&"machine.telemetry".to_string()), "{:?}", rig.actions());
     // The same dispatch with the lock free is the machine's sampler.
     fs::remove_file(&lock).unwrap();
-    rig.fake("run-script", "sleep 1\n");
+    let watcher = rig.hold_open_until(|flows| flows.iter().any(|r| r["action"] == "machine.telemetry"));
     let (res, _) = run(&rig, rig.opts());
+    watcher.join().unwrap();
     res.unwrap();
     let curve = rig.record("machine.telemetry");
     assert_eq!(curve["source"], "host");

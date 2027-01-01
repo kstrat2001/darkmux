@@ -514,9 +514,14 @@ jobs:
           # root `darkmux` package (#2499); cargo-mutants' baseline narrows to
           # the packages this invocation's mutants touch.
           #
-          # `--timeout 300`: bounds the baseline test phase and every
-          # mutant's test phase (#2499). Build time is not bounded by it;
-          # sharding by count is what keeps a shard inside its budget.
+          # `--minimum-test-timeout 300 --timeout-multiplier 0`: 300 s for every
+          # mutant's test phase (#2499), and none for the baseline's, which
+          # `--timeout 300` also bounded (#3710). A mutant runs its own
+          # package's tests (about 2 minutes at most); the baseline runs every
+          # package the shard touches, 260 s and more for a wide one. A test
+          # that hangs in the baseline is killed by the `mutants` profile and
+          # fails it. Build time is not bounded by either; sharding by count is
+          # what keeps a shard inside its budget.
           #
           # `--shard i/N` with N from the plan, over the plan's own diff and
           # exclusions, so the shards partition exactly the list the plan
@@ -539,7 +544,8 @@ jobs:
           export CARGO_INCREMENTAL=1 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
           bash scripts/ci-mutants-contain.sh join
           set +e
-          cargo mutants --workspace --in-diff plan/pr.diff --shard "${{ matrix.shard }}/$SHARD_COUNT" -j 4 --timeout 300 \
+          cargo mutants --workspace --in-diff plan/pr.diff --shard "${{ matrix.shard }}/$SHARD_COUNT" -j 4 \
+            --minimum-test-timeout 300 --timeout-multiplier 0 \
             --copy-vcs true --test-tool nextest \
             --cargo-test-arg="--config-file=$GITHUB_WORKSPACE/.config/nextest.toml" --cargo-test-arg=--profile=mutants --cargo-test-arg=--no-tests=pass \
             --output mutants-out "${EXCLUDES[@]}"

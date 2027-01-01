@@ -1754,6 +1754,15 @@ mod tests {
         assert!(line.contains("endpoints.\"api.x.ai-2\"") && line.contains("\"endpoint\": \"api.x.ai-2\""), "{line}");
     }
 
+    #[test]
+    fn a_suggested_id_counts_past_every_id_in_use() {
+        let doc = serde_json::json!({
+            "profiles": {"p": {"models": [{"id": "a", "endpoint": {"url": "https://api.x.ai/v1"}}]}},
+            "endpoints": {"api.x.ai": {}, "api.x.ai-2": {}, "api.x.ai-3": {}}
+        });
+        assert_eq!(crate::ProfileRegistry::inline_endpoint_rewrites(&doc)[0].suggested_id, "api.x.ai-4");
+    }
+
     fn ep(json: &str) -> ModelEndpoint {
         serde_json::from_str(json).unwrap()
     }

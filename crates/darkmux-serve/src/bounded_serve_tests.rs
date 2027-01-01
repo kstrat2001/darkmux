@@ -974,33 +974,67 @@ fn the_viewer_and_the_client_listener_keep_a_share_no_container_can_take() {
     }
 }
 
-fn served_of(addr: SocketAddr, n: usize, gap: Duration) -> usize {
-    let mut served = 0;
-    for _ in 0..n {
-        if let Ok(mut s) = std::net::TcpStream::connect(addr) {
-            s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
-            if s.write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n").is_ok()
-                && get_answer(&mut s).starts_with("HTTP/1.1 200")
-            {
-                served += 1;
-            }
-            reset(s);
+/// How each of the operator's `n` requests that got no answer ended, and when; empty when all were served. Why: #3996.
+fn unserved(addr: SocketAddr, n: usize, gap: Duration) -> Vec<String> {
+    let began = std::time::Instant::now();
+    let mut missed = Vec::new();
+    for i in 1..=n {
+        let asked = began.elapsed();
+        if let Err(how) = ask(addr) {
+            missed.push(format!("#{i} asked at {asked:.1?}, ended at {:.1?}: {how}", began.elapsed()));
         }
         std::thread::sleep(gap);
     }
-    served
+    missed
+}
+
+fn ask(addr: SocketAddr) -> Result<(), String> {
+    let mut s = std::net::TcpStream::connect(addr).map_err(|e| format!("connecting: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    let sent = s.write_all(b"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n");
+    let (got, end) = read_answer(&mut s);
+    reset(s);
+    match sent {
+        Err(e) => Err(format!("sending: {e}")),
+        Ok(()) if got.starts_with("HTTP/1.1 200") => Ok(()),
+        Ok(()) => Err(format!("{end}, after {got:?}")),
+    }
 }
 
 fn get_answer(s: &mut std::net::TcpStream) -> String {
+    read_answer(s).0
+}
+
+/// The answer, and what ended the reading.
+fn read_answer(s: &mut std::net::TcpStream) -> (String, String) {
     let mut got = Vec::new();
     let mut b = [0u8; 512];
-    while !String::from_utf8_lossy(&got).ends_with("ok") {
+    let end = loop {
+        if String::from_utf8_lossy(&got).ends_with("ok") {
+            break "answered".to_string();
+        }
         match s.read(&mut b) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break "closed".to_string(),
+            Err(e) => break format!("reading: {e}"),
             Ok(n) => got.extend_from_slice(&b[..n]),
         }
+    };
+    (String::from_utf8_lossy(&got).into_owned(), end)
+}
+
+/// Until the forwarder is named, and then the operator served once: a connection taken before that holds its slot until
+/// it is judged, for as long as this machine takes to read its tables. Why: #3996.
+fn once_judged(container: &Forwarder, addr: SocketAddr) {
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let rounds = crate::local_peer::this_machine();
+    let mut last = Err("the forwarder was never named".to_string());
+    while last.is_err() {
+        assert!(std::time::Instant::now() < until, "the first judgment never ended: {last:?}");
+        std::thread::sleep(Duration::from_millis(20));
+        if rounds.knows_forwarder(container.child.id()) {
+            last = ask(addr);
+        }
     }
-    String::from_utf8_lossy(&got).into_owned()
 }
 
 /// Why: #3666.
@@ -1012,13 +1046,69 @@ fn a_reconnecting_container_never_crowds_the_operator_out_of_the_viewer() {
         ok_app(),
     );
     let open = VIEWER.per_ip - VIEWER.judged_share;
-    let _container = churning_forwarder(addr, open, 64, 4);
-    std::thread::sleep(Duration::from_millis(300));
-    let served = served_of(addr, 10, Duration::from_millis(100));
-    assert_eq!(
-        served, 10,
-        "64 reconnecting threads: the operator served {served} of 10"
+    let container = churning_forwarder(addr, open, 64, 30);
+    once_judged(&container, addr);
+    let missed = unserved(addr, 10, Duration::from_millis(100));
+    assert!(missed.is_empty(), "64 reconnecting threads: {missed:#?}");
+}
+
+/// Why: #3996.
+#[test]
+fn a_connection_that_hangs_up_before_its_judgment_ends_frees_its_slot() {
+    let (judge, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let held_back = crate::local_peer::Rounds::new(
+        Arc::new(move |_| {
+            let _ = gate.lock().unwrap().recv();
+            None
+        }),
+        Arc::new(|| Some(Vec::new())),
+        Duration::from_secs(60),
     );
+    let lim = KeptAliveLimits {
+        label: "test listener",
+        max_conns: 64,
+        per_ip: 8,
+        judged_share: 4,
+        header_read_timeout: Duration::from_secs(60),
+    };
+    let (addr, _stop, _done) = serving_judged(ok_app(), lim, held_back);
+    let _filled: Vec<_> = (0..lim.per_ip - lim.judged_share).map(|_| resetting(addr)).collect();
+    let mut waiting: Vec<_> = (0..lim.judged_share).map(|_| resetting(addr)).collect();
+    let refused = |within| closed_or_reset_at_connect(try_resetting(addr), within);
+    assert!(refused(Duration::from_secs(2)), "every slot is held");
+    waiting.drain(..).for_each(reset);
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while refused(Duration::from_millis(200)) {
+        assert!(std::time::Instant::now() < until, "the slots of the ones that hung up are still held");
+    }
+    drop(judge);
+}
+
+/// Why: #3996.
+#[test]
+#[ignore = "#3996, not built: a new container's connections hold the judged share until the first judgment ends"]
+fn the_operator_is_served_while_a_new_container_waits_for_its_first_judgment() {
+    let slow = crate::local_peer::Rounds::new(
+        Arc::new(|local| {
+            std::thread::sleep(Duration::from_secs(1));
+            darkmux_platform::current().tcp_peers_of(local)
+        }),
+        Arc::new(|| Some(Vec::new())),
+        Duration::from_secs(5),
+    );
+    let lim = KeptAliveLimits {
+        label: "test listener",
+        max_conns: 64,
+        per_ip: 8,
+        judged_share: 4,
+        header_read_timeout: Duration::from_secs(30),
+    };
+    let (addr, _stop, _done) = serving_judged(ok_app(), lim, slow);
+    let _container = churning_forwarder(addr, lim.per_ip - lim.judged_share, 8, 10);
+    std::thread::sleep(Duration::from_millis(200));
+    let missed = unserved(addr, 1, Duration::ZERO);
+    assert!(missed.is_empty(), "{missed:#?}");
 }
 
 /// The client listener's shape: its per-address cap is its whole cap. Why: #3666.
@@ -1049,11 +1139,8 @@ fn a_container_connecting_from_another_address_of_this_machine_shares_the_open_s
         closed, open,
         "from 127.0.0.1 too: the open share is already held"
     );
-    assert_eq!(
-        served_of(addr, 4, Duration::from_millis(50)),
-        4,
-        "the operator is served"
-    );
+    let missed = unserved(addr, 4, Duration::from_millis(50));
+    assert!(missed.is_empty(), "the operator: {missed:#?}");
 }
 
 #[test]
@@ -1121,13 +1208,10 @@ fn a_container_that_connects_and_hangs_up_never_crowds_the_operator_out_of_the_v
         ok_app(),
     );
     let open = VIEWER.per_ip - VIEWER.judged_share;
-    let _container = flicking_forwarder(addr, open, 64, 4);
-    std::thread::sleep(Duration::from_millis(300));
-    let served = served_of(addr, 10, Duration::from_millis(100));
-    assert_eq!(
-        served, 10,
-        "64 threads resetting: the operator served {served} of 10"
-    );
+    let container = flicking_forwarder(addr, open, 64, 30);
+    once_judged(&container, addr);
+    let missed = unserved(addr, 10, Duration::from_millis(100));
+    assert!(missed.is_empty(), "64 threads resetting: {missed:#?}");
 }
 
 /// Why: #3666.

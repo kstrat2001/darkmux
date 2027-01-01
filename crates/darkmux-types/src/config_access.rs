@@ -4463,18 +4463,12 @@ mod tests {
     #[test]
     fn no_accessor_hand_rolls_its_own_boolean_token_set() {
         let source = include_str!("config_access.rs");
-        // Assembled at runtime: a literal here would match itself in the included source.
-        let joined = |tokens: &[&str]| {
-            tokens.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" | ")
-        };
-        for forbidden in [joined(&["1", "true", "yes", "on"]), joined(&["0", "off", "false", "no"])]
-        {
-            let hits: Vec<&str> = source
-                .lines()
-                .filter(|l| l.contains(&forbidden))
-                // `parse_bool_token` itself IS the one vocabulary.
-                .filter(|l| !l.contains("=> Some("))
-                .collect();
+        for tokens in [["1", "true", "yes", "on"], ["0", "false", "no", "off"]] {
+            // Match alternatives in any order. Why: #3142.
+            let arm = |l: &&str| l.matches("\" | \"").count() >= 3 && tokens.iter().all(|t| l.contains(&format!("\"{t}\"")));
+            // `parse_bool_token` itself IS the one vocabulary.
+            let (vocabulary, hits): (Vec<&str>, Vec<&str>) = source.lines().filter(arm).partition(|l| l.contains("=> Some("));
+            assert_eq!(vocabulary.len(), 1, "the scan sees `parse_bool_token`'s own arm: {vocabulary:?}");
             assert!(
                 hits.is_empty(),
                 "config_access.rs must route every boolean env token through \

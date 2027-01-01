@@ -941,14 +941,18 @@ mod tests {
     fn no_production_pinned_computation_bypasses_all_live_leased_models() {
         for (name, src) in [
             ("concurrent_dispatch.rs", include_str!("concurrent_dispatch.rs")),
-            ("dispatch_reconciled.rs", include_str!("dispatch_reconciled.rs")),
+            ("engine_dispatch.rs", include_str!("engine_dispatch.rs")),
+            ("lms_room.rs", include_str!("lms_room.rs")),
         ] {
             let production = src.split("\nmod tests").next().unwrap_or(src);
+            // Why: #3142. A file with no such call no longer computes `pinned`.
+            let mut computed = 0;
             for (line_no, line) in production.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue; // doc/line comments reference the free function by name
                 }
                 if let Some(idx) = line.find("live_leased_models(") {
+                    computed += 1;
                     let prefix = &line[..idx];
                     assert!(
                         prefix.ends_with("all_"),
@@ -960,6 +964,7 @@ mod tests {
                     );
                 }
             }
+            assert!(computed > 0, "{name} computes no `pinned` set: name the file that does now");
         }
     }
 
