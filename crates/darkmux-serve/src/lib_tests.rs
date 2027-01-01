@@ -6130,6 +6130,22 @@
         assert_eq!(resp.next_offset, "{\"a\":1}\n".len() as u64);
     }
 
+    /// Why: #3752.
+    #[test]
+    fn tail_lab_events_passes_a_line_longer_than_one_read_and_waits_for_one_still_being_written() {
+        let tmp = TempDir::new().unwrap();
+        let events = tmp.path().join("funnel-events.jsonl");
+        let long = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_LAB_EVENTS_READ_BYTES + 1024));
+        fs::write(&events, &long).unwrap();
+        assert_eq!(tail_lab_events(tmp.path(), 0).next_offset, 0, "a line with no end yet is not passed");
+
+        fs::write(&events, format!("{long}\n{{\"a\":2}}\n")).unwrap();
+        let passed = tail_lab_events(tmp.path(), 0);
+        assert!(passed.lines.is_empty());
+        assert_eq!(passed.next_offset, long.len() as u64 + 1, "the next line's first byte");
+        assert_eq!(tail_lab_events(tmp.path(), passed.next_offset).lines[0]["a"], 2);
+    }
+
     #[test]
     fn tail_lab_events_reports_finished_once_scores_json_exists() {
         let tmp = TempDir::new().unwrap();

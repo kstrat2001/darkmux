@@ -140,6 +140,30 @@ fn names(view: &FleetView, machines: &[&FleetMachine]) -> String {
     machines.iter().map(|m| view.row_name(m)).collect::<Vec<_>>().join(", ")
 }
 
+/// Where this machine's records go, and the setting that says so. Why: #3782.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RedisTarget {
+    host: String,
+    setting: &'static str,
+}
+
+const REDIS_ENV: &str = "DARKMUX_REDIS_URL";
+const REDIS_HOST: &str = "redis.host";
+
+/// The environment decides over the config, as in [`darkmux_flow::redis_url`]; read without the Keychain password.
+fn this_machines_redis() -> Option<RedisTarget> {
+    let url = std::env::var(REDIS_ENV).ok().filter(|u| !u.trim().is_empty());
+    if let Some(url) = url {
+        let hostport = darkmux_types::url_authority::UrlAuthority::parse(&url).map(|a| a.hostport().to_string());
+        let host = hostport.map_or_else(|| "no host in it".into(), |h| darkmux_fleet::address_host(&h).unwrap_or(h));
+        return Some(RedisTarget { host, setting: REDIS_ENV });
+    }
+    darkmux_types::config_access::redis_enabled()
+        .then(darkmux_types::config_access::redis_host)
+        .flatten()
+        .map(|host| RedisTarget { host, setting: REDIS_HOST })
+}
+
 fn redis_points_at(redis_host: &str, hub_address: &str, resolve: impl Fn(&str) -> Vec<std::net::IpAddr>) -> bool {
     if darkmux_fleet::address_host(hub_address).is_some_and(|h| darkmux_fleet::same_machine(&h, redis_host)) {
         return true;
@@ -150,7 +174,7 @@ fn redis_points_at(redis_host: &str, hub_address: &str, resolve: impl Fn(&str) -
 
 pub(crate) fn fleet_hub_check(
     view: &FleetView,
-    redis_host: Option<&str>,
+    redis: Option<&RedisTarget>,
     resolve: impl Fn(&str) -> Vec<std::net::IpAddr>,
 ) -> Check {
     const NAME: &str = "fleet hub";
@@ -176,14 +200,14 @@ pub(crate) fn fleet_hub_check(
                 Some("On the machine that runs the fleet's Redis: `darkmux config set fleet.mode hub`."),
             )
         }
-        DeclaredHubs::One(hub) => hub_row(view, hub, redis_host, resolve),
+        DeclaredHubs::One(hub) => hub_row(view, hub, redis, resolve),
     }
 }
 
 fn hub_row(
     view: &FleetView,
     hub: &FleetMachine,
-    redis_host: Option<&str>,
+    redis: Option<&RedisTarget>,
     resolve: impl Fn(&str) -> Vec<std::net::IpAddr>,
 ) -> Check {
     const NAME: &str = "fleet hub";
@@ -203,18 +227,22 @@ fn hub_row(
     if hub.is_this_machine {
         return check(NAME, Status::Pass, format!("{hub_name} (this machine) is the hub and hosts the fleet's Redis"), None);
     }
-    let Some(host) = redis_host else {
+    let Some(RedisTarget { host, setting }) = redis else {
         return check(NAME, Status::Pass, format!("{hub_name} is the hub; Redis is off on this machine"), None);
     };
     let points_at_hub = hub.entry.as_ref().is_some_and(|e| redis_points_at(host, &e.address, &resolve));
     if points_at_hub {
-        return check(NAME, Status::Pass, format!("{hub_name} is the hub and this machine's `redis.host` is it"), None);
+        return check(NAME, Status::Pass, format!("{hub_name} is the hub and this machine's `{setting}` is it"), None);
     }
+    let fix = match *setting {
+        REDIS_ENV => "Set the hub's address in `DARKMUX_REDIS_URL` where it is exported, or unset it and use `darkmux config set redis.host <the hub's address>` and `redis.enabled true`; then restart `darkmux serve`.",
+        _ => "Point this machine at the hub's Redis: `darkmux config set redis.host <the hub's address>`.",
+    };
     check(
         NAME,
         Status::Fail,
-        format!("{hub_name} is the hub, but this machine's `redis.host` (`{host}`) is not that machine"),
-        Some("Point this machine at the hub's Redis: `darkmux config set redis.host <the hub's address>`."),
+        format!("{hub_name} is the hub, but this machine's `{setting}` (`{host}`) is not that machine"),
+        Some(fix),
     )
 }
 
@@ -233,11 +261,8 @@ pub(crate) fn fleet_defaults_check(seat: Result<crate::radio_answer::SeatProvena
 /// The doctor crate does not depend on the fleet view: it evaluates, this layer gathers.
 pub(crate) fn doctor_checks() -> Vec<Check> {
     let view = crate::machine_list::local_fleet_view();
-    let redis_host = darkmux_types::config_access::redis_enabled()
-        .then(darkmux_types::config_access::redis_host)
-        .flatten();
     vec![
-        fleet_hub_check(&view, redis_host.as_deref(), darkmux_fleet::resolve_host_addrs),
+        fleet_hub_check(&view, this_machines_redis().as_ref(), darkmux_fleet::resolve_host_addrs),
         fleet_defaults_check(
             crate::radio_answer::answering_seat_provenance(&crate::radio_answer::AnswererOverrides::default()),
             now_ms(),
@@ -421,7 +446,50 @@ mod tests {
                 _ => Vec::new(),
             }
         };
-        fleet_hub_check(view, redis_host, resolve)
+        let redis = redis_host.map(|host| RedisTarget { host: host.into(), setting: REDIS_HOST });
+        fleet_hub_check(view, redis.as_ref(), resolve)
+    }
+
+    /// The variable decides over the config, in both directions. Why: #3782.
+    #[test]
+    #[serial_test::serial]
+    fn the_hub_row_reads_the_redis_the_environment_names() {
+        use darkmux_types::config::{DarkmuxConfig, RedisConfig};
+        let view = fleet(available(DeclaredFleetMode::Hub, true, None));
+        let prev = std::env::var(REDIS_ENV).ok();
+        let row = |env: Option<&str>, config_host: Option<&str>| {
+            unsafe {
+                match env {
+                    Some(v) => std::env::set_var(REDIS_ENV, v),
+                    None => std::env::remove_var(REDIS_ENV),
+                }
+            }
+            let redis = config_host.map(|h| RedisConfig { enabled: Some(true), host: Some(h.into()), ..Default::default() });
+            let _guard = darkmux_types::config_access::set_config_for_test(DarkmuxConfig { redis, ..Default::default() });
+            fleet_hub_check(&view, this_machines_redis().as_ref(), |_| Vec::new())
+        };
+        let hub = "redis://:p%40ss@studio.example.invalid:6379/0";
+        let on_the_hub = row(Some(hub), Some("old.example.invalid"));
+        let elsewhere = row(Some("redis://:s3cret@other.example.invalid:6379"), Some("studio.example.invalid"));
+        let env_only = row(Some("redis://other.example.invalid"), None);
+        let config = row(Some(" "), Some("studio.example.invalid"));
+        let off = row(None, None);
+        unsafe {
+            match prev {
+                Some(v) => std::env::set_var(REDIS_ENV, v),
+                None => std::env::remove_var(REDIS_ENV),
+            }
+        }
+        assert_eq!(on_the_hub.status, Status::Pass, "{}", on_the_hub.message);
+        assert!(on_the_hub.message.contains(REDIS_ENV), "{}", on_the_hub.message);
+        for c in [&elsewhere, &env_only] {
+            assert_eq!(c.status, Status::Fail, "{}", c.message);
+            assert!(c.message.contains("`DARKMUX_REDIS_URL` (`other.example.invalid`)") && !c.message.contains("s3cret"), "{}", c.message);
+            assert!(c.hint.as_deref().unwrap().contains(REDIS_ENV), "{:?}", c.hint);
+        }
+        assert_eq!(config.status, Status::Pass, "{}", config.message);
+        assert!(config.message.contains("`redis.host`"), "{}", config.message);
+        assert!(off.status == Status::Pass && off.message.contains("Redis is off"), "{}", off.message);
     }
 
     #[test]

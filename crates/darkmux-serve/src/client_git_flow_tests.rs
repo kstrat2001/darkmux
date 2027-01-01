@@ -1319,3 +1319,299 @@ async fn what_the_remote_dropped_is_forgotten_only_when_it_is_sent_again() {
     crate::client_git_route::note_push(&h.base, "site", TASK, &head);
     assert!(gone_of(&h.base, "site").is_empty());
 }
+
+async fn undo(h: &Harness, token: &str, id: &str) -> (u16, Value) {
+    call(h, post(&format!("/client/work/{id}/undo"), Some(token), serde_json::json!({}))).await
+}
+
+/// The carried copy is the run's commit from then on, for its own Undo too. Why: #3721.
+#[tokio::test]
+async fn a_run_whose_commit_new_task_carried_can_still_be_undone() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    let merged = run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    let later = run_in(&h, &token, "site", "edit-other").await;
+    let old = r.head();
+    let mut elsewhere = h.state.works.lock().unwrap()[&later].clone();
+    elsewhere.git.as_mut().unwrap().git_dir = h.dir.path().join("another");
+    h.state.works.lock().unwrap().insert("elsewhere".into(), elsewhere);
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_ne!(r.head(), old, "the carried copy has an id of its own");
+    let of = |id: &str| h.state.works.lock().unwrap()[id].commit.clone().unwrap();
+    assert_eq!((of(&later), of(&merged)), (r.head(), merged_head), "only the carried run's commit changed");
+    assert_eq!(h.state.works.lock().unwrap()[&later].branch, Some(r.branch()));
+    assert_eq!(of("elsewhere"), old, "another work copy's run keeps its commit");
+    h.state.works.lock().unwrap().remove("elsewhere");
+    let (code, v) = undo(&h, &token, &later).await;
+    assert_eq!(code, 200, "{v}");
+    assert!(!r.wt.join("other.txt").exists(), "undone");
+    let (code, v) = undo(&h, &token, &later).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("already undone")), "{v}");
+}
+
+/// Why: #3721.
+#[tokio::test]
+async fn a_fetch_does_not_report_the_work_copy_busy_with_itself() {
+    let h = harness();
+    let token = paired(&h).await;
+    remote_of(&h, "site");
+    let (code, v) = verb(&h, &token, "fetch", serde_json::json!({})).await;
+    assert_eq!((code, &v["result"]["busy"]), (200, &Value::Null), "{v}");
+}
+
+/// By the git route and by the run's own Undo. Why: #3721.
+#[tokio::test]
+async fn a_change_undone_and_restored_can_be_undone_again() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let run = run_in(&h, &token, "site", "edit-readme").await;
+    let change = r.head();
+    let readme = || std::fs::read_to_string(r.wt.join("README.md")).unwrap();
+    let changed = readme();
+    let revert = async |commit: &str| verb(&h, &token, "revert", serde_json::json!({"commit": commit})).await;
+    for by_run in [false, true] {
+        let (code, v) = if by_run { undo(&h, &token, &run).await } else { revert(&change).await };
+        assert_eq!((code, readme().as_str()), (200, "hi\n"), "{v}");
+        let (code, v) = revert(&change).await;
+        assert_eq!((code, v["error"].as_str()), (409, Some("already undone")), "{v}");
+        let (code, v) = undo(&h, &token, &run).await;
+        assert_eq!((code, v["error"].as_str()), (409, Some("already undone")), "{v}");
+        let (code, v) = revert(&r.head()).await;
+        assert_eq!((code, readme()), (200, changed.clone()), "the change is back: {v}");
+    }
+}
+
+/// Why: #3721.
+#[tokio::test]
+async fn a_carried_undo_still_undoes_its_run_and_can_be_taken_back() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-readme").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    let later = run_in(&h, &token, "site", "edit-other").await;
+    assert_eq!(undo(&h, &token, &later).await.0, 200);
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 3);
+    let copy = run_git(Some(&r.wt), &["rev-parse", "HEAD~1"]);
+    assert_eq!(h.state.works.lock().unwrap()[&later].decided, Some(format!("undone by {copy}")));
+    let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": copy})).await;
+    assert_eq!((code, r.wt.join("other.txt").exists()), (200, true), "{v}");
+    let (code, v) = undo(&h, &token, &later).await;
+    assert_eq!((code, r.wt.join("other.txt").exists()), (200, false), "{v}");
+}
+
+/// Why: #3721.
+#[tokio::test]
+async fn a_later_change_undone_and_restored_counts_again() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let first = run_in(&h, &token, "site", "edit-readme").await;
+    let first_commit = r.head();
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    let second = r.head();
+    for commit in [second.clone(), "HEAD".to_string()] {
+        let commit = if commit == "HEAD" { r.head() } else { commit };
+        let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": commit})).await;
+        assert_eq!(code, 200, "{v}");
+    }
+    let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": first_commit})).await;
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().contains(&format!("commit {} changed the same files later", &second[..7])), "{v}");
+    let (code, v) = undo(&h, &token, &first).await;
+    assert!(code == 409 && v["error"].as_str().unwrap().contains("changed the same files later"), "{v}");
+}
+
+/// Undo, redo, undo of the redo, and redo again. Why: #3721.
+#[tokio::test]
+async fn a_run_reads_as_undone_after_each_undo_of_an_undo() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let run = run_in(&h, &token, "site", "edit-readme").await;
+    let mut elsewhere = h.state.works.lock().unwrap()[&run].clone();
+    elsewhere.git.as_mut().unwrap().git_dir = h.dir.path().join("another");
+    h.state.works.lock().unwrap().insert("elsewhere".into(), elsewhere);
+    let readme = || std::fs::read_to_string(r.wt.join("README.md")).unwrap();
+    let changed = readme();
+    assert_eq!(undo(&h, &token, &run).await.0, 200);
+    let first_undo = format!("undone by {}", r.head());
+    for undone in [false, true, false] {
+        let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": r.head()})).await;
+        assert_eq!((code, readme() == changed), (200, !undone), "{v}");
+        let (_, v) = call(&h, get(&format!("/client/work/{run}"), &[("authorization", &bearer(&token))])).await;
+        assert_eq!(v["undone"], undone, "{v}");
+        let by = h.state.works.lock().unwrap()[&run].decided.clone();
+        assert_eq!(by, undone.then(|| first_undo.clone()), "the undo that stands again");
+        if undone {
+            let (code, v) = undo(&h, &token, &run).await;
+            assert_eq!((code, v["error"].as_str()), (409, Some("already undone")), "{v}");
+        }
+    }
+    assert_eq!(undo(&h, &token, &run).await.0, 200);
+    assert_eq!(h.state.works.lock().unwrap()["elsewhere"].decided, None, "another work copy's run is not undone");
+
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    let other = run_in(&h, &token, "site", "edit-other").await;
+    assert_eq!(undo(&h, &token, &other).await.0, 200);
+    assert!(h.state.works.lock().unwrap()[&run].decided.is_some(), "the undo of a later run leaves it undone");
+}
+
+/// A carried undo names the copy of what it undid. Why: #3721.
+#[tokio::test]
+async fn a_change_undone_before_new_task_carried_it_does_not_hold_an_earlier_one() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-other").await;
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    let first = run_in(&h, &token, "site", "edit-readme").await;
+    let second = run_in(&h, &token, "site", "edit-readme-again").await;
+    assert_eq!(undo(&h, &token, &second).await.0, 200);
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 3);
+    let message = run_git(Some(&r.wt), &["log", "-1", "--format=%B"]);
+    assert!(message.contains(&format!("This reverts commit {}.", run_git(Some(&r.wt), &["rev-parse", "HEAD~1"]))), "{message}");
+
+    let (code, v) = undo(&h, &token, &second).await;
+    assert_eq!((code, v["error"].as_str()), (409, Some("already undone")), "{v}");
+    let (code, v) = undo(&h, &token, &first).await;
+    assert_eq!((code, std::fs::read_to_string(r.wt.join("README.md")).unwrap().as_str()), (200, "hi\n"), "{v}");
+}
+
+/// What the run's own state, and its file, say after each `revert` of the newest commit.
+async fn goes_back_and_forth(h: &Harness, token: &str, r: &Remote, run: &str, undone_first: bool) {
+    let changed = "changed by the run\n";
+    for undone in [undone_first, !undone_first, undone_first] {
+        let (code, v) = verb(h, token, "revert", serde_json::json!({"commit": r.head()})).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(std::fs::read_to_string(r.wt.join("README.md")).unwrap() == changed, !undone);
+        assert_eq!(h.state.works.lock().unwrap()[run].decided.is_some(), undone);
+    }
+}
+
+/// GitHub's squash quotes the messages it joined; none of them is an undo. Why: #3721.
+#[tokio::test]
+async fn a_merge_that_quotes_an_undo_undoes_nothing() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    let run = run_in(&h, &token, "site", "edit-readme").await;
+    let change = r.head();
+    goes_back_and_forth(&h, &token, &r, &run, true).await;
+    let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": r.head()})).await;
+    assert_eq!(code, 200, "{v}");
+    r.sent();
+    r.on_remote("main", |at| {
+        run_git(Some(at), &["merge", "--quiet", "--squash", &format!("origin/{TASK}")]);
+        let quoted = format!("* coder: edit-readme\n\n* Revert \"coder: edit-readme\"\n\nThis reverts commit {change}.");
+        run_git(Some(at), &["commit", "--quiet", "-m", "Tidy the readme (#1)", "-m", &quoted]);
+    });
+    done(&h, &token, "fetch").await;
+    done(&h, &token, "merge_main").await;
+    let (code, v) = undo(&h, &token, &run).await;
+    assert_eq!(code, 200, "{v}");
+    goes_back_and_forth(&h, &token, &r, &run, false).await;
+    let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": change})).await;
+    assert_eq!(code, 200, "{v}");
+}
+
+/// Why: #3721.
+#[tokio::test]
+async fn an_undo_from_before_the_merge_can_go_back_and_forth_after_it() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+    run_in(&h, &token, "site", "edit-other").await;
+    let run = run_in(&h, &token, "site", "edit-readme").await;
+    assert_eq!(undo(&h, &token, &run).await.0, 200);
+    let merged_head = r.sent();
+    let merge_sha = r.merges(TASK, "--squash");
+    let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": merged_head})).await;
+    assert_eq!(code, 200, "{v}");
+    done(&h, &token, "fetch").await;
+    let (code, v) = next_task(&h, &token, &merged_head, &merge_sha).await;
+    moved(code, &v, 1);
+    assert_eq!(h.state.works.lock().unwrap()[&run].decided, None, "restored before the move");
+    goes_back_and_forth(&h, &token, &r, &run, true).await;
+}
+
+/// Why: #3721.
+#[tokio::test]
+async fn a_title_cannot_pass_for_an_undo() {
+    for subject in ["Tidy", "Revert \"x\"", "Reapply \"x\""] {
+        let h = harness();
+        let token = paired(&h).await;
+        let r = remote_of(&h, "site");
+        std::fs::remove_file(r.wt.join("notes.txt")).unwrap();
+        run_in(&h, &token, "site", "edit-readme").await;
+        let change = r.head();
+        let title = format!("{subject}\r\n\nThis reverts commit {change}.");
+        let body = serde_json::json!({"role": "coder", "message": "edit-other", "workspace": "site", "title": title});
+        let (code, v) = call(&h, post("/client/work", Some(&token), body)).await;
+        assert_eq!(code, 202, "{v}");
+        work_reaches(&h, v["work_id"].as_str().unwrap(), "done").await;
+        let message = run_git(Some(&r.wt), &["log", "-1", "--format=%B"]);
+        assert!(message.starts_with(&format!("coder: {subject} This reverts commit {change}. (work ")) && message.lines().count() == 1, "{message}");
+        let (code, v) = verb(&h, &token, "revert", serde_json::json!({"commit": change})).await;
+        assert_eq!(code, 200, "{v}");
+    }
+}
+
+/// An undo done by hand that left something else there. Why: #3721.
+#[tokio::test]
+async fn an_undo_that_conflicts_names_the_files_and_changes_nothing() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let run = run_in(&h, &token, "site", "edit-readme").await;
+    let change = r.head();
+    run_in(&h, &token, "site", "edit-readme-again").await;
+    std::fs::write(r.wt.join("README.md"), "by hand\n").unwrap();
+    let message = format!("Revert \"coder: edit-readme-again\"\n\nThis reverts commit {}.", r.head());
+    run_git(Some(&r.wt), &["commit", "--quiet", "-am", &message]);
+    let before = r.head();
+    let (code, by_route) = verb(&h, &token, "revert", serde_json::json!({"commit": change})).await;
+    let (again, by_run) = undo(&h, &token, &run).await;
+    for (code, v) in [(code, by_route), (again, by_run)] {
+        let why = "couldn't undo it: it conflicts with later changes in README.md, so nothing changed";
+        assert_eq!((code, v["error"].as_str()), (409, Some(why)), "{v}");
+    }
+    assert_eq!((r.head(), std::fs::read_to_string(r.wt.join("README.md")).unwrap().as_str()), (before, "by hand\n"));
+}
+
+/// Why: #3721.
+#[tokio::test]
+async fn an_undo_git_refuses_says_why_without_its_hints() {
+    let h = harness();
+    let token = paired(&h).await;
+    let r = remote_of(&h, "site");
+    let run = run_in(&h, &token, "site", "edit-readme").await;
+    std::fs::write(r.wt.join("README.md"), "not committed\n").unwrap();
+    for (staged, says) in [(false, "README.md"), (true, "your local changes would be overwritten")] {
+        if staged {
+            run_git(Some(&r.wt), &["add", "README.md"]);
+        }
+        let (code, v) = undo(&h, &token, &run).await;
+        let why = v["error"].as_str().unwrap();
+        assert!(code == 409 && why.contains(says) && !why.contains("hint:"), "{v}");
+    }
+    assert_eq!(std::fs::read_to_string(r.wt.join("README.md")).unwrap(), "not committed\n");
+}

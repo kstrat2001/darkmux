@@ -158,7 +158,19 @@ frame:
   incomplete bytes to a `<day>.jsonl.torn-<ts>` sidecar beside the day file and
   continues the chain from the last complete line; `flow integrity-check` and
   `darkmux doctor` name the sidecar. Anyone with write access can produce the
-  same file shape, so a sidecar is a signal to look, not a finding.
+  same file shape, so a sidecar is a signal to look, not a finding. Where
+  nothing was written to that day file since, the incomplete line is still in
+  it: `flow integrity-check` names it as a torn last line, not a break, and
+  verifies the lines before it. That covers only a line with no newline after it
+  that starts as darkmux writes one and links to the record before it, as far as
+  its `prev_hash` is still readable; a payload with no `prev_hash` before it is
+  a break. A last record that is complete but
+  edited, a half line with anything after it, and text darkmux never writes are
+  breaks. **An edit to the last record is undetectable once its end is cut off
+  too**, if only by one byte: the hash covers the whole record, so what is left
+  of it cannot be checked. Cut before its `prev_hash`, it also hides records
+  removed just before it, as a plain cut of the end does. A torn last line is
+  therefore a signal to look, not proof of a crash.
 
   A day file whose chain **starts over** is flagged, not passed: one cut to a
   header-shaped prefix (its bytes go to a `<day>.jsonl.torn-restart-<ts>`
@@ -206,7 +218,8 @@ frame:
   format — is reported as a break at line 1 (exit 2, a `darkmux doctor`
   failure), never as verified
   ([#1775](https://github.com/kstrat2001/darkmux/issues/1775)). Archive such
-  a file so a fresh chain can start.
+  a file so a fresh chain can start. A day file that cannot be read is reported
+  the same way (exit 2), and the other files are still checked.
 
   Treat all of this as a supporting detective control composed with disk
   encryption and filesystem permissions, not as a standalone guarantee against

@@ -238,6 +238,8 @@ The [always-on hub guide](https://darkmux.com/guide/always-on-hub.html#viewer) s
 - `flow status` withholds the sinks' directories and the hooks' targets.
 - The panel says so in one plain line below the output.
 
+The other reads hide the directories this machine is configured or started with (`--lab-dir`, for example) where they lie outside a home directory. A path that no setting names, such as a checkout on an external volume, is shown as the record has it.
+
 **With `serve.read_auth` on,** any read that is not from the machine itself needs the bearer token. A request counts as the machine itself only when all of these hold:
 
 - It arrives over loopback, from a process of your own user that is not in a darkmux sandbox and is not a container engine's forwarder.

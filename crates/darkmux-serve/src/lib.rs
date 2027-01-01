@@ -217,6 +217,7 @@ pub(crate) fn build_router_full(
     live_ingest: Option<Arc<live_hub::IngestState>>,
     fleet: fleet_view::FleetContext,
 ) -> Router {
+    lab_dir.as_deref().inspect(|dir| redaction::withhold_served_dir(dir));
     let state = AppState {
         flows_dir,
         sse_slots: sse_slots::SseSlots::new(),
@@ -2063,7 +2064,8 @@ fn tail_lab_events(dir: &StdPath, offset: u64) -> wire::LabRunEventsResponse {
     buf.truncate(n);
 
     let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
-        return empty(offset);
+        let past = (n == MAX_LAB_EVENTS_READ_BYTES).then(|| bytes_through_newline(file)).flatten();
+        return empty(past.map_or(offset, |more| offset + n as u64 + more));
     };
     let consumed = &buf[..=last_nl];
     let mut lines = Vec::new();
@@ -2076,6 +2078,19 @@ fn tail_lab_events(dir: &StdPath, offset: u64) -> wire::LabRunEventsResponse {
         }
     }
     wire::LabRunEventsResponse { lines, next_offset: offset + last_nl as u64 + 1, finished }
+}
+
+/// A line no one read can hold is passed once it has an end, in fixed memory. Why: #3752.
+fn bytes_through_newline(mut file: std::fs::File) -> Option<u64> {
+    use std::io::Read;
+    let (mut buf, mut passed) = (vec![0u8; 64 * 1024], 0);
+    loop {
+        let n = file.read(&mut buf).ok().filter(|n| *n > 0)?;
+        if let Some(at) = buf[..n].iter().position(|&b| b == b'\n') {
+            return Some(passed + at as u64 + 1);
+        }
+        passed += n as u64;
+    }
 }
 
 /// Its consumer is `darkmux machine status <id>`'s peer read; the viewer never fetches it. Why: #1426.

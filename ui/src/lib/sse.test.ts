@@ -146,6 +146,53 @@ describe("startFlowTail", () => {
     }
   });
 
+  // A throttled tab, or a headless Chrome that draws nothing, says "visible" and runs no frame.
+  it("a visible tab that draws no frame still writes its records, each once", () => {
+    vi.useFakeTimers();
+    try {
+      const queryClient = new QueryClient();
+      const queryKey = ["flow", "2026-08-09", "tail"];
+      const writes = vi.spyOn(queryClient, "setQueryData");
+      const handle = startFlowTail(queryClient, queryKey, "2026-08-09", (url) => new MockEventSource(url) as unknown as EventSource);
+      const frames: FrameRequestCallback[] = [];
+      vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
+      const emit = (sec: number) =>
+        MockEventSource.instances[0].emit(JSON.stringify({ action: "dispatch.start", ts: `2026-08-09T00:00:0${sec}Z`, session_id: "s1" }));
+      const held = () => (queryClient.getQueryData(queryKey) as unknown[] | undefined)?.length;
+      emit(0);
+      vi.advanceTimersByTime(1_000);
+      expect(held()).toBe(1);
+      // The frame drawn late finds nothing left to write.
+      frames[0](0);
+      expect(writes).toHaveBeenCalledTimes(1);
+      emit(1);
+      vi.advanceTimersByTime(1_000);
+      expect(held()).toBe(2);
+      handle.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a frame that comes first leaves the timer nothing to write", () => {
+    vi.useFakeTimers();
+    try {
+      const queryClient = new QueryClient();
+      const writes = vi.spyOn(queryClient, "setQueryData");
+      const handle = startFlowTail(queryClient, ["t"], "2026-08-09", (url) => new MockEventSource(url) as unknown as EventSource);
+      const clearTimer = vi.spyOn(globalThis, "clearTimeout");
+      MockEventSource.instances[0].emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T00:00:00Z", session_id: "s1" }));
+      vi.advanceTimersToNextFrame();
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(clearTimer).toHaveBeenCalled();
+      vi.advanceTimersByTime(5_000);
+      expect(writes).toHaveBeenCalledTimes(1);
+      handle.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a tab going hidden writes what was waiting for a frame at once", () => {
     vi.useFakeTimers();
     try {

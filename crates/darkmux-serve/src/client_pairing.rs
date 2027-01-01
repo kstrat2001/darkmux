@@ -1290,13 +1290,7 @@ pub fn unpaired_tick(state: &ClientServerState) -> Vec<String> {
     };
     let paired: std::collections::HashSet<String> = store.clients.into_iter().map(|c| c.id).collect();
     let mut lines = cancel_unpaired_work(&state.works, &paired);
-    let Ok(base) = (state.worktrees_base)() else {
-        return lines;
-    };
-    let unpaired = |workspace: &str| {
-        crate::client_workspace::owner_of(&base, workspace).is_some_and(|owner| !paired.contains(&owner))
-    };
-    for name in state.previews.stop_live(unpaired) {
+    for name in state.previews.stop_unpaired(&paired) {
         lines.push(preview_log_line(&name, "revoked", "stopped: its app is no longer paired"));
     }
     lines
@@ -3934,7 +3928,7 @@ fn start_preview(state: &ClientServerState, client: &ApprovedClient, name: &str,
     // A clean start reinstalls in the work copy, so it takes the copy's lock at once. Why: #3681.
     let holds = held_in_use(state, name).and_then(|held| Ok((held, if clean { copy_for_clean(state, name, &dir)? } else { copy_when_due(state, &dir) })));
     match holds {
-        Ok(holds) => start_preview_held(state, name, (kind, &dir, &source), clean, holds),
+        Ok(holds) => start_preview_held(state, (name, &client.id), (kind, &dir, &source), clean, holds),
         Err(r) => *r,
     }
 }
@@ -3959,13 +3953,16 @@ fn copy_when_due(state: &ClientServerState, dir: &Path) -> CopyLock {
 
 fn start_preview_held(
     state: &ClientServerState,
-    name: &str,
+    (name, by): (&str, &str),
     (kind, dir, source): (darkmux_sandbox::BackendKind, &Path, &crate::client_preview::RecipeSource),
     clean: bool,
     (held, copy): (crate::client_workspace::NameHold, CopyLock),
 ) -> Response {
-    let started = if clean { state.previews.clean(name, dir, source) } else { Ok(()) }
-        .and_then(|()| state.previews.start_holding(kind, name, dir, source, (held, copy)));
+    let asked_before = if clean { state.previews.clean(name, dir, source) } else { Ok(Default::default()) };
+    let started = asked_before.and_then(|mut asked| {
+        asked.insert(by.to_string());
+        state.previews.start_holding(kind, (name, &asked), dir, source, (held, copy))
+    });
     match started {
         Ok((v, true)) => Json(v).into_response(),
         Ok((v, false)) => (StatusCode::ACCEPTED, Json(v)).into_response(),
@@ -5412,7 +5409,9 @@ pub(crate) fn commit_run(
     let mut add = vec!["--literal-pathspecs", "add", "-A", "--"];
     add.extend(paths.iter().copied());
     git_quiet(wd, &add)?;
-    let mut commit = vec!["--literal-pathspecs", "commit", "--quiet", "-m", message, "--"];
+    // One line: a title or a file name never writes a message's body. Why: #3721.
+    let message = crate::client_edit::normalize(message);
+    let mut commit = vec!["--literal-pathspecs", "commit", "--quiet", "-m", &message, "--"];
     commit.extend(paths.iter().copied());
     git_quiet(wd, &commit)?;
     let sha = git_line(wd, &["rev-parse", "HEAD"]).ok_or("reading the new commit failed")?;
@@ -5502,66 +5501,17 @@ fn undo_run(st: &ClientServerState, headers: &HeaderMap, work_id: &str) -> Respo
             format!("{by} changed the same files later; undo that first"),
         );
     }
-    if let Err(e) = git_quiet(&wd, &["revert", "--no-edit", &commit]) {
-        let _ = git_quiet(&wd, &["revert", "--abort"]);
-        return err(StatusCode::CONFLICT, ClientCode::Conflict, format!("couldn't undo it: {e}"));
+    match crate::client_git_route::revert_commit(st, &wd, &commit) {
+        Ok(revert) => Json(UndoReply { revert: short(&revert), files: w.files }).into_response(),
+        Err(r) => *r,
     }
-    let revert = git_line(&wd, &["rev-parse", "HEAD"]).unwrap_or_default();
-    if let Some(e) = st.works.lock().unwrap().get_mut(work_id) {
-        e.decided = Some(format!("undone by {revert}"));
-    }
-    Json(UndoReply {
-        revert: short(&revert),
-        files: w.files,
-    })
-    .into_response()
 }
 
 fn changed_later(st: &ClientServerState, wd: &WorkCopy, commit: &str, files: &[String]) -> Option<String> {
-    let mut log = vec![
-        "--literal-pathspecs".to_string(),
-        "log".to_string(),
-        "--format=%H".to_string(),
-        format!("{commit}..HEAD"),
-        "--".to_string(),
-    ];
-    log.extend(files.iter().cloned());
-    let later = git(
-        wd,
-        None,
-        &log.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
-    .map(|o| {
-        String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    // A later run that was itself undone leaves the files as they were. Why: #3916.
-    let settled: std::collections::HashSet<String> = st
-        .works
-        .lock()
-        .unwrap()
-        .values()
-        .filter_map(|e| {
-            Some((
-                e.commit.clone()?,
-                e.decided.as_ref()?.strip_prefix("undone by ")?.to_string(),
-            ))
-        })
-        .flat_map(|(c, r)| [c, r])
-        .collect();
-    let sha = later.into_iter().rfind(|sha| !settled.contains(sha))?;
-    let by = st
-        .works
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|(_, e)| e.commit.as_deref() == Some(sha.as_str()))
-        .map(|(id, _)| format!("run {id}"))
-        .unwrap_or_else(|| format!("commit {}", short(&sha)));
-    Some(by)
+    let sha = crate::client_git_route::changed_later(wd, commit, files)?;
+    let works = st.works.lock().unwrap();
+    let run = works.iter().find(|(_, e)| e.commit.as_deref() == Some(sha.as_str()));
+    Some(run.map_or_else(|| format!("commit {}", short(&sha)), |(id, _)| format!("run {id}")))
 }
 
 pub(crate) async fn keep_handler(
@@ -5803,10 +5753,6 @@ fn signal_name(n: i32) -> Option<&'static str> {
 
 pub const MAX_DIFF_BYTES: usize = 32 * 1024;
 pub const DIFF_TRUNCATED_MARKER: &str = "\n[diff truncated at 32 KiB]\n";
-
-fn git(wd: &WorkCopy, index: Option<&Path>, args: &[&str]) -> Option<std::process::Output> {
-    crate::client_git::run(wd, index, args)
-}
 
 /// A throwaway index, so the work copy's own index, branch and files are never touched. Why: #3236.
 pub(crate) fn snapshot_tree(wd: &WorkCopy) -> Result<Snapshot, String> {
