@@ -128,6 +128,9 @@ pub struct RunIsolation {
     /// (#3861) Written only when true: no test command and no suite of this run started, so its tests used no build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tests_never_started: bool,
+    /// (#3312) What the model's sandbox reached: `model-endpoint` or `open`. Absent when the model had no sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     /// (#3831) Kept, so an older darkmux rewriting the manifest never drops a newer field.
     #[serde(flatten)]
     pub extras: Map<String, Value>,
@@ -575,7 +578,7 @@ mod tests {
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), tests_never_started: false, sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), tests_never_started: false, network: None, sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();

@@ -34,7 +34,7 @@ impl DockerBackend {
 
     fn args(verb: &str, policy: &SandboxPolicy) -> Vec<String> {
         let mut args = strings(&[verb, "--rm", "--init", "--name", &policy.name]);
-        if policy.network == Network::None {
+        if policy.network != Network::Default {
             args.extend(strings(&["--network", "none"]));
         }
         args.extend(policy.host_alias.as_ref().map(|name| format!("--add-host={name}:host-gateway")));

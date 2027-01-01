@@ -993,6 +993,7 @@ impl StepKind for DispatchUnitStepKind {
             let started = std::time::Instant::now();
             let opts = DispatchOpts {
                 declared_runtimes: Default::default(),
+                model_endpoint_only: false,
                 workdir_git_writable: false,
                 // For the findings only: `record_context` rides every flow record of the dispatch. Why: #2265.
                 finding_sites: Some(ctx.sites.clone()),

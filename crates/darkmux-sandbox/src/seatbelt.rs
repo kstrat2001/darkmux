@@ -336,15 +336,7 @@ impl SeatbeltBackend {
         match policy.network {
             // `localhost` binds match every local address, so no bind is held to the loopback: #3559.
             // No unix socket but the resolver's, never the Docker daemon's: #3553.
-            Network::Default => {
-                p.push_str("(allow network*)\n(deny network-bind)\n");
-                p.push_str(&Self::bind_rule(&policy.ports));
-                p.push_str(concat!(
-                    "(deny network-outbound (remote unix-socket))\n",
-                    "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
-                ));
-                p.push_str(&Self::host_services_rule(policy, listening));
-            }
+            Network::Default | Network::ThisHost => p.push_str(&Self::network_rules(policy, listening)),
             // The host's loopback runs its databases and model servers: #3553.
             Network::None => {}
         }
@@ -353,6 +345,26 @@ impl SeatbeltBackend {
             p.push_str(&Self::local_server_rules(dir));
         }
         p
+    }
+
+    fn network_rules(policy: &SandboxPolicy, listening: impl FnOnce() -> Option<Vec<u16>>) -> String {
+        format!(
+            "(allow network*)\n(deny network-bind)\n{}{}{}",
+            Self::bind_rule(&policy.ports),
+            Self::outbound_rule(policy.network),
+            Self::host_services_rule(policy, listening),
+        )
+    }
+
+    /// (#3312) The resolver's socket is the way off this machine by name, so only the default network has it.
+    fn outbound_rule(network: Network) -> &'static str {
+        if network == Network::ThisHost {
+            return "(deny network-outbound)\n(allow network-outbound (remote ip4 \"localhost:*\") (remote ip6 \"localhost:*\"))\n";
+        }
+        concat!(
+            "(deny network-outbound (remote unix-socket))\n",
+            "(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n",
+        )
     }
 
     /// Why: #3864.
@@ -1725,7 +1737,7 @@ mod tests {
     }
 
     /// Lines the probe script printed per probe that connected, in the sandbox and in the control outside it.
-    fn reached(ports: Vec<u16>, host_services: Vec<u16>, own: u16, probes: &[Probe]) -> (Vec<String>, Vec<String>) {
+    fn reached(network: Network, ports: Vec<u16>, host_services: Vec<u16>, own: u16, probes: &[Probe]) -> (Vec<String>, Vec<String>) {
         let root = tempfile::TempDir::new().unwrap();
         let prev = std::env::var_os(STATE_DIR_ENV);
         unsafe { std::env::set_var(STATE_DIR_ENV, root.path()) };
@@ -1735,7 +1747,7 @@ mod tests {
             script.push_str(&format!("/usr/bin/nc -z -G 1 '{at}' {port} 2>/dev/null && echo '{said}'\n"));
         }
         script.push_str("kill %1 2>/dev/null; true\n");
-        let mut p = policy(Vec::new(), Network::Default);
+        let mut p = policy(Vec::new(), network);
         p.name = format!("darkmux-loopback-test-{}-{own}", std::process::id());
         p.ports = ports;
         p.host_services = host_services;
@@ -1818,8 +1830,49 @@ mod tests {
             return;
         }
         let (_held, given, probes) = host_listeners();
-        let (sandboxed, control) = reached(Vec::new(), vec![given], a_free_port(), &probes);
-        assert_only_own_and_given(&sandboxed, &control);
+        for network in [Network::Default, Network::ThisHost] {
+            let (sandboxed, control) = reached(network, Vec::new(), vec![given], a_free_port(), &probes);
+            assert_only_own_and_given(&sandboxed, &control);
+        }
+    }
+
+    /// TEST-NET-1 and the documentation prefix answer nobody, so a refusal is the sandbox's own. Why: #3312.
+    #[test]
+    #[serial_test::serial]
+    fn this_host_only_reaches_no_other_machine_and_looks_up_no_name() {
+        if !SeatbeltBackend::available() {
+            return;
+        }
+        let script = "/usr/bin/perl -MSocket=:all -MErrno -MIO::Handle -e '\
+            for ([tcp4 => PF_INET, SOCK_STREAM, pack_sockaddr_in(443, inet_pton(PF_INET, \"192.0.2.1\"))], \
+                 [udp4 => PF_INET, SOCK_DGRAM, pack_sockaddr_in(53, inet_pton(PF_INET, \"192.0.2.1\"))], \
+                 [tcp6 => PF_INET6, SOCK_STREAM, pack_sockaddr_in6(443, inet_pton(PF_INET6, \"2001:db8::1\"))], \
+                 [mapped => PF_INET6, SOCK_STREAM, pack_sockaddr_in6(443, inet_pton(PF_INET6, \"::ffff:192.0.2.1\"))]) { \
+                my ($said, $family, $kind, $to) = @$_; socket(my $s, $family, $kind, 0) or die; $s->blocking(0); \
+                print \"$said refused\\n\" if !connect($s, $to) && $!{EPERM}; \
+            } \
+            my ($err, @at) = getaddrinfo(\"localhost\", 80, {socktype => SOCK_STREAM}); print \"localhost \", scalar(@at), \"\\n\"; \
+            socket(my $r, PF_UNIX, SOCK_STREAM, 0) or die; print \"resolver\\n\" if connect($r, pack_sockaddr_un(\"/private/var/run/mDNSResponder\"));'";
+        let said = |network| {
+            let root = tempfile::TempDir::new().unwrap();
+            let prev = std::env::var_os(STATE_DIR_ENV);
+            unsafe { std::env::set_var(STATE_DIR_ENV, root.path()) };
+            let mut p = policy(Vec::new(), network);
+            p.name = format!("darkmux-this-host-test-{}", std::process::id());
+            p.entrypoint = Some(SH.into());
+            p.command = vec!["-c".into(), script.into()];
+            let out = SeatbeltBackend.run(&p).0.output().unwrap();
+            unsafe {
+                match prev {
+                    Some(v) => std::env::set_var(STATE_DIR_ENV, v),
+                    None => std::env::remove_var(STATE_DIR_ENV),
+                }
+            }
+            String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(said(Network::ThisHost), ["tcp4 refused", "udp4 refused", "tcp6 refused", "mapped refused", "localhost 2"]);
+        assert!(said(Network::Default).contains(&"resolver".to_string()), "the probe cannot see the resolver's socket");
+        assert!(!said(Network::Default).iter().any(|l| l.ends_with("refused")), "the probe calls everything refused");
     }
 
     /// Why: #3640.
@@ -1831,7 +1884,7 @@ mod tests {
         }
         let (_held, given, probes) = host_listeners();
         let own = a_free_port();
-        let (sandboxed, control) = reached(vec![own], vec![given], own, &probes);
+        let (sandboxed, control) = reached(Network::Default, vec![own], vec![given], own, &probes);
         assert_only_own_and_given(&sandboxed, &control);
     }
 

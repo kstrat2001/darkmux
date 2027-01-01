@@ -11,6 +11,7 @@ mod sandbox_conformance_tests;
 /// (#2361) The one bounded runner every step kind that shells out goes through.
 pub mod bounded_command;
 pub mod brief_refs;
+pub(crate) mod endpoint_relay;
 pub mod engine_dispatch;
 pub(crate) mod lms_room;
 pub mod channel_markup;

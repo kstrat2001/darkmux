@@ -109,7 +109,7 @@ impl LandlockBackend {
         }
         lines.extend(DEVICES.iter().filter(|d| Path::new(d).exists()).map(|d| format!("dev {d}")));
         match policy.network {
-            Network::None => lines.push("net none".to_string()),
+            Network::None | Network::ThisHost => lines.push("net none".to_string()),
             Network::Default => {
                 lines.push("net host".to_string());
                 lines.extend(policy.ports.iter().map(|p| format!("port {p}")));

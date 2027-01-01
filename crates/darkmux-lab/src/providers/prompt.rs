@@ -310,6 +310,7 @@ fn recorded(
         runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
         image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
         default_runtimes: crate::lab::runtimes::undeclared_by_model(&loaded.manifest.workload.runtimes, &d.runtimes),
+        network: crate::providers::coding_task::network_reached(loaded, sandbox.filter(|_| !one_call)),
         ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
     };
     Recorded {
@@ -632,7 +633,7 @@ fn run_dispatch_opts(
     profile_name: &str,
     sandbox: &std::result::Result<darkmux_sandbox::Selection, String>,
 ) -> Result<darkmux_crew::dispatch::DispatchOpts> {
-    Ok(dispatch_opts(
+    let mut opts = dispatch_opts(
         role_id,
         prompt,
         session_id,
@@ -642,7 +643,9 @@ fn run_dispatch_opts(
         crate::providers::lab_inputs(loaded)?,
         loaded.manifest.workload.runtimes.clone(),
         sandbox,
-    ))
+    );
+    opts.model_endpoint_only = loaded.eval_document.is_some();
+    Ok(opts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -659,6 +662,7 @@ fn dispatch_opts(
 ) -> darkmux_crew::dispatch::DispatchOpts {
     darkmux_crew::dispatch::DispatchOpts {
         declared_runtimes: runtimes,
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // The lab benchmarks candidate utility models. Why: #2914.
@@ -1405,6 +1409,10 @@ mod tests {
         let session = SessionId::adhoc(RunId::lab("r3363").unwrap(), "probe-3363", "t");
         let opts = run_dispatch_opts(&loaded, "probe-3363", "hi", &session, registry.to_str(), "p", &Err("no read".into())).unwrap();
         assert_eq!(opts.lab_inputs.as_ref(), Some(&inputs), "the eval's exact role bytes");
+        assert!(!opts.model_endpoint_only, "no eval's own workload");
+        loaded.eval_document = Some(crate::workloads::types::EvalDocument { eval_dir: "eval".into(), workload_path: "eval/workloads/w.json".into(), workload_sha256: String::new(), inputs: Default::default() });
+        let evals = run_dispatch_opts(&loaded, "probe-3363", "hi", &session, registry.to_str(), "p", &Err("no read".into())).unwrap();
+        assert!(evals.model_endpoint_only, "an eval's run (#3312)");
         let carried = darkmux_crew::dispatch::lab_role(opts.lab_inputs.as_ref().unwrap(), "probe-3363").unwrap();
         assert_eq!(carried.id, "probe-3363", "a role darkmux does not compile in, so not the Builtin inputs");
     }
@@ -1445,6 +1453,7 @@ mod tests {
             image_runtimes: Default::default(),
             default_runtimes: Default::default(),
             tests_never_started: false,
+            network: None,
             sandbox: sandbox.map(str::to_string),
             tests: None,
             image_not_used: image_not_used.map(str::to_string),

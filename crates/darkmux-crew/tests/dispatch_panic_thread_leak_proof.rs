@@ -135,6 +135,7 @@ fn dispatch_panic_mid_run_leaves_no_tailer_sampler_watchdog_thread() {
 
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.

@@ -277,8 +277,8 @@ impl LmStudioClient {
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_read(read_timeout)
-            .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .build();
+            .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+        let agent = crate::endpoint_relays::relayed(agent).build();
         Self {
             base_url: base_url.into(),
             agent,
@@ -287,6 +287,11 @@ impl LmStudioClient {
             dialect: None,
             assistant_prefill: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_for_test(&self, url: &str) -> String {
+        self.agent.get(url).call().map_or_else(|e| e.to_string(), |r| r.status_text().to_string())
     }
 
     /// Also marks a remote brain, whose requests rename `max_tokens`: #1187.

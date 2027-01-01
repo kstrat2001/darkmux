@@ -95,6 +95,7 @@ fn load_owned(eval: &TempDir, role: &str) -> anyhow::Result<LabInputs> {
 fn probe_opts() -> DispatchOpts {
     DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         allow_utility_model: false,

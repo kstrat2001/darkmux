@@ -1090,6 +1090,7 @@ fn dispatch_task(
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
     let opts = DispatchOpts {
         declared_runtimes: loaded.manifest.workload.runtimes.clone(),
+        model_endpoint_only: loaded.eval_document.is_some(),
         workdir_git_writable: false,
         finding_sites: None,
         // The lab benchmarks candidate utility models. Why: #2914.
@@ -1141,6 +1142,7 @@ fn trials_isolation(
     crate::lab::manifest::RunIsolation {
         runtimes: crate::lab::runtimes::supplied(&wl.runtimes, kind.as_ref().is_ok_and(|k| k.on_host())),
         image_runtimes: crate::lab::runtimes::measured(loaded, docker),
+        network: crate::providers::coding_task::network_reached(loaded, kind.as_ref().ok().copied()),
         ..crate::providers::coding_task::dispatch_isolation(wl.image.as_deref(), kind)
     }
 }

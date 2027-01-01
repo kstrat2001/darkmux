@@ -386,6 +386,7 @@ pub(crate) fn dispatch_opts_for(
 
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         // (#3461) Unset keeps the default read-only `.git`.
         workdir_git_writable: cfg.workdir_git_writable.is_some_and(|f| f.0),
         finding_sites: None,

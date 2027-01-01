@@ -10,6 +10,7 @@ registered fixture, and the model's sandbox never holds that folder.
 [pepper-grinder](https://github.com/kstrat2001/pepper-grinder) is a complete example.
 
 - [The fixture manifest: `.fixture.json`](#the-fixture-manifest-fixturejson)
+- [Network](#network)
 - [Roles](#roles)
 - [The verify command](#the-verify-command)
 - [The work gate](#the-work-gate)
@@ -49,7 +50,7 @@ Only `name` is required.
 | `verify_command` | The command that runs the tests ([The verify command](#the-verify-command)). |
 | `baseline` | `{"test_count": N}` turns on [the work gate](#the-work-gate). `N` must be a plain integer: a mistyped one fails the gate on every run, and `darkmux lab doctor` reports it. |
 | `required_files` | Files `darkmux lab doctor` checks are present. |
-| `eval_dir` | The eval's own folder: one folder name at the top of the fixture. It is never copied into the model's sandbox. A manifest that sets it must also set `satisfies`, and schema 1.2 requires it. |
+| `eval_dir` | The eval's own folder: one folder name at the top of the fixture. It is never copied into the model's sandbox, and the model's copy of `.fixture.json` does not name it. A manifest that sets it must also set `satisfies`, and schema 1.2 requires it. |
 
 An unknown key is refused. That includes `hash_include` and `hash_exclude`, which older manifests carry:
 delete them.
@@ -59,8 +60,26 @@ hash always leaves out `.git`, `node_modules`, `target`, `__pycache__`, `coverag
 `.darkmux-runtime` and `.darkmux-agent`.
 
 `darkmux lab run` reads the fixture's manifest once, before the first run, and leaves the `eval_dir` it
-read then out of every run's sandbox. When a registered fixture's manifest does not load, for any reason, `lab run`
+read then out of every run's sandbox. The run's copy of `.fixture.json` loses `eval_dir` and every value that
+names a path in that folder, such as a workload in `required_files`, so the model is not told where the grader
+is. When a registered fixture's manifest does not load, for any reason, `lab run`
 of a workload its eval defines names that fixture and the problem instead of "not found".
+
+## Network
+
+A run of an eval's own workload reaches its model endpoint and no other machine, so a model cannot look up
+the eval or its answer. Put every dependency the task needs in the fixture: a package install fails. The
+model's own servers on `localhost` work as before. A blocked command says so itself: a connection ends with
+"Operation not permitted", a name lookup with "Could not resolve host".
+
+Only Seatbelt (macOS) can hold this today. Landlock filters ports, not addresses, and a Docker container
+reaches the model only over a network that reaches the rest too, so under those the network stays open. The
+run's `manifest.json` records which it was, in `isolation.network`: `model-endpoint` or `open`. It is absent
+when the model ran with no sandbox, as a one-call prompt run does (that model has no tools). The verify
+command and the grader have no network in any sandbox, unless `runtime.tests_on_host` puts them on the host.
+
+An endpoint on another machine, or named by anything but `localhost` or an address of this machine, is
+dialed by darkmux itself: the sandbox reaches a port here, and darkmux carries the bytes unread.
 
 ## Roles
 

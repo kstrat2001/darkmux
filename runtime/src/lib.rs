@@ -15,6 +15,7 @@ mod feedback;
 mod interrupt;
 mod json_repair;
 mod key_order;
+mod endpoint_relays;
 mod lmstudio;
 mod messages_dialect;
 mod checkpoint;

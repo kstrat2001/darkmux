@@ -41,6 +41,15 @@ pub enum Network {
     /// No interface but loopback.
     None,
     Default,
+    /// (#3312) This machine's own addresses only, and of its services what `Default` reaches: no other machine,
+    /// no name lookup. A backend that cannot hold it ([`holds_this_host_only`]) gives no network instead.
+    ThisHost,
+}
+
+/// (#3312) Landlock filters a port, never an address; Docker's container reaches this machine only over a network
+/// that reaches the rest too.
+pub fn holds_this_host_only(kind: BackendKind) -> bool {
+    kind == BackendKind::Seatbelt
 }
 
 /// `None` leaves the backend's own. How far each backend holds them: #3643 (Seatbelt), #3556 (Landlock).
