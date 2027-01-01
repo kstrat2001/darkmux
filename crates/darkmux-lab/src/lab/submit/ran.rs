@@ -311,10 +311,11 @@ fn answered_by_several(run: &Value) -> bool {
 /// What a reader of the run should know that only format 10 has a key for.
 pub(super) fn marks_of(run: &Value) -> Vec<String> {
     let listed = |key: &str| run[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-    let (stated, read_here) = (listed(STATED), listed(READ_AT_SUBMIT));
+    let stated = listed(STATED);
+    let machine_read = run[READ_AT_SUBMIT].as_array().is_some_and(|keys| keys.contains(&json!("machine")));
     [
         (!stated.is_empty(), format!("you stated {stated}")),
-        (!read_here.is_empty(), "the run did not record its machine, so this one is named as it is now".to_string()),
+        (machine_read, "the run did not record its machine, so this one is named as it is now".to_string()),
         (answered_by_several(run), "more than one model answered it, so none is named".to_string()),
     ]
     .into_iter()

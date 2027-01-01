@@ -1409,6 +1409,11 @@ impl Input {
         self.stats.get("started_at_unix_ms").and_then(Value::as_u64)
     }
 
+    /// As the run recorded it: one darkmux manages. Why: #1257.
+    fn engine(&self) -> Option<darkmux_types::ManagedBackend> {
+        ran::recorded_ran_with(&self.manifest)?.engine
+    }
+
     fn model_id(&self) -> Option<String> {
         model_id_from(self.stats.get("model").and_then(Value::as_str))
     }
@@ -1663,15 +1668,6 @@ impl Machine {
         profile_models_named(&profile.models, dispatched)
     }
 
-    /// With the facts of it that the submit read itself.
-    fn hardware_of(&self, input: &Input, stated: &Stated) -> (RunHardware, &'static [&'static str]) {
-        match ran::recorded_hardware(&input.manifest) {
-            Some(recorded) => (recorded, &[]),
-            None if stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine) => (self.here.clone(), &[]),
-            None => (self.here.clone(), &["machine"]),
-        }
-    }
-
     fn bundle_one(
         &self,
         input: &Input,
@@ -1683,7 +1679,7 @@ impl Machine {
         let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
-        let (hardware, read_at_submit) = self.hardware_of(input, stated);
+        let hardware = ran::recorded_hardware(&input.manifest).unwrap_or_else(|| self.here.clone());
         refuse_other_chip(&input.run_id, hardware.chip.as_deref())?;
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
@@ -1703,7 +1699,7 @@ impl Machine {
         let os = recorded_os(&input.manifest, &mut why);
         let engine = match &served.provider {
             Some(p) => EngineFields { engine: Some(p.clone()), ..Default::default() },
-            None => engine_of(stated, provenance.as_ref(), weights_changed, started, &mut why),
+            None => engine_of(input.engine(), stated, provenance.as_ref(), weights_changed, started, &mut why),
         };
         let answered = input.answered(&mut why);
         let stack = Stack {
@@ -1739,8 +1735,28 @@ impl Machine {
         run[ran::RAN_WITH] = ran_with;
         run[ran::SERVED_MODELS] = json!(answered);
         run[ran::STATED] = json!(said_by_the_user(input, served, stated));
-        run[ran::READ_AT_SUBMIT] = json!(read_at_submit);
+        run[ran::READ_AT_SUBMIT] = json!(read_at_submit(input, served, stated, &stack));
         Ok((run, note_for(input, &model_id, &stack, &why)))
+    }
+
+    /// Tensorfold and Flint are managed too, and LM Studio can list a model of the same name. Why: #1257.
+    fn lmstudio_facts(
+        &self,
+        input: &Input,
+        served: &ServedBy,
+        stated: &Stated,
+        caches: &mut Caches,
+        model_id: &str,
+        why: &mut Vec<String>,
+    ) -> Option<darkmux_profiles::engine::ModelProvenance> {
+        if stated.engine.is_some() || input.engine().is_some_and(|e| e != darkmux_types::ManagedBackend::Lmstudio) {
+            return None;
+        }
+        let provenance = served.lmstudio.then(|| caches.provenance(&self.provenance, model_id)).flatten();
+        if provenance.is_none() {
+            why.push("LM Studio does not list this model (pass --engine)".to_string());
+        }
+        provenance
     }
 
     /// Only a managed model's provenance is read (contract 1). Why: #3342.
@@ -1755,13 +1771,7 @@ impl Machine {
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Option<darkmux_profiles::engine::ModelProvenance>, Option<String>, Option<u64>)> {
-        let provenance = match stated.engine {
-            None if served.lmstudio => caches.provenance(&self.provenance, model_id),
-            _ => None,
-        };
-        if stated.engine.is_none() && provenance.is_none() {
-            why.push("LM Studio does not list this model (pass --engine)".to_string());
-        }
+        let provenance = self.lmstudio_facts(input, served, stated, caches, model_id, why);
         let weights_path = stated.weights_dir.clone().or_else(|| provenance.as_ref().and_then(|p| p.weights_path.clone()));
         let (weights_hash, weights_changed) = match &weights_path {
             Some(path) => caches.weights(path, &input.run_id, model_id, input.started(), why, progress)?,
@@ -1858,6 +1868,23 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
     .collect()
 }
 
+/// The keys whose value this submit read off this machine, as the run recorded none and nobody typed it. Why: #1257.
+fn read_at_submit(input: &Input, served: &ServedBy, stated: &Stated, stack: &Stack) -> Vec<&'static str> {
+    let machine = ran::recorded_hardware(&input.manifest).is_none() && stated.hardware != Some(darkmux_types::Hardware::SubmittingMachine);
+    let read_engine = stated.engine.is_none() && (served.provider.is_none() || served.as_of_now);
+    [
+        ("machine", machine),
+        ("engine", read_engine && stack.engine.is_some() && input.engine().is_none()),
+        ("engineBackend", read_engine && stack.engine_backend.is_some()),
+        ("engineVersion", read_engine && stack.engine_version.is_some()),
+        ("quant", read_engine && stack.quant.is_some()),
+        ("weightsHash", stated.weights_dir.is_none() && stack.weights_hash.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(key, read)| read.then_some(key))
+    .collect()
+}
+
 fn how_it_ended(input: &Input) -> String {
     let verdict = if input.passed() { "passed" } else { "failed" };
     match &input.ending {
@@ -1885,6 +1912,7 @@ struct EngineFields {
 }
 
 fn engine_of(
+    recorded: Option<darkmux_types::ManagedBackend>,
     stated: &Stated,
     provenance: Option<&darkmux_profiles::engine::ModelProvenance>,
     weights_changed: Option<u64>,
@@ -1900,7 +1928,7 @@ fn engine_of(
         };
     }
     let Some(p) = provenance else {
-        return EngineFields::default();
+        return EngineFields { engine: recorded.map(|e| e.display().to_string()), ..Default::default() };
     };
     let version = as_of_run(p.runtime.clone(), p.runtime_installed_at_ms, started);
     if let (Some(r), None) = (&p.runtime, &version) {

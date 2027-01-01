@@ -418,7 +418,7 @@ pub(super) struct Bench {
     pub(super) root: tempfile::TempDir,
     pub(super) fixture: PathBuf,
     pub(super) flows: PathBuf,
-    weights: PathBuf,
+    pub(super) weights: PathBuf,
     /// A minute from now, so the fixture commit and the weights are older.
     pub(super) start: u64,
 }
@@ -442,7 +442,7 @@ fn profile_model(json: Value) -> darkmux_types::ProfileModel {
 }
 
 /// A profile `p` of one model, with the endpoints these tests name.
-fn registry_of(model: Value) -> Option<darkmux_types::ProfileRegistry> {
+pub(super) fn registry_of(model: Value) -> Option<darkmux_types::ProfileRegistry> {
     let mut registry: darkmux_types::ProfileRegistry = serde_json::from_value(json!({
         "profiles": {"p": {"models": [model]}},
         "endpoints": {"claude": {"url": "https://api.anthropic.com/v1"}, "by-url": {"url": "https://tok@api.anthropic.com/v1"},

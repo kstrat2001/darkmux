@@ -77,7 +77,7 @@ impl ManagedBackend {
         }
     }
 
-    pub(crate) fn display(self) -> &'static str {
+    pub fn display(self) -> &'static str {
         match self {
             ManagedBackend::Lmstudio => "LM Studio",
             ManagedBackend::Tensorfold => "Tensorfold",

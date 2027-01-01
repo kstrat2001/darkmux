@@ -466,7 +466,7 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 | `stated` | The keys whose value the submitter typed: `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
 | `network` | `model-endpoint` when the run's sandbox could reach no machine but the one it ran on and the model's endpoint, `open` when nothing held it to that. |
 | `brokenReplies` | How many replies the server broke off before the last one: closed with no end, or gone silent. |
-| `readAtSubmit` | What the run did not record and was read from the submitting machine: `machine`, or nothing. |
+| `readAtSubmit` | What the run did not record and the submit read on this machine instead: `machine`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`, or nothing. A run on an engine darkmux manages records which one, so its `engine` is named there only for an older run. LM Studio is read only for a run it served. |
 
 The bundle itself carries `unshared`, null when it could not be counted: for each setup in the bundle, how many
 more runs of the same setup and eval content this machine has that were not shared, as `passed`, `failed` and

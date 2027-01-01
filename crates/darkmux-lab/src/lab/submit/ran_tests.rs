@@ -1,5 +1,5 @@
 use super::*;
-use crate::lab::submit::tests::{bench, WORKLOAD_DOC};
+use crate::lab::submit::tests::{bench, registry_of, WORKLOAD_DOC};
 use crate::lab::submit::{site_refusals, Stated};
 
 fn knob(value: Value, source: &str) -> Value {
@@ -154,7 +154,8 @@ fn a_new_run_is_shared_as_it_recorded_itself() {
     assert_eq!(a["stack"]["contextLength"], 131072, "not the 65536 the profile asked for");
     assert_eq!(a["stack"]["chip"], "Apple M2");
     assert_eq!((o.get(RAN_WITH), o.get(BROKEN_REPLIES)), (Some(&Value::Null), Some(&Value::Null)), "an old run beside it says so");
-    assert_eq!((&o["stack"]["chip"], &o[READ_AT_SUBMIT]), (&json!("Apple M4 Max"), &json!(["machine"])), "and whose machine that is");
+    assert_eq!((&o["stack"]["chip"], &o[READ_AT_SUBMIT]), (
+        &json!("Apple M4 Max"), &json!(["machine", "engine", "engineBackend", "engineVersion", "quant", "weightsHash"])), "and whose machine that is");
     assert_eq!((&a[READ_AT_SUBMIT], &a[BROKEN_REPLIES]), (&json!([]), &json!(0)));
     assert_eq!((&a["graderSha256"], &o["graderSha256"]), (&json!(id), &Value::Null));
     assert!(built.notes.iter().any(|n| n.contains("format 10, since it says what each run ran with")), "{:?}", built.notes);
@@ -194,6 +195,64 @@ fn a_verdict_of_another_document_is_refused() {
         "verify": { "passed": true, "details": "d", "grade": { "passed": true, "checks": [], "grader_sha256": "a".repeat(64) } } }));
     let e = b.gather(&b.machine(None), &[run], &Stated::default()).unwrap_err().to_string();
     assert!(e.contains("other: its workload eval/workloads/pg.json was graded by another document than the one it ran") && e.contains("lab grade <run> --record"), "{e}");
+}
+
+fn served_on(engine: Value) -> Value {
+    let mut ran = with_tools();
+    ran["engine"] = engine;
+    json!({ "ran_with": ran })
+}
+
+/// Why: #1257.
+#[test]
+fn every_fact_of_the_engine_read_at_the_submit_says_so() {
+    let b = bench();
+    let machine = b.machine(Some(b.provenance()));
+    let facts = |run: &Value| {
+        let s = &run["stack"];
+        json!([s["engine"], s["engineBackend"], s["engineVersion"], s["quant"], s["weightsHash"].is_string()])
+    };
+    let of = |name: &str, engine: Value, stated: &Stated| {
+        let (built, _) = b.gather(&machine, &[b.run(name, "darkmux:m1", served_on(engine))], stated).unwrap();
+        (built.bundle["runs"][0].clone(), built.notes)
+    };
+    let all = json!(["LM Studio", "MLX", "mlx-llm 1.13.1", "4bit", true]);
+    let (unsaid, _) = of("unsaid", Value::Null, &Stated::default());
+    assert_eq!((facts(&unsaid), &unsaid[READ_AT_SUBMIT]), (all.clone(), &json!(["engine", "engineBackend", "engineVersion", "quant", "weightsHash"])));
+    let (said, notes) = of("said", json!("lmstudio"), &Stated::default());
+    assert_eq!((facts(&said), &said[READ_AT_SUBMIT]), (all, &json!(["engineBackend", "engineVersion", "quant", "weightsHash"])), "it recorded its engine");
+    assert!(!notes.iter().any(|n| n.contains("did not record its machine")), "{notes:?}");
+
+    for (engine, shown) in [("tensorfold", "Tensorfold"), ("flint", "Flint")] {
+        let (run, notes) = of(engine, json!(engine), &Stated::default());
+        assert_eq!(facts(&run), json!([shown, null, null, null, false]), "LM Studio did not serve it, though it lists the model");
+        assert_eq!(run[READ_AT_SUBMIT], json!([]));
+        assert!(!notes.iter().any(|n| n.contains("LM Studio")), "{notes:?}");
+    }
+
+    let weights = Stated { weights_dir: Some(b.weights.clone()), ..Default::default() };
+    let (typed, _) = of("typed", json!("lmstudio"), &weights);
+    assert_eq!((&typed[READ_AT_SUBMIT], &typed[STATED]), (&json!(["engineBackend", "engineVersion", "quant"]), &json!(["weightsHash"])));
+
+    let engine = Stated { engine: Some("LM Studio".into()), engine_backend: Some("MLX".into()), ..Default::default() };
+    let (typed, _) = of("typed-engine", Value::Null, &engine);
+    assert_eq!((&typed[READ_AT_SUBMIT], &typed[STATED]), (&json!([]), &json!(["engine", "engineBackend"])));
+
+    // A provider the run named, and one only today's profile names.
+    let mut hosted = served_on(Value::Null);
+    hosted["model_hardware"] = json!([{ "model": "claude", "from": "provider", "hardware": "unknown", "provider": "Anthropic API" }]);
+    let named = b.run("named", "claude", hosted);
+    let unnamed = b.run("unnamed", "claude", served_on(Value::Null));
+    let mut today = b.machine(None);
+    today.registry = registry_of(json!({ "id": "claude", "endpoint": "by-url" }));
+    let (built, _) = b.gather(&today, &[named, unnamed], &Stated::default()).unwrap();
+    let read: Vec<_> = (0..2).map(|i| (&built.bundle["runs"][i]["stack"]["engine"], &built.bundle["runs"][i][READ_AT_SUBMIT])).collect();
+    assert_eq!(read, [(&json!("Anthropic API"), &json!([])), (&json!("Anthropic API"), &json!(["engine"]))]);
+
+    let run = b.run("unlisted", "darkmux:m2", served_on(json!("lmstudio")));
+    let (built, _) = b.gather(&machine, &[run], &Stated::default()).unwrap();
+    assert_eq!(facts(&built.bundle["runs"][0]), json!(["LM Studio", null, null, null, false]), "the run recorded the engine itself");
+    assert!(built.notes.iter().any(|n| n.contains("LM Studio does not list this model")), "{:?}", built.notes);
 }
 
 /// Why: #1257.
