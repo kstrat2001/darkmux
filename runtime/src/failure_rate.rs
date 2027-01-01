@@ -329,7 +329,8 @@ mod tests {
     fn a_refused_write_or_edit_is_failed() {
         let write = "NOT WRITTEN — `content` still carries `read`'s `N: ` line-number prefix on every line. \
                      The prefix is not part of the file; remove it from each line and call `write` again. \
-                     The file was not changed.";
+                     The file was not changed. If the numbers belong in the file, call `write` with an empty \
+                     `content`, then call this `write` again.";
         assert!(matches!(classify_outcome("write", write), ToolOutcome::Failed { .. }));
         assert!(!classify_outcome("write", write).tool_worked());
         let edit = "NOT EDITED — an `old_string`/`new_string` still carries `read`'s `N: ` line-number prefix on every line. \

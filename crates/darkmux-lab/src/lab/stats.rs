@@ -84,6 +84,7 @@ pub struct RunChecks {
     pub have_telemetry_samples: bool,
     pub have_flow_records: bool,
     /// False: the build that recorded the run judged with another threshold than [`DEGENERATE_TAIL_RATIO`].
+    /// Only a clean verdict under the threshold shows that: the character fallback condemns at any ratio (#3766).
     pub verdict_matches_ratio: bool,
     /// False: `tok_per_s` covers the billed streams only; quote [`RunStats::billed_gen_fraction`] with it (#2859).
     pub all_streams_billed: bool,
@@ -779,7 +780,7 @@ pub(crate) fn derive_stats(
         .and_then(|v| v.as_str())
         .map(|v| v.to_string());
     let checkpoint = checkpoint_gate(fold, bounds_policy.clone());
-    let verdict_matches_ratio = checkpoint.degenerate_turns == checkpoint.degenerate_turns_by_ratio;
+    let verdict_matches_ratio = !fold.checkpoints.iter().any(|c| c.contradicts_its_ratio);
     mark_in_stream(&mut flows.samples, &fold.streams, run_to);
     let host = HostFigures::of(&flows, run_from, run_to, wall_ms);
     let mut tool_calls: BTreeMap<String, usize> = BTreeMap::new();
