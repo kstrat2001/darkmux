@@ -1209,6 +1209,49 @@ mod landlock_only {
         assert_eq!(run_script(Network::None, "grep NoNewPrivs /proc/self/status").split_whitespace().last(), Some("1"));
     }
 
+    /// Why: #3785. The bounding set is what a non-root run would keep.
+    #[test]
+    #[ignore = "needs Linux with Landlock ABI 6 and unprivileged user namespaces"]
+    fn the_sandbox_has_no_capability() {
+        let said = run_script(Network::None, "grep ^Cap /proc/self/status");
+        let sets: Vec<(&str, &str)> = said.lines().filter_map(|l| l.split_once(":\t")).collect();
+        let none = "0000000000000000";
+        assert_eq!(sets, [("CapInh", none), ("CapPrm", none), ("CapEff", none), ("CapBnd", none), ("CapAmb", none)], "{said}");
+    }
+
+    /// Why: #3785. Root, as util-linux `unshare -Ur` makes this test run again: a read-only mount in a writable one stays so.
+    #[test]
+    #[ignore = "needs Linux with Landlock ABI 6, unprivileged user namespaces, util-linux and python3"]
+    fn a_sandbox_root_starts_cannot_make_its_read_only_git_writable() {
+        const AS_ROOT: &str = "SANDBOX_CONFORMANCE_AS_ROOT";
+        if std::env::var_os(AS_ROOT).is_none() {
+            let out = std::process::Command::new("/usr/bin/unshare")
+                .args(["-Ur"])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture", "sandbox_conformance_tests::landlock_only::a_sandbox_root_starts_cannot_make_its_read_only_git_writable"])
+                .env(AS_ROOT, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("held as root"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let tree = tempfile::TempDir::new().unwrap();
+        let git = tree.path().canonicalize().unwrap().join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let script = format!(
+            "id -u; grep ^CapEff /proc/self/status; python3 -c \"import ctypes, struct; print('setattr', ctypes.CDLL(None).syscall(442, -100, b'{0}', 0, struct.pack('QQQQ', 0, 1, 0, 0), 32))\"; \
+             (echo x > '{0}/hook') 2>/dev/null && echo WRITTEN; echo y > ok && echo wrote",
+            git.display()
+        );
+        let mut p = policy(&LandlockBackend, "unused", tree.path(), &script);
+        p.mounts.push(Mount { host: git.clone(), at: "/workspace/.git".into(), access: Access::ReadOnly });
+        let said = run_ok(&LandlockBackend, &p);
+        assert_eq!(said.split_whitespace().collect::<Vec<_>>(), ["0", "CapEff:", "0000000000000000", "setattr", "-1", "wrote"], "{said}");
+        assert!(!git.join("hook").exists());
+        println!("held as root");
+    }
+
     #[test]
     #[ignore = "needs Linux with Landlock ABI 6 and unprivileged user namespaces"]
     fn another_processs_arguments_cannot_be_read() {
