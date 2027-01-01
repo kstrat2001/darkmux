@@ -243,14 +243,14 @@ impl Dialect {
     }
 }
 
-/// No `Debug`: `auth_header` carries a live secret: #1187.
+/// No `Debug`: `auth_headers` carries a live secret: #1187.
 pub struct LmStudioClient {
     base_url: String,
     agent: ureq::Agent,
     /// Why a full URL override: #1187.
     chat_url_override: Option<String>,
     /// Read once from stdin, never a file, argv or env: #1187.
-    auth_header: Option<(String, String)>,
+    auth_headers: Vec<(String, String)>,
     /// `None` keeps the rename-iff-`chat_url_override` rule: #2902.
     dialect: Option<Dialect>,
     assistant_prefill: crate::cut_turn::AssistantPrefill,
@@ -283,7 +283,7 @@ impl LmStudioClient {
             base_url: base_url.into(),
             agent,
             chat_url_override: None,
-            auth_header: None,
+            auth_headers: Vec::new(),
             dialect: None,
             assistant_prefill: Default::default(),
         }
@@ -319,7 +319,7 @@ impl LmStudioClient {
     }
 
     pub fn with_auth_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.auth_header = Some((name.into(), value.into()));
+        self.auth_headers.push((name.into(), value.into()));
         self
     }
 
@@ -349,20 +349,17 @@ impl LmStudioClient {
         self.dialect == Some(Dialect::Messages)
     }
 
-    fn apply_auth_header(&self, req: ureq::Request) -> ureq::Request {
+    fn apply_auth_headers(&self, req: ureq::Request) -> ureq::Request {
         let req = if self.speaks_messages() {
             req.set("anthropic-version", crate::messages_dialect::ANTHROPIC_VERSION)
         } else {
             req
         };
-        match &self.auth_header {
-            Some((name, value)) => req.set(name, value),
-            None => req,
-        }
+        self.auth_headers.iter().fold(req, |req, (name, value)| req.set(name, value))
     }
 
     fn auth_key(&self) -> AuthKey {
-        AuthKey::of_header(self.auth_header.as_ref().map(|(_, value)| value.as_str())).and_url(&self.effective_chat_url())
+        AuthKey::of_headers(self.auth_headers.iter().map(|(_, value)| value.as_str())).and_url(&self.effective_chat_url())
     }
 
     pub fn chat(&self, req: &ChatRequest) -> Result<ChatResponse> {
@@ -374,7 +371,7 @@ impl LmStudioClient {
         let url = self.effective_chat_url();
         let body = self.request_body(req)?;
 
-        let request = self.apply_auth_header(
+        let request = self.apply_auth_headers(
             self.agent.post(&url).set("content-type", "application/json"),
         );
         let request = match limit {
@@ -413,7 +410,7 @@ impl LmStudioClient {
         } else {
             build_streaming_request_body(req, self.renames_cap())?
         };
-        let request = self.apply_auth_header(
+        let request = self.apply_auth_headers(
             self.agent
                 .post(&url)
                 .set("content-type", "application/json")
@@ -1581,9 +1578,9 @@ mod tests {
         // ureq::Request has no header getter, so this only proves the chain runs.
         let client = LmStudioClient::with_base_url("http://unused:1234/v1")
             .with_auth_header("api-key", "secret-value-not-logged");
-        let req = client.apply_auth_header(client.agent.post("http://unused:1234/v1/chat/completions"));
+        let req = client.apply_auth_headers(client.agent.post("http://unused:1234/v1/chat/completions"));
         drop(req);
-        assert!(client.auth_header.is_some());
+        assert_eq!(client.auth_headers.len(), 1);
     }
 
 
@@ -2791,6 +2788,17 @@ mod tests {
                 assert!(!text.contains(secret), "{secret}: {text}");
             }
         }
+    }
+
+    /// The URL's own user name and password arrive as a second header. Why: #3793.
+    #[test]
+    fn a_second_auth_header_is_sent_beside_the_first_and_neither_is_in_an_error() {
+        let refuse = |r: &str| format!("HTTP/1.1 401 No\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{r}", r.len());
+        let client = LmStudioClient::with_base_url(echo_server(refuse))
+            .with_auth_header("api-key", ECHOED_KEY)
+            .with_auth_header("Authorization", "Basic a2FpbjpzM2NyZXQhcGFzcw==");
+        let text = format!("{:#}", client.chat(&one_line_req()).unwrap_err()).to_lowercase();
+        assert!(text.contains("api-key: [redacted key]") && text.contains("authorization: basic [redacted key]"), "{text}");
     }
 
     /// Why: #3791.

@@ -55,9 +55,7 @@ fn builtin_dirs() -> Vec<PathBuf> {
     for base in darkmux_types::config_access::templates_override_dirs() {
         dirs.push(base.join("workloads"));
     }
-    if let Some(home) = dirs::home_dir() {
-        dirs.push(home.join(".darkmux").join("templates").join("builtin").join("workloads"));
-    }
+    dirs.push(darkmux_types::paths::builtin_templates_dir().join("workloads"));
     dirs.push(PathBuf::from("/usr/local/share/darkmux/templates/builtin/workloads"));
     dirs
 }

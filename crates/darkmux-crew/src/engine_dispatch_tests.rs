@@ -698,7 +698,7 @@ fn recs_own_server_serving_the_model_is_reused_starting_and_leasing_nothing() {
     let own = decide_own_with(&t, &r.dirs, &rec, false);
     let OwnRoute::Reuse(server) = &own else { panic!("rec's own server is reused: {own:?}") };
     assert_eq!(server.chat_url, "http://127.0.0.1:11500/v1/chat/completions");
-    assert_eq!(own.auth(None), Some(("Authorization".to_string(), "Bearer placeholder-key-for-tests".to_string())));
+    assert_eq!(own.auth(vec![]), [("Authorization".to_string(), "Bearer placeholder-key-for-tests".to_string())]);
     assert!(!format!("{own:?}").contains("placeholder-key-for-tests"), "the key never prints: {own:?}");
     let mut notes = Vec::new();
     let (session, execution) = (crate::test_session("n"), darkmux_types::execution_id::ExecutionId::mint());
@@ -823,11 +823,11 @@ fn a_reused_recs_server_is_where_the_request_and_its_label_go() {
     let routed = own.routed(&t);
     assert_eq!(routed.chat_url, "http://127.0.0.1:11500/v1/chat/completions");
     assert!(routed.route_label().unwrap().contains("127.0.0.1:11500"), "{:?}", routed.route_label());
-    assert_eq!(own.auth(None), Some(("Authorization".into(), "Bearer k".into())));
+    assert_eq!(own.auth(vec![]), [("Authorization".to_string(), "Bearer k".to_string())]);
     let mine = OwnRoute::Free.routed(&t);
     assert_eq!(mine.chat_url, "http://127.0.0.1:8092/v1/chat/completions");
     assert!(mine.route_label().unwrap().contains("127.0.0.1:8092"), "{:?}", mine.route_label());
-    let theirs = Some(("api-key".to_string(), "x".to_string()));
+    let theirs = vec![("api-key".to_string(), "x".to_string())];
     assert_eq!(OwnRoute::Free.auth(theirs.clone()), theirs);
 }
 

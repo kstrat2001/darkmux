@@ -1270,6 +1270,38 @@ fn mission_config_list_json_includes_the_two_embedded_builtins() {
     }
 }
 
+/// `DARKMUX_HOME` is the one relocation of the root, and a file under it still overrides a built-in. Why: #3726.
+#[test]
+fn a_relocated_root_reads_no_template_from_the_real_home() {
+    let (home, root) = isolated_roots();
+    let plant = |templates: &std::path::Path, tag: &str| {
+        for (dir, text) in [
+            ("mission-configs", format!(r#"{{"id":"{tag}","name":"{tag}","schema_version":"1.0","phases":[]}}"#)),
+            ("workloads", format!(r#"{{"workload":{{"id":"{tag}","provider":"prompt","prompt":"{tag}"}}}}"#)),
+        ] {
+            fs::create_dir_all(templates.join(dir)).unwrap();
+            fs::write(templates.join(dir).join(format!("{tag}.json")), text).unwrap();
+        }
+    };
+    plant(&home.join(".darkmux/templates/builtin"), "real-home");
+    plant(&root.join("templates/builtin"), "relocated");
+    let shown = |root: Option<&std::path::Path>, args: &[&str]| {
+        let mut cmd = darkmux_std_cmd();
+        cmd.env("HOME", &home).env_remove("DARKMUX_HOME").args(args);
+        if let Some(root) = root {
+            cmd.env("DARKMUX_HOME", root);
+        }
+        let out = cmd.output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    for args in [&["mission", "config", "list"][..], &["lab", "workload", "list"]] {
+        let moved = shown(Some(&root), args);
+        assert!(moved.contains("relocated") && !moved.contains("real-home"), "{args:?}: {moved}");
+        let usual = shown(None, args);
+        assert!(usual.contains("real-home") && !usual.contains("relocated"), "{args:?}: {usual}");
+    }
+}
+
 #[test]
 fn mission_config_show_review_names_every_phase_and_flags_unconstructible_kinds() {
     let tmp = TempDir::new().unwrap();
@@ -1745,6 +1777,82 @@ fn the_brew_wrapper_passes_no_bind_or_port_flag() {
         exec, "exec \"$DARKMUX_BIN\" serve",
         "the handoff is the bare verb: {exec}"
     );
+}
+
+/// The wrapper, run with a stand-in `security` and a stand-in daemon that prints the Redis URL it was given.
+#[cfg(unix)]
+fn brew_wrapper_given(dir: &std::path::Path, security: &str) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let daemon = dir.join("darkmux");
+    let wrapper = dir.join("wrapper");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/homebrew/darkmux-serve-wrapped");
+    let body = std::fs::read_to_string(source).unwrap();
+    let body = ["/opt/homebrew/bin/darkmux", "/usr/local/bin/darkmux"]
+        .iter()
+        .fold(body, |body, installed| body.replace(installed, &daemon.display().to_string()));
+    assert!(!body.contains("=/opt/homebrew") && !body.contains("=/usr/local"), "never the installed darkmux");
+    for (path, text) in [
+        (&daemon, "#!/bin/sh\nprintf '%s' \"$DARKMUX_REDIS_URL\"\n"),
+        (&dir.join("security"), security),
+        (&wrapper, body.as_str()),
+    ] {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    std::process::Command::new("zsh")
+        .arg("-f")
+        .arg(&wrapper)
+        .env("PATH", path)
+        .env("USER", "nobody")
+        .env_remove("DARKMUX_REDIS_URL")
+        .output()
+        .unwrap()
+}
+
+/// `security`'s answers, as recorded from a throwaway keychain. Why: #4026.
+#[cfg(unix)]
+#[test]
+fn the_brew_wrapper_passes_the_redis_password_as_it_was_stored() {
+    if std::process::Command::new("zsh").arg("-fc").arg(":").status().is_err() {
+        return;
+    }
+    let stored = |w: &str, g: &str| {
+        format!("#!/bin/sh\ncase \" $* \" in\n*' -w '*) echo '{w}';;\n*) echo 'keychain: \"k\"'; echo 'password: {g}' >&2;;\nesac\n")
+    };
+    let hex = "42656172657220636166c3a9";
+    let tmp = TempDir::new().unwrap();
+    for (security, url) in [
+        (stored("plain", "\"plain\""), "redis://:plain@127.0.0.1:6379".to_string()),
+        (stored(hex, &format!("\"{hex}\"")), format!("redis://:{hex}@127.0.0.1:6379")),
+        (stored("636166c3a9", "0x636166C3A9  \"caf\\303\\251\""), "redis://:caf\u{e9}@127.0.0.1:6379".to_string()),
+        ("#!/bin/sh\necho 'security: not found' >&2\nexit 44\n".to_string(), String::new()),
+    ] {
+        let out = brew_wrapper_given(tmp.path(), &security);
+        let changed = url.contains('\u{e9}');
+        assert_eq!((out.status.code(), String::from_utf8(out.stdout).unwrap()), (Some(0), url), "{security}");
+        // An older setup step wrote such a password to redis.conf as the hex that `-w` prints.
+        let says = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(says.contains("WRONGPASS") && says.contains("requirepass") && says.contains("openssl rand"), changed, "{says}");
+        assert!(!says.contains("caf") && !says.contains("636166"), "{says}");
+    }
+    let broken = brew_wrapper_given(tmp.path(), &stored("610a62", "0x610A62  \"a\\012b\""));
+    assert_eq!(broken.status.code(), Some(78), "a line break cannot go in a URL");
+    let says = String::from_utf8(broken.stderr).unwrap();
+    let store = r#"printf 'add-generic-password -U -a "%s" -s darkmux-redis -w "%s"\n' "$USER" "$PASS" | security -i"#;
+    assert!(says.contains(store), "the fix as it is typed: {says}");
+}
+
+/// `ps` shows a command line to every process of this user. Why: #3793.
+#[test]
+fn the_redis_password_steps_put_it_on_no_command_line() {
+    for file in ["docs/guide/always-on-hub.html", "packaging/homebrew/darkmux-serve-wrapped"] {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        for line in text.lines().map(|l| l.replace("\\\"", "\"")).filter(|l| l.contains("\"$PASS\"") || l.contains("\"\\$PASS\"")) {
+            let (before, _) = line.split_once("$PASS").unwrap();
+            assert!(before.contains("printf") || before.contains("REDISCLI_AUTH="), "{file}: {line}");
+        }
+    }
 }
 
 /// Why: #1426.
@@ -12452,6 +12560,8 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
     let empty_path = TempDir::new().unwrap();
     let mut exercised = 0;
     for s in ENUM_SETTINGS {
+        // A test build's child reads no config.json (#811): `both_dispatch_primitives_refuse_bad_enum_config_first`,
+        // `lab_run_refuses_…` and `a_launch_refuses_…` set such a setting in-process.
         let Some(var) = s.env else { continue };
         for scope in s.scopes {
             let cases: &[&[&str]] = match scope {
@@ -12462,7 +12572,7 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
                 ],
                 Scope::MissionLaunch => &[&["mission", "launch", "review", "--dry-run"]],
                 Scope::LabRun => &[&["lab", "run", "quick-q"]],
-                // No CLI verb starts this on its own; darkmux-fleet's `configured_provider` test covers it.
+                // A verb that submits work is refused at its own scope; darkmux-fleet's `configured_provider` test covers this one.
                 Scope::FleetSubmission => continue,
                 // Binds a port; covered in-process by
                 // `the_serve_preflight_refuses_a_bad_fleet_listener_enum`.
@@ -12505,6 +12615,58 @@ fn every_enum_setting_is_refused_by_every_cli_entry_point_that_consumes_it() {
         }
     }
     assert!(exercised >= 12, "only {exercised} (setting, entry point) pairs exercised");
+}
+
+/// The registry a step names is checked before the dry run and the mint, like the default one. Why: #3771.
+#[test]
+fn a_bad_registry_named_by_a_step_is_refused_before_anything_is_minted() {
+    let (_, root) = isolated_roots();
+    let registry = |name: &str, policy: &str| {
+        let path = root.join(name);
+        let text = format!(
+            r#"{{"profiles":{{"p":{{"models":[{{"id":"m","n_ctx":4096}}]}}}},
+                "endpoints":{{"azure":{{"url":"https://h.example/v1","limits":{{"policy":"{policy}","window":{{"period":"1d","tokens":5}}}}}}}}}}"#
+        );
+        fs::write(&path, text).unwrap();
+        path.display().to_string()
+    };
+    let (bad, good) = (registry("bad.json", "stop"), registry("good.json", "warn"));
+    let dispatch = |config_path: &str| serde_json::json!({"role_id": "scout", "message": "hi", "config_path": config_path});
+    let step = |config: serde_json::Value| serde_json::json!([{"id": "s", "kind": "dispatch.internal", "config": config}]);
+    let noop = serde_json::json!([{"id": "s0", "kind": "procedural.noop", "config": {}}]);
+    let mission = |id: &str, tasks: serde_json::Value| {
+        let doc = serde_json::json!({
+            "id": id, "name": id, "schema_version": "1.0",
+            "inputs": [{"name": "registry", "required": false}],
+            "phases": [
+                {"id": "first", "tasks": [{"id": "plan", "steps": noop}]},
+                {"id": "then", "tasks": tasks},
+            ],
+        });
+        fs::create_dir_all(root.join("mission-configs")).unwrap();
+        fs::write(root.join("mission-configs").join(format!("{id}.json")), doc.to_string()).unwrap();
+    };
+    mission("by-param", serde_json::json!([{"id": "t", "steps": step(dispatch("{{registry}}"))}]));
+    mission("by-grow", serde_json::json!([{
+        "id": "t",
+        "grow": {"from": "plan", "items": "items", "id": "{{item.id}}", "config": {"config_path": bad}},
+        "steps": step(serde_json::json!({"role_id": "scout", "message": "hi"})),
+    }]));
+    let launch = |args: &[&str]| {
+        let out = darkmux_std_cmd().env("DARKMUX_HOME", &root).args(["mission", "launch"]).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let param = format!("registry={bad}");
+    for args in [&["by-param", "--param", &param, "--dry-run"][..], &["by-param", "--param", &param], &["by-grow", "--dry-run"]] {
+        let (ok, stderr) = launch(args);
+        assert!(!ok && stderr.contains("mission launch: refusing to start: bad config"), "{args:?}: {stderr}");
+        assert!(stderr.contains("endpoints.azure.limits.policy") && stderr.contains("bad.json"), "{args:?} names the file and key: {stderr}");
+        assert!(!root.join("missions").exists(), "{args:?} minted a mission");
+    }
+    for args in [&["by-param", "--param", &format!("registry={good}"), "--dry-run"][..], &["by-param", "--dry-run"]] {
+        let (ok, stderr) = launch(args);
+        assert!(ok, "{args:?}: {stderr}");
+    }
 }
 
 /// Why: #2902.

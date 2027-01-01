@@ -1844,6 +1844,68 @@
         assert!(msg.contains("Set `\"default_profile\": \"<name>\"`"), "the one fix wording: {msg}");
     }
 
+    /// Why: #1311, #4026.
+    #[test]
+    fn a_keychain_read_gives_the_secret_or_names_the_item_and_the_fix() {
+        use darkmux_flow::KeychainRead;
+        let read = |outcome| secret_or_why(outcome, "my-item", " export `KEY`, or").map_err(|e| e.to_string());
+        assert_eq!(read(KeychainRead::Found("s3cret\n".into())).unwrap(), "s3cret");
+        for (outcome, tag, says) in [
+            (KeychainRead::NotText, "not-text", "not UTF-8 text"),
+            (KeychainRead::Absent, "absent", r#"-s my-item -w "%s"\n' "$USER" "$(pbpaste)" | security -i"#),
+            (KeychainRead::TimedOut, "timeout", "security unlock-keychain"),
+            (KeychainRead::Unavailable, "unavailable", "Could not run"),
+        ] {
+            assert_eq!(format!("{outcome:?}"), tag);
+            let why = read(outcome).unwrap_err();
+            assert!(why.contains("`my-item`") && why.contains(says), "{tag}: {why}");
+        }
+        assert!(!format!("{:?}", KeychainRead::Found("s3cret".into())).contains("s3cret"));
+        assert!(read(KeychainRead::Absent).unwrap_err().contains("128 characters"), "why not the prompt");
+    }
+
+    /// Why: #4026.
+    #[test]
+    #[serial_test::serial]
+    fn a_key_with_a_line_break_inside_is_refused_and_never_sent_changed_or_shown() {
+        darkmux_types::run_in_own_process!();
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        const VAR: &str = "DARKMUX_TEST_4026_KEY";
+        let auth: darkmux_types::EndpointAuth = serde_json::from_value(serde_json::json!({"type": "bearer", "key_env": VAR})).unwrap();
+        for named in ["Keychain item `my-item`", "environment variable `DARKMUX_TEST_4026_KEY`"] {
+            let read = |v: &str| {
+                if named.contains(VAR) {
+                    unsafe { std::env::set_var(VAR, v) };
+                    return resolve_endpoint_secret(&auth);
+                }
+                secret_or_why(darkmux_flow::KeychainRead::Found(v.into()), "my-item", "")
+            };
+            for ends in ["", "\n", "\r\n"] {
+                assert_eq!(read(&format!("two{ends}")).unwrap(), "two", "the break an editor leaves at the end is no part of a key");
+            }
+            for broken in ["two\nlines", "two\r\nlines\n", "two\rlines"] {
+                let why = read(broken).unwrap_err().to_string();
+                assert!(why.contains(named) && why.contains("line break"), "{why}");
+                assert!(!why.contains("two") && !why.contains("lines"), "{why}");
+            }
+        }
+    }
+
+    /// Why: #3726.
+    #[test]
+    fn a_default_profile_that_names_no_profile_is_named_not_called_missing() {
+        let tmp = TempDir::new().unwrap();
+        let pf = tmp.path().join("profiles.json");
+        std::fs::write(&pf, r#"{"profiles":{"fast":{"models":[{"id":"model-a","n_ctx":32000}]}},"default_profile":"ghost"}"#).unwrap();
+        for requested in [None, Some("other")] {
+            let err = resolve_dispatch_model_internal(&quarantine_test_role(), requested, pf.to_str(), false, false).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("default_profile `ghost` is not defined in"), "got: {msg}");
+            assert!(!msg.contains("no default_profile"), "it is set: {msg}");
+            assert!(msg.contains("`darkmux profile list`") && msg.contains("profiles.json"), "names the fix: {msg}");
+        }
+    }
+
     #[test]
     fn resolve_target_fails_early_when_no_profile_resolves() {
         let tmp = TempDir::new().unwrap();
@@ -2089,9 +2151,9 @@
                 None => std::env::remove_var("DARKMUX_TEST_3207_UTIL_KEY"),
             }
         }
-        assert_eq!(header.unwrap(), Some(("Authorization".to_string(), "Bearer util-secret".to_string())));
+        assert_eq!(header.unwrap(), [("Authorization".to_string(), "Bearer util-secret".to_string())]);
         assert_eq!(on.compactor_chat_url.as_deref(), Some("http://host.docker.internal:8080/v1/chat/completions"));
-        assert_eq!(refused.unwrap(), None, "no compaction, no credential read");
+        assert_eq!(refused.unwrap(), [], "no compaction, no credential read");
     }
 
     #[test]
@@ -2859,23 +2921,15 @@
         use darkmux_types::config_enum::{Scope, ENUM_SETTINGS};
         let mut exercised = 0;
         for s in ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&Scope::Dispatch)) {
-            let var = s.env.expect("every Dispatch-scope setting today has an env var");
-            let prev = std::env::var(var).ok();
-            unsafe { std::env::set_var(var, "zz-bad-dispatch") };
+            let set = darkmux_types::config_access::set_enum_for_test(s, "zz-bad-dispatch");
             let errs = [
                 crate::dispatch_internal::dispatch(dispatch_preflight_probe_opts()).unwrap_err(),
                 crate::dispatch_internal::dispatch_local_single_shot(dispatch_preflight_probe_opts()).unwrap_err(),
             ];
-            unsafe {
-                match &prev {
-                    Some(v) => std::env::set_var(var, v),
-                    None => std::env::remove_var(var),
-                }
-            }
             for e in errs {
                 let msg = format!("{e:#}");
                 assert!(msg.contains("dispatch: refusing to start: bad config"), "{}: {msg}", s.key);
-                assert!(msg.contains("`zz-bad-dispatch`") && msg.contains(var), "{}: {msg}", s.key);
+                assert!(msg.contains("`zz-bad-dispatch`") && msg.contains(set.named), "{}: {msg}", s.key);
                 for (t, _) in s.values {
                     assert!(msg.contains(t), "{}: `{t}` missing: {msg}", s.key);
                 }
@@ -3604,11 +3658,11 @@ S(("127.0.0.1", port), H).serve_forever()
         let (chat_url, _) = agentic_brain_flags(Some(brain), darkmux_sandbox::BackendKind::Docker);
         assert!(chat_url.as_deref().is_some_and(|u| u.contains(":11500/v1/chat/completions")), "{chat_url:?}");
         assert!(brain.route_label().unwrap().contains("127.0.0.1:11500"), "{:?}", brain.route_label());
-        assert_eq!(auth, Some(("Authorization".to_string(), "Bearer placeholder-key-for-tests".to_string())), "rec's key is handed on");
+        assert_eq!(auth, [("Authorization".to_string(), "Bearer placeholder-key-for-tests".to_string())], "rec's key is handed on");
         assert!(matches!(mine_own, crate::engine_dispatch::OwnRoute::Free), "{mine_own:?}");
         let (chat_url, _) = agentic_brain_flags(mine.agentic_pm.as_ref(), darkmux_sandbox::BackendKind::Docker);
         assert!(chat_url.as_deref().is_some_and(|u| u.contains(":8092/v1/chat/completions")), "{chat_url:?}");
-        assert_eq!(mine_auth, None, "darkmux's own server takes no key");
+        assert_eq!(mine_auth, [], "darkmux's own server takes no key");
     }
 
     #[test]
@@ -4223,7 +4277,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let (url, taken) = rate_limited_http_mock();
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(remote_chat_completion(&url, None, &serde_json::json!({"model": "m", "messages": []}), 30, None));
+            let _ = done.send(remote_chat_completion(&url, &[], &serde_json::json!({"model": "m", "messages": []}), 30, None));
         });
         let first = Instant::now();
         while taken.load(std::sync::atomic::Ordering::SeqCst) == 0 {
@@ -4253,7 +4307,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let url = slow_prefill_http_mock(Duration::from_millis(1800));
         let req = crate::direct_stream::stream_body(&serde_json::json!({"model": "m", "messages": []}), crate::direct_stream::Shape::Chat);
         let mut on = |_: &crate::direct_stream::SseProgress| {};
-        let reply = remote_chat_completion(&url, None, &req, 30, Some(&mut on)).expect("a slow prefill keeps its reply");
+        let reply = remote_chat_completion(&url, &[], &req, 30, Some(&mut on)).expect("a slow prefill keeps its reply");
         assert_eq!(crate::single_shot::extract_reply(&reply).content, "Hello");
     }
 
@@ -8383,7 +8437,7 @@ S(("127.0.0.1", port), H).serve_forever()
             .expect("spawning cat");
         let mut stdin = child.stdin.take().expect("stdin piped");
         let brain = ("api-key".to_string(), "super-secret-do-not-log".to_string());
-        write_auth_headers_stdin(&mut stdin, Some(&brain), None).unwrap();
+        write_auth_headers_stdin(&mut stdin, &[brain], &[]).unwrap();
         drop(stdin); // EOF — cat exits once its input closes
 
         let mut out = String::new();
@@ -8397,17 +8451,17 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn the_stdin_auth_blob_carries_the_compactor_header_beside_the_brains() {
-        let brain = ("api-key".to_string(), "b".to_string());
-        let compactor = ("Authorization".to_string(), "Bearer c".to_string());
+        let brain = [("api-key".to_string(), "b".to_string())];
+        let compactor = [("Authorization".to_string(), "Bearer c".to_string())];
         assert_eq!(
-            auth_headers_stdin_body(Some(&brain), None),
+            auth_headers_stdin_body(&brain, &[]),
             serde_json::json!({ "header": "api-key", "value": "b" }).to_string(),
             "a dispatch with no compactor auth writes exactly what it did before"
         );
-        let both: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(Some(&brain), Some(&compactor))).unwrap();
+        let both: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(&brain, &compactor)).unwrap();
         assert_eq!((both["header"].as_str(), both["value"].as_str()), (Some("api-key"), Some("b")));
         assert_eq!((both["compactor"]["header"].as_str(), both["compactor"]["value"].as_str()), (Some("Authorization"), Some("Bearer c")));
-        let only: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(None, Some(&compactor))).unwrap();
+        let only: serde_json::Value = serde_json::from_str(&auth_headers_stdin_body(&[], &compactor)).unwrap();
         assert!(only.get("header").is_none(), "{only}");
         assert_eq!(only["compactor"]["value"], "Bearer c");
     }

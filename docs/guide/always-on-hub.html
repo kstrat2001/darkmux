@@ -385,17 +385,18 @@ tailscale serve status                              <span class="comment"># shou
   <div class="wrap">
     <h2>Optional: add a Redis password (defense-in-depth)</h2>
     <p>On a tailnet where you trust every device, password-less Redis bound to the tailnet is enough. Add <code>requirepass</code> if you run untrusted tagged devices on the tailnet, or want authentication that does not depend on the network boundary. The password lives in the macOS Keychain, never in a file:</p>
-    <pre><code><span class="comment"># Generate a URL-safe password and store it in the Keychain.</span>
+    <pre><code><span class="comment"># Generate a URL-safe password and store it in the Keychain. It goes through a pipe,</span>
+<span class="comment"># never on a command line, where `ps` would show it.</span>
 PASS=$(openssl rand -base64 36 | tr -d '/+=' | head -c 48)
-security add-generic-password -a "$USER" -s darkmux-redis -w "$PASS"
+printf 'add-generic-password -U -a "%s" -s darkmux-redis -w "%s"\n' "$USER" "$PASS" | security -i
 
 <span class="comment"># Set it on Redis.</span>
-redis-cli CONFIG SET requirepass "$PASS"
-redis-cli -a "$PASS" --no-auth-warning CONFIG REWRITE
+printf %s "$PASS" | redis-cli -x CONFIG SET requirepass
+REDISCLI_AUTH="$PASS" redis-cli CONFIG REWRITE
 unset PASS
 brew services restart redis
 brew services restart darkmux                       <span class="comment"># it reads the password only at start</span></code></pre>
-    <p>darkmux picks the password up from that Keychain item, with no config or plist change. <strong>Each peer needs it too:</strong> store the same password in its own <code>darkmux-redis</code> Keychain item.</p>
+    <p>darkmux picks the password up from that Keychain item, with no config or plist change. <strong>Each peer needs it too:</strong> store the same password in its own <code>darkmux-redis</code> Keychain item, with <code>security add-generic-password -U -a "$USER" -s darkmux-redis -w</code>, which asks for it.</p>
     <div class="callout warn">
       <strong>Keep the password URL-safe.</strong> Use the generator above (alphanumeric + <code>.~_-</code> only). A password containing <code>@ : / # ? &amp;</code> or whitespace breaks the Redis URL parser; the brew service wrapper validates this and exits with a clear message rather than silently failing to connect. The <code>protected-mode</code> setting can stay <code>no</code> (the bind still restricts the listener) or go back to <code>yes</code> (belt-and-suspenders) once a password is set.
     </div>

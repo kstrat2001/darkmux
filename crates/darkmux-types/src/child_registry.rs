@@ -96,6 +96,65 @@ pub fn kill_all_except(sig: i32, excluded: &BTreeSet<u32>) {
     }
 }
 
+/// Children that must not outlive this process, and whether it is already ending.
+struct ExitBound {
+    ending: bool,
+    pids: BTreeSet<u32>,
+}
+
+static EXIT_BOUND: Mutex<ExitBound> = Mutex::new(ExitBound { ending: false, pids: BTreeSet::new() });
+
+fn exit_bound() -> std::sync::MutexGuard<'static, ExitBound> {
+    EXIT_BOUND.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A child killed when this process exits. The holder reaps it before dropping this.
+pub struct ExitBoundChild(std::process::Child);
+
+impl std::ops::Deref for ExitBoundChild {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ExitBoundChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ExitBoundChild {
+    fn drop(&mut self) {
+        exit_bound().pids.remove(&self.0.id());
+    }
+}
+
+/// For a child a detached thread waits on: `exit` and a return from `main` kill it, and none starts after that.
+/// Why: #4022.
+pub fn spawn_until_exit(cmd: &mut std::process::Command) -> std::io::Result<ExitBoundChild> {
+    static AT_EXIT: std::sync::Once = std::sync::Once::new();
+    AT_EXIT.call_once(|| {
+        // SAFETY: the handler is a plain `extern "C"` function that does not unwind.
+        unsafe { libc::atexit(kill_exit_bound) };
+    });
+    let mut bound = exit_bound();
+    if bound.ending {
+        return Err(std::io::Error::other("this process is ending"));
+    }
+    let child = cmd.spawn()?;
+    bound.pids.insert(child.id());
+    Ok(ExitBoundChild(child))
+}
+
+extern "C" fn kill_exit_bound() {
+    let mut bound = exit_bound();
+    bound.ending = true;
+    for pid in &bound.pids {
+        let _ = kill_pid(*pid, SIGKILL);
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_for_test() {
     if let Ok(mut set) = CHILDREN.lock() {
@@ -168,6 +227,25 @@ mod tests {
         kill_pid(child.id(), SIGKILL).expect("signaling our own live child must succeed");
         let status = child.wait().expect("reaping the signaled child");
         assert!(!status.success(), "a SIGKILLed child must not report success: {status:?}");
+    }
+
+    /// The handler ends spawning for the whole process, so it runs in one of its own. Why: #4022.
+    #[test]
+    fn exit_kills_a_child_still_running_and_starts_no_other() {
+        crate::run_in_own_process!();
+        let sleep = || spawn_until_exit(std::process::Command::new("sleep").arg("30"));
+        let mut reaped = sleep().unwrap();
+        reaped.kill().unwrap();
+        reaped.wait().unwrap();
+        let gone = reaped.id();
+        drop(reaped);
+        assert!(!exit_bound().pids.contains(&gone), "a reaped pid may be another process by now");
+
+        let mut running = sleep().unwrap();
+        kill_exit_bound();
+        let status = running.wait_timeout_or_kill(std::time::Duration::from_secs(5), "the exit-bound child");
+        assert!(!status.success());
+        assert!(sleep().is_err(), "a read that starts while the process exits would be left behind");
     }
 
     #[test]

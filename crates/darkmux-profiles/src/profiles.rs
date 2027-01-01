@@ -330,23 +330,32 @@ pub fn resolve_role_profile<'a>(
     resolve_role_profile_with(role_id, &binding, registry)
 }
 
-/// One message for "no profile resolves", so every entry point names the same fix. `requested` (#1054).
+/// One message for "no profile resolves", so every entry point names the same fix. `requested` (#1054);
+/// `undefined_default` is a `default_profile` that names no profile (#3726).
 pub fn no_profile_message(
     role_id: Option<&str>,
     requested: Option<&str>,
+    undefined_default: Option<&str>,
     registry_path: Option<&std::path::Path>,
 ) -> String {
     let file = registry_path.map_or_else(|| "profiles.json".to_string(), |p| p.display().to_string());
     let for_role = role_id.map(|r| format!(" for role `{r}`")).unwrap_or_default();
-    let cause = match (requested, role_id) {
-        (Some(req), _) => format!("`--profile {req}` is not defined in {file} and there is no default_profile to fall back to"),
-        (None, Some(r)) => format!("no --profile, no `role_profiles.{r}` binding, and no default_profile in {file}"),
-        (None, None) => format!("no --profile and no default_profile in {file}"),
+    let asked = match (requested, role_id) {
+        (Some(req), _) => format!("`--profile {req}` is not defined"),
+        (None, Some(r)) => format!("no --profile, no `role_profiles.{r}` binding"),
+        (None, None) => "no --profile".to_string(),
+    };
+    let (default, fix) = match undefined_default {
+        Some(name) => (
+            format!("default_profile `{name}` is not defined in {file}"),
+            format!("Set `\"default_profile\"` in {file} to a profile defined there (`darkmux profile list`)"),
+        ),
+        None => (format!("no default_profile in {file}"), format!("Set `\"default_profile\": \"<name>\"` in {file}")),
     };
     let bind = role_id
         .map(|r| format!(", or bind the role: `darkmux config set role_profiles.{r} <profile>`"))
         .unwrap_or_default();
-    format!("no profile resolves{for_role} ({cause}). Set `\"default_profile\": \"<name>\"` in {file}{bind}.")
+    format!("no profile resolves{for_role} ({asked}, and {default}). {fix}{bind}.")
 }
 
 /// The pure core, testable without the process-wide `config()`: #1475.
@@ -398,7 +407,7 @@ pub fn resolve_role_profile_with<'a>(
     let default_name = registry
         .default_profile
         .as_deref()
-        .ok_or_else(|| anyhow!("darkmux: {}", no_profile_message(Some(role_id), None, None)))?;
+        .ok_or_else(|| anyhow!("darkmux: {}", no_profile_message(Some(role_id), None, None, None)))?;
     // Through `get_profile`, so a dangling default fails with the standard message.
     let profile = get_profile(registry, default_name)?;
     Ok(ResolvedRoleProfile {

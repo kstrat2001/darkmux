@@ -58,13 +58,16 @@ enum Remedy {
 }
 
 impl Remedy {
-    fn hint(self) -> &'static str {
-        match self {
+    fn hint(self) -> String {
+        let fixed = match self {
             Self::AddCredential => {
-                "Add the missing credential: `security add-generic-password -s <keychain-item-name> -w` \
-                 (paste the API key/secret when prompted, matching the item name in endpoint.auth.keychain). \
-                 Without it, the FIRST dispatch using that profile model bails loud rather than \
-                 failing silently: this check just surfaces it sooner."
+                return format!(
+                    "Add the missing credential: copy the API key/secret, then run `{}`, with the item name in \
+                     endpoint.auth.keychain (the prompt of `security add-generic-password -w` keeps only 128 characters). \
+                     Without it, the FIRST dispatch using that profile model bails loud rather than \
+                     failing silently: this check just surfaces it sooner.",
+                    darkmux_types::endpoint::store_key_command("<keychain-item-name>")
+                )
             }
             Self::UnlockKeychain => {
                 "The Keychain did not answer, so nothing is known to be missing. Unlock it (`security unlock-keychain`), \
@@ -76,7 +79,8 @@ impl Remedy {
                  and set it where darkmux runs."
             }
             Self::RunAgain => "The check was interrupted: run `darkmux doctor` again.",
-        }
+        };
+        fixed.to_string()
     }
 }
 
@@ -184,7 +188,7 @@ impl KeychainAsker {
     }
 }
 
-/// Never reads the value. Matches `remote_auth_header`'s lookup, which names no account. Why: #1182.
+/// Never reads the value. Matches `remote_auth_headers`'s lookup, which names no account. Why: #1182.
 fn keychain_item_presence(item: &str, timeout: Duration) -> KeychainPresence {
     let mut cmd = Command::new("security");
     cmd.args(["find-generic-password", "-s", item]);

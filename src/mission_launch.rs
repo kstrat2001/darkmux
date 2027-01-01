@@ -168,6 +168,16 @@ pub(crate) fn preflight_launch() -> Result<()> {
     Ok(())
 }
 
+/// Each step's own config, then the checks [`preflight_launch`] makes on every registry a step names. Why: #3771.
+fn check_resolved_steps(config: &MissionConfig, collected: &BTreeMap<String, serde_json::Value>) -> Result<()> {
+    mission_config::check_resolved_step_configs(config, collected)?;
+    for path in mission_config::named_registries(config, collected) {
+        darkmux_crew::user_files::preflight_with(darkmux_types::config_enum::Scope::MissionLaunch, Some(&path))
+            .map_err(|refusal| anyhow!("{refusal}\n  read from {path}, which a step names in `config_path`"))?;
+    }
+    Ok(())
+}
+
 /// Bad enum config refuses before the `--dry-run` short-circuit; `--force` does not waive it. Why: #2947.
 pub(crate) fn resolve_config(config_id: &str) -> Result<mission_config::LoadedMissionConfig> {
     fleet::validate_identifier("config_id", config_id)?;
@@ -310,7 +320,7 @@ pub fn launch(
     // Before `--dry-run` and before any mint. Why: #2310.
     mission_config::check_embedded_inputs_collected(config, &collected)?;
 
-    mission_config::check_resolved_step_configs(config, &collected)?;
+    check_resolved_steps(config, &collected)?;
 
     // Run against the unpruned document: pruning would flag an input whose only reference was pruned away. Why: #2384.
     // Supplied and inert refuses; declared or defaulted and inert only warns. Why: #2386.
@@ -5979,6 +5989,19 @@ mod tests {
             "an ignored input must never be defaulted — the ignored-input warning keys on the \
              operator having supplied it, so injecting one warns on every launch"
         );
+    }
+
+    /// Why: #3771.
+    #[serial_test::serial]
+    #[test]
+    fn a_launch_refuses_every_bad_enum_setting_it_consumes() {
+        use darkmux_types::config_enum::{Scope, ENUM_SETTINGS};
+        for s in ENUM_SETTINGS.iter().filter(|s| s.scopes.contains(&Scope::MissionLaunch)) {
+            let set = darkmux_types::config_access::set_enum_for_test(s, "zz-bad-launch");
+            let err = resolve_config("review").map(|_| ()).unwrap_err().to_string();
+            assert!(err.contains("mission launch: refusing to start: bad config"), "{}: {err}", s.key);
+            assert!(err.contains("`zz-bad-launch`") && err.contains(set.named), "{}: {err}", s.key);
+        }
     }
 
     /// Why: #3074.

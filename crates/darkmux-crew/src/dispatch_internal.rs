@@ -2268,8 +2268,8 @@ impl Drop for AutoWorkspaceCleanup {
 /// The compactor's rides the same blob; with no compactor auth the bytes are unchanged.
 fn write_auth_headers_stdin(
     stdin: &mut impl std::io::Write,
-    brain: Option<&(String, String)>,
-    compactor: Option<&(String, String)>,
+    brain: &[AuthHeader],
+    compactor: &[AuthHeader],
 ) -> Result<()> {
     stdin
         .write_all(auth_headers_stdin_body(brain, compactor).as_bytes())
@@ -2278,29 +2278,38 @@ fn write_auth_headers_stdin(
 
 fn pipe_auth_headers(
     child: &mut std::process::Child,
-    brain: Option<(String, String)>,
-    compactor: Option<(String, String)>,
+    brain: Vec<AuthHeader>,
+    compactor: Vec<AuthHeader>,
 ) -> Result<()> {
-    if brain.is_none() && compactor.is_none() {
+    if brain.is_empty() && compactor.is_empty() {
         return Ok(());
     }
     let mut stdin = child
         .stdin
         .take()
         .ok_or_else(|| anyhow!("container spawned with -i but stdin handle is missing"))?;
-    write_auth_headers_stdin(&mut stdin, brain.as_ref(), compactor.as_ref())
+    write_auth_headers_stdin(&mut stdin, &brain, &compactor)
 }
 
-fn auth_headers_stdin_body(brain: Option<&(String, String)>, compactor: Option<&(String, String)>) -> String {
-    let mut body = serde_json::Map::new();
-    if let Some((header, value)) = brain {
-        body.insert("header".into(), header.as_str().into());
-        body.insert("value".into(), value.as_str().into());
-    }
-    if let Some((header, value)) = compactor {
-        body.insert("compactor".into(), serde_json::json!({ "header": header, "value": value }));
+fn auth_headers_stdin_body(brain: &[AuthHeader], compactor: &[AuthHeader]) -> String {
+    let mut body = auth_headers_json(brain);
+    if !compactor.is_empty() {
+        body.insert("compactor".into(), auth_headers_json(compactor).into());
     }
     serde_json::Value::Object(body).to_string()
+}
+
+/// The first header, and under `also` the one beside it. Read by `parse_auth_header_json` in `runtime/src/lib.rs`.
+fn auth_headers_json(headers: &[AuthHeader]) -> serde_json::Map<String, serde_json::Value> {
+    let mut body = serde_json::Map::new();
+    if let Some(((header, value), others)) = headers.split_first() {
+        body.insert("header".into(), header.as_str().into());
+        body.insert("value".into(), value.as_str().into());
+        if !others.is_empty() {
+            body.insert("also".into(), auth_headers_json(others).into());
+        }
+    }
+    body
 }
 
 // (#1177) A dispatch on an unmanaged endpoint makes one chat call via `curl`, with no container, and emits the
@@ -2548,8 +2557,19 @@ pub fn utility_local_target(config_path: Option<&str>) -> Option<LocalTarget> {
 
 // (#2902) One URL builder and one host extraction for every path (`step_kinds::endpoint_conformance`).
 
-/// Never logged and never on any argv; `None` is no auth, valid for an unauthenticated proxy. Why: #1260.
-pub(crate) fn remote_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Option<(String, String)>> {
+/// A header's name and its secret value.
+pub(crate) type AuthHeader = (String, String);
+
+/// Never logged and never on any argv; none is valid for an unauthenticated proxy. The `auth` key wins over the
+/// URL's user name and password when both would be `Authorization`, as in curl. Why: #1260, #3793.
+pub(crate) fn remote_auth_headers(ep: &darkmux_types::ModelEndpoint) -> Result<Vec<AuthHeader>> {
+    let named = named_auth_header(ep)?;
+    let taken = named.as_ref().is_some_and(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    let of_url = ep.url_basic_auth().filter(|_| !taken).map(|value| ("Authorization".to_string(), value));
+    Ok(named.into_iter().chain(of_url).collect())
+}
+
+fn named_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Option<AuthHeader>> {
     let Some(auth) = &ep.auth else {
         return Ok(None);
     };
@@ -2564,7 +2584,44 @@ pub(crate) fn remote_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Op
     Ok(Some((kind.header_name().to_string(), value)))
 }
 
-/// (#1312, #1311) `auth.key_env` verbatim > process cache > bounded Keychain read. With the env var present `security`
+/// The secret a Keychain read found, else the refusal that names the item and the fix, never the value.
+fn secret_or_why(outcome: darkmux_flow::KeychainRead, keychain: &str, env_hint: &str) -> Result<String> {
+    match outcome {
+        darkmux_flow::KeychainRead::Found(v) => one_line_key(&v, &format!("Keychain item `{keychain}`")),
+        darkmux_flow::KeychainRead::NotText => bail!("{}", darkmux_flow::keychain_not_text(keychain)),
+        darkmux_flow::KeychainRead::Absent => bail!(
+            "Keychain item `{keychain}` not found on this machine (this machine is the keymaster \
+             for the endpoint). Copy the key, then add it with:\n  {}\n\
+             (the prompt of `security add-generic-password -w` keeps only 128 characters). \
+             Or{env_hint} provide the key that way (#1312).",
+            darkmux_types::endpoint::store_key_command(keychain)
+        ),
+        darkmux_flow::KeychainRead::TimedOut => bail!(
+            "Keychain read for `{keychain}` timed out after {}s — is the login keychain locked on \
+             the runner? A keychain read should be instant; a hang here freezes the dispatch \
+             before any flow record (#1311). Unlock it \
+             (`security unlock-keychain`), run on an interactive login session, or{env_hint} skip \
+             the Keychain entirely (#1312).",
+            darkmux_flow::KEYCHAIN_READ_TIMEOUT.as_secs()
+        ),
+        darkmux_flow::KeychainRead::Unavailable => bail!(
+            "Could not run `security find-generic-password` to read Keychain item `{keychain}` \
+             (is this macOS?). Or{env_hint} provide the key that way (#1312)."
+        ),
+    }
+}
+
+/// The key without the line break an editor leaves at its end; one inside is refused, since no header can carry it.
+/// Why: #4026.
+fn one_line_key(stored: &str, source: &str) -> Result<String> {
+    let key = stored.trim_end_matches(['\r', '\n']);
+    if key.contains(['\r', '\n']) {
+        bail!("{source} holds a key with a line break in it, which no header can carry: store the key again, on one line");
+    }
+    Ok(key.to_string())
+}
+
+/// (#1312, #1311) `auth.key_env` > process cache > bounded Keychain read. With the env var present `security`
 /// is never spawned; the value is never logged.
 fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String> {
     // (#2902) The order is `EndpointAuth::credential_source`, shared with doctor.
@@ -2577,7 +2634,7 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
                         "endpoint-auth",
                         &format!("resolved tier=env:{var}"),
                     );
-                    return Ok(v);
+                    return one_line_key(&v, &format!("the environment variable `{var}`"));
                 }
             }
             // The var vanished between the check and the read: fall to the Keychain item, as an absent var does.
@@ -2619,27 +2676,7 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
     let outcome =
         darkmux_flow::read_keychain_bounded(keychain, None, darkmux_flow::KEYCHAIN_READ_TIMEOUT);
     let ms = start.elapsed().as_millis();
-    let secret = match outcome {
-        darkmux_flow::KeychainRead::Found(v) => v.trim_end_matches('\n').to_string(),
-        darkmux_flow::KeychainRead::Absent => bail!(
-            "Keychain item `{keychain}` not found on this machine (this machine is the keymaster \
-             for the endpoint). Add it with:\n  \
-             security add-generic-password -s {keychain} -a <account> -w\n\
-             Or{env_hint} provide the key that way (#1312)."
-        ),
-        darkmux_flow::KeychainRead::TimedOut => bail!(
-            "Keychain read for `{keychain}` timed out after {}s — is the login keychain locked on \
-             the runner? A keychain read should be instant; a hang here freezes the dispatch \
-             before any flow record (#1311). Unlock it \
-             (`security unlock-keychain`), run on an interactive login session, or{env_hint} skip \
-             the Keychain entirely (#1312).",
-            darkmux_flow::KEYCHAIN_READ_TIMEOUT.as_secs()
-        ),
-        darkmux_flow::KeychainRead::Unavailable => bail!(
-            "Could not run `security find-generic-password` to read Keychain item `{keychain}` \
-             (is this macOS?). Or{env_hint} provide the key that way (#1312)."
-        ),
-    };
+    let secret = secret_or_why(outcome, keychain, &env_hint)?;
     darkmux_types::dispatch_liveness::liveness_detail(
         &format!("credential-read:{keychain}"),
         "endpoint-auth",
@@ -2670,7 +2707,7 @@ pub fn probe_unmanaged_endpoint(
 ) -> Result<ProbeReport> {
     let label = crate::target::endpoint_route_label(ep, model_id);
     let url = ep.chat_url()?;
-    let auth = remote_auth_header(ep)?;
+    let auth = remote_auth_headers(ep)?;
     // A small cap: the probe proves the round trip, and a reasoning model may return empty content.
     let req_body = crate::single_shot::chat_body(&crate::single_shot::ChatBody {
         dialect: ep.resolved_dialect()?,
@@ -2684,7 +2721,7 @@ pub fn probe_unmanaged_endpoint(
         reasoning_effort: None,
     });
     let t0 = SystemTime::now();
-    let resp = remote_chat_completion(&url, auth.as_ref(), &req_body, timeout_seconds, None)?;
+    let resp = remote_chat_completion(&url, &auth, &req_body, timeout_seconds, None)?;
     let wall_ms = t0.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0);
     let counts = darkmux_trajectory::UsageCounts::of_reply(&resp);
     let served_model = resp.get("model").and_then(|m| m.as_str()).map(str::to_string);
@@ -2787,14 +2824,14 @@ const RATE_LIMIT_BACKOFF_SECONDS: [u64; 3] = [30, 60, 120];
 /// charged. Why: #1222.
 pub(crate) fn remote_chat_completion(
     url: &str,
-    auth_header: Option<&(String, String)>,
+    auth_headers: &[AuthHeader],
     body: &serde_json::Value,
     timeout_seconds: u32,
     // (#3211) Called with what has streamed so far; `None` for a call that does not stream.
     mut progress: Option<&mut dyn FnMut(&crate::direct_stream::SseProgress)>,
 ) -> Result<serde_json::Value> {
     let attempts = RATE_LIMIT_BACKOFF_SECONDS.len() + 1;
-    let key = AuthKey::of_header(auth_header.map(|(_, v)| v.as_str()));
+    let key = AuthKey::of_headers(auth_headers.iter().map(|(_, v)| v.as_str()));
     let mut last: Option<HostedCallError> = None;
     for (i, delay) in std::iter::once(0u64)
         .chain(RATE_LIMIT_BACKOFF_SECONDS.iter().copied())
@@ -2811,7 +2848,7 @@ pub(crate) fn remote_chat_completion(
             "the request to {} was not sent",
             darkmux_types::url_authority::redact_url(url)
         ))?;
-        let attempt = remote_chat_attempt(url, auth_header, body, timeout_seconds, progress.as_deref_mut());
+        let attempt = remote_chat_attempt(url, auth_headers, body, timeout_seconds, progress.as_deref_mut());
         match attempt.map_err(|e| without_key(e, &key)) {
             Ok(v) => return Ok(v),
             Err(e @ (HostedCallError::RateLimited(_) | HostedCallError::ServerShed(_))) => last = Some(e),
@@ -2950,7 +2987,7 @@ fn exhausted_hosted_error(last: Option<HostedCallError>, attempts: usize) -> any
 
 fn remote_chat_attempt(
     url: &str,
-    auth_header: Option<&(String, String)>,
+    auth_headers: &[AuthHeader],
     body: &serde_json::Value,
     timeout_seconds: u32,
     mut progress: Option<&mut (dyn FnMut(&crate::direct_stream::SseProgress) + '_)>,
@@ -2963,11 +3000,11 @@ fn remote_chat_attempt(
         std::env::temp_dir().join(format!("darkmux-remote-{}-{}.curl", std::process::id(), n));
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", esc(url)));
-    let key_in_clear = crate::hosted_proxy::sends_key_in_clear(url, auth_header.is_some());
+    let key_in_clear = crate::hosted_proxy::sends_key_in_clear(url, !auth_headers.is_empty());
     cfg.push_str(crate::hosted_proxy::noproxy_line(key_in_clear));
     cfg.push_str("request = \"POST\"\n");
     cfg.push_str("header = \"Content-Type: application/json\"\n");
-    if let Some((h, v)) = auth_header {
+    for (h, v) in auth_headers {
         cfg.push_str(&format!("header = \"{}: {}\"\n", esc(h), esc(v)));
     }
     let messages = crate::messages_wire::speaks_messages(url);
@@ -3044,7 +3081,7 @@ fn remote_chat_attempt(
         return Err(e);
     }
     let status = String::from_utf8_lossy(&out.stdout).trim().parse::<u16>().ok();
-    let key = AuthKey::of_header(auth_header.map(|(_, v)| v.as_str())).and_url(url);
+    let key = AuthKey::of_headers(auth_headers.iter().map(|(_, v)| v.as_str())).and_url(url);
     finish_keyed_reply(&key, streams, messages, status, response)
 }
 
@@ -3446,7 +3483,7 @@ fn dispatch_unmanaged(
 
     // (#1177) Before `dispatch.start`, so an auth failure leaves no orphaned in-flight session.
     let url = target.chat_url.clone();
-    let auth = own.auth(remote_auth_header(ep)?);
+    let auth = own.auth(remote_auth_headers(ep)?);
     let phase = opts.phase_id.as_deref();
 
     // (#2902, #3035) The budgets run before any bookend; a stopped wait returns before anything is sent. (#2344) The
@@ -3559,7 +3596,7 @@ fn dispatch_unmanaged(
     let t0 = SystemTime::now();
     let (resp, req_body) = evidence.send(
         plain_body,
-        |body, progress| remote_chat_completion(&url, auth.as_ref(), body, opts.timeout_seconds, progress),
+        |body, progress| remote_chat_completion(&url, &auth, body, opts.timeout_seconds, progress),
         refused_stream_request,
     );
     let wall_ms = t0.elapsed().map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -4950,7 +4987,7 @@ struct ContainerRun {
     workspace: PathBuf,
     host_out: PathBuf,
     /// (#1187) Held only here until it is piped over the container's stdin.
-    remote_auth: Option<(String, String)>,
+    remote_auth: Vec<AuthHeader>,
     /// (#3574) Decided before its `dispatch.start` ([`container_brain_route`]).
     own_route: crate::engine_dispatch::OwnRoute,
     /// (#3507) Held for the whole run ([`crate::lms_room::hold_dispatch_models`]).
@@ -5059,7 +5096,7 @@ fn run_backend(image: &RuntimeImage) -> &'static dyn darkmux_sandbox::SandboxBac
     darkmux_sandbox::backend_of(image.kind)
 }
 
-type RoutedBrain = (ContainerBrain, crate::engine_dispatch::OwnRoute, Option<(String, String)>);
+type RoutedBrain = (ContainerBrain, crate::engine_dispatch::OwnRoute, Vec<AuthHeader>);
 
 /// (#3574) Decided before the run's records name the brain, so its label, `--chat-url` and credential agree.
 /// (#1187) The secret is held only in memory and piped over stdin, never a file or env var `bash` could read.
@@ -5069,7 +5106,7 @@ fn container_brain_route(
 ) -> Result<RoutedBrain> {
     let own = brain.agentic_pm.as_ref().map_or_else(Default::default, |t| crate::engine_dispatch::decide_own(t, &opts.session));
     let agentic_pm = brain.agentic_pm.map(|t| own.routed(&t));
-    let theirs = agentic_pm.as_ref().map(|t| remote_auth_header(&t.endpoint)).transpose()?.flatten();
+    let theirs = agentic_pm.as_ref().map(|t| remote_auth_headers(&t.endpoint)).transpose()?.unwrap_or_default();
     let remote_auth = own.auth(theirs);
     Ok((ContainerBrain { agentic_pm, ..brain }, own, remote_auth))
 }
@@ -5807,7 +5844,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
         dispatch_start_instant,
     )?;
 
-    let remote_auth = run.remote_auth.take();
+    let remote_auth = std::mem::take(&mut run.remote_auth);
     // (#3236) After the model load, so an operator's edits then are not the run's, and before the sandbox can write.
     run.workspace_baseline = Some(crate::workspace_changes::WorkspaceBaseline::take(
         &run.workspace,
@@ -6056,7 +6093,7 @@ fn launch_container(
     opts: &DispatchOpts,
     execution: &ExecutionId,
     run: &ContainerRun,
-    mut remote_auth: Option<(String, String)>,
+    remote_auth: Vec<AuthHeader>,
 ) -> Result<LaunchedContainer> {
     let container_name = container_name_for(&opts.session);
     record_origin_container(&run.host_out, &container_name, opts.resume_from.as_deref());
@@ -6064,7 +6101,7 @@ fn launch_container(
     // (#2905) One call over the dispatch's own inputs, so tests exercise the window resolution as it runs here.
     let DispatchCompaction { compaction, compactor_n_ctx, utility_model, unmanaged_compactor } =
         resolve_dispatch_compaction(&run.role, opts)?;
-    let (compaction, mut compactor_auth, compactor_hold) =
+    let (compaction, compactor_auth, compactor_hold) =
         prepare_compactor(opts, compaction, compactor_n_ctx, unmanaged_compactor.as_ref(), run.image.kind)?;
     // (#3507) The compactor this run may call mid-run joins its lease.
     let local_compactor = compaction.compactor_model.as_deref().filter(|_| unmanaged_compactor.is_none());
@@ -6087,7 +6124,7 @@ fn launch_container(
         execution,
         run,
         ContainerMounts { container_name: &container_name, compaction: &compaction, cache_dir },
-        (remote_auth.is_some(), compactor_auth.is_some()),
+        (!remote_auth.is_empty(), !compactor_auth.is_empty()),
         (inactivity_timeout_seconds, inactivity_timeout_seconds_source),
     )?;
     // (#2640) Wrapped at once: every path below that drops it un-waited
@@ -6107,7 +6144,7 @@ fn launch_container(
     // (#1187) The secret goes over stdin at once: the runtime blocks reading it, and it never touches a file or
     // env var. It still lives in the runtime's memory (`auth_header_stdin`).
     if let Some(c) = child.get_mut() {
-        if let Err(e) = pipe_auth_headers(c, remote_auth.take(), compactor_auth.take()) {
+        if let Err(e) = pipe_auth_headers(c, remote_auth, compactor_auth) {
             container_kill_guard.settle_early(c);
             return Err(e);
         }
@@ -6153,7 +6190,7 @@ fn feedback_templates_json(role: &crate::types::Role) -> serde_json::Value {
     }
 }
 
-type PreparedCompactor = (crate::dispatch::CompactionDispatchArgs, Option<(String, String)>, PreflightHold);
+type PreparedCompactor = (crate::dispatch::CompactionDispatchArgs, Vec<AuthHeader>, PreflightHold);
 
 /// (#1280, #1616) Loads the compactor namespaced at its own declared window before the container starts: an
 /// unloaded one JIT-loads unnamespaced at ~4096. Warns, never aborts (#2536).
@@ -6164,7 +6201,7 @@ fn prepare_compactor(
     unmanaged_compactor: Option<&crate::target::UtilityTarget>,
     kind: darkmux_sandbox::BackendKind,
 ) -> Result<PreparedCompactor> {
-    let mut compactor_auth: Option<(String, String)> = None;
+    let mut compactor_auth: Vec<AuthHeader> = Vec::new();
     let hold = std::cell::RefCell::new(None);
     if opts.model_base_url_override.is_none() {
         if let Some(utility) = unmanaged_compactor.filter(|_| compaction.compactor_model.is_some()) {
@@ -10392,7 +10429,7 @@ fn resolve_dispatch_windows_with(
     Ok(match crate::target::resolve_in(&loaded.registry, role, profile_override, mapped, allow_utility_model)? {
         crate::target::Resolution::Target(t) => t.n_ctx(),
         crate::target::Resolution::NoModel { profile, .. } => profile_context_window(&profile),
-        crate::target::Resolution::NoProfile => None,
+        crate::target::Resolution::NoProfile { .. } => None,
     })
 }
 
@@ -10538,12 +10575,12 @@ fn prepare_unmanaged_compactor(
     compaction: &mut crate::dispatch::CompactionDispatchArgs,
     utility: &crate::target::UtilityTarget,
     kind: darkmux_sandbox::BackendKind,
-) -> Result<Option<(String, String)>> {
+) -> Result<Vec<AuthHeader>> {
     let compactor_id = compaction.compactor_model.clone().unwrap_or_default();
     let chat_url = url_for(&utility.chat_url, kind);
     match apply_unmanaged_compactor(compaction, &compactor_id, utility, chat_url) {
-        Some(_refused) => Ok(None),
-        None => remote_auth_header(&utility.endpoint),
+        Some(_refused) => Ok(Vec::new()),
+        None => remote_auth_headers(&utility.endpoint),
     }
 }
 

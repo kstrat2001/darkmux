@@ -842,7 +842,7 @@ fn build_client(
     base_url: Option<&str>,
     chat_url: Option<String>,
     dialect: Option<lmstudio::Dialect>,
-    auth: Option<(String, String)>,
+    auth: AuthHeaders,
 ) -> LmStudioClient {
     let mut client = match base_url {
         Some(url) => LmStudioClient::with_base_url(url),
@@ -854,7 +854,7 @@ fn build_client(
     if let Some(d) = dialect {
         client = client.with_dialect(d);
     }
-    if let Some((h, v)) = auth {
+    for (h, v) in auth {
         client = client.with_auth_header(h, v);
     }
     client
@@ -909,9 +909,12 @@ impl CompactorEndpointArgs {
 /// Why: #1187, #3207.
 #[derive(Debug, Default, PartialEq)]
 struct StdinAuth {
-    brain: Option<(String, String)>,
-    compactor: Option<(String, String)>,
+    brain: AuthHeaders,
+    compactor: AuthHeaders,
 }
+
+/// Each header's name and secret value.
+type AuthHeaders = Vec<(String, String)>;
 
 /// Reads stdin once, and only when a flag asks for a header on it: #1187.
 fn read_stdin_auth(brain: bool, compactor: bool) -> Result<StdinAuth, String> {
@@ -928,35 +931,37 @@ fn stdin_auth_from(contents: &str, brain: bool, compactor: bool) -> Result<Stdin
     Ok(StdinAuth {
         brain: brain
             .then(|| parse_auth_header_json(contents).map_err(|e| format!("--auth-header-stdin: {e}")))
-            .transpose()?,
+            .transpose()?
+            .unwrap_or_default(),
         compactor: compactor
             .then(|| parse_compactor_auth_header_json(contents).map_err(|e| format!("--compactor-auth-header-stdin: {e}")))
-            .transpose()?,
+            .transpose()?
+            .unwrap_or_default(),
     })
 }
 
 /// Why: #3207.
-fn parse_compactor_auth_header_json(contents: &str) -> Result<(String, String), String> {
+fn parse_compactor_auth_header_json(contents: &str) -> Result<AuthHeaders, String> {
     let v: serde_json::Value =
         serde_json::from_str(contents).map_err(|e| format!("invalid JSON: {e}"))?;
-    let c = v.get("compactor");
-    let header = c.and_then(|c| c.get("header")).and_then(|h| h.as_str());
-    let value = c.and_then(|c| c.get("value")).and_then(|h| h.as_str());
-    match (header, value) {
-        (Some(h), Some(val)) => Ok((h.to_string(), val.to_string())),
-        _ => Err("expected {\"compactor\": {\"header\": \"...\", \"value\": \"...\"}}".to_string()),
-    }
+    auth_headers_of(v.get("compactor"))
+        .ok_or_else(|| "expected {\"compactor\": {\"header\": \"...\", \"value\": \"...\"}}".to_string())
 }
 
-fn parse_auth_header_json(contents: &str) -> Result<(String, String), String> {
+fn parse_auth_header_json(contents: &str) -> Result<AuthHeaders, String> {
     let v: serde_json::Value =
         serde_json::from_str(contents).map_err(|e| format!("invalid JSON: {e}"))?;
-    let header = v.get("header").and_then(|h| h.as_str());
-    let value = v.get("value").and_then(|h| h.as_str());
-    match (header, value) {
-        (Some(h), Some(val)) => Ok((h.to_string(), val.to_string())),
-        _ => Err("expected {\"header\": \"...\", \"value\": \"...\"}".to_string()),
+    auth_headers_of(Some(&v)).ok_or_else(|| "expected {\"header\": \"...\", \"value\": \"...\"}".to_string())
+}
+
+/// A header, and the one under `also` when a second is sent beside it. Why: #3793.
+fn auth_headers_of(v: Option<&serde_json::Value>) -> Option<AuthHeaders> {
+    let text = |key: &str| v?.get(key)?.as_str().map(str::to_string);
+    let mut headers = vec![(text("header")?, text("value")?)];
+    if let Some(also) = v?.get("also") {
+        headers.extend(auth_headers_of(Some(also))?);
     }
+    Some(headers)
 }
 
 /// Why an allow-list is enforced here: #341. Why an allowed name outside the catalog is
@@ -1100,13 +1105,13 @@ mod tests {
     #[test]
     fn the_compactor_header_is_read_from_its_own_key_in_the_stdin_blob() {
         let both = r#"{"header":"api-key","value":"brain","compactor":{"header":"Authorization","value":"Bearer util"}}"#;
-        assert_eq!(parse_auth_header_json(both).unwrap(), ("api-key".to_string(), "brain".to_string()));
+        assert_eq!(parse_auth_header_json(both).unwrap(), [("api-key".to_string(), "brain".to_string())]);
         assert_eq!(
             parse_compactor_auth_header_json(both).unwrap(),
-            ("Authorization".to_string(), "Bearer util".to_string())
+            [("Authorization".to_string(), "Bearer util".to_string())]
         );
         let only = r#"{"compactor":{"header":"api-key","value":"util"}}"#;
-        assert_eq!(parse_compactor_auth_header_json(only).unwrap(), ("api-key".to_string(), "util".to_string()));
+        assert_eq!(parse_compactor_auth_header_json(only).unwrap(), [("api-key".to_string(), "util".to_string())]);
         assert!(parse_auth_header_json(only).is_err(), "no brain header in a compactor-only blob");
         assert!(parse_compactor_auth_header_json(r#"{"header":"h","value":"v"}"#).is_err());
     }
@@ -1132,7 +1137,7 @@ mod tests {
         assert_eq!(stdin_auth_from("", false, false), Ok(StdinAuth::default()));
         let both = r#"{"header":"api-key","value":"b","compactor":{"header":"api-key","value":"c"}}"#;
         let auth = stdin_auth_from(both, true, true).unwrap();
-        assert_eq!((auth.brain.unwrap().1, auth.compactor.unwrap().1), ("b".to_string(), "c".to_string()));
+        assert_eq!((auth.brain[0].1.as_str(), auth.compactor[0].1.as_str()), ("b", "c"));
         assert!(stdin_auth_from(r#"{"header":"h","value":"v"}"#, true, true).unwrap_err().starts_with("--compactor-auth-header-stdin"));
     }
 
@@ -1166,7 +1171,7 @@ mod tests {
             Some(&format!("{}/v1", lm_studio.base_url())),
             Some(format!("{}/v1/chat/completions", endpoint.base_url())),
             Some(lmstudio::Dialect::ChatCompletionsMaxTokens),
-            Some(("Authorization".to_string(), "Bearer util-secret".to_string())),
+            vec![("Authorization".to_string(), "Bearer util-secret".to_string())],
         );
         let pad = "context detail that occupies transcript space ".repeat(12);
         let mut messages = vec![Message::system("you are an agent"), Message::user("do the thing")];
@@ -1186,9 +1191,18 @@ mod tests {
 
     #[test]
     fn auth_header_json_happy_path_returns_header_and_value() {
-        let (h, v) = parse_auth_header_json(r#"{"header": "api-key", "value": "super-secret"}"#).unwrap();
-        assert_eq!(h, "api-key");
-        assert_eq!(v, "super-secret");
+        let one = parse_auth_header_json(r#"{"header": "api-key", "value": "super-secret"}"#).unwrap();
+        assert_eq!(one, [("api-key".to_string(), "super-secret".to_string())]);
+    }
+
+    /// Why: #3793.
+    #[test]
+    fn a_second_auth_header_is_read_from_also_for_the_brain_and_the_compactor() {
+        let two = r#"{"header":"api-key","value":"k","also":{"header":"Authorization","value":"Basic b"}}"#;
+        let want = [("api-key".to_string(), "k".to_string()), ("Authorization".to_string(), "Basic b".to_string())];
+        assert_eq!(parse_auth_header_json(two).unwrap(), want);
+        assert_eq!(parse_compactor_auth_header_json(&format!(r#"{{"compactor":{two}}}"#)).unwrap(), want);
+        assert!(parse_auth_header_json(r#"{"header":"h","value":"v","also":{"header":"h"}}"#).is_err(), "half a header is refused");
     }
 
     #[test]

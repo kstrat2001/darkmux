@@ -39,13 +39,15 @@ impl OpenAiCompatible {
     fn served_ids(&self) -> Result<Vec<String>> {
         let url = format!("{}/models", self.base_url);
         let shown = redact_url(&url);
+        let (url, basic) = darkmux_types::endpoint::basic_auth_apart(&url);
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(MODELS_PROBE_BOUND)
             .build();
-        let text = agent
-            .get(&url)
-            .timeout(MODELS_PROBE_BOUND)
+        let request = agent.get(&url).timeout(MODELS_PROBE_BOUND);
+        let text = basic
+            .iter()
+            .fold(request, |r, value| r.set("Authorization", value))
             .call()
             .map_err(|e| anyhow!(redact_urls_in(&e.to_string())))
             .with_context(|| format!("{}: GET {shown}", self.name))?
@@ -197,6 +199,24 @@ mod tests {
         for h in [h1, h2, h3] {
             h.join().unwrap();
         }
+    }
+
+    /// A chat sends `kain:s3cret!pass` for this URL, so the listing must too. Why: #3793.
+    #[test]
+    fn a_listing_sends_the_urls_password_decoded() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://kain:s3cret%21pass@{}/v1", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            stream.write_all(ok_json(r#"{"data":[{"id":"m"}]}"#).as_bytes()).unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+        assert_eq!(OpenAiCompatible::new("e", base).served_ids().unwrap(), ["m"]);
+        let request = server.join().unwrap();
+        let sent: Vec<&str> = request.lines().filter(|l| l.to_ascii_lowercase().starts_with("authorization:")).collect();
+        assert_eq!(sent, ["Authorization: Basic a2FpbjpzM2NyZXQhcGFzcw=="], "{request}");
     }
 
     /// The shape `mlx_lm.server` 0.32.1 answers: cached repos plus the started model's path.
