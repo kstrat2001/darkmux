@@ -589,6 +589,7 @@ pub fn run_step_graph(
         // (#1442, #1483) One unbounded channel per wave, drained live here: per-item records and each step's
         // terminal. Bounded, a stalled producer could deadlock the drain in the same scope (#1451).
         let (tx, rx) = std::sync::mpsc::channel::<crate::step_kinds::WaveSignal>();
+        let mut beats = StepBeats::new(run);
         for (idx, id) in ready_ids.iter().enumerate() {
             let step_snapshot = steps.get(id).expect("just set to Running above").clone();
             let task_snapshot = tasks
@@ -618,6 +619,7 @@ pub fn run_step_graph(
                 );
                 emit(seat_unresolved_record(run, &step_snapshot, reason));
             }
+            beats.watch(id, &seat);
             // (#2394) The start bookend, stamped with what the step consumes, paired with `persist`.
             emit(step_start_record(run, &step_snapshot, seat.class()));
             persist(&step_snapshot);
@@ -702,7 +704,7 @@ pub fn run_step_graph(
                     crate::concurrent_dispatch::JobHooks { on_queued: &on_queued, stopped: &stopped },
                 ))
             });
-            for sig in rx.iter() {
+            while let Some(sig) = beats.next_signal(&rx, steps, emit) {
                 match sig {
                     crate::step_kinds::WaveSignal::Record(rec) => emit(rec),
                     // (#2517) Apply and persist the real start instant now; not terminal, so the index stays out of `applied`.
@@ -1206,6 +1208,56 @@ fn queue_resume(waited: &Mutex<HashSet<usize>>, index: usize, run: &RunId, step:
     (was_queued && starts_work).then(|| step_lifecycle_record(run, step, darkmux_flow::FlowAction::StepQueueResume))
 }
 
+/// The heartbeats of a wave's commands, which write no record while they run. Why: #3762.
+struct StepBeats<'a> {
+    run: &'a RunId,
+    commands: Vec<String>,
+    every: std::time::Duration,
+    last: Instant,
+}
+
+impl<'a> StepBeats<'a> {
+    fn new(run: &'a RunId) -> Self {
+        Self { run, commands: Vec::new(), every: beat_interval(darkmux_types::config_access::inactivity_timeout_seconds()), last: Instant::now() }
+    }
+
+    /// A model's own records are its proof of work, and its silence is judged by them.
+    fn watch(&mut self, id: &str, seat: &crate::step_kinds::SeatClaim) {
+        if matches!(seat, crate::step_kinds::SeatClaim::NoModel) {
+            self.commands.push(id.to_string());
+        }
+    }
+
+    /// The wave's next signal, or `None` once every job is done.
+    fn next_signal(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<crate::step_kinds::WaveSignal>,
+        steps: &BTreeMap<String, Step>,
+        emit: &mut dyn FnMut(FlowRecord),
+    ) -> Option<crate::step_kinds::WaveSignal> {
+        loop {
+            match rx.recv_timeout(self.every.saturating_sub(self.last.elapsed())) {
+                Ok(signal) => return Some(signal),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.beat(steps, emit),
+            }
+        }
+    }
+
+    fn beat(&mut self, steps: &BTreeMap<String, Step>, emit: &mut dyn FnMut(FlowRecord)) {
+        self.last = Instant::now();
+        let works = |step: &&Step| step.status == NodeStatus::Running && step.started_ts.is_some();
+        for step in self.commands.iter().filter_map(|id| steps.get(id)).filter(works) {
+            emit(step_lifecycle_record(self.run, step, darkmux_flow::FlowAction::StepHeartbeat));
+        }
+    }
+}
+
+/// A run reads quiet after twice the inactivity budget, so a beat comes well inside it; `0` never does.
+fn beat_interval(inactivity_seconds: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(if inactivity_seconds == 0 { 60 } else { inactivity_seconds.min(60) })
+}
+
 fn step_start_record(run: &RunId, step: &Step, seat: darkmux_flow::payload::SeatClass) -> FlowRecord {
     FlowRecord {
         source: Some(darkmux_flow::FlowSource::Scheduler),
@@ -1277,6 +1329,28 @@ mod tests {
         assert_eq!(rec.payload_json()["seat_class"], "unmanaged_endpoint");
         assert_eq!(rec.session_id.as_deref(), Some("m-test.task.t-1"));
         assert_eq!(rec.mission_id.as_deref(), Some("m-test"));
+    }
+
+    /// Why: #3762.
+    #[test]
+    fn a_heartbeat_names_each_command_that_runs_and_no_model_or_step_that_waits() {
+        use crate::step_kinds::{EndpointSlot, SeatClaim};
+        let run = crate::test_run();
+        let mut steps: BTreeMap<String, Step> = BTreeMap::new();
+        let mut beats = StepBeats::new(&run);
+        for (id, seat, status, started_ts) in [
+            ("command", SeatClaim::NoModel, NodeStatus::Running, Some(1)),
+            ("waits", SeatClaim::NoModel, NodeStatus::Running, None),
+            ("done", SeatClaim::NoModel, NodeStatus::Complete, Some(1)),
+            ("model", SeatClaim::UnmanagedEndpoint(EndpointSlot::new("e", None)), NodeStatus::Running, Some(1)),
+        ] {
+            beats.watch(id, &seat);
+            steps.insert(id.to_string(), Step { status, started_ts, ..bare_step(id) });
+        }
+        let mut beaten = Vec::new();
+        beats.beat(&steps, &mut |r| beaten.push((r.handle, r.action.to_string())));
+        assert_eq!(beaten, [("command".to_string(), "step.heartbeat".to_string())]);
+        assert_eq!([0, 3, 600].map(|budget| beat_interval(budget).as_secs()), [60, 3, 60]);
     }
 
     #[test]

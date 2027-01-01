@@ -5289,6 +5289,32 @@ fn a_run_that_fails_midway_lists_the_steps_of_the_phases_it_never_entered() {
     assert_eq!(launch.step("three", "c-step").0, "abandoned");
 }
 
+/// Why: #3762.
+#[test]
+fn a_shell_step_that_outlasts_the_quiet_window_keeps_its_mission_running_until_it_dies() {
+    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("a", &[], "sleep 30")] }]);
+    let quiet = ("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "3");
+    let mut launch = AbortableLaunch::start_with(phases, |command, _| {
+        command.env(quiet.0, quiet.1);
+    });
+    let status = |launch: &AbortableLaunch| {
+        let out = darkmux_cmd()
+            .args(["run", "list", "--json", "--all"])
+            .env("DARKMUX_HOME", launch.home.path())
+            .env("DARKMUX_FLOWS_DIR", launch.flows.path())
+            .env(quiet.0, quiet.1)
+            .output()
+            .unwrap();
+        let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        listed["runs"].as_array().unwrap().iter().find(|r| r["id"] == launch.mission_id.as_str()).unwrap()["status"].clone()
+    };
+    std::thread::sleep(std::time::Duration::from_secs(9));
+    assert_eq!(status(&launch), "running", "{:?}", launch.handles_of("step.heartbeat"));
+    signal_to(&launch.child, libc::SIGKILL);
+    launch.child.wait().unwrap();
+    launch.wait_for("the dead launch to read abandoned", |l| status(l) == "abandoned");
+}
+
 /// Waits for the stub's connection first, so the bound provably fires mid-dispatch. Why: #2678.
 /// The bound sits far above the mint time of a loaded host. Why: #3100.
 #[test]
