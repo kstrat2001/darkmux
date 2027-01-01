@@ -618,6 +618,13 @@ mod degeneracy_charlevel_tests {
     );
 
 
+    /// So a ratio over the threshold does not make a repeating verdict wrong: #3766.
+    #[test]
+    fn long_repeated_tokens_are_degenerate_at_a_token_ratio_of_one() {
+        let looping: String = (0..60).map(|i| format!("{i}{} ", "ab".repeat(400))).collect();
+        assert_eq!(measure_and_judge(&looping, 1000), (Some(1.0), true));
+    }
+
     #[test]
     fn a_whitespace_free_single_char_run_is_degenerate() {
         let looping = "-".repeat(5000);

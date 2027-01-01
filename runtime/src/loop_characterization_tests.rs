@@ -218,14 +218,23 @@ struct Ran {
 }
 
 fn run_scenario(s: Scenario) -> Ran {
+    run_scenario_with(s, || {})
+}
+
+fn run_scenario_with(mut s: Scenario, set_env: impl Fn()) -> Ran {
+    let server = crate::test_support::json_server_sequenced(std::mem::take(&mut s.replies));
+    run_against(server, s, set_env)
+}
+
+fn run_against((base, requests): (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>), s: Scenario, set_env: impl Fn()) -> Ran {
     clear_env();
+    set_env();
     if let Some(ms) = s.turn_delay_ms {
         std::env::set_var("DARKMUX_TURN_DELAY_MS", ms);
     }
     if let Some(secs) = s.inactivity_secs {
         std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", secs);
     }
-    let (base, requests) = crate::test_support::json_server_sequenced(s.replies);
     let client = LmStudioClient::with_base_url(base).with_assistant_prefill(s.assistant_prefill);
     let tmp = tempfile::Builder::new().prefix("loop-char").tempdir().unwrap();
     if let Some(body) = s.pace {
@@ -1869,6 +1878,126 @@ fn an_unanswered_turn_over_the_window_is_trimmed_to_fit_before_it_is_sent() {
     assert!(last.contains(crate::tool_result_prune::TOOL_RESULT_TRIM_MARKER_SENTINEL), "the cut names itself");
     for i in 4..8 {
         assert!(last.contains(&format!("f{i}:")), "every result is still there, whole or cut: {i}");
+    }
+}
+
+const ONE_EACH: [char; 5] = [',', '.', '-', ':', '\n'];
+
+/// A digit or a mark is a token, and so is every four other characters: #3764.
+fn tokens_of(text: &str) -> usize {
+    let dense = text.chars().filter(|c| c.is_ascii_digit() || ONE_EACH.contains(c)).count();
+    dense + (text.chars().count() - dense) / 4
+}
+
+/// What an endpoint counts for `request`, whose chat template adds `template` tokens.
+fn honest_count(request: &str, template: usize) -> u32 {
+    let request: serde_json::Value = serde_json::from_str(request).unwrap();
+    let of_message = |m: &serde_json::Value| {
+        let args = m["tool_calls"].as_array().into_iter().flatten().map(|c| tokens_of(c["function"]["arguments"].as_str().unwrap()));
+        tokens_of(m["content"].as_str().unwrap_or("")) + args.sum::<usize>()
+    };
+    let messages: usize = request["messages"].as_array().unwrap().iter().map(of_message).sum();
+    (template + request["tools"].to_string().len() / 4 + messages) as u32
+}
+
+fn csv_rows(rows: usize) -> String {
+    (0..rows).map(|r| format!("{},{}.{:02},{}\n", 1000 + r * 7, r * 13 % 977, r % 100, 20_261_200 + r % 28)).collect()
+}
+
+fn word_rows(rows: usize) -> String {
+    (0..rows).map(|r| format!("the row {r} of the file holds words\n")).collect()
+}
+
+fn after_two_turns(result: &str) -> checkpoint::RunCheckpoint {
+    let mut messages = vec![Message::system("test system"), Message::user("do the task")];
+    for _ in 0..2 {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(serde_json::from_value(read_x()).unwrap());
+        messages.extend([assistant, Message::tool_result("call_0", "read", result)]);
+    }
+    checkpoint::RunCheckpoint {
+        schema_version: checkpoint::CHECKPOINT_SCHEMA_VERSION,
+        role_id: "test-role".into(),
+        messages,
+        turns: 2,
+        total_completion_tokens: 100,
+        compactions: 0,
+        pending_hand_back: None,
+        pending_tool_calls: None,
+        pending_tool_calls_seq_base: 0,
+        pending_head_started: false,
+        written_at_unix_ms: 0,
+    }
+}
+
+/// The endpoint's own count decides, with the tool schemas the estimate never sees, and only a
+/// compaction that frees too little counts against the run: #3764.
+#[test]
+#[serial_test::serial]
+fn a_compaction_is_judged_by_the_count_the_next_trigger_uses() {
+    const TURNS: usize = 12;
+    struct Row {
+        name: &'static str,
+        file: fn(usize) -> String,
+        rows: usize,
+        trigger: u32,
+        template: usize,
+        /// The count of every call from this one on, whatever it was sent.
+        frozen: Option<(usize, u32)>,
+        /// Every file the same size, so every request is too.
+        level: bool,
+        resumed: bool,
+        escalates: bool,
+    }
+    let row = |name, file, rows, trigger, template| Row { name, file, rows, trigger, template, frozen: None, level: false, resumed: false, escalates: false };
+    let rows = [
+        row("digits, trigger 16k", csv_rows, 950, 16_000, 0),
+        row("digits, trigger 11.2k", csv_rows, 600, 11_200, 0),
+        row("words, over only with the new turn", word_rows, 600, 11_200, 1_000),
+        row("the schemas and the template leave room", word_rows, 200, 11_200, 6_000),
+        Row { escalates: true, ..row("over without the new turn", word_rows, 200, 11_200, 9_500) },
+        Row { level: true, escalates: true, ..row("over, and every turn the same size", word_rows, 200, 11_200, 9_500) },
+        Row { resumed: true, escalates: true, ..row("over after a resume", word_rows, 150, 2_100, 0) },
+        Row { resumed: true, ..row("digits after a resume", csv_rows, 600, 11_200, 0) },
+        Row { frozen: Some((2, 9_000)), ..row("frozen after two turns", word_rows, 200, 5_000, 0) },
+        Row { frozen: Some((0, 9_000)), ..row("frozen from the start", word_rows, 200, 5_000, 0) },
+    ];
+    for Row { name, file, rows, trigger, template, frozen, level, resumed, escalates } in rows {
+        let files = Files::new(TURNS, 0);
+        for i in 0..TURNS {
+            std::fs::write(files.dir.path().join(format!("f{i}.txt")), file(if level { rows } else { rows + i })).unwrap();
+        }
+        let reads: Vec<serde_json::Value> = (0..TURNS).map(|i| files.read(i..i + 1)).collect();
+        let mut turn = 0;
+        let server = crate::test_support::json_server(move |request| {
+            if is_compactor(request) {
+                return Some(compactor_reply(compaction::CompactionStrategy::Narrative));
+            }
+            let counted = frozen.filter(|(from, _)| turn >= *from).map_or_else(|| honest_count(request, template), |(_, count)| count);
+            turn += 1;
+            Some(match reads.get(turn - 1) {
+                Some(read) => reply(None, Some(read.clone()), "tool_calls", counted, 50),
+                None => reply(Some("done"), None, "stop", counted, 5),
+            })
+        });
+        let mut s = Scenario::new("counted_above_the_estimate", vec![]);
+        s.cfg = compaction::CompactionConfig { threshold_tokens: trigger, context_window: Some(trigger * 2), ..compaction_cfg(None) };
+        s.tools = vec![Tool::Bash, Tool::Read, Tool::Edit, Tool::Write, Tool::Search];
+        s.resume_from = resumed.then(|| after_two_turns(&file(rows)));
+        let ran = run_against(server, s, || {});
+        let outcome = ran.result.as_ref().unwrap_or_else(|e| panic!("{name}: {e}"));
+        let compactions = events_of(&ran, "compaction");
+        assert!(compactions >= UNPRODUCTIVE_COMPACTION_TURNS as usize, "{name}: {compactions} compactions show nothing");
+        let expected = if escalates {
+            TerminalReason::EscalationTriggered(EscalationReason::CompactionUnproductive)
+        } else {
+            TerminalReason::Stop
+        };
+        assert_eq!(outcome.terminal_reason, expected, "{name}, after {compactions} compactions");
+        assert_eq!(events_of(&ran, "compaction.unproductive"), usize::from(escalates), "{name}");
+        if escalates {
+            assert_eq!(compactions, UNPRODUCTIVE_COMPACTION_TURNS as usize, "{name}: it stops before a sixth");
+        }
     }
 }
 

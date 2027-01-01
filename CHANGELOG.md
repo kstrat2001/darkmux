@@ -12,6 +12,12 @@ cadence (see `CLAUDE.md`) — a major bump in one of those is a breaking change
 to that payload, called out in the entry, and does not by itself force a major
 darkmux release.
 
+## [Unreleased]
+
+### Added
+
+- **A built-in `advisor` role answers from the message alone (#4051).** It has no tools, so a paired app can ask for advice with no workspace, and the run is recorded like any other.
+
 ## [5.16.2] - 2026-12-31
 
 Fixes for missions started from a git hook, stopping at the sign-off prompt, tool calls written as XML, and radio answers. A step that finished with failed work now shows it in the viewer. One change to know about: a step that runs in another folder during a git hook may now be refused, where 5.16.1 ran it against the wrong repository.

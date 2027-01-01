@@ -214,7 +214,7 @@ pub(crate) fn assert_declaration_holds(engine: &dyn Engine, unload_probe: &str) 
 }
 
 
-pub use crate::lms::{LmStudioServer, ServerStart, ServerStartFailed};
+pub use crate::lms::{LmStudioServer, ServerNotReady, ServerStart, ServerStartFailed};
 
 /// Asked only when `lmstudio_url` is this machine's: #3578.
 pub fn lmstudio_server() -> LmStudioServer {
@@ -222,7 +222,7 @@ pub fn lmstudio_server() -> LmStudioServer {
 }
 
 /// Why: #3578.
-pub fn ensure_lmstudio_server() -> std::result::Result<ServerStart, ServerStartFailed> {
+pub fn ensure_lmstudio_server() -> std::result::Result<ServerStart, ServerNotReady> {
     crate::lms::ensure_server_running()
 }
 
