@@ -1035,8 +1035,8 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     if let Some(note) = resume_message_note(resume_from.is_some(), message.is_some() || message_from_file.is_some()) {
         eprintln!("{note}");
     }
-    let profile = project_role_profile(project_role.as_deref(), &role, workdir.as_deref(), machine.as_deref(), profile)?;
-    let message = resolve_dispatch_message(&role, message, message_from_file, resume_from.is_some())?;
+    let (profile, message) = project_role_profile(project_role.as_deref(), &role, workdir.as_deref(), machine.as_deref(), profile)
+        .and_then(|p| resolve_dispatch_message(&role, message, message_from_file, resume_from.is_some()).map(|m| (p, m)))?;
     let brief_refs = checked_brief_refs(&finding, &mod_key, machine.as_deref())?;
     let opts = crew::dispatch::DispatchOpts {
         declared_runtimes: Default::default(),

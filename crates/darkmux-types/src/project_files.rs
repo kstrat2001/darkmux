@@ -42,6 +42,17 @@ pub fn is_commit_sha(r: &str) -> bool {
 /// `path`'s bytes in `commit`: every folder a real tree, the file a regular blob within `cap`, and every object
 /// hashing back to its id, so no link, replace ref or planted object delivers other bytes. Why: #3460, #4056.
 pub fn read_committed(git: &HostGit, commit: &str, path: &str, cap: u64) -> Result<Vec<u8>, CommittedRefusal> {
+    let segments = checked_path(commit, path)?;
+    let (file, folders) = segments.split_last().expect("split always yields one segment");
+    let mut tree = root_tree(git, commit)?;
+    for (i, folder) in folders.iter().enumerate() {
+        tree = folder_tree(git, &tree, folder, (&segments[..=i].join("/"), path, commit))?;
+    }
+    let entry = entry_in(git, &tree, file)?.ok_or_else(|| not_found(path, commit))?;
+    file_blob(git, &entry, (path, commit), cap)
+}
+
+fn checked_path<'a>(commit: &str, path: &'a str) -> Result<Vec<&'a str>, CommittedRefusal> {
     if !is_commit_sha(commit) {
         return Err(CommittedRefusal::Invalid(format!("{commit:?} is not a full commit SHA")));
     }
@@ -49,19 +60,21 @@ pub fn read_committed(git: &HostGit, commit: &str, path: &str, cap: u64) -> Resu
     if segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
         return Err(CommittedRefusal::Invalid(format!("{path:?} is not a plain relative path")));
     }
-    let (file, folders) = segments.split_last().expect("split always yields one segment");
-    let mut tree = root_tree(git, commit)?;
-    for (i, folder) in folders.iter().enumerate() {
-        let at = segments[..=i].join("/");
-        let entry = entry_in(git, &tree, folder)?.ok_or_else(|| not_found(path, commit))?;
-        tree = match entry.mode.as_str() {
-            "040000" => entry.oid,
-            "120000" => return Err(CommittedRefusal::Symlink(format!("{at} is a symlink in commit {commit}; refusing"))),
-            _ => return Err(not_found(path, commit)),
-        };
-        verified_object(git, "tree", &tree)?;
-    }
-    let entry = entry_in(git, &tree, file)?.ok_or_else(|| not_found(path, commit))?;
+    Ok(segments)
+}
+
+fn folder_tree(git: &HostGit, tree: &str, folder: &str, (at, path, commit): (&str, &str, &str)) -> Result<String, CommittedRefusal> {
+    let entry = entry_in(git, tree, folder)?.ok_or_else(|| not_found(path, commit))?;
+    let next = match entry.mode.as_str() {
+        "040000" => entry.oid,
+        "120000" => return Err(CommittedRefusal::Symlink(format!("{at} is a symlink in commit {commit}; refusing"))),
+        _ => return Err(not_found(path, commit)),
+    };
+    verified_object(git, "tree", &next)?;
+    Ok(next)
+}
+
+fn file_blob(git: &HostGit, entry: &Entry, (path, commit): (&str, &str), cap: u64) -> Result<Vec<u8>, CommittedRefusal> {
     match entry.mode.as_str() {
         "120000" => return Err(CommittedRefusal::Symlink(format!("{path} is a symlink in commit {commit}; refusing"))),
         "100644" | "100755" => {}
