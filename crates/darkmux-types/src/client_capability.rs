@@ -71,11 +71,14 @@ pub enum ClientCapability {
     /// (#3684) The git route's `new_task`: after a merge, the work copy
     /// moves onto a new branch from the merged main.
     NewTask,
+    /// (#4051) The built-in `advisor` role: no tools, it answers from its
+    /// message alone.
+    AdvisorRole,
 }
 
 impl ClientCapability {
     /// Every capability, in declaration order: what `whoami` lists.
-    pub const ALL: [ClientCapability; 17] = [
+    pub const ALL: [ClientCapability; 18] = [
         ClientCapability::CleanPreview,
         ClientCapability::TemplateWorkspace,
         ClientCapability::Continues,
@@ -93,6 +96,7 @@ impl ClientCapability {
         ClientCapability::ReadOnlyRuns,
         ClientCapability::WorkspaceFile,
         ClientCapability::NewTask,
+        ClientCapability::AdvisorRole,
     ];
 }
 
@@ -132,6 +136,7 @@ mod tests {
                 "read_only_runs",
                 "workspace_file",
                 "new_task",
+                "advisor_role",
             ]
         );
         for c in ClientCapability::ALL {
