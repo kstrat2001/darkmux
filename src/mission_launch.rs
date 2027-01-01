@@ -3059,7 +3059,7 @@ fn run_tally(
         errored
             .iter()
             .filter(|id| {
-                steps[**id].output.as_deref().is_some_and(|o| o.contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL))
+                steps[**id].output.as_deref().is_some_and(|o| o.contains(darkmux_types::interrupt::STOPPED_AT_THE_BOUND))
             })
             .count()
     } else {
@@ -3165,7 +3165,7 @@ fn reconcile_and_finalize_on_abort(
 
 fn reconciled_step_output() -> String {
     if crate::launch_guard::wall_clock_exceeded() {
-        format!("{} (the run's wall-clock bound) before completion", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL)
+        format!("{} before completion", darkmux_types::interrupt::STOPPED_AT_THE_BOUND)
     } else {
         "interrupted by a mission-level error before completion".to_string()
     }
@@ -4182,6 +4182,36 @@ mod tests {
             ]
         }]
     }"#;
+
+    /// The bound fires once the step is seen running, so no load on the host can make it fire first. Why: #3744.
+    #[test]
+    #[serial_test::serial]
+    fn a_shell_step_the_wall_clock_bound_cut_ends_the_run_degraded_naming_the_bound() {
+        darkmux_types::run_in_own_process!();
+        let guard = LaunchTestGuard::new();
+        let started = guard._tmp_crew.path().join("started");
+        let command = format!(": > '{}'; sleep 60", started.display());
+        let config = serde_json::json!({
+            "id": "bound-cut", "name": "Bound cut", "schema_version": "2.3",
+            "phases": [{ "id": "p1", "tasks": [{ "id": "a", "steps": [{ "id": "a-step", "kind": "procedural.shell", "config": { "command": command } }] }] }],
+        });
+        guard.write_config("bound-cut", &config.to_string());
+        std::thread::spawn(move || {
+            while !started.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            darkmux_types::interrupt::mark_bound_exceeded();
+        });
+        assert_eq!(launch("bound-cut", None, &[], None).unwrap(), 0);
+        let mission = single_mission_id();
+        let envelope = crew::lifecycle::load_envelope(&mission).unwrap().unwrap();
+        assert_eq!(envelope.status, crew::envelope::MissionOutcomeStatus::Degraded, "{envelope:?}");
+        assert!(envelope.reason.as_deref().unwrap().contains("mission wall-clock bound of"), "{envelope:?}");
+        assert_eq!(envelope.payload["errored_steps"], serde_json::json!(["a-step"]));
+        let steps = crew::lifecycle::load_steps_for_phase(&mission, &envelope.phases[0].phase_id).unwrap();
+        let said = steps[0].output.clone().unwrap();
+        assert!(said.contains("stopped at the run's wall-clock bound") && !said.contains("operator"), "{said}");
+    }
 
     /// Why: #1893.
     #[test]
@@ -7231,7 +7261,7 @@ mod tests {
             let tasks: Vec<_> = tasks.iter().cloned().map(|mut t| { t.phase_id = t.phase_id.replace("gen3lossrec", mid); t }).collect();
             let mut steps = BTreeMap::new();
             let mut interrupted = scripted_step("p1-step", NodeStatus::Error);
-            interrupted.output = Some(format!("hosted dispatch {} (SIGTERM)", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL));
+            interrupted.output = Some(format!("hosted dispatch {}: killed mid-flight", darkmux_types::interrupt::STOPPED_AT_THE_BOUND));
             steps.insert("p1-step".to_string(), interrupted);
             steps.insert("p2-step".to_string(), scripted_step("p2-step", NodeStatus::Complete));
             let err = anyhow::anyhow!("scheduler stopped");
@@ -7259,7 +7289,7 @@ mod tests {
         let (rp1, rp2, rp3) = (real["p1"].clone(), real["p2"].clone(), real["p3"].clone());
         let tasks =
             vec![task_with_step(&rp1, "p1-step"), task_with_step(&rp2, "p2-step"), task_with_step(&rp3, "p3-step")];
-        let interrupt = format!("hosted dispatch {} (SIGTERM)", darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL);
+        let interrupt = format!("hosted dispatch {}: killed mid-flight", darkmux_types::interrupt::STOPPED_AT_THE_BOUND);
         let mut steps = BTreeMap::new();
         let mut broke = scripted_step("p1-step", NodeStatus::Error);
         broke.output = Some("disk full while writing the plan".to_string());
@@ -7273,7 +7303,7 @@ mod tests {
         let env = build_envelope(mid, &config, &real, &tasks, &steps, &[], Default::default());
         assert_eq!(env.status, MissionOutcomeStatus::Error, "{env:?}");
         let reason = env.reason.unwrap();
-        assert!(reason.contains("disk full") && !reason.contains("wall-clock bound"), "{reason}");
+        assert!(reason.contains("disk full") && !reason.contains("mission wall-clock bound of"), "{reason}");
 
         steps.insert("p1-step".to_string(), scripted_step("p1-step", NodeStatus::Complete));
         let env = build_envelope(mid, &config, &real, &tasks, &steps, &[], Default::default());

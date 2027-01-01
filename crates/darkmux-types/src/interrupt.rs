@@ -74,15 +74,19 @@ pub fn install_hup() {
     }
 }
 
-/// The phrase a dispatch error carries when a signal or the wall-clock bound stopped it;
-/// `mission_launch` reads it.
+/// The phrase a dispatch error carries when a signal stopped it.
 pub const INTERRUPTED_BY_SIGNAL: &str = "interrupted by an operator signal";
+
+/// What a step reads that the run's wall-clock bound cut; `mission_launch` reads it. Why: #3744.
+pub const STOPPED_AT_THE_BOUND: &str = "stopped at the run's wall-clock bound";
 
 pub const MISSION_ABORT: &str = "darkmux mission abort";
 
 pub fn interrupted_by() -> &'static str {
     if MISSION_ABORTED.load(Ordering::SeqCst) {
         "interrupted by `darkmux mission abort`"
+    } else if bound_exceeded() {
+        STOPPED_AT_THE_BOUND
     } else {
         INTERRUPTED_BY_SIGNAL
     }
@@ -344,7 +348,7 @@ mod tests {
         reset_for_test();
         mark_bound_exceeded();
         assert!(!mark_mission_aborted());
-        assert_eq!(stop_reason(), None, "the bound stays the cause");
+        assert_eq!((stop_reason(), interrupted_by()), (None, STOPPED_AT_THE_BOUND), "the bound stays the cause");
         reset_for_test();
     }
 

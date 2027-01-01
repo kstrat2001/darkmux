@@ -5400,20 +5400,6 @@ fn mission_launch_wall_clock_bound_self_terminates_and_renders_degraded() {
 
 /// Why: #3744.
 #[test]
-fn a_shell_step_the_wall_clock_bound_cut_ends_the_run_degraded_naming_the_bound() {
-    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("a", &[], "sleep 60")] }]);
-    let mut launch = AbortableLaunch::start_with(phases, |command, _| {
-        command.env("DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS", "4");
-    });
-    let code = launch.exit_code();
-    let envelope = launch.json("envelope.json");
-    assert_eq!((code, &envelope["status"]), (Some(0), &"degraded".into()), "{envelope}");
-    assert!(envelope["reason"].as_str().unwrap().contains("mission wall-clock bound of 4s"), "{envelope}");
-    assert_eq!(envelope["payload"]["errored_steps"], serde_json::json!(["a-step"]), "{envelope}");
-}
-
-/// Why: #3744.
-#[test]
 fn a_run_that_fails_midway_lists_the_steps_of_the_phases_it_never_entered() {
     let launch = AbortableLaunch::launching(serde_json::json!([
         { "id": "one", "tasks": [shell_task("a", &[], "echo not json")] },
