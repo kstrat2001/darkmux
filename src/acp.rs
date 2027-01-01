@@ -375,10 +375,39 @@ pub fn run() -> Result<i32> {
 }
 
 /// Only how long this process watches before exiting, never a kill budget: the finalize is fsync-bound. Why: #2627.
-const LAUNCH_CHILD_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Panel runs and radio answers on this process's threads: `process::exit` would cut off their terminal records. Why: #3794.
+static IN_PROCESS_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct InProcessRun;
+
+impl InProcessRun {
+    fn begin() -> Self {
+        IN_PROCESS_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InProcessRun {
+    fn drop(&mut self) {
+        IN_PROCESS_RUNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Polls `over` until it holds or `deadline` passes; answers whether it held.
+fn wait_until(deadline: std::time::Instant, over: impl Fn() -> bool) -> bool {
+    while !over() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
 
 /// Launch children get SIGTERM and a bounded wait, never SIGKILL: a kill races their finalize and orphans grandchildren.
-/// `process::exit` skipping `Drop` is safe: this host runs no in-process container dispatch. Why: #2627.
+/// This process's own runs stop on the interrupt flag and get the same wait. Why: #2627, #3794.
 fn reap_on_host_shutdown(signo: i32) {
     eprintln!("[darkmux-acp] shutdown signal received — reaping in-flight dispatch children");
     darkmux_types::interrupt::mark_interrupted();
@@ -394,29 +423,30 @@ fn reap_on_host_shutdown(signo: i32) {
             }
         }
     }
-    if !launch_pids.is_empty() {
-        let deadline = std::time::Instant::now() + LAUNCH_CHILD_SHUTDOWN_GRACE;
-        loop {
-            // `kill(pid, 0)` is the POSIX existence probe, not a signal. Why: #2627.
-            let still_alive =
-                launch_pids.iter().any(|pid| darkmux_types::child_registry::kill_pid(*pid, 0).is_ok());
-            if !still_alive {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                eprintln!(
-                    "[darkmux-acp] `mission launch` (pid(s) {launch_pids:?}) still finishing after {}s \
-                     — exiting now without forcing it down; `darkmux mission status` shows whether it \
-                     finalized, `darkmux mission abort <id>` closes it if not.",
-                    LAUNCH_CHILD_SHUTDOWN_GRACE.as_secs()
-                );
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-
     darkmux_types::child_registry::kill_all_except(darkmux_types::child_registry::SIGKILL, &launch_pids);
+    let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+    // `kill(pid, 0)` is the POSIX existence probe, not a signal. Why: #2627.
+    let launches_ended = || launch_pids.iter().all(|pid| darkmux_types::child_registry::kill_pid(*pid, 0).is_err());
+    if !wait_until(deadline, launches_ended) {
+        eprintln!(
+            "[darkmux-acp] `mission launch` (pid(s) {launch_pids:?}) still finishing after {}s \
+             — exiting now without forcing it down; `darkmux mission status` shows whether it \
+             finalized, `darkmux mission abort <id>` closes it if not.",
+            SHUTDOWN_GRACE.as_secs()
+        );
+    }
+    // Killed on every poll: a run may have spawned its child after the first kill.
+    let runs_ended = || {
+        darkmux_types::child_registry::kill_all_except(darkmux_types::child_registry::SIGKILL, &launch_pids);
+        IN_PROCESS_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 0
+    };
+    if !wait_until(deadline, runs_ended) {
+        eprintln!(
+            "[darkmux-acp] a command this agent ran did not stop within {}s: its run has no ending recorded \
+             and will read as abandoned in `darkmux run list`",
+            SHUTDOWN_GRACE.as_secs()
+        );
+    }
     std::process::exit(shutdown_exit_code(signo));
 }
 
@@ -1105,7 +1135,9 @@ async fn answer_no_slash_refusal(
     let fleet_call = seat.fleet.clone();
     // Dropped by a cancel, which ends the seat's call and frees the model it holds. Why: #2663, #3923.
     let wanted = darkmux_crew::step_stop::Wanted::default();
+    let running = InProcessRun::begin();
     let outcome = tokio::task::spawn_blocking(wanted.call(move || {
+        let _running = running;
         // The fleet view dials peers, so it is read here on the blocking
         // thread, and only for a seat that may be handed this machine's state.
         let fleet = (scope == crate::radio_answer::GroundingScope::Full).then(|| fleet_call()).flatten();
@@ -1169,7 +1201,9 @@ async fn run_ephemeral_command(
     let mut gate = acp_gate_handler(cx.clone(), session_id.clone());
     let config_id = config.id.clone();
     let args_for_shelf = args;
+    let running = InProcessRun::begin();
     let handle = tokio::task::spawn_blocking(move || {
+        let _running = running;
         crate::acp_panel::run_ephemeral(&config, &params, &cwd, Some(&mut gate))
     });
     // Guarded, not awaited bare: an abort would discard the result of a shell step that did run. Why: #1777.
@@ -1344,7 +1378,7 @@ async fn request_operator_sign_off(
 }
 
 /// Blocks on a `spawn_blocking` thread. Its `cx.spawn` avoids the deadlock only because the caller runs the whole command in `cx.spawn`.
-/// Fails closed on a spawn error or a dropped channel; no timeout, so a silent client hangs the gate. Why: #1684.
+/// Fails closed on a spawn error or a dropped channel; no timeout, so a silent client hangs the gate until darkmux stops. Why: #1684, #3794.
 fn acp_gate_handler(
     cx: ConnectionTo<Client>,
     session_id: SessionId,
@@ -1370,14 +1404,28 @@ fn acp_gate_handler(
                 ),
             };
         }
-        match resp_rx.recv() {
+        match answer_or_shutdown(&resp_rx) {
             Ok(decision) => decision,
-            Err(_) => crate::crew::gate::GateDecision::Declined {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => crate::crew::gate::GateDecision::Declined {
+                reason: format!("step `{step_id}`: darkmux stopped before the operator answered the sign-off"),
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => crate::crew::gate::GateDecision::Declined {
                 reason: format!(
                     "step `{step_id}` — the sign-off response channel closed before Zed replied \
                      (the connection may have closed, or the turn was cancelled)"
                 ),
             },
+        }
+    }
+}
+
+/// The client's answer, or `Timeout` once this process is told to stop. Why: #3794.
+fn answer_or_shutdown<T>(answer: &std::sync::mpsc::Receiver<T>) -> std::result::Result<T, std::sync::mpsc::RecvTimeoutError> {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    loop {
+        match answer.recv_timeout(std::time::Duration::from_millis(100)) {
+            Err(Timeout) if !darkmux_types::interrupt::is_set() => {}
+            ended => return ended,
         }
     }
 }

@@ -3708,6 +3708,146 @@ fn acp_sigterm_reaps_children_and_exits_143() {
     );
 }
 
+/// `darkmux acp` as an editor drives it, over its own home and flow directory. Why: #3794.
+struct EditorHost {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    lines: std::sync::mpsc::Receiver<serde_json::Value>,
+    home: tempfile::TempDir,
+}
+
+impl EditorHost {
+    fn start(configs: &[serde_json::Value], profiles: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mission-configs");
+        std::fs::create_dir_all(&dir).unwrap();
+        for config in configs {
+            std::fs::write(dir.join(format!("{}.json", config["id"].as_str().unwrap())), config.to_string()).unwrap();
+        }
+        std::fs::write(home.path().join("profiles.json"), profiles).unwrap();
+        let mut child = darkmux_std_cmd()
+            .arg("acp")
+            .env("DARKMUX_HOME", home.path())
+            .env("DARKMUX_FLOWS_DIR", home.path().join("flows"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let stdin = child.stdin.take().unwrap();
+        Self { child, stdin, lines, home }
+    }
+
+    fn send(&mut self, id: u32, method: &str, params: serde_json::Value) {
+        use std::io::Write;
+        let request = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(self.stdin, "{request}").unwrap();
+    }
+
+    fn next_where(&self, what: &str, wanted: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        loop {
+            let line = self.lines.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            if wanted(&line) {
+                return line;
+            }
+        }
+    }
+
+    fn prompt(&mut self, text: &str) {
+        self.send(1, "initialize", serde_json::json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+        self.next_where("initialize", |l| l["id"] == 1);
+        self.send(2, "session/new", serde_json::json!({ "cwd": self.home.path(), "mcpServers": [] }));
+        let session = self.next_where("session/new", |l| l["id"] == 2)["result"]["sessionId"].clone();
+        self.send(3, "session/prompt", serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
+    }
+
+    fn records(&self) -> Vec<serde_json::Value> {
+        flow_records_in(&self.home.path().join("flows"))
+    }
+
+    fn wait_for_record(&self, action: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !self.records().iter().any(|r| r["action"] == action) {
+            assert!(std::time::Instant::now() < deadline, "no {action}: {:?}", self.records());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// The exit code, how long the stop took, and the records left behind.
+    fn stop(mut self) -> (Option<i32>, std::time::Duration, Vec<serde_json::Value>) {
+        let asked = std::time::Instant::now();
+        signal_to(&self.child, libc::SIGTERM);
+        let code = self.child.wait().unwrap().code();
+        (code, asked.elapsed(), self.records())
+    }
+}
+
+impl Drop for EditorHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn panel_config(step: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": "panel-wait", "name": "Panel wait",
+        "phases": [{ "id": "p", "tasks": [{ "id": "t", "steps": [step] }] }],
+    })
+}
+
+/// Why: #3794.
+#[test]
+fn stopping_the_editors_agent_ends_its_panel_run_as_stopped() {
+    let step = serde_json::json!({ "id": "s", "kind": "procedural.shell", "config": { "command": "sleep 60" } });
+    let mut host = EditorHost::start(&[panel_config(step)], "{\"profiles\":{}}");
+    host.prompt("/mission launch panel-wait");
+    host.wait_for_record("step.start");
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
+    assert_eq!(stops_named(&records, "step.error").len(), 1, "{records:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Why: #3794.
+#[test]
+fn stopping_the_editors_agent_ends_a_panel_run_that_waits_for_sign_off() {
+    let gated = serde_json::json!({ "id": "s", "kind": "procedural.shell", "gate": "operator", "config": { "command": "true" } });
+    let mut host = EditorHost::start(&[panel_config(gated)], "{\"profiles\":{}}");
+    host.prompt("/mission launch panel-wait");
+    host.next_where("the sign-off request", |l| l["method"] == "session/request_permission");
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// A config that no longer loads sends the text to the answering seat with no routing call. Why: #3794.
+#[test]
+fn stopping_the_editors_agent_ends_radios_answer_as_stopped() {
+    let stub = HangingStubServer::start();
+    let stale = serde_json::json!({ "id": "stale", "name": "Stale", "no_such_key": true, "phases": [] });
+    let mut host = EditorHost::start(&[stale], &hanging_endpoint_profiles_json(stub.port));
+    host.prompt("how do I launch a mission?");
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    let actions: Vec<_> = records.iter().map(|r| &r["action"]).collect();
+    assert_eq!(stops_named(&records, "dispatch.error"), ["interrupted"], "{actions:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
 fn wait_for_serve_health(port: u16, timeout: std::time::Duration) {
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let deadline = std::time::Instant::now() + timeout;
@@ -9886,8 +10026,12 @@ fn phase_record(mission_dir: &std::path::Path, phase_id: &str) -> serde_json::Va
 }
 
 fn flow_actions(flows: &TempDir) -> Vec<serde_json::Value> {
+    flow_records_in(flows.path())
+}
+
+fn flow_records_in(flows: &std::path::Path) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    for entry in fs::read_dir(flows.path()).unwrap().filter_map(|e| e.ok()) {
+    for entry in fs::read_dir(flows).into_iter().flatten().filter_map(|e| e.ok()) {
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
