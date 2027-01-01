@@ -985,14 +985,18 @@ fn numbered_line(line: &str) -> Option<(u64, &str)> {
     Some((number.parse().ok()?, rest))
 }
 
-fn line_at(file: &str, number: u64) -> Option<&str> {
-    file.lines().nth(usize::try_from(number.checked_sub(1)?).ok()?)
+/// Whether numbered `text` may be pasted from `read`: the file holds no numbered line of its own,
+/// or has one of these lines without its number, wherever it has moved to: #3784.
+fn may_be_pasted(text: &str, file: &str) -> bool {
+    let Some(lines) = numbered_lines(text) else { return false };
+    let held = |(_, rest): &(u64, &str)| !rest.trim().is_empty() && file.lines().any(|line| line == *rest);
+    !file.lines().any(|line| numbered_line(line).is_some()) || lines.iter().any(held)
 }
 
-/// A numbered line that holds what the file has at that number was pasted from `read`: #3784.
-fn repeats_the_file(text: &str, file: &str) -> bool {
-    let held = |(number, rest): &(u64, &str)| !rest.trim().is_empty() && line_at(file, *number) == Some(*rest);
-    numbered_lines(text).is_some_and(|lines| lines.iter().any(held))
+/// A new or empty file can hold numbered lines; one that cannot be read may not be one.
+fn write_may_be_pasted(content: &str, path: &Path) -> bool {
+    let in_place_of = |file: String| file.trim().is_empty() || !may_be_pasted(content, &file);
+    path.exists() && !read_whole_regular(path, WHOLE_FILE_MAX_BYTES).is_ok_and(in_place_of)
 }
 
 const NUMBERED_TEXT: &str = "starts with a number and `: `. If those are `read`'s line numbers, they are now part \
@@ -1012,7 +1016,7 @@ fn execute_write_hooked(
         .with_context(|| format!("parsing write arguments: {raw_args}"))?;
     let path = resolve_write(&args.path, workspace_root)?;
     let numbered = numbered_lines(&args.content).is_some();
-    if numbered && repeats_the_file(&args.content, &read_whole_regular(&path, WHOLE_FILE_MAX_BYTES).unwrap_or_default()) {
+    if numbered && write_may_be_pasted(&args.content, &path) {
         return Ok("NOT WRITTEN — `content` still carries `read`'s `N: ` line-number prefix on every line. \
                    The prefix is not part of the file; remove it from each line and call `write` again. \
                    The file was not changed."
@@ -1116,7 +1120,7 @@ fn apply_edits(
         check_edit(op, idx)?;
         let (old, new) = in_the_files_line_endings(&content, op);
         let count = content.matches(old.as_ref()).count();
-        if count == 1 && !op.replace_all && overlaps_itself(&content, &old) {
+        if count == 1 && !op.replace_all && overlaps_differ(&content, &old, &new) {
             return Err(anyhow!(
                 "edit: edits[{idx}].old_string appears more than once in {:?}, at overlapping places. \
                  Provide more surrounding context to make old_string unique.",
@@ -1134,13 +1138,8 @@ fn apply_edits(
 /// Why the file decides: #3784.
 fn pasted_from_read(op: &EditOp, file: &str) -> bool {
     let (old, _) = in_the_files_line_endings(file, op);
-    let Some(at) = file.find(old.as_ref()) else {
-        return numbered_lines(&op.old_string).is_some();
-    };
-    let first = file[..at].matches('\n').count() as u64 + 1;
-    let numbered_as_read_did = numbered_lines(&op.new_string).is_some_and(|lines| lines[0].0 == first)
-        && line_at(file, first).and_then(numbered_line).is_none_or(|(number, _)| number != first);
-    numbered_as_read_did || repeats_the_file(&op.new_string, file)
+    let found = file.contains(old.as_ref());
+    (!found && numbered_lines(&op.old_string).is_some()) || may_be_pasted(&op.new_string, file)
 }
 
 fn check_edit(op: &EditOp, idx: usize) -> Result<()> {
@@ -1175,10 +1174,14 @@ fn check_placement(count: usize, replace_all: bool, idx: usize, path: &Path) -> 
     Ok(())
 }
 
-/// Whether the one place `matches` counts hides another that starts inside it: #3784.
-fn overlaps_itself(content: &str, old: &str) -> bool {
-    let (Some(at), Some(first)) = (content.find(old), old.chars().next()) else { return false };
-    content[at + first.len_utf8()..].contains(old)
+/// Whether the one place `matches` counts hides another, starting inside it, whose edit gives a
+/// different file: #3784.
+fn overlaps_differ(content: &str, old: &str, new: &str) -> bool {
+    let Some(first) = content.find(old) else { return false };
+    let edited = |at: usize| [&content[..at], new, &content[at + old.len()..]].concat();
+    (first + 1..first + old.len())
+        .filter(|&at| content.is_char_boundary(at) && content[at..].starts_with(old))
+        .any(|at| edited(at) != edited(first))
 }
 
 /// `read` shows a CRLF file without its `\r`, so an edit that names none gets the file's: #3747.
@@ -1851,16 +1854,21 @@ y = 2
 
     /// Only the file itself can tell `read`'s prefix from text that looks like it: #3784.
     #[test]
-    fn write_refuses_numbered_lines_only_where_they_repeat_the_file() {
+    fn write_refuses_numbered_lines_that_may_be_pasted_from_read() {
         // (case, the file before, the content sent, written, and written with a note)
         let rows = [
             ("a new file", None, "200: OK\n201: Created\n", true, true),
-            ("over an unrelated file", Some("todo\n"), "1: one\n2: two\n", true, true),
+            ("an empty file", Some("\n"), "1: one\n2: two\n", true, true),
+            ("over a file with no numbered line", Some("x = 1\ny = 2\n"), "1: x = 10\n2: y = 20\n", false, false),
+            ("a line added on top, renumbered", Some("def a():\n    return 1\n"), "1: import os\n2: def a():\n3:     return 1\n", false, false),
+            ("the file grew since it was read", Some("import os\ndef a():\n    return 1\n"), "1: def a():\n2:     return 3\n", false, false),
+            ("a numbered file as read shows it", Some("7: one\n8: two\n"), "2: 7: one\n3: 8: zwei\n", false, false),
+            ("over a file with one numbered line", Some("ok\n200: OK\n"), "200: OK\n201: Created\n", true, true),
             ("over a file that is numbered itself", Some("1: one\n2: two\n"), "1: one\n2: zwei\n", true, true),
             ("one line kept from the file", Some("x = 1\ny = 2\n"), "1: x = 1\n2: y = 3\n", false, false),
             ("read from the middle of the file", Some("a\nb\nc\n"), "2: b\n3: z\n", false, false),
             ("a CRLF file", Some("a\r\nb\r\n"), "1: a\n2: z\n", false, false),
-            ("only blank lines in common", Some("a\n\nb\n"), "1: x\n2: \n3: y\n", true, true),
+            ("only a blank line in common", Some("9: a\n\n"), "1: x\n2: \n3: y\n", true, true),
             ("a single numbered line", Some("x = 1\n"), "1: y = 1\n", true, false),
             ("not numbered", Some("a\n"), "a\nb\n", true, false),
         ];
@@ -1887,10 +1895,13 @@ y = 2
         let rows = [
             ("the file's own numbered lines", statuses, "200: OK\n201: Created", "200: OK\n201: Made", true, false),
             ("its own lines, numbered like the file", "1: a\n2: b\n", "1: a\n2: b", "1: A\n2: B", true, false),
-            ("numbered lines are new to the file", "map:\nTODO\n", "TODO", "200: OK\n201: Created", true, true),
+            ("numbered lines are new to the file", "map:\nTODO\n", "TODO", "200: OK\n201: Created", false, false),
+            ("more lines for a numbered file", "1: a\nTODO\n", "TODO", "2: b\n3: c", true, true),
+            ("numbered from another line, one changed", "import os\nx = 1\ny = 2\n", "x = 1\ny = 2", "7: x = 10\n8: y = 2", false, false),
+            ("numbered from another line, all changed", "import os\nx = 1\ny = 2\n", "x = 1\ny = 2", "7: x = 10\n8: y = 20", false, false),
             ("old_string pasted from read", "a\nb\n", "1: a\n2: b", "c\nd", false, false),
             ("new_string numbered from where old_string starts", "x\ny = 2\nz = 3\n", "y = 2\nz = 3", "2: y = 20\n3: z = 30", false, false),
-            ("new_string repeats a line of the file", "x\ny\nz\n", "z", "2: y\n3: w", false, false),
+            ("new_string repeats a line of the file", "x\n5: y\nz\n", "z", "2: x\n3: w", false, false),
         ];
         for (name, before, old, new, edited, noted) in rows {
             let ws = fresh_workspace();
@@ -2757,6 +2768,19 @@ y = 2
             assert!(err.contains("at overlapping places") && err.contains("Provide more surrounding context"), "{err}");
             assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), body);
             assert!(edit(true).unwrap().contains("1 replacement total"), "{body:?}");
+        }
+    }
+
+    /// Why: #3784.
+    #[test]
+    fn edit_applies_an_overlapping_old_string_when_every_place_gives_the_same_file() {
+        let rows = [("a\n\n\nb", "\n\n", "\n", Some("a\n\nb")), ("ééé", "éé", "", Some("é")), ("a\n\n\nb", "\n\n", "\n#", None)];
+        for (body, old, new, after) in rows {
+            let ws = fresh_workspace();
+            fs::write(ws.path().join("a.txt"), body).unwrap();
+            let raw = serde_json::json!({"path": "a.txt", "edits": [{"old_string": old, "new_string": new}]}).to_string();
+            assert_eq!(execute_edit(&raw, ws.path()).is_ok(), after.is_some(), "{body:?} -> {new:?}");
+            assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), after.unwrap_or(body));
         }
     }
 
