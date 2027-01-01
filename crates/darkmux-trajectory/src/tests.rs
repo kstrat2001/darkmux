@@ -95,11 +95,13 @@ fn a_written_event_reads_back_equal() {
         reported_model: None,
         calls_planned: true,
         completion_estimate: Some(7),
+        stream_fault: Some(StreamFault::WentSilent),
     });
     let line = serde_json::to_string(&e).unwrap();
     assert_eq!(parse_line(&line), Some(e));
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(v.get("reported_model").is_none(), "absent, never null: {line}");
+    assert_eq!(v["stream_fault"], "went_silent");
     assert!(v["usage"]["reasoning_tokens"].is_null(), "an unreported count is null, never 0: {line}");
     let rest = TrajectoryEvent::Rest(Rest { seq: 1, ts: 2, ms: 3, reason: RestReason::TurnDelay, state: None });
     let v = serde_json::to_value(&rest).unwrap();
@@ -562,4 +564,18 @@ fn the_context_peak_is_the_largest_prompt_of_any_call() {
     ]);
     assert_eq!(f.prompt_tokens_peak, Some(48211), "after a compaction the prompt shrinks; the peak stays");
     assert_eq!(fold(&[r#"{"type":"model.completed","seq":1}"#]).prompt_tokens_peak, None);
+}
+
+/// Why: #3999.
+#[test]
+fn the_last_reply_is_kept_with_how_it_broke_off_and_what_it_was_to_run() {
+    let f = fold(&[
+        r#"{"type":"model.completed","seq":1,"finish_reason":"length","stream_fault":"went_silent"}"#,
+        r#"{"type":"model.completed","seq":2,"finish_reason":"tool_calls","calls_planned":true,"tool_calls":[{"id":"a","name":"bash","runs":true},{"id":"b","name":"read","runs":false}]}"#,
+    ]);
+    let last = f.last_reply.expect("kept");
+    assert_eq!((f.stream_faults, last.stream_fault, last.finish_reason.as_str()), (1, None, "tool_calls"));
+    assert_eq!(last.calls, ["bash"]);
+    let newer = fold(&[r#"{"type":"model.completed","seq":1,"stream_fault":"a_new_way"}"#]);
+    assert_eq!(newer.last_reply.unwrap().stream_fault, Some(StreamFault::Unknown), "a word from a newer darkmux is still a fault");
 }

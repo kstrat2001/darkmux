@@ -587,6 +587,12 @@ impl Rounds {
     }
 
     #[cfg(test)]
+    pub(crate) fn knows_forwarder(&self, pid: u32) -> bool {
+        let known = self.forwarders.lock().unwrap_or_else(|p| p.into_inner());
+        known.pids.iter().any(|(known, _)| *known == pid)
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_read(&self, local: SocketAddr) -> bool {
         let listeners = self.listeners.lock().unwrap_or_else(|p| p.into_inner());
         listeners

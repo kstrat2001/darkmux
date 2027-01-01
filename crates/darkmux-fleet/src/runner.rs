@@ -224,7 +224,7 @@ mod tests {
         let mut seen = None;
         let r = execute_job_with(job(), "resolved-host".into(), "laptop".into(), |o| {
             seen = Some((o.profile_name.clone(), o.remote_origin.clone(), o.machine.clone()));
-            Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None })
+            Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None })
         });
         assert!(r.is_ok());
         assert_eq!(seen, Some((Some("resolved-host".into()), Some("laptop".into()), None)));
@@ -278,7 +278,7 @@ mod tests {
     }
 
     fn ok_result() -> Result<DispatchResult> {
-        Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None })
+        Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None })
     }
 
     fn answering_job(max_completion_tokens: u32) -> WorkJob {
@@ -356,12 +356,12 @@ mod tests {
             execute_job_with(job(), "host".into(), "laptop".into(), |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-                Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None })
+                Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None })
             })
         });
         started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         let short = execute_job_with(job(), "host".into(), "laptop".into(), |_| {
-            Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None })
+            Ok(DispatchResult { exit_code: 0, stdout: String::new(), stderr: String::new(), session_id: crate::test_session("s"), runtimes: Default::default(), execution: None, out_dir: None, trajectory: None, recorded: None })
         });
         assert!(short.is_ok());
         assert!(dispatch_in_flight(), "the first job is still running");

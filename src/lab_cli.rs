@@ -70,13 +70,12 @@ pub(crate) fn cmd_lab(sub: LabCmd) -> Result<i32> {
         }),
         LabCmd::Fixture { sub } => cmd_lab_fixture(sub),
         LabCmd::Doctor => cmd_lab_doctor(),
-        LabCmd::Grade { runs, fixture, record } => cmd_lab_grade(&runs, fixture.as_deref(), record),
+        LabCmd::Grade { runs, fixture, record, regrade } => {
+            let recording = regrade.as_deref().map_or_else(|| record.into(), lab::grade::Recording::Regrade);
+            Ok(lab::grade::grade_runs(&runs, fixture.as_deref().map(std::path::Path::new), recording))
+        }
         cmd @ LabCmd::Submit { .. } => submit::cmd_lab_submit(cmd),
     }
-}
-
-fn cmd_lab_grade(runs: &[String], fixture: Option<&str>, record: bool) -> Result<i32> {
-    Ok(lab::grade::grade_runs(runs, fixture.map(std::path::Path::new), record))
 }
 
 /// Without the handlers a signal kills the process with no unwind, orphaning the dispatch's children.

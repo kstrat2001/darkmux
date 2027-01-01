@@ -1860,6 +1860,7 @@ not json — tolerated
             // With no out dir the trajectory copy is skipped, so the mock needs no runtime files.
             out_dir: None,
             trajectory: None,
+            recorded: None,
         })
     }
 
@@ -2092,6 +2093,7 @@ not json — tolerated
                 execution: None,
                 out_dir: None,
                 trajectory: None,
+                recorded: None,
             })
         }));
         provider

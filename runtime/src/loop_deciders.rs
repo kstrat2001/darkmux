@@ -22,11 +22,15 @@ pub(super) struct LoopState {
     pub(super) frozen_prompt_turns: u32,
     // Intra-turn stall recoveries spent; an exhausted budget escalates: #414.
     pub(super) stall_recoveries_used: u32,
+    // How many of them a silent stream took: #3999.
+    pub(super) silent_stalls: u32,
     // Turns in a row that ran no valid call; deliberately not seeded on resume: #2169.
     pub(super) consecutive_malformed_turns: u32,
     pub(super) checkpoints_used: u32,
     // Reset only when a fresh turn begins; counts generation-bound continuations: #2171.
     pub(super) generation_continuations_this_turn: u32,
+    // Silent streams this turn continued after: #3999.
+    pub(super) silent_cuts_this_turn: u32,
     // Compared with the context window, which every resent prefill must fit: #3074.
     pub(super) turn_completion_tokens: u32,
     // Set after a hand-back, so the resumed call is not a new turn: #1221, #2114.
@@ -67,8 +71,17 @@ impl LoopState {
         }
         self.turns += 1;
         self.generation_continuations_this_turn = 0;
+        self.silent_cuts_this_turn = 0;
         self.turn_completion_tokens = 0;
         true
+    }
+
+    /// A silent stream is the server's, so it is counted apart from the budget it spends: #3999.
+    pub(super) fn count_silence(&mut self, cut: CutSource, stalls: u32) {
+        if cut == CutSource::RuntimeAbort(crate::stream_gate::AbortReason::Silent) {
+            self.silent_stalls = self.silent_stalls.saturating_add(stalls);
+            self.silent_cuts_this_turn = self.silent_cuts_this_turn.saturating_add(1);
+        }
     }
 
     /// The endpoint's count, else the runtime's estimate of a cut call, else nothing.

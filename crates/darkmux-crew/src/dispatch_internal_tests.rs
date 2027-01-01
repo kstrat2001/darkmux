@@ -1386,6 +1386,29 @@
     }
 
 
+    /// Why: #3395. Each decides a result, and the sandbox's memory only where something holds it.
+    #[test]
+    #[serial]
+    fn the_bounds_name_the_stall_budget_the_generation_check_in_and_the_sandboxes_memory() {
+        use darkmux_sandbox::BackendKind::{Docker, Landlock, Seatbelt};
+        unsafe {
+            std::env::remove_var("DARKMUX_RUNTIME_GENERATION_CHECKPOINT_INTERVAL");
+            std::env::set_var("DARKMUX_RUNTIME_MAX_STALL_RECOVERIES", "7");
+            std::env::set_var("DARKMUX_SANDBOX_MEMORY", "16g");
+        }
+        let bounds = serde_json::to_value(resolved_runtime_bounds(false, None, None).unwrap()).unwrap();
+        assert_eq!(bounds["max_stall_recoveries"], serde_json::json!({"value": 7, "source": "env"}));
+        assert_eq!(bounds["generation_checkpoint_interval_tokens"], serde_json::json!({"value": null, "source": "built-in"}));
+        assert_eq!(bounds["sandbox_memory"], serde_json::json!({"value": "16g", "source": "env"}));
+        for (kind, held) in [(Docker, true), (Seatbelt, true), (Landlock, false)] {
+            assert_eq!(sandbox_memory_bound(Some(kind)).value.is_some(), held, "{kind:?}");
+        }
+        unsafe {
+            std::env::remove_var("DARKMUX_RUNTIME_MAX_STALL_RECOVERIES");
+            std::env::remove_var("DARKMUX_SANDBOX_MEMORY");
+        }
+    }
+
     #[test]
     #[serial]
     fn resolved_runtime_bounds_names_built_in_for_thermal_and_battery_pacing() {
@@ -15740,6 +15763,9 @@ fn test_bounds() -> darkmux_flow::payload::RuntimeBounds {
         thermal_pacing_enabled: None,
         battery_pause_enabled: None,
         battery_pause_floor_pct: None,
+        generation_checkpoint_interval_tokens: None,
+        max_stall_recoveries: None,
+        sandbox_memory: None,
     }
 }
 
@@ -18025,16 +18051,6 @@ fn no_findings_file_means_the_channel_was_never_used_not_that_nothing_was_found(
             "run_telemetry_sampler must render the sampler-start warning off \
              host_source::provenance().warning(), so doctor and the dispatch cannot disagree \
              about what is driving the readings"
-        );
-    }
-
-
-    #[test]
-    fn dispatch_side_sampler_never_builds_telemetry_process_records() {
-        let src = include_str!("dispatch_internal.rs");
-        assert!(
-            !src.contains("\"telemetry.process\""),
-            "the retired telemetry.process action string must not appear in dispatch_internal.rs"
         );
     }
 

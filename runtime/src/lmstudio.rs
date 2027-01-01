@@ -205,6 +205,9 @@ pub struct ChatResponse {
     pub model: Option<String>,
     pub choices: Vec<Choice>,
     pub usage: Option<UsageCounts>,
+    /// Recorded, never acted on: #3746, #3999.
+    #[serde(skip)]
+    pub stream_fault: Option<darkmux_trajectory::StreamFault>,
 }
 
 impl ChatResponse {
@@ -310,6 +313,11 @@ impl LmStudioClient {
         self.assistant_prefill == crate::cut_turn::AssistantPrefill::Restarts && !self.speaks_messages()
     }
 
+    /// The word a run records for it; `None` where the dialect carries a cut turn its own way.
+    pub fn cut_turn_handing(&self) -> Option<&'static str> {
+        (!self.speaks_messages()).then(|| if self.carries_cut_turn_as_note() { "restarts" } else { "continues" })
+    }
+
     pub fn with_dialect(mut self, dialect: Dialect) -> Self {
         self.dialect = Some(dialect);
         self
@@ -348,6 +356,21 @@ impl LmStudioClient {
             chat_completions_wire(obj, self.renames_cap());
         }
         Ok(body)
+    }
+
+    /// Read off a built body, so it is what the dialect really sends. Why: #3395.
+    pub fn temperature_sent(&self, asked: f32) -> Option<f32> {
+        let probe = ChatRequest {
+            model: String::new(),
+            messages: vec![Message::system(""), Message::user("")],
+            tools: Vec::new(),
+            tool_choice: None,
+            temperature: asked,
+            max_tokens: Some(1),
+            response_format: None,
+        };
+        let body = self.request_body(&probe).ok()?;
+        serde_json::from_value(body.get("temperature")?.clone()).ok()
     }
 
     fn speaks_messages(&self) -> bool {
@@ -683,6 +706,7 @@ pub struct ChunkAccumulator {
     reasoning_content: String,
     partial_count: u32,
     model: Option<String>,
+    end_marked: bool,
 }
 
 impl ChunkAccumulator {
@@ -696,7 +720,12 @@ impl ChunkAccumulator {
             reasoning_content: String::new(),
             partial_count: 0,
             model: None,
+            end_marked: false,
         }
+    }
+
+    pub fn mark_end(&mut self) {
+        self.end_marked = true;
     }
 
     pub fn ingest(&mut self, chunk: &ChatChunk) -> u32 {
@@ -819,6 +848,7 @@ impl ChunkAccumulator {
 
     /// A never-set `finish_reason` reads as "stop": #905.
     pub fn into_response(self) -> ChatResponse {
+        let ended = self.finish_reason.is_some() || self.end_marked;
         let assistant_message = Message {
             role: "assistant".to_string(),
             content: if self.content.is_empty() {
@@ -848,6 +878,7 @@ impl ChunkAccumulator {
                 finish_reason: self.finish_reason.unwrap_or_else(|| "stop".to_string()),
             }],
             usage: self.usage,
+            stream_fault: (!ended).then_some(darkmux_trajectory::StreamFault::ClosedEarly),
         }
     }
 
@@ -938,6 +969,8 @@ impl std::error::Error for StreamWentSilent {}
 pub enum StreamItem {
     Chunk(ChatChunk),
     PromptProgress(darkmux_trajectory::PromptProgressSample),
+    /// The server's own end mark (`[DONE]`, `message_stop`): #3999.
+    Done,
 }
 
 pub struct ChunkStream<R: BufRead> {
@@ -1050,7 +1083,7 @@ impl<R: BufRead> Iterator for Chunks<R> {
         loop {
             return match self.0.next()? {
                 Ok(StreamItem::Chunk(c)) => Some(Ok(c)),
-                Ok(StreamItem::PromptProgress(_)) => continue,
+                Ok(StreamItem::PromptProgress(_) | StreamItem::Done) => continue,
                 Err(e) => Some(Err(e)),
             };
         }
@@ -1094,14 +1127,14 @@ impl<R: BufRead> Iterator for ChunkStream<R> {
                     if let Some(data) = trimmed.strip_prefix("data: ") {
                         if data == "[DONE]" {
                             self.done = true;
-                            return None;
+                            return Some(Ok(StreamItem::Done));
                         }
                         let data = data.to_string();
                         if let Some(item) = self.payload(&data) {
                             return Some(item.map(StreamItem::Chunk));
                         }
                         if self.done {
-                            return None;
+                            return Some(Ok(StreamItem::Done));
                         }
                     }
                 }
@@ -1118,6 +1151,7 @@ pub enum StreamEvent {
     Chunk(ChatChunk),
     PromptProgress(darkmux_trajectory::PromptProgressSample),
     Idle,
+    Done,
 }
 
 /// Why a reader thread with an idle tick, and a socket shutdown on drop: #2889.
@@ -1198,6 +1232,7 @@ impl Iterator for TickingStream {
         match self.rx.recv_timeout(self.tick) {
             Ok(Ok(StreamItem::Chunk(chunk))) => Some(Ok(StreamEvent::Chunk(chunk))),
             Ok(Ok(StreamItem::PromptProgress(p))) => Some(Ok(StreamEvent::PromptProgress(p))),
+            Ok(Ok(StreamItem::Done)) => Some(Ok(StreamEvent::Done)),
             Ok(Err(e)) => Some(Err(e)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(Ok(StreamEvent::Idle)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1362,6 +1397,7 @@ mod tests {
         assert!(client(Restarts, None).carries_cut_turn_as_note());
         assert!(client(Restarts, Some(Dialect::ChatCompletions)).carries_cut_turn_as_note());
         assert!(!client(Restarts, Some(Dialect::Messages)).carries_cut_turn_as_note());
+        assert_eq!(client(Restarts, Some(Dialect::Messages)).cut_turn_handing(), None);
     }
 
     /// Why: #3833.
@@ -1831,9 +1867,10 @@ mod tests {
             .map(|i| match i.unwrap() {
                 StreamItem::Chunk(c) => format!("chunk {}", c.choices[0].delta.content.as_deref().unwrap_or("")),
                 StreamItem::PromptProgress(p) => format!("progress {}/{}", p.processed, p.total),
+                StreamItem::Done => "done".to_string(),
             })
             .collect();
-        assert_eq!(items, vec!["progress 512/2516", "progress 2516/2516", "chunk ok"]);
+        assert_eq!(items, vec!["progress 512/2516", "progress 2516/2516", "chunk ok", "done"]);
         assert_eq!(ChunkStream::new(&sse[..]).chunks().count(), 1, "the chunk reader yields chunks only");
     }
 
@@ -2468,7 +2505,7 @@ mod tests {
             .unwrap()
             .filter_map(|e| match e.unwrap() {
                 StreamEvent::Chunk(c) => Some(c),
-                StreamEvent::Idle | StreamEvent::PromptProgress(_) => None,
+                StreamEvent::Idle | StreamEvent::PromptProgress(_) | StreamEvent::Done => None,
             })
             .collect();
         assert_eq!(contents(plain.clone()), vec!["t0", "t1", "t2", "t3", "t4"]);
@@ -2593,7 +2630,7 @@ mod tests {
         for ev in stream.by_ref() {
             match ev {
                 Ok(StreamEvent::Chunk(_)) => saw_chunk = true,
-                Ok(StreamEvent::Idle | StreamEvent::PromptProgress(_)) => {}
+                Ok(StreamEvent::Idle | StreamEvent::PromptProgress(_) | StreamEvent::Done) => {}
                 Err(_) => saw_err = true,
             }
         }

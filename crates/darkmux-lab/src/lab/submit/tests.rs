@@ -37,7 +37,7 @@ fn stats() -> Value {
 
 fn stack() -> Stack {
     Stack {
-        chip: "Apple M5 Max".into(),
+        chip: Some("Apple M5 Max".into()),
         ram_gb: Some(128),
         accelerator: Some("Metal".into()),
         os: Some("macOS 26.1".into()),
@@ -225,10 +225,10 @@ fn refusals_name_why() {
     let m = manifest();
     let s = stats();
     assert_eq!(refusal_for(&m, &s), None);
-    assert_eq!(refusal_for(&m, &json!({})), Some("it never reached a model"));
-    let mut harness = m.clone();
-    harness["ok"] = json!(false);
-    assert_eq!(refusal_for(&harness, &s), Some("the dispatch did not complete cleanly (a harness failure)"));
+    assert_eq!(end_refusal(&Ending::Finished, &m, &json!({})).as_deref(), Some("it never reached a model"));
+    let broke = Ending::of(&EndRecord { result: Some("escalation_empty_tool_calls".into()), ..Default::default() });
+    assert_eq!(end_refusal(&broke, &json!({}), &s), None, "a fail needs no verdict");
+    assert_eq!(end_refusal(&broke, &m, &json!({})).as_deref(), Some("it never reached a model"));
     let mut no_verdict = m.clone();
     no_verdict["verify"] = json!("pass");
     assert_eq!(refusal_for(&no_verdict, &s), Some("it has no verdict to share"));
@@ -239,6 +239,21 @@ fn refusals_name_why() {
     failed["verify"]["passed"] = json!(false);
     assert_eq!(refusal_for(&failed, &s), None, "a failed run is a result too");
     assert!(!passed_from(&failed));
+}
+
+/// Why: #3776.
+#[test]
+fn a_verdict_of_another_grader_is_refused() {
+    let b = bench();
+    let graded = |extra: Value| {
+        let mut grade = json!({"passed": true, "checks": [], "grader_sha256": "ab"});
+        grade.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"verify": {"passed": true, "details": "d", "grade": grade}})
+    };
+    let machine = b.machine(Some(b.provenance()));
+    let other = b.run("other", "darkmux:m1", graded(json!({"regraded_because": "a better suite"})));
+    let e = b.gather(&machine, &[other], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("other: its verdict is another grader's than the run's own") && e.contains("a better suite"), "{e}");
 }
 
 /// Why: #3775.
@@ -357,7 +372,7 @@ fn what_the_site_would_refuse_is_refused_here() {
     assert_eq!(ok["fixture"]["version"], "2", "a number version reads as the site's JavaScript writes it");
 
     let mut vm = stack();
-    vm.chip = "Apple M2 (Virtual)".into();
+    vm.chip = Some("Apple M2 (Virtual)".into());
     vm.quant = Some("q".repeat(41));
     vm.cpu_cores = (0..5).map(|i| (if i == 0 { "super core".to_string() } else { "Performance".to_string() }, 4)).collect();
     vm.gpu_cores = Some(5000);
@@ -491,12 +506,23 @@ impl Bench {
             "ok": true, "session_id": name, "profile": "p",
             "verify": {"passed": true, "details": "ok"},
             "fixture": self.fixture_record("eval/workloads/pg.json", WORKLOAD_DOC),
+            "os": "Omarchy (Arch Linux ARM)", "n_ctx": 65_536,
+            "darkmux": {"version": "5.4.0", "commit": "c".repeat(40), "build": "dev"},
+            "hardware": {"chip": "Apple M2", "ram_gb": 8, "accelerator": "Vulkan",
+                "cpu_cores": [{"cluster": "Performance", "cores": 4}, {"cluster": "Efficiency", "cores": 4}]},
         });
         for (k, v) in extra.as_object().unwrap() {
             manifest[k] = v.clone();
         }
         std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         dir.display().to_string()
+    }
+
+    /// Puts an event at the end of what the run recorded.
+    pub(super) fn records(&self, run: &str, event: Value) {
+        let path = Path::new(run).join("trajectory.jsonl");
+        let held = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(path, format!("{held}{event}\n")).unwrap();
     }
 
     pub(super) fn provenance(&self) -> ModelProvenance {
@@ -509,22 +535,13 @@ impl Bench {
         }
     }
 
-    /// An Asahi machine where everything was in place before the runs.
+    /// Another machine than the one the runs recorded, so a value read here instead of from the run shows.
     pub(super) fn machine(&self, provenance: Option<ModelProvenance>) -> Machine {
         Machine {
-            chip: "Apple M2".into(),
-            ram_gb: Some(8),
-            accelerator: Some("Vulkan".into()),
-            config: darkmux_platform::MachineConfig {
-                cpu_clusters: vec![("Performance".into(), 4), ("Efficiency".into(), 4)],
-                ..Default::default()
-            },
-            os_release: Some(darkmux_platform::OsRelease { name: "Omarchy (Arch Linux ARM)".into(), installed_at_unix_ms: Some(0) }),
-            registry: serde_json::from_value(json!({"profiles": {"p": {"models": [{"id": "m1", "n_ctx": 65_536}]}}})).ok(),
-            installed: darkmux_types::BuildInfo { version: "5.4.0".into(), commit: Some("c".repeat(40)), build: Some(darkmux_types::BuildKind::Dev) },
-            installed_at: Some(0),
+            here: RunHardware { chip: Some("Apple M4 Max".into()), ram_gb: Some(64), ..Default::default() },
             provenance: Box::new(move |m| (m == "m1").then(|| provenance.clone()).flatten()),
             identifying: Vec::new(),
+            ledger: unshared::Ledger { runs_dir: self.root.path().join("runs"), site: DEFAULT_SITE.into() },
         }
     }
 
@@ -557,7 +574,7 @@ fn gather_reads_the_runs_the_fixture_and_the_machine() {
     assert_eq!(stack["engineVersion"], "mlx-llm 1.13.1");
     assert_eq!(stack["quant"], "4bit");
     assert_eq!(stack["model"], "m1");
-    assert_eq!(stack["contextLength"], 65_536, "the window the run's profile declares");
+    assert_eq!(stack["contextLength"], 65_536, "the window the run recorded");
     assert_eq!(stack["cpuCores"], json!([{"cluster": "Performance", "cores": 4}, {"cluster": "Efficiency", "cores": 4}]));
     assert_eq!((&stack["gpuCores"], &stack["modelId"]), (&Value::Null, &Value::Null), "what the machine does not say stays null");
     let files = [
@@ -565,7 +582,7 @@ fn gather_reads_the_runs_the_fixture_and_the_machine() {
         ("sub/config.json".to_string(), sha256::hex(b"{}")),
     ];
     assert_eq!(stack["weightsHash"].as_str(), weights_hash_of(&files).as_deref(), "hidden and non-model files left out");
-    assert_eq!((r1["darkmuxVersion"].as_str(), r1["darkmuxBuild"].as_str()), (Some("5.4.0"), Some("dev")), "installed before the run");
+    assert_eq!((r1["darkmuxVersion"].as_str(), r1["darkmuxBuild"].as_str()), (Some("5.4.0"), Some("dev")), "as the run recorded");
     let r2 = &built.bundle["runs"][1];
     assert_eq!((r2["darkmuxVersion"].as_str(), r2["darkmuxBuild"].as_str()), (Some("5.3.0"), Some("release")), "the manifest's own record wins");
     assert_eq!(r2["passed"], false);
@@ -573,66 +590,74 @@ fn gather_reads_the_runs_the_fixture_and_the_machine() {
     assert!(built.notes[1].starts_with("r2: failed, m1"), "{}", built.notes[1]);
 }
 
-/// Why: #3367.
-#[test]
-fn a_run_that_recorded_its_os_and_window_keeps_them_when_the_machine_cannot_say() {
-    let b = bench();
-    let runs = vec![b.run("r1", "darkmux:m1", json!({"os": "Omarchy (Arch Linux ARM)", "n_ctx": 16_384}))];
-    let mut machine = b.machine(Some(b.provenance()));
-    machine.os_release = Some(darkmux_platform::OsRelease { name: "Omarchy (updated since)".into(), installed_at_unix_ms: None });
-    let (built, _) = b.gather(&machine, &runs, &Stated::default()).unwrap();
-    let stack = &built.bundle["runs"][0]["stack"];
-    assert_eq!(stack["os"], "Omarchy (Arch Linux ARM)", "the name recorded with the run");
-    assert_eq!(stack["contextLength"], 16_384, "the window the run loaded, not the registry's 65536");
-    assert!(!built.notes[0].contains("the OS may have been updated"), "{}", built.notes[0]);
-}
-
 /// Why: #3372.
 #[test]
 fn a_recorded_os_the_site_does_not_take_stays_null() {
     let b = bench();
     let runs = vec![b.run("r1", "darkmux:m1", json!({"os": "Arch Linux"}))];
-    let mut machine = b.machine(Some(b.provenance()));
-    machine.os_release = Some(darkmux_platform::OsRelease { name: "Arch Linux".into(), installed_at_unix_ms: None });
-    let (built, _) = b.gather(&machine, &runs, &Stated::default()).unwrap();
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &runs, &Stated::default()).unwrap();
     assert_eq!(built.bundle["runs"][0]["stack"]["os"], Value::Null);
     assert!(built.notes[0].contains("os is not in the form the site takes (Arch Linux)"), "{}", built.notes[0]);
-    assert!(!built.notes[0].contains("the OS may have been updated"), "{}", built.notes[0]);
 }
 
-/// Why: #3372.
+/// Why: #1257, #3320. An old run goes out in a format today's site reads, which must name a machine.
 #[test]
-fn an_unrecorded_os_with_no_install_time_stays_unreported() {
+fn an_old_run_is_shared_in_an_old_format_and_the_submitter_is_told_what_it_cannot_say() {
     let b = bench();
-    let runs = vec![b.run("r1", "darkmux:m1", json!({}))];
-    let mut machine = b.machine(Some(b.provenance()));
-    machine.os_release = Some(darkmux_platform::OsRelease { name: "Omarchy (Arch Linux ARM)".into(), installed_at_unix_ms: None });
-    let (built, _) = b.gather(&machine, &runs, &Stated::default()).unwrap();
-    assert_eq!(built.bundle["runs"][0]["stack"]["os"], Value::Null);
-    assert!(built.notes[0].contains("the OS may have been updated"), "{}", built.notes[0]);
+    let old = json!({"hardware": null, "os": null, "n_ctx": null, "darkmux": null});
+    let run = b.run("old", "darkmux:m1", old);
+    let machine = b.machine(Some(b.provenance()));
+    let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &Stated::default()).unwrap();
+    let r = &built.bundle["runs"][0];
+    assert_eq!(built.bundle["formatVersion"], 5);
+    assert_eq!((r["stack"]["chip"].as_str(), r["stack"]["ramGb"].as_u64()), (Some("Apple M4 Max"), Some(64)));
+    for k in ["os", "contextLength"] {
+        assert_eq!(r["stack"][k], Value::Null, "{k}");
+    }
+    assert!(r["darkmuxVersion"].is_null() && r.get(ran::READ_AT_SUBMIT).is_none() && r.get(ran::STATED).is_none(), "{r}");
+    for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it (pass --darkmux-version)"] {
+        assert!(built.notes[0].contains(why), "{why}: {}", built.notes[0]);
+    }
+    let unmarked = "old: the run did not record its machine, so this one is named as it is now: a format 5 bundle has no mark for that";
+    assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
+
+    let typed = Stated { hardware: Some(SubmittingMachine), darkmux_version: Some("5.3.0".into()), ..Default::default() };
+    let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &typed).unwrap();
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["darkmuxVersion"]), (&json!(5), &json!("5.3.0")));
+    let unmarked = "old: you stated darkmuxVersion, machine: a format 5 bundle has no mark for that";
+    assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
+
+    let mut linux = b.machine(Some(b.provenance()));
+    linux.here.chip = Some("AMD Ryzen 9".into());
+    assert!(b.gather(&linux, &[run], &Stated::default()).unwrap_err().to_string().contains("Apple Silicon results only"));
+}
+
+/// Why: #3999. The released darkmux shares one that only reached its turn limit, so this one does too, as a fail.
+#[test]
+fn an_old_run_that_reached_its_turn_limit_keeps_its_format() {
+    let b = bench();
+    let run = b.run("old", "darkmux:m1", json!({}));
+    let path = Path::new(&run).join("trajectory.jsonl");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\"stop\"", "\"max_turns\"")).unwrap();
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["passed"]), (&json!(5), &json!(false)));
+    assert!(built.notes[0].contains("failed (it used all its turns)"), "{}", built.notes[0]);
 }
 
 #[test]
 fn what_changed_after_the_run_is_left_out_and_said() {
     let b = bench();
     let runs = vec![b.run("r1", "darkmux:m1", json!({}))];
-    let mut machine = b.machine(Some(ModelProvenance { runtime_installed_at_ms: Some(b.start + 1), ..b.provenance() }));
-    machine.installed_at = Some(b.start + 1);
-    machine.os_release = Some(darkmux_platform::OsRelease { name: "macOS 26.1".into(), installed_at_unix_ms: Some(b.start + 1) });
+    let machine = b.machine(Some(ModelProvenance { runtime_installed_at_ms: Some(b.start + 1), ..b.provenance() }));
     let (built, _) = b.gather(&machine, &runs, &Stated::default()).unwrap();
     let r1 = &built.bundle["runs"][0];
-    assert_eq!(r1["darkmuxVersion"], Value::Null);
-    assert_eq!(r1["stack"]["os"], Value::Null);
     assert_eq!(r1["stack"]["engineVersion"], Value::Null);
     let note = &built.notes[0];
-    for why in ["darkmux was updated after the run", "the OS may have been updated", "mlx-llm 1.13.1 may not be the runtime"] {
-        assert!(note.contains(why), "{note}");
-    }
+    assert!(note.contains("mlx-llm 1.13.1 may not be the runtime"), "{note}");
 
     let later = b.root.path().join("later.gguf");
     std::fs::write(&later, b"newer").unwrap();
-    let mut machine = b.machine(Some(ModelProvenance { weights_path: Some(later), ..b.provenance() }));
-    machine.installed_at = None;
+    let machine = b.machine(Some(ModelProvenance { weights_path: Some(later), ..b.provenance() }));
     let runs = vec![b.run("r9", "darkmux:m1", json!({}))];
     std::fs::write(
         b.root.path().join("runs/r9/trajectory.jsonl"),
@@ -652,7 +677,7 @@ fn a_model_lm_studio_does_not_list_says_what_to_pass() {
     let (built, said) = b.gather(&b.machine(None), &runs, &Stated::default()).unwrap();
     assert!(said.is_empty(), "nothing to hash");
     let stack = &built.bundle["runs"][0]["stack"];
-    assert_eq!((stack["engine"].clone(), stack["weightsHash"].clone(), stack["contextLength"].clone()), (Value::Null, Value::Null, Value::Null));
+    assert_eq!((stack["engine"].clone(), stack["weightsHash"].clone()), (Value::Null, Value::Null));
     for why in ["LM Studio does not list this model (pass --engine)", "weights unknown (pass --weights-dir)"] {
         assert!(built.notes[0].contains(why), "{}", built.notes[0]);
     }
@@ -661,7 +686,7 @@ fn a_model_lm_studio_does_not_list_says_what_to_pass() {
 #[test]
 fn what_the_operator_states_stands_in_for_what_the_machine_cannot_say() {
     let b = bench();
-    let runs = vec![b.run("r1", "darkmux:flint", json!({}))];
+    let runs = vec![b.run("r1", "darkmux:flint", json!({"darkmux": null}))];
     let stated = Stated {
         engine: Some("rec".into()),
         engine_backend: Some("rec-metal".into()),
@@ -695,8 +720,10 @@ fn gather_refuses_what_it_cannot_share() {
     let gone = b.root.path().join("runs/gone").display().to_string();
     std::fs::create_dir_all(&gone).unwrap();
     let harness = b.run("harness", "darkmux:m1", json!({"ok": false}));
+    std::fs::write(Path::new(&gone).join("lifecycle.json"), json!({"schema_version": "1.1", "run_id": "gone", "kind": "lab", "workload": "pg",
+        "profile": "p", "started_at_ms": 1, "status": "error", "error": "the model server is unreachable"}).to_string()).unwrap();
     let e = err(&[gone, harness], &Stated::default());
-    assert!(e.contains("gone: no manifest.json") && e.contains("harness: the dispatch did not complete cleanly"), "{e}");
+    assert!(e.contains("gone: no manifest.json, so it ended before the eval ran: the model server is unreachable") && e.contains("harness: darkmux cannot tell what ended it"), "{e}");
 
     let empty = b.root.path().join("runs/empty");
     std::fs::create_dir_all(&empty).unwrap();
@@ -719,10 +746,12 @@ fn gather_refuses_what_it_cannot_share() {
 
 #[test]
 fn only_apple_silicon_results_are_taken() {
-    assert_eq!(apple_chip(Some("Apple M5 Max".into())).unwrap(), "Apple M5 Max");
-    assert!(apple_chip(Some("Intel(R) Xeon(R)".into())).unwrap_err().to_string().contains("reports Intel(R) Xeon(R)"));
-    assert!(apple_chip(Some(String::new())).unwrap_err().to_string().contains("no Apple chip"));
-    assert!(apple_chip(None).unwrap_err().to_string().contains("no Apple chip"));
+    assert!(refuse_other_chip("r", Some("Apple M5 Max")).is_ok());
+    assert!(refuse_other_chip("r", None).is_ok(), "not recorded, so there is nothing to refuse it for");
+    let b = bench();
+    let run = b.run("xeon", "darkmux:m1", json!({"hardware": {"chip": "Intel(R) Xeon(R)"}}));
+    let e = b.gather(&b.machine(None), &[run], &Stated::default()).unwrap_err().to_string();
+    assert!(e.starts_with("xeon: ") && e.contains("this run ran on Intel(R) Xeon(R)"), "{e}");
 }
 
 #[test]
@@ -737,7 +766,7 @@ fn small_readers_say_none_rather_than_guess() {
     all.weights_hash = Some("h".into());
     assert_eq!(all.unreported(), vec!["kvCacheDtype"]);
     let none = Stack {
-        chip: "Apple M2".into(),
+        chip: None,
         ram_gb: None,
         accelerator: None,
         os: None,
@@ -755,7 +784,7 @@ fn small_readers_say_none_rather_than_guess() {
         served_model: None,
         effort: None,
     };
-    assert_eq!(none.unreported().len(), 13);
+    assert_eq!(none.unreported().len(), 14);
 }
 
 #[test]
@@ -799,9 +828,8 @@ fn no_weights_where_there_is_no_folder() {
 
 #[test]
 fn gather_here_refuses_before_it_reads_anything() {
-    let err = gather(&[], &Stated::default(), &mut |_| {}).unwrap_err().to_string();
-    // Off Apple Silicon the machine is refused first; on it, the empty list.
-    assert!(err.contains("name at least one lab run") || err.contains("Apple Silicon results only"), "{err}");
+    let err = gather(&[], &Stated::default(), DEFAULT_SITE, &mut |_| {}).unwrap_err().to_string();
+    assert!(err.contains("name at least one lab run"), "{err}");
 }
 
 /// Why: #3346.
@@ -955,28 +983,65 @@ fn a_run_of_a_graded_workload_without_a_grade_is_refused() {
     assert_eq!(built.bundle["runs"][0]["passed"], false, "a graded fail is a result about the model");
 }
 
+/// Why: #3999.
+#[test]
+fn a_run_the_model_broke_is_shared_as_a_fail_with_its_reason() {
+    let doc = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"raw-body"},{"id":"nonce"}]}}}}"#;
+    let b = bench_with(&[("eval/workloads/graded.json", doc)]);
+    let of = |name: &str, extra: Value| {
+        let mut m = json!({"ok": false, "verify": {"passed": true, "details": "raw ok"}, "fixture": b.fixture_record("eval/workloads/graded.json", doc)});
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        b.run(name, "darkmux:m1", m)
+    };
+    let machine = b.machine(Some(b.provenance()));
+    let looped = of("looped", json!({"escalation": "escalation_cycle_unbroken"}));
+    let memory = of("memory", json!({"killed_by": "memory_limit"}));
+    b.records(&memory, json!({"type": "tool.completed", "seq": 1, "tool_name": "bash", "ok": true}));
+    let (built, _) = b.gather(&machine, &[looped, memory], &Stated::default()).unwrap();
+    assert_eq!(built.bundle["formatVersion"], 10);
+    for (run, reason) in [(0, "cycle_unbroken"), (1, "memory_limit")] {
+        let run = &built.bundle["runs"][run];
+        assert_eq!(run["passed"], false, "{reason}: whatever the workload's own command said");
+        assert_eq!(run["ending"], json!({"reason": reason, "causedBy": "model"}));
+        assert_eq!(run["criteria"], json!([{"id": "raw-body", "passed": false, "notGraded": true}, {"id": "nonce", "passed": false, "notGraded": true}]));
+    }
+    assert!(built.notes.iter().any(|n| n.starts_with("looped: failed (the model repeated the same steps in a loop), m1")), "{:?}", built.notes);
+
+    let server = of("server", json!({}));
+    std::fs::write(Path::new(&server).join("qa-reply.err"), "dispatch failed: HTTP 503\n").unwrap();
+    std::fs::write(
+        Path::new(&server).join("trajectory.jsonl"),
+        format!("{}\n{}\n", json!({"type": "dispatch.start", "ts": b.start, "model": "darkmux:m1"}), json!({"type": "dispatch.complete", "ts": b.start + 1, "result": "error", "wall_ms": 1})),
+    )
+    .unwrap();
+    let e = b.gather(&machine, &[server], &Stated::default()).unwrap_err().to_string();
+    assert!(e.contains("server: it broke before the model could finish") && e.contains("dispatch failed: HTTP 503"), "{e}");
+}
+
 /// Why: #3774.
 #[test]
 fn a_graded_workloads_run_needs_its_grade() {
     let graded_doc = br#"{"workload":{"id":"pg","verify":{"command":"true","grade":{"reply":{}}}}}"#;
     let ungraded = json!({"verify": {"passed": true, "details": "raw ok"}});
     let graded = json!({"verify": {"passed": false, "grade": {"passed": false, "checks": []}}});
-    assert_eq!(ungraded_refusal(graded_doc, &ungraded), Some("declares a grader, but it was not graded"));
-    assert_eq!(ungraded_refusal(graded_doc, &graded), None);
+    assert_eq!(ungraded_refusal(graded_doc, &ungraded, &Ending::Finished), Some("declares a grader, but it was not graded"));
+    assert_eq!(ungraded_refusal(graded_doc, &graded, &Ending::Finished), None);
     let criteria = |ids: &[&str]| json!({"verify": {"passed": true, "grade": {"passed": true, "checks": [],
         "criteria": ids.iter().map(|id| json!({"id": id, "passed": true})).collect::<Vec<_>>()}}});
     let declares = br#"{"workload":{"id":"pg","verify":{"grade":{"criteria":[{"id":"a"},{"id":"b"}]}}}}"#;
     let other = Some("was graded by another version of its grader: the grade's criteria are not the ones it declares. \
         Run it again from a clean clone of the eval and share that run");
-    assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"])), other, "a grader that declares none");
-    assert_eq!(ungraded_refusal(declares, &criteria(&["a"])), other);
-    assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"])), None);
-    assert_eq!(ungraded_refusal(declares, &graded), None, "a result that broke the suite has no criteria");
+    assert_eq!(ungraded_refusal(graded_doc, &criteria(&["a"]), &Ending::Finished), other, "a grader that declares none");
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a"]), &Ending::Finished), other);
+    assert_eq!(ungraded_refusal(declares, &criteria(&["a", "b"]), &Ending::Finished), None);
+    assert_eq!(ungraded_refusal(declares, &graded, &Ending::Finished), None, "a result that broke the suite has no criteria");
     for doc in [&br#"{"workload":{"id":"pg"}}"#[..], br#"{"workload":{"id":"pg","verify":{"grade":null}}}"#] {
-        assert_eq!(ungraded_refusal(doc, &ungraded), None, "{}", String::from_utf8_lossy(doc));
+        assert_eq!(ungraded_refusal(doc, &ungraded, &Ending::Finished), None, "{}", String::from_utf8_lossy(doc));
     }
     let null_grade = json!({"verify": {"passed": true, "grade": null}});
-    assert!(ungraded_refusal(graded_doc, &null_grade).is_some(), "a null grade is no grade");
+    assert!(ungraded_refusal(graded_doc, &null_grade, &Ending::Finished).is_some(), "a null grade is no grade");
 }
 
 /// Why: #3774.
@@ -1046,65 +1111,46 @@ fn snap(model: &str, from: HardwareFrom, hardware: Option<darkmux_types::Hardwar
     }
 }
 
-fn profile_model(json: Value) -> darkmux_types::ProfileModel {
-    let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(json!({
-        "profiles": {"p": {"models": [json]}},
-        "endpoints": {"claude": {"url": "https://api.anthropic.com/v1"}, "studio": {"url": "http://studio.local:8080/v1", "hardware": "unknown"},
-            "spoof": {"url": "https://api%2eanthropic.com/v1", "hardware": "submitting-machine"}}
-    }))
-    .unwrap();
-    reg.materialize_endpoints();
-    reg.profiles["p"].models[0].clone()
-}
-
 /// Why: #3397.
 #[test]
-fn hardware_precedence_is_registry_then_flag_then_snapshot() {
+fn hardware_precedence_is_the_snapshots_facts_then_flag_then_its_declaration() {
     let flint = [snap("flint", HardwareFrom::Endpoint, Some(SubmittingMachine))];
-    let at = |s: Option<&[ModelHardware]>, cur: Option<&darkmux_types::ProfileModel>, flag| served_by("r1", "flint", s, cur.map(std::slice::from_ref).unwrap_or_default(), flag);
-    assert_eq!(at(Some(&flint), None, None).unwrap().hardware, SubmittingMachine, "the snapshot with no flag");
-    let corrected = at(Some(&flint), None, Some(Unknown)).unwrap();
+    let at = |s: Option<&[ModelHardware]>, flag| served_by("r1", "flint", s, flag);
+    assert_eq!(at(Some(&flint), None).unwrap().hardware, SubmittingMachine, "the snapshot with no flag");
+    let corrected = at(Some(&flint), Some(Unknown)).unwrap();
     assert_eq!((corrected.hardware, corrected.corrected), (Unknown, Some(SubmittingMachine)), "the flag corrects the snapshot");
     let undeclared = [snap("flint", HardwareFrom::Endpoint, None)];
-    assert_eq!(at(Some(&undeclared), None, Some(SubmittingMachine)).unwrap().hardware, SubmittingMachine, "the flag supplies it");
-    let refused = at(Some(&undeclared), None, None).unwrap_err();
+    assert_eq!(at(Some(&undeclared), Some(SubmittingMachine)).unwrap().hardware, SubmittingMachine, "the flag supplies it");
+    let refused = at(Some(&undeclared), None).unwrap_err();
     assert!(refused.starts_with("r1: "), "{refused}");
     for says in ["--hardware submitting-machine", "--hardware unknown", r#""hardware""#, "endpoints.studio"] {
         assert!(refused.contains(says), "names what to set ({says}): {refused}");
     }
     // Why: #3399.
     let recorded_elsewhere = [snap("flint", HardwareFrom::Endpoint, Some(Unknown))];
-    let down = at(Some(&recorded_elsewhere), None, Some(SubmittingMachine)).unwrap_err();
+    let down = at(Some(&recorded_elsewhere), Some(SubmittingMachine)).unwrap_err();
     assert!(down.starts_with("r1: ") && down.contains("never the reverse"), "{down}");
     assert!(down.contains("`studio`"), "names the endpoint: {down}");
-    assert_eq!(at(Some(&recorded_elsewhere), None, Some(Unknown)).unwrap().hardware, Unknown);
-    // Why: #3399.
-    let spoof = profile_model(json!({"id": "flint", "endpoint": "spoof"}));
-    let e = at(None, Some(&spoof), Some(SubmittingMachine)).unwrap_err();
-    assert!(e.starts_with("r1: ") && e.contains("cannot read the host") && e.contains("percent-encoded"), "{e}");
+    assert_eq!(at(Some(&recorded_elsewhere), Some(Unknown)).unwrap().hardware, Unknown);
 
     let claude = [snap("flint", HardwareFrom::Provider, Some(Unknown))];
-    let by = at(Some(&claude), None, None).unwrap();
+    let by = at(Some(&claude), None).unwrap();
     assert_eq!((by.hardware, by.provider.as_deref()), (Unknown, Some("Anthropic API")));
-    assert_eq!(at(Some(&claude), None, Some(Unknown)).unwrap().hardware, Unknown, "a flag that agrees is fine");
-    let e = at(Some(&claude), None, Some(SubmittingMachine)).unwrap_err();
+    assert_eq!(at(Some(&claude), Some(Unknown)).unwrap().hardware, Unknown, "a flag that agrees is fine");
+    let e = at(Some(&claude), Some(SubmittingMachine)).unwrap_err();
     assert!(e.contains("Anthropic API") && e.contains("--hardware submitting-machine"), "{e}");
     assert!(e.contains("in another without it"), "names the two-submit way through: {e}");
     let managed = [snap("flint", HardwareFrom::Managed, Some(SubmittingMachine))];
-    assert!(at(Some(&managed), None, None).unwrap().lmstudio);
-    assert!(at(Some(&managed), None, Some(Unknown)).unwrap_err().contains("LM Studio"));
+    assert!(at(Some(&managed), None).unwrap().lmstudio);
+    assert!(at(Some(&managed), Some(Unknown)).unwrap_err().contains("LM Studio"));
 
-    let old_claude = profile_model(json!({"id": "flint", "endpoint": "claude"}));
-    assert_eq!(at(None, Some(&old_claude), None).unwrap().provider.as_deref(), Some("Anthropic API"));
-    let old_studio = profile_model(json!({"id": "flint", "endpoint": "studio"}));
-    assert!(at(None, Some(&old_studio), None).is_err(), "today's `hardware` was not the run's");
-    assert_eq!(at(None, Some(&old_studio), Some(Unknown)).unwrap().hardware, Unknown);
-    let old_local = profile_model(json!({"id": "flint", "n_ctx": 1}));
-    assert!(at(None, Some(&old_local), None).unwrap().lmstudio);
-    assert!(at(None, None, None).unwrap().lmstudio, "a model no registry lists reads as LM Studio's, as before");
+    // A run from before the snapshot: today's profile is not the run's, so only the name it dispatched speaks.
+    assert!(served_by("r1", "darkmux:flint", None, None).unwrap().lmstudio);
+    assert!(at(None, None).unwrap_err().contains("--hardware unknown"), "a bare name does not say who served it");
+    assert_eq!(at(None, Some(Unknown)).unwrap().hardware, Unknown);
     let mut by_identifier = snap("flint-id", HardwareFrom::Endpoint, Some(Unknown));
     by_identifier.identifier = Some("flint".into());
-    assert_eq!(at(Some(&[by_identifier]), None, None).unwrap().hardware, Unknown);
+    assert_eq!(at(Some(&[by_identifier]), None).unwrap().hardware, Unknown);
 }
 
 /// Why: #3397.
@@ -1218,27 +1264,22 @@ fn a_run_on_an_endpoint_submits_where_it_was_served_and_never_its_host() {
     for k in ["engineBackend", "engineVersion", "quant", "weightsHash"] {
         assert!(stack[k].is_null(), "{k}: {stack}");
     }
-    assert_eq!(stack["chip"], "Apple M2", "the submitting machine's fields are still sent");
+    assert_eq!(stack["chip"], "Apple M2", "the machine the run ran on is still sent");
     assert!(!built.notes[0].contains("pass --engine") && !built.notes[0].contains("--weights-dir"), "{}", built.notes[0]);
     assert!(built.notes.iter().any(|n| n.contains("format 7")), "{:?}", built.notes);
     let text = serde_json::to_string_pretty(&built.bundle).unwrap();
     assert!(!text.contains("anthropic.com") && !text.contains("\"claude\""), "no host and no endpoint id: {text}");
 
-    let mut registry = b.machine(None);
-    registry.registry = serde_json::from_value(json!({"profiles": {"p": {"models": [{"id": "flint", "endpoint": "studio"}]}},
-        "endpoints": {"studio": {"url": "http://studio.local:8080/v1", "hardware": "submitting-machine"}}})).ok();
-    if let Some(r) = registry.registry.as_mut() {
-        r.materialize_endpoints();
-    }
+    let registry = b.machine(None);
     let declared = b.run("flint-declared", "flint", json!({"model_hardware": [
         {"model": "flint", "from": "endpoint", "hardware": "unknown", "endpoint": "studio"}]}));
     let (built, _) = b.gather(&registry, std::slice::from_ref(&declared), &Stated::default()).unwrap();
-    assert_eq!(built.bundle["runs"][0]["stack"]["hardware"], "unknown", "the snapshot, not today's declaration");
+    assert_eq!(built.bundle["runs"][0]["stack"]["hardware"], "unknown", "as the run recorded");
     assert!(!serde_json::to_string(&built.bundle).unwrap().contains("studio"), "no host or endpoint id");
 
     let old = b.run("flint-old", "flint", json!({}));
     let e = b.gather(&registry, std::slice::from_ref(&old), &Stated::default()).unwrap_err().to_string();
-    assert!(e.contains("flint-old: ") && e.contains("--hardware") && e.contains("endpoints.studio"), "{e}");
+    assert!(e.contains("flint-old: ") && e.contains("--hardware"), "{e}");
     let (built, _) = b.gather(&registry, &[old], &Stated { hardware: Some(SubmittingMachine), ..Default::default() }).unwrap();
     assert_eq!(built.bundle["formatVersion"], 5, "all on the submitting machine: no hardware key, the old format");
     assert!(built.bundle["runs"][0]["stack"].get("hardware").is_none());
@@ -1249,20 +1290,6 @@ fn a_run_on_an_endpoint_submits_where_it_was_served_and_never_its_host() {
     let backend = Stated { engine_backend: Some("metal".into()), ..Default::default() };
     let e = b.gather(&b.machine(None), &[haiku], &backend).unwrap_err().to_string();
     assert!(e.contains("Anthropic API") && e.contains("--engine-backend"), "{e}");
-
-    // Non-vacuous: the registry's URL holds the provider's host and a credential. Why: #3399.
-    let mut by_url = b.machine(None);
-    by_url.registry = serde_json::from_value(json!({"profiles": {"p": {"models": [{"id": "claude-haiku-4-5", "endpoint": "claude"}]}},
-        "endpoints": {"claude": {"url": "https://tok@api.anthropic.com/v1"}}})).ok();
-    if let Some(r) = by_url.registry.as_mut() {
-        r.materialize_endpoints();
-    }
-    let old_haiku = b.run("old-haiku", "claude-haiku-4-5", json!({}));
-    let (built, _) = b.gather(&by_url, &[old_haiku], &Stated::default()).unwrap();
-    let stack = &built.bundle["runs"][0]["stack"];
-    assert_eq!((stack["hardware"].as_str(), stack["engine"].as_str()), (Some("unknown"), Some("Anthropic API")));
-    let text = serde_json::to_string_pretty(&built.bundle).unwrap();
-    assert!(!text.contains("anthropic.com") && !text.contains("tok@") && !text.contains("\"claude\""), "{text}");
 }
 
 /// Why: #3397.
@@ -1397,7 +1424,7 @@ fn the_gpu_cross_check_reads_this_machines_readings_when_the_run_withheld_them()
 #[test]
 fn the_wire_name_picks_the_snapshot_entry_and_an_ambiguous_one_needs_a_flag() {
     let both = [snap("qwen3", HardwareFrom::Managed, Some(SubmittingMachine)), snap("qwen3", HardwareFrom::Endpoint, Some(Unknown))];
-    let at = |name: &str, s: &[ModelHardware], flag| served_by("r1", name, Some(s), &[], flag);
+    let at = |name: &str, s: &[ModelHardware], flag| served_by("r1", name, Some(s), flag);
     assert_eq!(at("qwen3", &both, None).unwrap().hardware, Unknown, "a bare name is the endpoint's");
     let here = at("darkmux:qwen3", &both, None).unwrap();
     assert_eq!((here.hardware, here.lmstudio), (SubmittingMachine, true), "the namespaced name is the managed one");
@@ -1411,7 +1438,7 @@ fn the_wire_name_picks_the_snapshot_entry_and_an_ambiguous_one_needs_a_flag() {
 #[test]
 fn several_entries_agree_or_take_a_flag_under_the_same_guards() {
     let prov = |m: &str| snap(m, HardwareFrom::Provider, Some(Unknown));
-    let at = |name: &str, s: &[ModelHardware], flag| served_by("r1", name, Some(s), &[], flag);
+    let at = |name: &str, s: &[ModelHardware], flag| served_by("r1", name, Some(s), flag);
     let providers = [snap("qwen3", HardwareFrom::Managed, Some(SubmittingMachine)), prov("claude-opus-4"), prov("claude-opus-4")];
     let by = at("claude-opus-4", &providers, None).unwrap();
     assert_eq!((by.hardware, by.provider.as_deref()), (Unknown, Some("Anthropic API")));
@@ -1434,45 +1461,6 @@ fn several_entries_agree_or_take_a_flag_under_the_same_guards() {
     assert!(e.contains("more than one model"), "one model answered and one could not: undecided, {e}");
     let both_refuse = [prov("q"), prov("q")];
     assert!(at("q", &both_refuse, Some(SubmittingMachine)).is_err());
-}
-
-/// Why: #3644.
-#[test]
-fn a_run_before_the_snapshot_reads_the_registry_by_the_wire_name() {
-    let reg: darkmux_types::ProfileRegistry = {
-        let mut r: darkmux_types::ProfileRegistry = serde_json::from_value(json!({
-            "profiles": {"p": {"models": [{"id": "qwen3", "n_ctx": 32768}, {"id": "qwen3", "endpoint": "studio"}]}},
-            "endpoints": {"studio": {"url": "http://studio.local:1234/v1", "hardware": "unknown"}}}))
-        .unwrap();
-        r.materialize_endpoints();
-        r
-    };
-    let models = &reg.profiles["p"].models;
-    let peer = profile_models_named(models, "qwen3");
-    assert_eq!(peer.len(), 1);
-    assert!(!peer[0].is_managed(), "the bare name is the endpoint's");
-    let managed = profile_models_named(models, "darkmux:qwen3");
-    assert!(managed.len() == 1 && managed[0].is_managed(), "the namespaced name is the managed one");
-    assert!(served_by("r1", "qwen3", None, &peer, None).unwrap_err().contains("--hardware"), "the record cannot say; the flag can");
-    assert_eq!(served_by("r1", "qwen3", None, &peer, Some(Unknown)).unwrap().hardware, Unknown);
-    assert_eq!(served_by("r1", "darkmux:qwen3", None, &managed, None).unwrap().hardware, SubmittingMachine);
-    let hosted_then_peer = [profile_model(json!({"id": "q", "endpoint": "claude"})), profile_model(json!({"id": "q", "endpoint": "studio"}))];
-    let r = served_by("r1", "q", None, &hosted_then_peer, None);
-    assert!(r.is_err(), "{r:?}");
-    assert_eq!(served_by("r1", "q", None, &hosted_then_peer, Some(SubmittingMachine)).unwrap().hardware, SubmittingMachine);
-}
-
-/// Why: #3644.
-#[test]
-fn a_flint_run_before_the_snapshot_names_its_managed_flint_model() {
-    let mut reg: darkmux_types::ProfileRegistry = serde_json::from_value(json!({
-        "profiles": {"p": {"models": [{"id": "claude-opus-4", "endpoint": "anthropic"}, {"id": "flint-int4", "endpoint": "fl"}]}},
-        "endpoints": {"fl": {"managed": "flint", "port": 8092}, "anthropic": {"url": "https://api.anthropic.com/v1"}}}))
-    .unwrap();
-    reg.materialize_endpoints();
-    let named = profile_models_named(&reg.profiles["p"].models, "flint");
-    assert_eq!(named.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["flint-int4"]);
-    assert_eq!(served_by("r1", "flint", None, &named, None).unwrap().hardware, SubmittingMachine);
 }
 
 /// Why: #3644.
@@ -1652,13 +1640,13 @@ fn a_criterion_not_graded_is_shared_as_not_passed_and_said() {
     let mut m = manifest();
     m["verify"] = json!({"passed": false, "details": "d", "grade": {"passed": false, "checks": [],
         "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}, {"id": "nonce", "passed": false}]}});
-    assert_eq!(criteria_from(&m), json!([{"id": "raw-body", "passed": false}, {"id": "nonce", "passed": false}]));
-    let note = ungraded_criteria_note("r-1", &m).unwrap();
-    assert!(note.starts_with("r-1: 1 criterion was not graded (raw-body)") && note.contains("shown as missed"), "{note}");
+    let sent = criteria_from(&m);
+    assert_eq!(sent, json!([{"id": "raw-body", "passed": false, "notGraded": true}, {"id": "nonce", "passed": false}]));
+    assert_eq!(ungraded_criteria_note("r-1", &sent).unwrap(), "r-1: 1 criterion was not graded (raw-body)");
     m["verify"]["grade"]["criteria"][1]["not_graded"] = json!(true);
-    assert!(ungraded_criteria_note("r-1", &m).unwrap().contains("2 criteria were not graded (raw-body, nonce)"));
+    assert!(ungraded_criteria_note("r-1", &criteria_from(&m)).unwrap().contains("2 criteria were not graded (raw-body, nonce)"));
     m["verify"]["grade"]["criteria"] = json!([{"id": "raw-body", "passed": true}]);
-    assert_eq!(ungraded_criteria_note("r-1", &m), None);
+    assert_eq!(ungraded_criteria_note("r-1", &criteria_from(&m)), None);
 }
 
 /// Why: #3994.
@@ -1670,6 +1658,7 @@ fn sharing_a_run_with_ungraded_criteria_says_so() {
         "verify": {"passed": false, "details": "d", "grade": {"passed": false, "checks": [], "ran_in": "seatbelt",
             "criteria": [{"id": "raw-body", "passed": false, "not_graded": true}]}}}));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
-    assert_eq!(built.bundle["runs"][0]["criteria"], json!([{"id": "raw-body", "passed": false}]));
+    assert_eq!(built.bundle["runs"][0]["criteria"], json!([{"id": "raw-body", "passed": false, "notGraded": true}]));
+    assert_eq!(built.bundle["formatVersion"], 9);
     assert_eq!(built.notes.iter().filter(|n| n.contains("not graded (raw-body)")).count(), 1, "{:?}", built.notes);
 }

@@ -975,6 +975,7 @@ mod tests {
                 execution: None,
                 out_dir: None,
                 trajectory: None,
+                recorded: None,
             })
         })
         .unwrap();

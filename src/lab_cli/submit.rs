@@ -57,7 +57,7 @@ pub(crate) fn cmd_submit(args: SubmitArgs) -> Result<i32> {
     }
     // Before any hashing: a submit with no token for its site would do that work for nothing.
     let credential = if args.dry_run { None } else { Some(upload::read_token(&args.site)?) };
-    let built = submit::gather(&args.runs, &args.stated, &mut |line| eprintln!("{line}"))?;
+    let built = submit::gather(&args.runs, &args.stated, &args.site, &mut |line| eprintln!("{line}"))?;
     print!("{}", deliver(&args, &built, credential.as_ref())?);
     Ok(0)
 }
@@ -72,6 +72,9 @@ fn deliver(args: &SubmitArgs, built: &submit::Built, credential: Option<&upload:
         return Ok(format!("{wrote}Dry run: nothing was sent.\n"));
     };
     let answer = send(args, credential, &text)?;
+    for problem in submit::unshared::mark_shared(&args.runs, &credential.origin().to_string(), darkmux_types::residency_reservation::now_ms()) {
+        eprintln!("{problem}");
+    }
     Ok(wrote + &shared_text(&args.site, &built.fixture, &answer.body["data"]))
 }
 
@@ -282,12 +285,16 @@ mod tests {
             201,
             r#"{"data":{"added":1,"alreadyThere":0,"replaced":0,"eval":{"url":"https://e/x"},"runs":[{"url":"https://e/r","state":"pending"}]}}"#,
         );
+        let run = tempfile::tempdir().unwrap();
         let mut a = args(&site, false, None);
+        a.runs = vec![run.path().display().to_string()];
         a.replace = true;
         let said = deliver(&a, &built(), Some(&cred(&site))).unwrap();
         let request = server.join().unwrap();
         assert!(request.starts_with("POST /api/v1/uploads?replace=1 "), "{request}");
         assert_eq!(said, format!("Shared o/r@abc1234 (f 1) of {site}: 1 added, 0 already there, 0 replaced.\n  eval: https://e/x\n  run: https://e/r (pending)\n"));
+        let marked: serde_json::Value = serde_json::from_slice(&std::fs::read(run.path().join("shared.json")).unwrap()).unwrap();
+        assert!(marked["sites"][&site].is_string(), "a later submit does not count it as left out: {marked}");
     }
 
     #[test]

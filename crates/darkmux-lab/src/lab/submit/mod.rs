@@ -4,8 +4,12 @@
 pub use darkmux_types::sha256;
 pub(crate) mod content;
 pub mod isolation;
+pub mod ran;
+pub mod unshared;
 pub mod upload;
 
+use crate::lab::ending::{EndRecord, Ending};
+use crate::lab::ran_with::RunHardware;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,8 +18,10 @@ use std::time::UNIX_EPOCH;
 
 pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
 /// Each format is written only when a run carries what it added, so an older site keeps taking the rest.
-/// Why: #3350 (4), #3361 (5), #3386 (6), #3397 (7), #3832 (8).
-pub const BUNDLE_FORMAT_VERSION: u64 = isolation::ISOLATION_SINCE;
+/// Why: #3350 (4), #3361 (5), #3386 (6), #3397 (7), #3832 (8), #3395 (10). 9 added `notGraded`.
+pub const BUNDLE_FORMAT_VERSION: u64 = ran::RAN_SINCE;
+const BUNDLE_FORMAT_VERSION_NOT_GRADED: u64 = 9;
+const NOT_GRADED: &str = "notGraded";
 const BUNDLE_FORMAT_VERSION_HARDWARE: u64 = 7;
 const BUNDLE_FORMAT_VERSION_CRITERIA: u64 = 6;
 const BUNDLE_FORMAT_VERSION_WORKLOAD: u64 = 5;
@@ -153,14 +159,21 @@ pub fn passed_from(manifest: &Value) -> bool {
     manifest.get("verify").and_then(|v| v.get("passed")) == Some(&Value::Bool(true))
 }
 
-/// Only a run that reached a model, completed cleanly and carries a gated verdict is shared. Why: #3342.
-pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
+/// Only a run that reached a model and ended by what the model did is shared. Why: #3342, #3999.
+fn end_refusal(ending: &Ending, manifest: &Value, stats: &Value) -> Option<String> {
     if stats.get("model").and_then(Value::as_str).is_none_or(str::is_empty) {
-        return Some("it never reached a model");
+        return Some("it never reached a model".to_string());
     }
-    if manifest.get("ok") != Some(&Value::Bool(true)) {
-        return Some("the dispatch did not complete cleanly (a harness failure)");
+    match ending {
+        // It is a fail whatever a verify or a grader says, so it needs no verdict of theirs.
+        Ending::Broke { .. } => None,
+        Ending::Finished => refusal_for(manifest, stats).map(str::to_string),
+        _ => ending.refusal(),
     }
+}
+
+/// Only a gated verdict is shared. Why: #3342.
+pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
     if !manifest.get("verify").and_then(|v| v.get("passed")).is_some_and(Value::is_boolean) {
         return Some("it has no verdict to share");
     }
@@ -171,6 +184,16 @@ pub fn refusal_for(manifest: &Value, stats: &Value) -> Option<&'static str> {
         return Some("it was not graded: its grader did not finish");
     }
     None
+}
+
+/// Its eval's page shows one grader, and this verdict is not that one's. Why: #3776.
+fn regraded_by_another(manifest: &Value) -> Option<String> {
+    let why = manifest.pointer("/verify/grade/regraded_because")?.as_str().unwrap_or_default();
+    Some(format!(
+        "its verdict is another grader's than the run's own (recorded with `lab grade --regrade`: {why}). Record its own \
+         grader's again (`darkmux lab grade <run> --record --fixture <the eval at the run's commit>`), or publish the \
+         changed eval as a new version and run that"
+    ))
 }
 
 /// Why: #3775.
@@ -194,11 +217,11 @@ fn grader_did_not_finish(manifest: &Value) -> bool {
 }
 
 /// A run with no grade was never graded, however its verify reads. Why: #3774.
-pub fn ungraded_refusal(doc: &[u8], manifest: &Value) -> Option<&'static str> {
+pub fn ungraded_refusal(doc: &[u8], manifest: &Value, ending: &Ending) -> Option<&'static str> {
     let doc: Value = serde_json::from_slice(doc).ok()?;
     let declares = doc.pointer("/workload/verify/grade").is_some_and(|g| !g.is_null());
     let graded = manifest.pointer("/verify/grade").is_some_and(|g| !g.is_null());
-    if declares && !graded {
+    if declares && !graded && *ending == Ending::Finished {
         return Some("declares a grader, but it was not graded");
     }
     let recorded = criterion_ids(manifest, "/verify/grade/criteria");
@@ -434,7 +457,8 @@ pub struct RanBy {
 /// No `Default`: which machine served a run is never assumed. Why: #3397.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stack {
-    pub chip: String,
+    /// `None`: the run recorded its machine, and that had no name for its chip.
+    pub chip: Option<String>,
     pub ram_gb: Option<u64>,
     pub accelerator: Option<String>,
     pub os: Option<String>,
@@ -458,6 +482,7 @@ pub struct Stack {
 /// What format 7 adds. Why: #3397.
 const HARDWARE_KEYS: [&str; 3] = ["hardware", "servedModel", "effort"];
 const MAX_EFFORT: usize = 20;
+const MAX_MODEL_NAME: usize = 200;
 
 impl Stack {
     fn to_json(&self) -> Value {
@@ -488,6 +513,7 @@ impl Stack {
     pub fn unreported(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for (name, missing) in [
+            ("chip", self.chip.is_none()),
             ("ramGb", self.ram_gb.is_none()),
             ("accelerator", self.accelerator.is_none()),
             ("os", self.os.is_none()),
@@ -529,6 +555,8 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "stack": with_reply_cap(stack.to_json(), manifest),
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
+        ran::NETWORK: ran::network_from(manifest),
+        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256"),
     })
 }
 
@@ -542,7 +570,11 @@ pub fn criteria_from(manifest: &Value) -> Value {
         .map(|c| {
             let id = c.get("id").and_then(Value::as_str)?;
             let passed = c.get("passed").and_then(Value::as_bool)?;
-            Some(json!({ "id": id, "passed": passed }))
+            let mut result = json!({ "id": id, "passed": passed });
+            if !passed && c.get("not_graded") == Some(&Value::Bool(true)) {
+                result[NOT_GRADED] = json!(true);
+            }
+            Some(result)
         })
         .collect();
     match results {
@@ -551,26 +583,28 @@ pub fn criteria_from(manifest: &Value) -> Value {
     }
 }
 
-/// Bundle format 8 has no word for a criterion that was not graded, and the site refuses a run that leaves a
-/// declared one out. Why: #3994.
-fn ungraded_criteria_note(run_id: &str, manifest: &Value) -> Option<String> {
-    let ids: Vec<&str> = manifest
-        .pointer("/verify/grade/criteria")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter(|c| c["not_graded"] == true)
-        .filter_map(|c| c["id"].as_str())
-        .collect();
+/// Why: #3994.
+fn ungraded_criteria_note(run_id: &str, criteria: &Value) -> Option<String> {
+    let ids: Vec<&str> = criteria.as_array()?.iter().filter(|c| c[NOT_GRADED] == true).filter_map(|c| c["id"].as_str()).collect();
     let were = match ids.len() {
         0 => return None,
         1 => "criterion was",
         _ => "criteria were",
     };
-    Some(format!(
-        "{run_id}: {} {were} not graded ({}); the evals site cannot say so yet, so they are shown as missed there",
-        ids.len(),
-        ids.join(", ")
-    ))
+    Some(format!("{run_id}: {} {were} not graded ({})", ids.len(), ids.join(", ")))
+}
+
+/// The site takes every criterion the workload declares or none, so those a broken run never got graded are said to
+/// be that. Why: #3999, #3994.
+fn say_what_was_not_graded(run: &mut Value, doc: &Value) {
+    if !run["criteria"].is_null() {
+        return;
+    }
+    let declared = doc.pointer("/workload/verify/grade/criteria").and_then(Value::as_array);
+    let ids: Vec<Value> = declared.into_iter().flatten().filter_map(|c| c.get("id").filter(|id| id.is_string()).cloned()).collect();
+    if !ids.is_empty() {
+        run["criteria"] = ids.into_iter().map(|id| json!({ "id": id, "passed": false, NOT_GRADED: true })).collect();
+    }
 }
 
 fn with_reply_cap(mut stack: Value, manifest: &Value) -> Value {
@@ -628,8 +662,23 @@ pub fn assemble(repo: &str, commit_sha: &str, fixture_manifest: &Value, runs: Ve
 
 /// The oldest format that carries what the runs do, so an older site keeps taking them. Why: #3397, #3832.
 fn format_for(runs: Vec<Value>) -> (u64, Vec<Value>) {
-    match without_isolation(runs) {
+    match ran::without_ran_with(runs) {
         Err(runs) => (BUNDLE_FORMAT_VERSION, runs),
+        Ok(runs) => format_before_ran_with(runs),
+    }
+}
+
+/// Why: #3994.
+fn has_not_graded(runs: &[Value]) -> bool {
+    runs.iter().filter_map(|r| r["criteria"].as_array()).flatten().any(|c| c[NOT_GRADED] == true)
+}
+
+fn format_before_ran_with(runs: Vec<Value>) -> (u64, Vec<Value>) {
+    if has_not_graded(&runs) {
+        return (BUNDLE_FORMAT_VERSION_NOT_GRADED, runs);
+    }
+    match without_isolation(runs) {
+        Err(runs) => (isolation::ISOLATION_SINCE, runs),
         Ok(runs) => format_before_isolation(runs),
     }
 }
@@ -658,7 +707,8 @@ fn format_before_isolation(runs: Vec<Value>) -> (u64, Vec<Value>) {
 /// `Err` hands the runs back as they are: format 7. Why: #3397.
 fn without_hardware(mut runs: Vec<Value>) -> std::result::Result<Vec<Value>, Vec<Value>> {
     let unknown = darkmux_types::Hardware::Unknown.as_str();
-    if runs.iter().any(|r| r["stack"]["hardware"] == unknown) {
+    let says = |stack: &Value| stack["hardware"] == unknown || !stack["servedModel"].is_null() || !stack["effort"].is_null();
+    if runs.iter().any(|r| says(&r["stack"])) {
         return Err(runs);
     }
     for stack in runs.iter_mut().filter_map(|r| r.get_mut("stack").and_then(Value::as_object_mut)) {
@@ -717,15 +767,21 @@ pub fn site_refusals(bundle: &Value) -> Vec<String> {
     if version.is_none() {
         r.errs.push(format!("formatVersion: the site reads versions 1 to {BUNDLE_FORMAT_VERSION}"));
     }
+    match (bundle.get(unshared::UNSHARED).is_some(), version.unwrap_or(BUNDLE_FORMAT_VERSION) >= ran::RAN_SINCE) {
+        (true, false) => r.errs.push(format!("unshared: unknown key below format {}", ran::RAN_SINCE)),
+        (false, true) => r.errs.push("unshared: missing (use null when not counted)".to_string()),
+        _ => {}
+    }
     let runs = bundle["runs"].as_array().cloned().unwrap_or_default();
     let mut keys = BTreeSet::new();
     for (i, run) in runs.iter().enumerate() {
         if !keys.insert(run["key"].as_str().unwrap_or_default().to_string()) {
             r.numbers.push(format!("runs[{i}]: the same run twice"));
         }
-        r.run(i, run, &forms);
+        r.run(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
         r.hardware(i, &run["stack"], version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
         r.isolation(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION), &forms);
+        r.ran(i, run, version.unwrap_or(BUNDLE_FORMAT_VERSION));
     }
     let mut errs = r.errs;
     errs.extend(r.numbers);
@@ -829,13 +885,13 @@ impl Refusals {
         }
     }
 
-    fn run(&mut self, i: usize, r: &Value, forms: &Forms) {
+    fn run(&mut self, i: usize, r: &Value, version: u64, forms: &Forms) {
         let at = |k: &str| format!("runs[{i}].{k}");
         self.text(&r["darkmuxVersion"], &at("darkmuxVersion"), 200, Some(&forms.semverish), true);
         self.text(&r["darkmuxCommit"], &at("darkmuxCommit"), 200, Some(&forms.commit), true);
         let s = &r["stack"];
         let st = |k: &str| format!("runs[{i}].stack.{k}");
-        self.text(&s["chip"], &st("chip"), 200, Some(&forms.apple), false);
+        self.text(&s["chip"], &st("chip"), 200, Some(&forms.apple), version >= ran::RAN_SINCE);
         self.stack_text(&s["accelerator"], &st("accelerator"), 32, None, forms);
         self.text(&s["os"], &st("os"), 80, Some(&forms.os), true);
         for k in ["engine", "engineBackend"] {
@@ -889,8 +945,9 @@ pub struct Built {
     pub fixture: String,
 }
 
-pub fn gather(runs: &[String], stated: &Stated, progress: &mut dyn FnMut(&str)) -> Result<Built> {
-    gather_on(&Machine::here()?, runs, stated, &darkmux_types::config_access::flows_dir(), progress)
+/// `site` is where the bundle goes: the runs it already has are not counted as left out.
+pub fn gather(runs: &[String], stated: &Stated, site: &str, progress: &mut dyn FnMut(&str)) -> Result<Built> {
+    gather_on(&Machine::here(site)?, runs, stated, &darkmux_types::config_access::flows_dir(), progress)
 }
 
 pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Built> {
@@ -903,17 +960,35 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     let (workloads, proved) = proven_workloads(&source, &commit_sha, &fixture_manifest, &inputs)?;
     notes.extend(proved);
     name_eval_workloads(&mut bundled, &workloads);
+    notes.extend(share_criteria(&mut bundled, &inputs, &workloads));
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
-    let bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
+    let marks: Vec<Vec<String>> = bundled.iter().map(ran::marks_of).collect();
+    let mut bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
+    notes.extend(mark_notes(&bundle, &inputs, &marks));
+    notes.extend(unshared::add(&mut bundle, unshared::count(&machine.ledger, flows_dir, &inputs)));
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
 }
 
+/// A mark an older format has no key for is said to the submitter only. Why: #1257.
+fn mark_notes(bundle: &Value, inputs: &[Input], marks: &[Vec<String>]) -> Vec<String> {
+    let said = match bundle["formatVersion"].as_u64().unwrap_or_default() {
+        ran::RAN_SINCE => "the bundle marks that".to_string(),
+        version => format!("a format {version} bundle has no mark for that"),
+    };
+    let of_run = |(input, marks): (&Input, &Vec<String>)| {
+        (!marks.is_empty()).then(|| format!("{}: {}: {said}", input.run_id, marks.join("; ")))
+    };
+    inputs.iter().zip(marks).filter_map(of_run).collect()
+}
+
 fn format_note(bundle: &Value) -> Option<String> {
     let (version, why) = match bundle["formatVersion"].as_u64()? {
-        BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it records where each run's work ran (its sandbox and runtimes)"),
-        BUNDLE_FORMAT_VERSION_HARDWARE => (BUNDLE_FORMAT_VERSION_HARDWARE, "a run's hardware is unknown"),
+        BUNDLE_FORMAT_VERSION => (BUNDLE_FORMAT_VERSION, "it says what each run ran with"),
+        BUNDLE_FORMAT_VERSION_NOT_GRADED => (BUNDLE_FORMAT_VERSION_NOT_GRADED, "a criterion was not graded"),
+        isolation::ISOLATION_SINCE => (isolation::ISOLATION_SINCE, "it records where each run's work ran (its sandbox and runtimes)"),
+        BUNDLE_FORMAT_VERSION_HARDWARE => (BUNDLE_FORMAT_VERSION_HARDWARE, "a run names the model that answered it, its effort, or unknown hardware"),
         _ => return None,
     };
     Some(format!("the bundle is format {version}, since {why}: a site that reads formats up to {} refuses it", version - 1))
@@ -954,7 +1029,6 @@ fn bundle_all(
         out.starts.push(input.started());
         out.runs.push(run);
         out.notes.push(note);
-        out.notes.extend(ungraded_criteria_note(&input.run_id, &input.manifest));
         // Said for the submitter to weigh, never refused. Why: #3397.
         if let Some(check) = hardware_check(by.hardware, &input.stats) {
             out.notes.push(format!("{}: check the hardware: {check}", input.run_id));
@@ -984,40 +1058,16 @@ pub fn served_by(
     run_id: &str,
     dispatched: &str,
     snapshot: Option<&[crate::lab::manifest::ModelHardware]>,
-    current: &[darkmux_types::ProfileModel],
     flag: Option<darkmux_types::Hardware>,
 ) -> std::result::Result<ServedBy, String> {
     let model_id = model_id_from(Some(dispatched)).unwrap_or_default();
     let entries = snapshot.map(|s| crate::lab::manifest::snapshot_matches(s, dispatched)).unwrap_or_default();
-    let answers: Vec<_> = match (entries.is_empty(), current.is_empty()) {
-        (false, _) => entries.iter().map(|e| served_by_entry(run_id, &model_id, Some(e), None, flag)).collect(),
-        (true, false) => current.iter().map(|m| served_by_entry(run_id, &model_id, None, Some(m), flag)).collect(),
-        (true, true) => vec![served_by_entry(run_id, &model_id, None, None, flag)],
+    let answers: Vec<_> = if entries.is_empty() {
+        vec![served_by_entry(run_id, &model_id, known_from_name(dispatched), flag)]
+    } else {
+        entries.iter().map(|e| served_by_entry(run_id, &model_id, known_from_snapshot(e), flag)).collect()
     };
     one_answer(run_id, &model_id, answers, flag.is_some())
-}
-
-fn agreed_n_ctx(models: &[darkmux_types::ProfileModel]) -> Option<u64> {
-    let first = models.first()?.n_ctx;
-    models.iter().all(|m| m.n_ctx == first).then_some(first).flatten().map(u64::from)
-}
-
-/// The same rule as the run's snapshot, so the two pick the same entry. Why: #3644.
-pub fn profile_models_named(models: &[darkmux_types::ProfileModel], dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
-    let managed = |m: &darkmux_types::ProfileModel| m.is_managed();
-    // A managed Flint server answers to `flint` whatever its model's id.
-    let flint = |m: &darkmux_types::ProfileModel| {
-        m.endpoint.as_ref().is_some_and(|e| {
-            e.kind() == Ok(darkmux_types::EndpointKind::Managed(darkmux_types::ManagedBackend::Flint))
-        })
-    };
-    let names = |m: &darkmux_types::ProfileModel, id: &str| {
-        m.id == id || m.identifier.as_deref() == Some(id) || (id == darkmux_profiles::engine::flint::SERVED_NAME && flint(m))
-    };
-    crate::lab::manifest::by_wire_name(models, dispatched, names, managed)
-        .into_iter()
-        .cloned()
-        .collect()
 }
 
 /// With a flag, the models it does not contradict decide; without one, all must agree. Why: #3644.
@@ -1070,21 +1120,12 @@ fn ambiguous(run_id: &str, model_id: &str) -> String {
 fn served_by_entry(
     run_id: &str,
     model_id: &str,
-    entry: Option<&crate::lab::manifest::ModelHardware>,
-    current: Option<&darkmux_types::ProfileModel>,
+    known: Known,
     flag: Option<darkmux_types::Hardware>,
 ) -> std::result::Result<ServedBy, String> {
-    let known = match entry {
-        Some(e) => known_from_snapshot(e),
-        None => known_from_registry(current),
-    };
     match known {
         Known::Fixed(fixed) => fixed_against_flag(run_id, model_id, fixed, flag),
         Known::Endpoint { recorded, endpoint } => endpoint_hardware(run_id, model_id, recorded, endpoint, flag),
-        Known::Unreadable(why) => Err(format!(
-            "{run_id}: darkmux cannot read the host of the endpoint that served {model_id} unambiguously ({why}), so \
-             it cannot say which machine served it; fix the endpoint's `url` in profiles.json"
-        )),
     }
 }
 
@@ -1092,8 +1133,6 @@ enum Known {
     /// Not the operator's to change. Why: #3397.
     Fixed(ServedBy),
     Endpoint { recorded: Option<darkmux_types::Hardware>, endpoint: Option<String> },
-    /// No answer is taken for it, not even a flag. Why: #3399.
-    Unreadable(String),
 }
 
 fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
@@ -1106,19 +1145,13 @@ fn known_from_snapshot(e: &crate::lab::manifest::ModelHardware) -> Known {
     }
 }
 
-/// For a run from before the snapshot. An endpoint's declaration today was not the run's, so it is not read.
-/// Why: #3397.
-fn known_from_registry(current: Option<&darkmux_types::ProfileModel>) -> Known {
-    use darkmux_types::{Hardware, HardwareBasis};
-    let ep = current.and_then(|m| m.endpoint.as_ref());
-    match ep.map_or(HardwareBasis::Managed, |e| e.hardware_basis()) {
-        HardwareBasis::Managed => Known::Fixed(ServedBy::fixed(Hardware::SubmittingMachine, None, true)),
-        HardwareBasis::Provider(p) => Known::Fixed(ServedBy::fixed(Hardware::Unknown, Some(p.name.to_string()), false)),
-        HardwareBasis::UnreadableHost => Known::Unreadable(ep.and_then(|e| e.host_problem()).unwrap_or_default()),
-        HardwareBasis::Declared(_) | HardwareBasis::Undeclared | HardwareBasis::Unusable => {
-            Known::Endpoint { recorded: None, endpoint: ep.and_then(|e| e.named_id()).map(str::to_string) }
-        }
+/// For a run from before the snapshot. Today's profile is not the run's, so only the name it dispatched speaks:
+/// darkmux loaded every `darkmux:` model itself. Why: #3397, #1257.
+fn known_from_name(dispatched: &str) -> Known {
+    if dispatched.starts_with("darkmux:") {
+        return Known::Fixed(ServedBy::fixed(darkmux_types::Hardware::SubmittingMachine, None, true));
     }
+    Known::Endpoint { recorded: None, endpoint: None }
 }
 
 fn fixed_against_flag(
@@ -1200,6 +1233,16 @@ fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
     }
 }
 
+/// Why: #3994.
+fn share_criteria(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWorkload]) -> Vec<String> {
+    let mut notes = Vec::new();
+    for ((run, input), w) in bundled.iter_mut().zip(inputs).zip(workloads) {
+        say_what_was_not_graded(run, &serde_json::from_slice(&w.doc).unwrap_or_default());
+        notes.extend(ungraded_criteria_note(&input.run_id, &run["criteria"]));
+    }
+    notes
+}
+
 /// Why: #3832.
 fn share_isolation(bundled: &mut [Value], inputs: &[Input], workloads: &[EvalWorkload]) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1264,9 +1307,36 @@ struct Input {
     roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
     manifest: Value,
     stats: Value,
+    ending: Ending,
+    broken_replies: u32,
 }
 
 impl Input {
+    /// A run the model or a limit broke is never a pass. Why: #3999.
+    fn passed(&self) -> bool {
+        self.ending == Ending::Finished && passed_from(&self.manifest)
+    }
+
+    /// Every model its replies named; `None` when none did. Why: #3397.
+    fn answered(&self, why: &mut Vec<String>) -> Option<Vec<String>> {
+        let trajectory = std::fs::read_to_string(self.dir.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap_or_default();
+        let mut names = crate::lab::manifest::served_models_in(&trajectory);
+        names.extend(self.manifest.get("served_model").and_then(Value::as_str).map(str::to_string));
+        let names: BTreeSet<String> = names
+            .into_iter()
+            .filter_map(|n| stack_string("servedModel", model_id_from(Some(&n)), MAX_MODEL_NAME, why))
+            .collect();
+        if names.len() > 1 {
+            let list = names.iter().cloned().collect::<Vec<_>>().join(", ");
+            why.push(format!("MORE THAN ONE MODEL answered this run: {list}"));
+        }
+        (!names.is_empty()).then(|| names.into_iter().collect())
+    }
+
+    fn completed(&self) -> bool {
+        self.manifest.get("ok") == Some(&Value::Bool(true))
+    }
+
     fn started(&self) -> Option<u64> {
         self.stats.get("started_at_unix_ms").and_then(Value::as_u64)
     }
@@ -1292,25 +1362,42 @@ fn read_runs(runs: &[String], flows_dir: &Path) -> Result<Vec<Input>> {
     Ok(inputs)
 }
 
+struct Stats {
+    roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
+    value: Value,
+}
+
+fn stats_of(dir: &Path, flows_dir: &Path) -> Result<Stats> {
+    let stats = crate::lab::stats::compute_from_dir(dir, flows_dir)?;
+    Ok(Stats { roles: stats.roles.clone(), value: serde_json::to_value(stats)? })
+}
+
+/// Why a run cannot be shared, whatever else is in its bundle.
+fn refusal_of(ending: &Ending, manifest: &Value, stats: &Value) -> Option<String> {
+    end_refusal(ending, manifest, stats)
+        .or_else(|| loop_changed(manifest))
+        .or_else(|| regraded_by_another(manifest))
+        // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
+        .or_else(|| isolation::regrade_moved(manifest))
+}
+
 fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, String>> {
     let dir = crate::lab::inspect::resolve_run_dir(run);
     let run_id = dir.file_name().map_or_else(|| run.to_string(), |n| n.to_string_lossy().into_owned());
     let Ok(text) = std::fs::read_to_string(dir.join(crate::lab::manifest::MANIFEST_FILE)) else {
-        return Ok(Err(format!("{run_id}: no manifest.json, so it ended before the eval ran")));
+        let error = crate::lab::lifecycle::read(&dir).and_then(|l| l.error).map_or_else(String::new, |e| format!(": {e}"));
+        return Ok(Err(format!("{run_id}: no manifest.json, so it ended before the eval ran{error}")));
     };
     let manifest: Value = serde_json::from_str(&text).with_context(|| format!("{run_id}: reading manifest.json"))?;
-    let (roles, stats) = match crate::lab::stats::compute_from_dir(&dir, flows_dir) {
-        Ok(s) => (s.roles.clone(), serde_json::to_value(s)?),
+    let Stats { roles, value: stats } = match stats_of(&dir, flows_dir) {
+        Ok(s) => s,
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
-    // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
-    let refused = refusal_for(&manifest, &stats)
-        .map(str::to_string)
-        .or_else(|| loop_changed(&manifest))
-        .or_else(|| isolation::regrade_moved(&manifest));
-    Ok(match refused {
+    let end = EndRecord::read(&dir, &manifest, stats.get("result").and_then(Value::as_str));
+    let (ending, broken_replies) = (Ending::of(&end), end.broken_replies);
+    Ok(match refusal_of(&ending, &manifest, &stats) {
         Some(why) => Err(format!("{run_id}: {why}")),
-        None => Ok(Input { run_id, dir, roles, manifest, stats }),
+        None => Ok(Input { run_id, dir, roles, manifest, stats, ending, broken_replies }),
     })
 }
 
@@ -1321,6 +1408,27 @@ fn one_fixture(inputs: &[Input]) -> Result<PathBuf> {
         _ => bail!("submit runs of one fixture checkout at a time (each run's manifest names it)"),
     };
     Ok(source)
+}
+
+/// What a run recorded of itself is never the user's to state.
+fn refuse_stated_version(inputs: &[Input], stated: &Stated) -> Result<()> {
+    if stated.darkmux_version.is_none() {
+        return Ok(());
+    }
+    let recorded: Vec<String> =
+        inputs.iter().filter_map(|i| Some(format!("{} (darkmux {})", i.run_id, recorded_build(&i.manifest)?.version))).collect();
+    if !recorded.is_empty() {
+        bail!(
+            "not submitted: --darkmux-version is for a run that did not record which darkmux ran it, and these did: {}. \
+             Leave it out, or submit the runs that need it in a `lab submit` of their own",
+            recorded.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn recorded_build(manifest: &Value) -> Option<darkmux_types::BuildInfo> {
+    serde_json::from_value(manifest.get("darkmux")?.clone()).ok()
 }
 
 /// A provider's run takes none of these flags, so it does not count as a second model. Why: #3402.
@@ -1367,17 +1475,12 @@ impl Stated {
 pub type ProvenanceOf = Box<dyn Fn(&str) -> Option<darkmux_profiles::engine::ModelProvenance>>;
 
 pub struct Machine {
-    pub chip: String,
-    pub ram_gb: Option<u64>,
-    pub accelerator: Option<String>,
-    pub config: darkmux_platform::MachineConfig,
-    pub os_release: Option<darkmux_platform::OsRelease>,
-    pub registry: Option<darkmux_types::ProfileRegistry>,
-    pub installed: darkmux_types::BuildInfo,
-    pub installed_at: Option<u64>,
+    /// Stands in for a run that recorded no machine, as no format before 10 can leave it out. Why: #1257.
+    pub here: RunHardware,
     pub provenance: ProvenanceOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
+    pub ledger: unshared::Ledger,
 }
 
 /// Each name also counts by its own words: "Kain’s MacBook Pro" is named by "Kain" too. Why: #3346.
@@ -1434,29 +1537,21 @@ fn user_name_from(success: bool, stdout: &[u8]) -> Option<String> {
 }
 
 /// Apple Silicon results are the only ones the site takes.
-pub fn apple_chip(brand: Option<String>) -> Result<String> {
-    match brand {
-        Some(chip) if chip.starts_with("Apple M") => Ok(chip),
-        other => bail!(
-            "darkmux evals take Apple Silicon results only (macOS, or Omarchy Linux); this machine reports {}",
-            other.filter(|c| !c.is_empty()).unwrap_or_else(|| "no Apple chip".to_string())
+pub fn refuse_other_chip(run_id: &str, chip: Option<&str>) -> Result<()> {
+    match chip {
+        Some(chip) if !chip.starts_with("Apple M") => bail!(
+            "{run_id}: darkmux evals take Apple Silicon results only (macOS, or Omarchy Linux); this run ran on {chip}"
         ),
+        _ => Ok(()),
     }
 }
 
 impl Machine {
-    fn here() -> Result<Self> {
+    fn here(site: &str) -> Result<Self> {
         let platform = darkmux_platform::current();
         let lmstudio = darkmux_profiles::engine::lmstudio();
         Ok(Machine {
-            chip: apple_chip(platform.cpu_brand())?,
-            ram_gb: platform.ram_as_sold_gb(),
-            accelerator: platform.gpu_api().map(str::to_string),
-            config: platform.machine_config(),
-            os_release: platform.os_release(),
-            registry: darkmux_profiles::profiles::load_registry_quiet(None).ok().map(|l| l.registry),
-            installed: darkmux_types::build_info(),
-            installed_at: std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok()).and_then(|p| mtime_ms(&p)),
+            here: RunHardware::of(platform),
             provenance: Box::new(move |model| lmstudio.provenance(model).ok().flatten()),
             identifying: identifying_here(
                 platform.identifying_strings(),
@@ -1465,10 +1560,15 @@ impl Machine {
                 dirs::home_dir(),
                 git_user_name(),
             ),
+            ledger: unshared::Ledger {
+                runs_dir: darkmux_types::config_access::lab_dir(),
+                site: upload::Origin::of(site)?.to_string(),
+            },
         })
     }
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
+        refuse_stated_version(inputs, stated)?;
         let mut served = Vec::new();
         let mut refused = Vec::new();
         for input in inputs {
@@ -1477,8 +1577,7 @@ impl Machine {
                 .manifest
                 .get("model_hardware")
                 .and_then(|v| serde_json::from_value::<Vec<crate::lab::manifest::ModelHardware>>(v.clone()).ok());
-            let current = self.profile_models(&input.manifest, dispatched);
-            match served_by(&input.run_id, dispatched, snapshot.as_deref(), &current, stated.hardware) {
+            match served_by(&input.run_id, dispatched, snapshot.as_deref(), stated.hardware) {
                 Ok(by) => served.push(by),
                 Err(why) => refused.push(why),
             }
@@ -1501,8 +1600,10 @@ impl Machine {
         let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
-        let dispatched = input.stats.get("model").and_then(Value::as_str).unwrap_or_default();
-        let profile_n_ctx = agreed_n_ctx(&self.profile_models(&input.manifest, dispatched));
+        let recorded = ran::recorded_hardware(&input.manifest);
+        let read_here = recorded.is_none() && stated.hardware != Some(darkmux_types::Hardware::SubmittingMachine);
+        let hardware = recorded.unwrap_or_else(|| self.here.clone());
+        refuse_other_chip(&input.run_id, hardware.chip.as_deref())?;
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
         }
@@ -1514,16 +1615,17 @@ impl Machine {
             Some(_) => (None, None, None),
             None => self.model_on_this_side(input, served, stated, caches, &model_id, &mut why, progress)?,
         };
-        let ran_by = self.ran_by(&input.manifest, stated, started, &mut why);
-        let os = self.os_as_of(&input.manifest, started, &mut why);
+        let ran_by = ran_by(&input.manifest, stated, &mut why);
+        let os = recorded_os(&input.manifest, &mut why);
         let engine = match &served.provider {
             Some(p) => EngineFields { engine: Some(p.clone()), ..Default::default() },
             None => engine_of(stated, provenance.as_ref(), weights_changed, started, &mut why),
         };
+        let answered = input.answered(&mut why);
         let stack = Stack {
-            chip: self.chip.clone(),
-            ram_gb: self.ram_gb,
-            accelerator: self.accelerator.clone(),
+            chip: hardware.chip,
+            ram_gb: hardware.ram_gb,
+            accelerator: hardware.accelerator,
             os,
             engine: engine.engine,
             engine_backend: engine.backend,
@@ -1531,17 +1633,12 @@ impl Machine {
             model: (!model_id.is_empty()).then(|| model_id.clone()),
             weights_hash,
             quant: engine.quant,
-            context_length: recorded_n_ctx(&input.manifest).or(profile_n_ctx),
-            cpu_cores: self.config.cpu_clusters.clone(),
-            gpu_cores: self.config.gpu_cores,
-            model_id: self.config.model_id.clone(),
+            context_length: recorded_n_ctx(&input.manifest, &mut why),
+            cpu_cores: hardware.cpu_cores.into_iter().map(|c| (c.cluster, c.cores)).collect(),
+            gpu_cores: hardware.gpu_cores,
+            model_id: hardware.model_id,
             hardware: served.hardware,
-            served_model: stack_string(
-                "servedModel",
-                model_id_from(input.manifest.get("served_model").and_then(Value::as_str)),
-                200,
-                &mut why,
-            ),
+            served_model: answered.as_ref().filter(|names| names.len() == 1).map(|names| names[0].clone()),
             effort: stack_string(
                 "effort",
                 input.manifest.get("effort").and_then(Value::as_str).map(str::to_string),
@@ -1549,7 +1646,18 @@ impl Machine {
                 &mut why,
             ),
         };
-        let run = bundle_run(&input.run_id, &input.manifest, &input.stats, &ran_by, &stack, &self.identifying);
+        let ran_with = ran::ran_with_from(&input.manifest, &self.identifying, &mut why);
+        let mut run = bundle_run(&input.run_id, &input.manifest, &input.stats, &ran_by, &stack, &self.identifying);
+        run["passed"] = json!(input.passed());
+        run[ran::ENDING] = ran::ending_json(&input.ending, !ran_with.is_null(), input.completed());
+        run[ran::BROKEN_REPLIES] = json!((!ran_with.is_null()).then_some(input.broken_replies));
+        if input.broken_replies > 0 {
+            why.push(format!("the model server broke off {} of its replies, and the run went on", input.broken_replies));
+        }
+        run[ran::RAN_WITH] = ran_with;
+        run[ran::SERVED_MODELS] = json!(answered);
+        run[ran::STATED] = json!(said_by_the_user(input, served, stated));
+        run[ran::READ_AT_SUBMIT] = json!(if read_here { vec!["machine"] } else { Vec::new() });
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
@@ -1582,41 +1690,27 @@ impl Machine {
         };
         Ok((provenance, weights_hash, weights_changed))
     }
+}
 
-    fn profile_models(&self, manifest: &Value, dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
-        let Some(profile) = self.registry.as_ref().and_then(|r| r.profiles.get(manifest.get("profile").and_then(Value::as_str)?)) else {
-            return Vec::new();
-        };
-        profile_models_named(&profile.models, dispatched)
-    }
-
-    fn ran_by(&self, manifest: &Value, stated: &Stated, started: Option<u64>, why: &mut Vec<String>) -> RanBy {
+/// A stated version says nothing of what built it.
+fn ran_by(manifest: &Value, stated: &Stated, why: &mut Vec<String>) -> RanBy {
+    let Some(b) = recorded_build(manifest) else {
         if let Some(v) = &stated.darkmux_version {
-            // A stated version says nothing of what built it.
             return RanBy { version: Some(v.clone()), ..Default::default() };
         }
-        let recorded = manifest.get("darkmux").and_then(|d| serde_json::from_value::<darkmux_types::BuildInfo>(d.clone()).ok());
-        let Some(b) = recorded.or_else(|| as_of_run(Some(self.installed.clone()), self.installed_at, started)) else {
-            why.push("darkmux was updated after the run (pass --darkmux-version)".to_string());
-            return RanBy::default();
-        };
-        RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
-    }
+        why.push("the run did not record which darkmux ran it (pass --darkmux-version)".to_string());
+        return RanBy::default();
+    };
+    RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
+}
 
-    /// A rolling release has no install time, so the run's own record comes first. Why: #3367.
-    fn os_as_of(&self, manifest: &Value, started: Option<u64>, why: &mut Vec<String>) -> Option<String> {
-        if let Some(name) = manifest.get("os").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            return os_the_site_takes(name, why);
-        }
-        let release = self.os_release.as_ref()?;
-        match as_of_run(Some(release.name.clone()), release.installed_at_unix_ms, started) {
-            Some(name) => os_the_site_takes(&name, why),
-            None => {
-                why.push("the OS may have been updated after the run".to_string());
-                None
-            }
-        }
-    }
+/// Why: #3367.
+fn recorded_os(manifest: &Value, why: &mut Vec<String>) -> Option<String> {
+    let Some(name) = manifest.get("os").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+        why.push("the run did not record its OS".to_string());
+        return None;
+    };
+    os_the_site_takes(name, why)
 }
 
 /// A value the site refuses would fail the whole bundle; null is allowed. Why: #3399.
@@ -1630,8 +1724,14 @@ fn stack_string(key: &str, value: Option<String>, max: usize, why: &mut Vec<Stri
     ok.then_some(v)
 }
 
-fn recorded_n_ctx(manifest: &Value) -> Option<u64> {
-    manifest.get("n_ctx").and_then(Value::as_u64).filter(|n| *n > 0)
+/// The window the model was served with, else the one a single call planned by. Why: #1257.
+fn recorded_n_ctx(manifest: &Value, why: &mut Vec<String>) -> Option<u64> {
+    let served = ran::recorded_ran_with(manifest).and_then(|r| r.n_ctx_of(darkmux_crew::dispatch_record::ModelSeat::Primary));
+    let n_ctx = served.or_else(|| manifest.get("n_ctx").and_then(Value::as_u64)).filter(|n| *n > 0);
+    if n_ctx.is_none() {
+        why.push("the run did not record its context window".to_string());
+    }
+    n_ctx
 }
 
 /// A name the site refuses would fail the whole bundle; null is allowed. Why: #3372.
@@ -1645,11 +1745,38 @@ fn os_the_site_takes(name: &str, why: &mut Vec<String>) -> Option<String> {
     }
 }
 
+/// The bundle's keys whose value the user typed, where the run or this machine could have said it. Why: #1257.
+fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'static str> {
+    let here = served.provider.is_none();
+    let machine = ran::recorded_hardware(&input.manifest).is_none() && stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine);
+    [
+        ("darkmuxVersion", recorded_build(&input.manifest).is_none() && stated.darkmux_version.is_some()),
+        ("machine", machine),
+        ("hardware", here && !served.lmstudio && stated.hardware.is_some()),
+        ("engine", here && stated.engine.is_some()),
+        ("engineBackend", here && stated.engine_backend.is_some()),
+        ("engineVersion", here && stated.engine_version.is_some()),
+        ("quant", here && stated.quant.is_some()),
+        ("weightsHash", here && stated.weights_dir.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(key, by_user)| by_user.then_some(key))
+    .collect()
+}
+
+fn how_it_ended(input: &Input) -> String {
+    match &input.ending {
+        Ending::Broke { says, .. } => format!("failed ({says})"),
+        _ if input.passed() => "passed".to_string(),
+        _ => "failed".to_string(),
+    }
+}
+
 fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> String {
     format!(
         "{}: {}, {model_id}; not reported: {}{}",
         input.run_id,
-        if passed_from(&input.manifest) { "passed" } else { "failed" },
+        how_it_ended(input),
         stack.unreported().join(", "),
         if why.is_empty() { String::new() } else { format!(" ({})", why.join("; ")) }
     )
@@ -1808,7 +1935,7 @@ fn eval_workload(source: &Path, commit_sha: &str, copy: &content::CommitCopy, in
     if sha256 != ran && copy.hash_of(&path).as_deref() != Some(ran.as_str()) {
         return Err(format!("its workload {path} is not the one at {short} (it was changed)"));
     }
-    match ungraded_refusal(&doc, &input.manifest) {
+    match ungraded_refusal(&doc, &input.manifest, &input.ending) {
         Some(why) => Err(format!("its workload {path} {why}")),
         None => Ok(EvalWorkload { path, sha256, doc }),
     }

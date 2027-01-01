@@ -2088,6 +2088,7 @@ mod tests {
             execution: Some(execution.clone()),
             out_dir: None,
             trajectory: None,
+            recorded: None,
         };
         let line = execution_id_line(&result).expect("a local dispatch names its execution");
         assert!(line.contains(execution.as_str()), "{line}");

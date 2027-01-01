@@ -503,6 +503,23 @@ mod tests {
         );
     }
 
+    /// A killed child no one waits for is a zombie until darkmux ends. Why: #3951.
+    #[test]
+    #[serial_test::serial]
+    #[cfg(unix)]
+    fn a_command_past_its_bound_is_reaped() {
+        let mut cmd = sh("sleep 30");
+        pipe_into_own_group(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let (out, err, eof) = spawn_drains(&mut child, OUTPUT_CAP_BYTES);
+        let pid = child.id();
+        let ended = poll_child(&mut child, pid, Duration::ZERO, &Drains { out, err, eof }).0;
+        assert!(matches!(ended, Bounded::TimedOut { .. }), "got {ended:?}");
+        // SAFETY: asks about this test's own child, without waiting.
+        let left = unsafe { libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!(left, -1, "nothing is left to reap");
+    }
+
     #[test]
     #[serial_test::serial]
     #[cfg(unix)]
@@ -533,7 +550,7 @@ mod tests {
     fn a_forking_loop_nothing_kills_ends_by_itself() {
         let (m, dir) = (marker(12), tempfile::tempdir().unwrap());
         let out = run_bounded(sh(&forking_loop(&m, &dir.path().join("started"), 1)), Duration::from_secs(20));
-        let _ = Command::new("pkill").args(["-f", &format!("sleep {m}")]).status();
+        end_all(&m);
         assert!(matches!(out, Bounded::Finished { success: true, .. }), "{out:?}");
     }
 
@@ -558,8 +575,19 @@ mod tests {
     fn assert_none_left(m: &str, path: &str) {
         std::thread::sleep(Duration::from_millis(500));
         let left = survivors_now(m);
-        let _ = Command::new("pkill").args(["-f", &format!("sleep {m}")]).status();
+        end_all(m);
         assert!(left.is_empty(), "children of a command killed on the {path} path were left running: {left}");
+    }
+
+    /// Kills again until none is left: a loop forks past one kill. Why: #3951.
+    fn end_all(m: &str) {
+        for _ in 0..50 {
+            let _ = Command::new("pkill").args(["-KILL", "-f", &format!("sleep {m}")]).status();
+            if survivors_now(m).is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Linux's group kill reaches a child forked during it, so there these hold either way.

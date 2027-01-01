@@ -171,6 +171,7 @@ pub(crate) fn finish_run(f: &FinishInputs<'_>, d: &Dispatched) -> Result<RunResu
     record_structured_output(f.run_dir, fields.as_ref(), f.reply_cap)?;
     record_window(f.run_dir, f.n_ctx, f.prompt_tokens_counted)?;
     record_isolation(f.run_dir, f.isolation.as_ref())?;
+    d.record_ran_with(f.run_dir)?;
     Ok(RunResult {
         escalation: end.escalation().map(str::to_string),
         ok: end.ok(),
@@ -541,6 +542,8 @@ fn write_one_call_trajectory(stdout: &str, system_chars: usize, prompt_chars: us
             system_chars: system_chars as u64,
             prompt_chars: prompt_chars as u64,
             tools: Vec::new(),
+            // The manifest's `ran_with` holds what the one call asked for.
+            request: None,
         }),
         // One stream, request to reply: without it the run has no rate. Why: #3356.
         TrajectoryEvent::StreamingStart(StreamingStart {
@@ -919,7 +922,7 @@ mod tests {
         for (i, (exit_code, stdout, ok, escalation, errored)) in cases.into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default() };
+            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default(), recorded: crate::lab::ran_with::tests::recorded_killed() };
             let r = finish_run(&FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None }, &d).unwrap();
             assert_eq!(r.ok, ok, "case {i}");
             assert_eq!(r.escalation.as_deref(), escalation, "case {i}");
@@ -929,6 +932,8 @@ mod tests {
             assert_eq!(manifest["ok"], ok, "case {i}");
             assert_eq!(manifest["manifest_schema_version"], darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION, "case {i}");
             assert_eq!(manifest.get("escalation").and_then(|e| e.as_str()), escalation, "case {i}");
+            assert_eq!(manifest["ran_with"]["models"][0]["n_ctx"], 131072, "case {i}");
+            assert_eq!(manifest["killed_by"], "memory_limit", "case {i}");
         }
     }
 
@@ -1018,7 +1023,7 @@ mod tests {
         let loaded = make_loaded(spec_expecting(serde_json::json!({"a": "1", "b": "2", "c": "3"})), tmp.path().to_path_buf());
         let run_dir = tmp.path().join("structured");
         fs::create_dir_all(&run_dir).unwrap();
-        let d = Dispatched { exit_code: 0, stdout: envelope(r#"{"a": "1", "b": "x", "c": "3"}"#), stderr: String::new(), runtimes: Default::default() };
+        let d = Dispatched { exit_code: 0, stdout: envelope(r#"{"a": "1", "b": "x", "c": "3"}"#), stderr: String::new(), runtimes: Default::default(), recorded: None };
         let inputs = FinishInputs {
             loaded: &loaded,
             run_dir: &run_dir,
@@ -1046,7 +1051,7 @@ mod tests {
         let plain = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let run_dir = tmp.path().join("plain");
         fs::create_dir_all(&run_dir).unwrap();
-        let d = Dispatched { exit_code: 0, stdout: envelope("hi"), stderr: String::new(), runtimes: Default::default() };
+        let d = Dispatched { exit_code: 0, stdout: envelope("hi"), stderr: String::new(), runtimes: Default::default(), recorded: None };
         let inputs = FinishInputs { loaded: &plain, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None };
         finish_run(&inputs, &d).unwrap();
         let m = manifest_of(&run_dir);
@@ -1075,7 +1080,7 @@ mod tests {
                 format!("{{\"type\":\"model.completed\",\"seq\":1,\"ts\":1,\"finish_reason\":\"{finish}\"}}\n"),
             )
             .unwrap();
-            let d = Dispatched { exit_code: 0, stdout: stdout.clone(), stderr: String::new(), runtimes: Default::default() };
+            let d = Dispatched { exit_code: 0, stdout: stdout.clone(), stderr: String::new(), runtimes: Default::default(), recorded: None };
             let inputs = FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None };
             let r = finish_run(&inputs, &d).unwrap();
             assert_eq!(r.verify.unwrap().details, want, "finish_reason {finish:?}");
@@ -1338,7 +1343,7 @@ mod tests {
 
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let profile = darkmux_types::Profile::default();
-        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded: None };
         finish_run(
             &FinishInputs {
                 loaded: &loaded,
@@ -1470,7 +1475,7 @@ mod tests {
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let profile = darkmux_types::Profile::default();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
-        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded: None };
         let inputs = FinishInputs {
             loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1,
             reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[],
@@ -1507,7 +1512,7 @@ mod tests {
         loaded.image_runtimes = [("node".to_string(), "24.1.0".to_string())].into();
         let route = OneCallFacts { model: None, reply_cap: Some(700), system_chars: 9, n_ctx: Some(4096), prompt_tokens_counted: Some(600) };
         let stdout = serde_json::json!({"result": "stop", "metrics": {"reasoning_effort": "high"}}).to_string();
-        let mut d = Dispatched { exit_code: 0, stdout, stderr: String::new(), runtimes: Default::default() };
+        let mut d = Dispatched { exit_code: 0, stdout, stderr: String::new(), runtimes: Default::default(), recorded: None };
         let here = crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, true);
         let platform = darkmux_platform::current().node_release_platform();
         assert_eq!(here.is_empty(), platform.is_none(), "darkmux supplies Node 24 on {platform:?}");
@@ -1550,7 +1555,7 @@ mod tests {
         let loaded = make_loaded(spec_with_prompt("x"), tmp.path().to_path_buf());
         let profile = darkmux_types::Profile::default();
         let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
-        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+        let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop","final_assistant":"hi"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded: None };
         let inputs = FinishInputs {
             loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1,
             reply_cap: None, n_ctx: None, prompt_tokens_counted: None, refused: &[], isolation: None,

@@ -695,7 +695,7 @@ impl<'a> AgentLoop<'a> {
             messages: self.turn.as_sent(&self.messages),
             tools: self.tool_defs.clone(),
             tool_choice: Some("auto".into()),
-            temperature: 0.2,
+            temperature: CALL_TEMPERATURE,
             max_tokens: Some(bound.wire_max_tokens),
             response_format: self.response_format.clone(),
         };
@@ -882,7 +882,7 @@ impl<'a> AgentLoop<'a> {
             },
             tool_calls.as_deref(),
             Some(&call_runs),
-            response.served_model(),
+            crate::trajectory::Answered { model: response.served_model(), fault: response.stream_fault },
         );
         Plan { finish_reason, tool_calls, cut, salvaged, call_plan }
     }
@@ -1034,6 +1034,7 @@ impl<'a> AgentLoop<'a> {
         let tally = tally_dispatch(&self.state, !calls.is_empty(), call.opened_a_new_turn);
         self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
         self.state.stall_recoveries_used = tally.stall_recoveries_used;
+        self.state.silent_stalls = self.state.silent_stalls.min(tally.stall_recoveries_used);
         if tally.escalate {
             let consecutive_malformed_turns = tally.consecutive_malformed_turns;
             eprintln!(
@@ -1122,7 +1123,7 @@ impl<'a> AgentLoop<'a> {
              frontier handoff. (#2190/#2229)"
         );
         let final_answer = self.turn.pending_answer();
-        self.escalate(EscalationReason::EmptyToolCallsExhausted, final_answer)
+        self.escalate(stall_reason(self.state.silent_stalls, EscalationReason::EmptyToolCallsExhausted), final_answer)
     }
 
     fn dispatch_calls(&mut self, calls: Vec<ToolCall>) {
@@ -1514,7 +1515,10 @@ impl<'a> AgentLoop<'a> {
         self.turn.absorb_reply(separate_reasoning, content_slice);
         let ended = match effect {
             LengthEffect::Overflow => return Err(context_overflow(call)),
-            LengthEffect::Escalate => Some(self.escalate_stall()),
+            LengthEffect::Escalate => {
+                self.state.count_silence(call.cut, 1);
+                Some(self.escalate_stall())
+            }
             LengthEffect::Checkpoint => self.checkpoint(call),
             LengthEffect::RecoverStall => {
                 self.recover_cut_stall(call, slice);
@@ -1569,10 +1573,11 @@ impl<'a> AgentLoop<'a> {
         // Why the line says the budget decays: #2229.
         eprintln!("{}", stall_escalation_line(stall_recoveries_used, stall_recovery_budget));
         let final_answer = self.turn.answer_at_escalation();
-        self.escalate(EscalationReason::IntraTurnStallExhausted, final_answer)
+        self.escalate(stall_reason(self.state.silent_stalls, EscalationReason::IntraTurnStallExhausted), final_answer)
     }
 
     fn recover_stall(&mut self, call: &Call, spent: u32) {
+        self.state.count_silence(call.cut, spent);
         self.state.stall_recoveries_used = self.state.stall_recoveries_used.saturating_add(spent);
         // Why an empty completion keeps the stall recovery and the accumulation: #1221.
         // Why the nudge goes ahead of the prefill: #3824, #3833.
@@ -1611,6 +1616,7 @@ impl<'a> AgentLoop<'a> {
         let writing_thought = self.turn.writing_thought();
         let carried = self.turn.carried().to_string();
         self.state.checkpoints_used = self.state.checkpoints_used.saturating_add(1);
+        self.state.count_silence(call.cut, 0);
         // Why the generation budget is drawn here but acted on after the gate: #2171, #2633.
         let (drawn, generation_budget_exhausted) = draw_generation_budget(&self.state, &call.bound, &self.limits);
         self.state.generation_continuations_this_turn = drawn;
@@ -1714,6 +1720,7 @@ impl<'a> AgentLoop<'a> {
             generation_continuations: self.state.generation_continuations_this_turn,
             max_generation_continuations: self.limits.max_generation_continuations,
             answer_max_tokens: self.limits.answer_max_tokens,
+            silent_cuts: self.state.silent_cuts_this_turn,
         };
         let final_answer = self.turn.pending_answer();
         continuation_limit_outcome(

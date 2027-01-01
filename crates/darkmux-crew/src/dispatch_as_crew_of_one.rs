@@ -150,6 +150,7 @@ fn end_replied(mission_id: &str, phase_id: &str, step: &Step) -> Result<Dispatch
         out_dir: raw.out_dir,
         // The packed step output carries the envelope, not the fold.
         trajectory: None,
+        recorded: None,
     };
     // (#3158) The run ends as its one execution did: a non-zero exit is an errored step, as in `mission launch`, so its
     // row and a flow-only view agree. The exit code stays data on the result.

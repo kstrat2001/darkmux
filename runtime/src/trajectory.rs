@@ -19,6 +19,13 @@ pub struct CallTokens<'a> {
     pub estimate: Option<u64>,
 }
 
+/// What a reply said of itself and of its stream.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Answered<'a> {
+    pub model: Option<&'a str>,
+    pub fault: Option<dt::StreamFault>,
+}
+
 /// Why separate from /workspace: #611. Must match the mount in darkmux-crew's
 /// dispatch_internal.rs.
 pub const RUNTIME_OUT_BASE: &str = "/darkmux-out";
@@ -168,6 +175,7 @@ impl Trajectory {
         system_chars: usize,
         prompt_chars: usize,
         tools: &[&str],
+        request: Option<dt::RequestSettings>,
     ) {
         self.write_event(dt::TrajectoryEvent::DispatchStart(dt::DispatchStart {
             ts: unix_ms(),
@@ -175,6 +183,7 @@ impl Trajectory {
             system_chars: system_chars as u64,
             prompt_chars: prompt_chars as u64,
             tools: tools.iter().map(|t| t.to_string()).collect(),
+            request,
         }));
     }
 
@@ -186,7 +195,7 @@ impl Trajectory {
         tool_calls: Option<&[ToolCall]>,
         // Why: #2963.
         runs: Option<&[bool]>,
-        reported_model: Option<&str>,
+        answered: Answered<'_>,
     ) {
         let tool_calls = tool_calls.map(|calls| {
             calls
@@ -209,9 +218,10 @@ impl Trajectory {
             usage: tokens.reported.map(dt::Usage::from),
             tool_calls,
             // Never copied from the request: #2902.
-            reported_model: reported_model.map(str::to_string),
+            reported_model: answered.model.map(str::to_string),
             calls_planned: runs.is_some(),
             completion_estimate: tokens.estimate,
+            stream_fault: answered.fault,
         }));
     }
 
@@ -939,7 +949,7 @@ mod tests {
     fn open_writes_the_schema_version_header_first() {
         let ws = tempfile::Builder::new().prefix("traj-test-header").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_dispatch_start("m", 1, 1, &[]);
+        t.append_dispatch_start("m", 1, 1, &[], None);
         drop(t);
         let body = fs::read_to_string(dt::trajectory_path(ws.path())).unwrap();
         let first: serde_json::Value = serde_json::from_str(body.lines().next().unwrap()).unwrap();
@@ -967,7 +977,7 @@ mod tests {
     fn dispatch_start_records_the_advertised_tools() {
         let ws = tempfile::Builder::new().prefix("traj-test-tools").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_dispatch_start("m", 1, 1, &["search", "read", "bash", "create_finding"]);
+        t.append_dispatch_start("m", 1, 1, &["search", "read", "bash", "create_finding"], None);
         drop(t);
         let traj_file = ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE);
         let body = fs::read_to_string(&traj_file).unwrap();
@@ -980,8 +990,8 @@ mod tests {
     fn append_events_writes_jsonl() {
         let ws = tempfile::Builder::new().prefix("traj-test-2").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_dispatch_start("test-model", 100, 50, &["read", "search"]);
-        t.append_model_completed(1, "stop", CallTokens::default(), None, None, None);
+        t.append_dispatch_start("test-model", 100, 50, &["read", "search"], None);
+        t.append_model_completed(1, "stop", CallTokens::default(), None, None, Answered::default());
         drop(t);
 
         let traj_file = ws
@@ -1023,7 +1033,7 @@ mod tests {
         ];
         let ws = tempfile::Builder::new().prefix("traj-paths").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_model_completed(1, "tool_calls", CallTokens::default(), Some(&calls), None, None);
+        t.append_model_completed(1, "tool_calls", CallTokens::default(), Some(&calls), None, Answered::default());
         drop(t);
 
         let body = fs::read_to_string(ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE)).unwrap();
@@ -1057,8 +1067,8 @@ mod tests {
         }];
         let ws = tempfile::Builder::new().prefix("traj-planned").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_model_completed(1, "tool_calls", CallTokens::default(), Some(&calls), Some(&[false]), None);
-        t.append_model_completed(2, "tool_calls", CallTokens::default(), Some(&calls), None, None);
+        t.append_model_completed(1, "tool_calls", CallTokens::default(), Some(&calls), Some(&[false]), Answered::default());
+        t.append_model_completed(2, "tool_calls", CallTokens::default(), Some(&calls), None, Answered::default());
         drop(t);
         let body = fs::read_to_string(ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE)).unwrap();
         let lines: Vec<serde_json::Value> = events(&body).map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -1080,11 +1090,11 @@ mod tests {
             cached: Some(20),
             cache_write: Some(8),
         };
-        t.append_model_completed(1, "stop", CallTokens { reported: Some(&usage), estimate: None }, None, None, None);
+        t.append_model_completed(1, "stop", CallTokens { reported: Some(&usage), estimate: None }, None, None, Answered::default());
 
         // No details object: both keys `null`, never a fabricated 0.
         let bare = UsageCounts { prompt: Some(10), completion: Some(2), total: Some(12), ..Default::default() };
-        t.append_model_completed(2, "stop", CallTokens { reported: Some(&bare), estimate: None }, None, None, None);
+        t.append_model_completed(2, "stop", CallTokens { reported: Some(&bare), estimate: None }, None, None, Answered::default());
         drop(t);
 
         let body =
@@ -1332,7 +1342,7 @@ mod tests {
         // Assumes tests do not run as root.
         let bad = Path::new("/proc/cannot-create-this/please");
         let mut t = Trajectory::open(bad);
-        t.append_dispatch_start("model", 0, 0, &[]);
+        t.append_dispatch_start("model", 0, 0, &[], None);
         t.append_dispatch_complete("stop", 0, None);
     }
 
@@ -1341,8 +1351,8 @@ mod tests {
     fn model_completed_carries_the_reported_model_only_when_known() {
         let ws = tempfile::Builder::new().prefix("traj-reported").tempdir().unwrap();
         let mut t = Trajectory::open(ws.path());
-        t.append_model_completed(1, "stop", CallTokens::default(), None, None, Some("served-a"));
-        t.append_model_completed(2, "stop", CallTokens::default(), None, None, None);
+        t.append_model_completed(1, "stop", CallTokens::default(), None, None, Answered { model: Some("served-a"), fault: None });
+        t.append_model_completed(2, "stop", CallTokens::default(), None, None, Answered::default());
         drop(t);
         let body =
             fs::read_to_string(ws.path().join(TRAJECTORY_SUBDIR).join(TRAJECTORY_FILE)).unwrap();
