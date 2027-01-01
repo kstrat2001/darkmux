@@ -14,6 +14,9 @@ node shoot.mjs      # photograph every lens    -> ../../screenshots/*.png
 node shoot.mjs --mobile --only machine,fleet
 ```
 
+Both scripts run the `darkmux` on PATH, or the one `--darkmux` names, and refuse
+one whose version is not this checkout's.
+
 `screenshots/` is gitignored. The INPUTS are committed — `world.json`,
 `sessions/`, the three scripts — so anyone can regenerate the same world.
 
@@ -105,11 +108,15 @@ do not weaken the scan.
 ## Refreshing the published demo
 
 `docs/demo/*` and the screenshots feeding `docs/media/*` are GENERATED, never
-hand-edited. Run the four steps in order, from this directory unless noted:
+hand-edited. Build the release binary first (`cargo build --release` at the repo
+root): `build.py` and `serve.py` refuse a darkmux whose version is not this
+checkout's, so a release's demo is never shot from the previous release. Then run
+the four steps in order, from this directory unless noted:
 
 ```bash
-./build.py                                            # 1. build the isolated world
-./serve.py --port <free-port> &                       # 2. serve it (real daemon, isolated home)
+DM="$(cd ../.. && pwd)/target/release/darkmux"
+./build.py --darkmux "$DM"                            # 1. build the isolated world
+./serve.py --darkmux "$DM" --port <free-port> &       # 2. serve it (real daemon, isolated home)
 ./export_static.py --base http://127.0.0.1:<port>     # 3. capture into docs/demo/*
 cd ../.. && bash scripts/build-demo.sh                 # 4. regenerate docs/demo/index.html
 ```

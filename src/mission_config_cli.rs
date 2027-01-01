@@ -692,7 +692,7 @@ fn render_show_text(show: &ConfigShow) -> String {
         Some(g) => out.push_str(&format!(
             "  cmd: {} ({})\n",
             g.verb,
-            if g.allowed { "allowed" } else { "NOT allowed — see darkmux config set gh.*" }
+            if g.allowed { "allowed".to_string() } else { format!("NOT allowed; to allow it: {}", mission_config::allow_cmd_commands(&g.verb)) }
         )),
         None => out.push_str("  cmd: (none)\n"),
     }
@@ -1390,6 +1390,21 @@ mod tests {
         let show = build_show("m", &loaded, &registry, Err("n/a"), &|_| RoleBinding::Unmapped, facts(Err("n/a")), &[]);
         let text = render_show_text(&show);
         assert!(text.contains("NOT constructible by this binary → launch would exit 4"), "got:\n{text}");
+    }
+
+    /// Why: #3809.
+    #[test]
+    #[serial_test::serial]
+    fn a_blocked_command_names_the_settings_that_allow_it() {
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
+        let registry = StepKindRegistry::new();
+        let mut cfg = doc(vec![phase("p1", vec![task("t1", None, vec![step("s1", "k")])])]);
+        cfg.cmd = Some("pr-create".to_string());
+        let show = build_show("m", &loaded_doc(cfg), &registry, Err("n/a"), &|_| RoleBinding::Unmapped, facts(Err("n/a")), &[]);
+        let text = render_show_text(&show);
+        assert!(text.contains("darkmux config set cmd.enabled true"), "got:\n{text}");
+        assert!(text.contains("darkmux config set cmd.allowed <comma-separated-list-including-pr-create>"), "got:\n{text}");
+        assert!(!text.contains("gh.*"), "got:\n{text}");
     }
 
     #[test]

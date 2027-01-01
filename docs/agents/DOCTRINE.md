@@ -33,7 +33,7 @@ Two role families compose to make this work, and the distinction matters when pi
 
 CLI primitives stay small and composable; the local model's built-in jobs are compaction (inside every role execution) and radio routing (`darkmux radio`), both utility-agent dispatches darkmux makes on its own behalf. Structuring work the operator used to get from built-in verbs (proposing a mission config, drafting a notebook entry) is the frontier orchestrator's job now, through bundled skills such as `darkmux-lab-notebook` (#2912/#2913). Both surfaces are part of the same project — the dual posture (small primitives + AI-first internals) is deliberate.
 
-`darkmux dispatch` and `darkmux lab run` both use the internal Docker-bounded runtime — the only dispatch path (#1405 removed the legacy openclaw shell-out alternative).
+`darkmux dispatch` and `darkmux lab run` both use the internal runtime, in the sandbox `runtime.sandbox` names — the only dispatch path (#1405 removed the legacy openclaw shell-out alternative).
 
 ## Operator sovereignty (architectural principle)
 

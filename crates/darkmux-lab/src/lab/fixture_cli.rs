@@ -124,7 +124,7 @@ fn cmd_list_for(remote: bool) -> Result<String> {
 
     if !reg_path.exists() {
         let mut msg = format!(
-            "No registry at {}.\n  To get started:\n    `dm lab fixture register <path-to-fixture>`",
+            "No registry at {}.\n  To get started:\n    `darkmux lab fixture register <path-to-fixture>`",
             reg_path.display()
         );
         orphan_note(&mut msg);
@@ -134,7 +134,7 @@ fn cmd_list_for(remote: bool) -> Result<String> {
     let registry = LabRegistry::load(&reg_path)?;
     if registry.fixtures.is_empty() {
         let mut msg = format!(
-            "Registry at {} has no fixtures registered.\n  Add one: `dm lab fixture register <path-to-fixture>`",
+            "Registry at {} has no fixtures registered.\n  Add one: `darkmux lab fixture register <path-to-fixture>`",
             reg_path.display()
         );
         orphan_note(&mut msg);

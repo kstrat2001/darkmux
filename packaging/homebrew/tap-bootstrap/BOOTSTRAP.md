@@ -44,30 +44,10 @@ git push
 
 ## Ongoing maintenance — formula sync
 
-The source-of-truth formula lives in
-`packaging/homebrew/darkmux.rb` in the main darkmux repo. Two ways
-to keep the tap in sync:
-
-### A. Manual sync (simple; fine for early days)
-
-After any formula change in the main repo, copy the file into the tap
-repo:
-
-```bash
-cd /path/to/homebrew-tap
-cp /path/to/darkmux-public/packaging/homebrew/darkmux.rb Formula/darkmux.rb
-git diff Formula/darkmux.rb     # sanity check
-git add Formula/darkmux.rb
-git commit -m "sync: pull formula from darkmux@<sha>"
-git push
-```
-
-### B. Automated sync (when manual gets old)
-
-A GitHub Actions workflow in the main darkmux repo that, on push to
-`main` that touches `packaging/homebrew/darkmux.rb`, opens a PR in
-the tap repo with the updated file. Tracked as a follow-up to
-[darkmux#618](https://github.com/kstrat2001/darkmux/issues/618).
+The source-of-truth formula lives in `packaging/homebrew/darkmux.rb` in the
+main darkmux repo, and the tap pulls it with its own `sync-from-upstream.yml`.
+How that works, and the manual fallback:
+[`packaging/homebrew/README.md`](../README.md#keeping-the-tap-in-sync-with-the-main-repo).
 
 ## Future: bottled releases
 

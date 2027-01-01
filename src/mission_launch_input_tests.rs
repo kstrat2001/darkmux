@@ -251,6 +251,20 @@ fn the_launchers_own_flags_are_never_refused_as_undeclared() {
     assert!(resolve_inputs(&config, None, &params).is_ok());
 }
 
+/// Why: #3809.
+#[test]
+fn a_supplied_mission_id_is_dropped_with_a_warning() {
+    let config = shipped("coder-phase.json");
+    let params = strings(&["workdir=w", "branch=b", "base=main", "mission_id=first-mission"]);
+    let resolved = resolve_inputs(&config, None, &params).unwrap();
+    assert!(!resolved.collected.contains_key("mission_id"), "{:?}", resolved.collected);
+    let said = launcher_owned_warnings(&config, &resolved.operator_supplied);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("`mission_id`") && said[0].contains("ignored"), "{said:?}");
+    let without = resolve_inputs(&config, None, &params[..3]).unwrap();
+    assert!(launcher_owned_warnings(&config, &without.operator_supplied).is_empty());
+}
+
 #[test]
 fn args_is_accepted_only_by_a_config_that_reads_it() {
     let takes: MissionConfig = serde_json::from_value(serde_json::json!({
