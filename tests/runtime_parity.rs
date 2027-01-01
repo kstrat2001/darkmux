@@ -1007,20 +1007,14 @@ fn this_machine_as_another(port: u16) -> String {
     if std::net::TcpStream::connect((name.as_str(), port)).is_ok() { name } else { "[::ffff:127.0.0.1]".to_string() }
 }
 
-/// Why: #3312. The whole run goes through the relay a hosted endpoint uses, which no command of the model's may.
-#[test]
-#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
-fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (home, eval) = (tmp.path().join("home"), tmp.path().join("eval"));
+/// Its home, and what it printed.
+fn lab_run_of_an_eval(tmp: &Path, port: u16) -> (PathBuf, String) {
+    let (home, eval) = (tmp.join("home"), tmp.join("eval"));
     std::fs::create_dir_all(&home).unwrap();
     write_an_eval(&eval);
-    let mock = Mock::start(look_around);
-    let port = mock.base_url().rsplit_once(':').unwrap().1.trim_end_matches("/v1").to_string();
-    let name = this_machine_as_another(port.parse().unwrap());
     let registry = home.join("profiles.json");
     let profiles = json!({ "profiles": { "p": { "models": [{ "id": "brain-model", "endpoint": "mock", "n_ctx": 32000 }] } },
-        "endpoints": { "mock": { "url": format!("http://{name}:{port}/v1") } }, "default_profile": "p" });
+        "endpoints": { "mock": { "url": format!("http://{}:{port}/v1", this_machine_as_another(port)) } }, "default_profile": "p" });
     std::fs::write(&registry, profiles.to_string()).unwrap();
     let darkmux = |args: &[&str]| {
         let mut cmd = Command::new(darkmux_exe());
@@ -1043,7 +1037,16 @@ fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
     assert!(registered.status.success(), "{}", String::from_utf8_lossy(&registered.stderr));
     let ran = darkmux(&["lab", "run", "net-eval", "--profile", "p", "--profiles-file", registry.to_str().unwrap()]);
     let said = format!("{}\n{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    (home, said)
+}
 
+/// Why: #3312. The whole run goes through the relay a hosted endpoint uses, which no command of the model's may.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Mock::start(look_around);
+    let (home, said) = lab_run_of_an_eval(tmp.path(), mock.port);
     let requests = mock.requests();
     assert_eq!(requests.len(), 2, "the model was reached by its name through the relay: {said}");
     let last: Value = serde_json::from_str(&requests[1].body).unwrap();
@@ -1057,6 +1060,16 @@ fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
     let run = std::fs::read_dir(home.join("lab")).unwrap().flatten().map(|e| e.path()).find(|p| p.join("manifest.json").is_file()).unwrap();
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(run.join("manifest.json")).unwrap()).unwrap();
     assert_eq!((&manifest["isolation"]["network"], &manifest["isolation"]["sandbox"]), (&json!("model-endpoint"), &json!("seatbelt")), "{said}");
+}
+
+/// Why: #3312. The sandboxed runtime reads darkmux's reason, where it sees only a closed connection itself.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn an_evals_run_says_its_model_endpoint_is_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (_, said) = lab_run_of_an_eval(tmp.path(), port);
+    assert!(said.contains(&format!(":{port} cannot be reached: Connection refused")), "{said}");
 }
 
 /// Why: #3999, #3772. The runtime itself is over the limit, so nothing else can be stopped.

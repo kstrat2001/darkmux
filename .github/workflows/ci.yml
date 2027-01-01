@@ -277,7 +277,8 @@ jobs:
             -E 'binary(runtime_parity) and (test(=the_runtime_subcommand_runs_inside_a_seatbelt_sandbox)
               or test(=a_command_over_the_memory_limit_fails_alone_in_a_seatbelt_dispatch)
               or test(=a_dispatch_ended_by_its_memory_limit_is_recorded_as_that)
-              or test(=an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine))'
+              or test(=an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine)
+              or test(=an_evals_run_says_its_model_endpoint_is_down))'
 
       # (#2896) The one doctest nextest skips: a `compile_fail` check that
       # `WorkspaceLock` stays `!Send` (#2399), guarding a measured bug where a
