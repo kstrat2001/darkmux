@@ -1144,9 +1144,9 @@ jobs:
       - name: No unused Rust dependencies
         run: cargo machete
       # (4.0) The complexity ratchet, Rust half: no new function above
-      # cyclomatic complexity 15 and no function above its recorded baseline;
-      # a function that got simpler, or was split or removed, passes with a
-      # notice naming `--prune`. See the script's header for the measure and
+      # cyclomatic complexity 10 and no function above its recorded baseline;
+      # a function that got simpler, or was split or removed, takes `--prune`
+      # in the same PR (#3804). See the script's header for the measure and
       # the two files it reads. rust-code-analysis reads sources, not a build;
       # it is pinned and compiled once, then cached by version. The
       # TypeScript half runs in the ui job.
@@ -1356,7 +1356,7 @@ jobs:
         run: bun run knip
 
       # The TypeScript half of the complexity ratchet (the Rust half runs in the
-      # `docs-drift` job): ESLint's `complexity` rule at 15 over ui/src, each
+      # `docs-drift` job): ESLint's `complexity` rule at 10 over ui/src, each
       # reported function held to its recorded baseline.
       - name: UI complexity ratchet
         if: steps.filter.outputs.ui == 'true'
