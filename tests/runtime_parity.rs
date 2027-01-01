@@ -952,8 +952,8 @@ fn seatbelt_dispatch(memory: &str, script: fn(usize, &str) -> Reply) -> (Value, 
         .flatten()
         .filter_map(|f| std::fs::read_to_string(f.path()).ok())
         .collect();
-    let records = flows.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
-    let ended = records.filter(|r| matches!(r["action"].as_str(), Some("dispatch.complete" | "dispatch.error"))).last();
+    let mut records = flows.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let ended = records.rfind(|r| matches!(r["action"].as_str(), Some("dispatch.complete" | "dispatch.error")));
     (ended.unwrap_or_else(|| panic!("no terminal record: {stderr}")), out.status.code(), stderr, mock.requests())
 }
 
