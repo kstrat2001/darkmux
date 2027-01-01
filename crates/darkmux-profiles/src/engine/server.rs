@@ -479,13 +479,17 @@ fn reuse_or_stop(
         }
         return Err(ServerError::Busy { endpoint: spec.endpoint.clone(), model: rec.model.clone() });
     }
-    // Why: #3731.
+    replace(spec, dirs, bounds, &rec, progress).map(|()| None)
+}
+
+/// Refused before the stop when the server could not start on its new port: #3731.
+fn replace(spec: &ServerSpec, dirs: &Dirs, bounds: Bounds, rec: &EngineRecord, progress: &mut dyn FnMut(Progress)) -> Result<(), ServerError> {
     if rec.port != spec.port && port_taken(spec.port) {
         return Err(before_start(spec));
     }
     progress(Progress::Replacing { model: rec.model.clone() });
-    stop_locked(dirs, &rec, bounds)?;
-    Ok(None)
+    stop_locked(dirs, rec, bounds)?;
+    Ok(())
 }
 
 fn keep_or_clear_left(
