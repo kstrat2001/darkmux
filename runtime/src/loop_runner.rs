@@ -133,11 +133,13 @@ pub fn request_settings(
     max_tokens_per_call: Option<u32>,
     reasoning_checkpoint_interval: Option<u32>,
     generation_checkpoint_interval: Option<u32>,
+    max_stall_recoveries: Option<u32>,
 ) -> darkmux_trajectory::RequestSettings {
     let knobs = loop_deciders::Knobs {
         max_tokens_per_call,
         reasoning_checkpoint_interval,
         generation_checkpoint_interval,
+        max_stall_recoveries,
         ..Default::default()
     };
     let limits = loop_deciders::Limits::resolve(knobs, 0, 0, true);
@@ -146,6 +148,8 @@ pub fn request_settings(
         reasoning_checkpoint_interval: limits.reasoning_interval.into(),
         generation_checkpoint_interval: limits.generation_interval.into(),
         temperature: client.temperature_sent(CALL_TEMPERATURE),
+        max_stall_recoveries: Some(limits.stall_recovery_budget.into()),
+        assistant_prefill: client.cut_turn_handing().map(str::to_string),
     }
 }
 

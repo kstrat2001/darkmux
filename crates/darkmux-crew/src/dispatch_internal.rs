@@ -3725,11 +3725,12 @@ fn dispatch_unmanaged(
 }
 
 /// Why: #3395.
-fn single_call_record(start: &DispatchStartPayload, target: &crate::target::Target) -> crate::dispatch_record::DispatchRecord {
+pub(crate) fn single_call_record(start: &DispatchStartPayload, target: &crate::target::Target) -> crate::dispatch_record::DispatchRecord {
     use crate::dispatch_record::{DispatchRecord, ModelSeat, ModelWindow};
     DispatchRecord {
         start: start.clone(),
         models: vec![ModelWindow::of(ModelSeat::Primary, &target.wire_model(), target.n_ctx(), &[])],
+        engine: target.engine(),
         engine_args: started_server_args(target),
         ..Default::default()
     }
@@ -5889,12 +5890,13 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
 }
 
 /// Why: #3395.
-fn started_record(start: &darkmux_flow::Payload, brain: Option<&crate::target::Target>) -> crate::dispatch_record::DispatchRecord {
+pub(crate) fn started_record(start: &darkmux_flow::Payload, brain: Option<&crate::target::Target>) -> crate::dispatch_record::DispatchRecord {
     crate::dispatch_record::DispatchRecord {
         start: match start {
             darkmux_flow::Payload::DispatchStart(p) => p.clone(),
             _ => Default::default(),
         },
+        engine: brain.and_then(crate::target::Target::engine),
         engine_args: brain.and_then(started_server_args),
         ..Default::default()
     }
@@ -6948,6 +6950,8 @@ fn resolved_runtime_bounds(
         darkmux_types::config_access::power_pause_running_below_min_with_source();
     let (battery_pause_floor_pct, s_batt_floor) =
         darkmux_types::config_access::power_min_battery_pct_with_source();
+    let (generation_interval, s_gci) = darkmux_types::config_access::generation_checkpoint_interval_tokens_with_source();
+    let (max_stall_recoveries, s_stalls) = darkmux_types::config_access::max_stall_recoveries_with_source();
     let inactivity_timeout_block = match timeout_override_seconds {
         Some(n) => Knob::new(Some(n.into()), KnobSource::Cli),
         None => vs(Some(inactivity_timeout_seconds.into()), s_inact),
@@ -6965,7 +6969,17 @@ fn resolved_runtime_bounds(
         thermal_pacing_enabled: Some(vs(Some(thermal_pacing_enabled.into()), s_thermal)),
         battery_pause_enabled: Some(vs(Some(battery_pause_enabled.into()), s_batt_en)),
         battery_pause_floor_pct: Some(vs(Some(battery_pause_floor_pct.into()), s_batt_floor)),
+        generation_checkpoint_interval_tokens: Some(vs(generation_interval.map(Into::into), s_gci)),
+        max_stall_recoveries: Some(vs(max_stall_recoveries.map(Into::into), s_stalls)),
+        sandbox_memory: Some(sandbox_memory_bound(darkmux_sandbox::selection().ok().map(|s| s.kind))),
     })
+}
+
+/// Why: #3395.
+fn sandbox_memory_bound(sandbox: Option<darkmux_sandbox::BackendKind>) -> Knob {
+    let (memory, source) = darkmux_types::config_access::sandbox_memory_with_source();
+    let held = sandbox.is_none_or(darkmux_sandbox::BackendKind::holds_memory);
+    Knob::new(held.then(|| memory.into()), source.into())
 }
 
 /// (#2947) One `warn`-policy degeneracy finding: the stderr line and the

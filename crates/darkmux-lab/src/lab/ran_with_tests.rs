@@ -23,6 +23,7 @@ fn recorded() -> DispatchRecord {
             ..Default::default()
         }),
         compaction_trigger: Some(45875),
+        engine: Some(darkmux_types::ManagedBackend::Tensorfold),
         engine_args: Some(vec!["--flash-attn".into()]),
         ..Default::default()
     }
@@ -48,6 +49,7 @@ fn a_manifest_says_what_the_dispatch_ran_with() {
                 "trigger_tokens": 45875, "threshold_ratio": 0.35, "strategy": "narrative", "bail_after": 5,
                 "custom_instructions_sha256": darkmux_types::sha256::hex(b"keep the plan"),
             },
+            "engine": "tensorfold",
             "engine_args": ["--flash-attn"],
         })
     );

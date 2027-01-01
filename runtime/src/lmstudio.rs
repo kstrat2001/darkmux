@@ -308,6 +308,11 @@ impl LmStudioClient {
         self.assistant_prefill == crate::cut_turn::AssistantPrefill::Restarts && !self.speaks_messages()
     }
 
+    /// The word a run records for it; `None` where the dialect carries a cut turn its own way.
+    pub fn cut_turn_handing(&self) -> Option<&'static str> {
+        (!self.speaks_messages()).then(|| if self.carries_cut_turn_as_note() { "restarts" } else { "continues" })
+    }
+
     pub fn with_dialect(mut self, dialect: Dialect) -> Self {
         self.dialect = Some(dialect);
         self
@@ -1387,6 +1392,7 @@ mod tests {
         assert!(client(Restarts, None).carries_cut_turn_as_note());
         assert!(client(Restarts, Some(Dialect::ChatCompletions)).carries_cut_turn_as_note());
         assert!(!client(Restarts, Some(Dialect::Messages)).carries_cut_turn_as_note());
+        assert_eq!(client(Restarts, Some(Dialect::Messages)).cut_turn_handing(), None);
     }
 
     /// Why: #3833.

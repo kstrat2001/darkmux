@@ -2203,3 +2203,19 @@ fn a_start_stopped_for_pressure_says_what_became_of_its_server() {
     let said = left.to_string();
     assert!(said.contains("could not stop the server") && said.contains("still running after SIGKILL") && said.contains("darkmux machine eject"), "{said}");
 }
+
+/// Why: #3395. A reader must tell two engines' runs of one model apart.
+#[test]
+fn a_dispatch_records_the_engine_that_served_it_and_its_flags() {
+    use crate::dispatch_internal::{single_call_record, started_record};
+    use darkmux_types::{EndpointKind, ManagedBackend};
+    let started = target_with_args("m", 9001, &["--flash-attn"]);
+    let mut called = started.clone();
+    called.kind = EndpointKind::Unmanaged;
+    let flags = Some(vec!["--flash-attn".to_string()]);
+    for (target, engine, args) in [(&started, Some(ManagedBackend::Tensorfold), flags), (&called, None, None)] {
+        for record in [single_call_record(&Default::default(), target), started_record(&darkmux_flow::Payload::DispatchStart(Default::default()), Some(target))] {
+            assert_eq!((record.engine, &record.engine_args), (engine, &args));
+        }
+    }
+}

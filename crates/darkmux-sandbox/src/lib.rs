@@ -169,6 +169,14 @@ impl BackendKind {
             BackendKind::Seatbelt | BackendKind::Landlock => true,
         }
     }
+
+    /// Whether `sandbox.memory` holds here. Landlock has no such limit. Why: #3999.
+    pub fn holds_memory(self) -> bool {
+        match self {
+            BackendKind::Docker | BackendKind::Seatbelt => true,
+            BackendKind::Landlock => false,
+        }
+    }
 }
 
 /// What a record stores: which backend made it, and its id there.

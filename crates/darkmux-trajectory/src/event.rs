@@ -154,6 +154,9 @@ pub struct RequestSettings {
     pub generation_checkpoint_interval: u64,
     /// `None` when the dialect sends none: the endpoint then decides.
     pub temperature: Option<f32>,
+    pub max_stall_recoveries: Option<u64>,
+    /// How a cut-off turn is handed back: `continues` or `restarts`. `None` where the dialect decides. Why: #3833.
+    pub assistant_prefill: Option<String>,
 }
 
 /// A signal ended the execution: never a reason the loop chose. Why: #3014.

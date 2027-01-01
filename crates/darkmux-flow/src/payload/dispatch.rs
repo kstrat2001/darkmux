@@ -322,6 +322,18 @@ pub struct RuntimeBounds {
     #[serde(default, deserialize_with = "super::context::lenient", skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub battery_pause_floor_pct: Option<Knob>,
+    /// (#3395, flow 2.12.0) A null value is the runtime's own default.
+    #[serde(default, deserialize_with = "super::context::lenient", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub generation_checkpoint_interval_tokens: Option<Knob>,
+    /// (#3395, flow 2.12.0) A null value is the runtime's own default.
+    #[serde(default, deserialize_with = "super::context::lenient", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub max_stall_recoveries: Option<Knob>,
+    /// (#3395, flow 2.12.0) As `sandbox.memory` writes it; a null value is a sandbox that holds no memory limit.
+    #[serde(default, deserialize_with = "super::context::lenient", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts-export", ts(optional))]
+    pub sandbox_memory: Option<Knob>,
 }
 
 /// (#3363, flow 2.6.0) Which of darkmux's own additions reached a dispatch's

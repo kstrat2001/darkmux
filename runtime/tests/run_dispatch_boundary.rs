@@ -1062,8 +1062,10 @@ fn l_the_out_dir_records_dispatch_start_and_complete() {
 #[test]
 fn dispatch_start_records_what_every_call_asks_for() {
     for (dialect, flags, want) in [
-        ("chat-completions-max-tokens", &[][..], json!({"max_tokens_per_call": 32000, "reasoning_checkpoint_interval": 1000, "generation_checkpoint_interval": 4000, "temperature": 0.2})),
-        ("chat-completions", &["--max-tokens-per-call", "900"][..], json!({"max_tokens_per_call": 900, "reasoning_checkpoint_interval": 1000, "generation_checkpoint_interval": 4000, "temperature": null})),
+        ("chat-completions-max-tokens", &[][..], json!({"max_tokens_per_call": 32000, "reasoning_checkpoint_interval": 1000, "generation_checkpoint_interval": 4000, "temperature": 0.2,
+            "max_stall_recoveries": 2, "assistant_prefill": "continues"})),
+        ("chat-completions", &["--max-tokens-per-call", "900", "--max-stall-recoveries", "0", "--assistant-prefill", "restarts"][..], json!({"max_tokens_per_call": 900, "reasoning_checkpoint_interval": 1000, "generation_checkpoint_interval": 4000, "temperature": null,
+            "max_stall_recoveries": 0, "assistant_prefill": "restarts"})),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mock = Mock::start(|_, _| answer("ok"));

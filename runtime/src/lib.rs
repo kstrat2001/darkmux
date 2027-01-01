@@ -222,6 +222,7 @@ impl Dispatch {
             args.max_tokens_per_call,
             args.reasoning_checkpoint_interval,
             args.generation_checkpoint_interval,
+            args.max_stall_recoveries,
         );
         let mut traj = open_trajectory(&model, &initial_messages, &tool_names, request);
 

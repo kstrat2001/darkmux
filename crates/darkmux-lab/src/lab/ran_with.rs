@@ -19,6 +19,9 @@ pub struct RanWith {
     pub request: Option<RequestSent>,
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionRan>,
+    /// The engine darkmux manages that served the model; absent for an endpoint it only calls.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub engine: Option<darkmux_types::ManagedBackend>,
     /// The flags of the server darkmux started. They can hold a path, so they are judged before they are shared.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub engine_args: Option<Vec<String>>,
@@ -54,6 +57,13 @@ pub struct RequestSent {
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_checkpoint_interval: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_checkpoint_interval: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_stall_recoveries: Option<u64>,
+    /// How a cut-off turn was handed back: `continues` or `restarts`. Why: #3833.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_prefill: Option<String>,
     /// Of one whole call; only a single call has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u32>,
@@ -84,6 +94,7 @@ impl RanWith {
             limits: r.start.bounds.clone(),
             request: RequestSent::of(&r.request),
             compaction: r.compaction.as_ref().map(|c| CompactionRan::of(c, r.compaction_trigger)),
+            engine: r.engine,
             engine_args: r.engine_args.clone(),
             system_sha256: r.start.system_sha256.clone(),
             role: r.start.role.clone(),
@@ -109,6 +120,9 @@ impl RequestSent {
             temperature: r.temperature.map(as_written),
             reasoning_effort: r.reasoning_effort.clone(),
             reasoning_checkpoint_interval: r.reasoning_checkpoint_interval,
+            generation_checkpoint_interval: r.generation_checkpoint_interval,
+            max_stall_recoveries: r.max_stall_recoveries,
+            assistant_prefill: r.assistant_prefill.clone(),
             timeout_seconds: r.timeout_seconds,
         })
     }

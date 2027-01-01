@@ -13,6 +13,8 @@ pub struct DispatchRecord {
     pub compaction: Option<crate::dispatch::CompactionDispatchArgs>,
     /// The context size that starts a compaction: the earlier of the threshold and the ratio of the window.
     pub compaction_trigger: Option<u32>,
+    /// The engine darkmux manages that served the model; `None` for an endpoint it only calls.
+    pub engine: Option<darkmux_types::ManagedBackend>,
     /// The flags of the server darkmux started for the model; `None` when it started none.
     pub engine_args: Option<Vec<String>>,
     pub killed_by: Option<KilledBy>,
@@ -27,6 +29,10 @@ pub struct CallRequest {
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<String>,
     pub reasoning_checkpoint_interval: Option<u64>,
+    pub generation_checkpoint_interval: Option<u64>,
+    pub max_stall_recoveries: Option<u64>,
+    /// `continues` or `restarts`. Why: #3833.
+    pub assistant_prefill: Option<String>,
     /// The budget of one whole call; only a single-shot call has one.
     pub timeout_seconds: Option<u32>,
 }
@@ -40,8 +46,7 @@ impl CallRequest {
             max_tokens: cap,
             temperature: body.get("temperature").and_then(|t| t.as_f64()).map(|t| t as f32),
             reasoning_effort: body.get("reasoning_effort").and_then(|e| e.as_str()).map(str::to_string),
-            reasoning_checkpoint_interval: None,
-            timeout_seconds: None,
+            ..Self::default()
         }
     }
 
@@ -54,6 +59,9 @@ impl CallRequest {
             temperature: r.temperature,
             reasoning_effort: None,
             reasoning_checkpoint_interval: Some(r.reasoning_checkpoint_interval),
+            generation_checkpoint_interval: Some(r.generation_checkpoint_interval),
+            max_stall_recoveries: r.max_stall_recoveries,
+            assistant_prefill: r.assistant_prefill.clone(),
             timeout_seconds: None,
         }
     }
@@ -154,8 +162,16 @@ mod tests {
     fn an_older_runtime_says_nothing_about_its_requests() {
         assert!(!CallRequest::of_runtime(None).known);
         assert!(!CallRequest::of_runtime(Some(&Default::default())).known);
-        let request = darkmux_trajectory::RequestSettings { max_tokens_per_call: 32000, reasoning_checkpoint_interval: 1000, temperature: Some(0.2), ..Default::default() };
+        let request = darkmux_trajectory::RequestSettings {
+            max_tokens_per_call: 32000,
+            reasoning_checkpoint_interval: 1000,
+            generation_checkpoint_interval: 4000,
+            temperature: Some(0.2),
+            max_stall_recoveries: Some(3),
+            assistant_prefill: Some("restarts".into()),
+        };
         let now = CallRequest::of_runtime(Some(&darkmux_trajectory::DispatchStart { request: Some(request), ..Default::default() }));
         assert_eq!((now.known, now.max_tokens, now.temperature, now.reasoning_checkpoint_interval), (true, Some(32000), Some(0.2), Some(1000)));
+        assert_eq!((now.generation_checkpoint_interval, now.max_stall_recoveries, now.assistant_prefill.as_deref()), (Some(4000), Some(3), Some("restarts")));
     }
 }
