@@ -140,9 +140,15 @@ mod tests {
             }
         }
         let listed: Vec<&str> = core.iter().map(|(n, _)| *n).collect();
-        let modules = include_str!("lib.rs").lines().filter_map(|l| l.strip_prefix("pub mod ")).map(|m| m.trim_end_matches(';'));
-        for m in modules.filter(|m| !["mock", "ports"].contains(m)) {
-            assert!(listed.contains(&format!("{m}.rs").as_str()), "module `{m}` is outside this check: list it");
+        let declared: Vec<String> = include_str!("lib.rs")
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub mod "))
+            .map(|m| format!("{}.rs", m.trim_end_matches(';')))
+            .filter(|m| !["mock.rs", "ports.rs"].contains(&m.as_str()))
+            .collect();
+        for m in &declared {
+            assert!(listed.contains(&m.as_str()), "module `{m}` is outside this check: list it");
         }
+        assert_eq!(declared.len() + 1, listed.len(), "`lib.rs` declares every other file listed: {declared:?}");
     }
 }

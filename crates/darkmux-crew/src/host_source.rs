@@ -673,10 +673,12 @@ mod producer_registry_tests {
     /// builder test cannot observe that, a source check can.
     #[test]
     fn the_probes_the_facade_substitutes_never_read_the_facade_themselves() {
-        for (name, src) in [
-            ("host_probe/battery.rs", include_str!("host_probe/battery.rs")),
-            ("host_probe/thermal.rs", include_str!("host_probe/thermal.rs")),
+        for (name, src, probe) in [
+            ("host_probe/battery.rs", include_str!("host_probe/battery.rs"), "pub fn health() -> Option<BatteryHealth>"),
+            ("host_probe/thermal.rs", include_str!("host_probe/thermal.rs"), "pub fn sample() -> Option<ThermalSample>"),
         ] {
+            // Why: #3142.
+            assert!(src.contains(probe), "{name} no longer holds `{probe}`: read the file that does");
             assert!(
                 !src.contains("host_source"),
                 "{name} must not reference `host_source`: the facade substitutes these probes \

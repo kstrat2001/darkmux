@@ -64,10 +64,11 @@ fail-fast = false
 # twice to count as catching a mutant, and cannot fail the unmutated baseline
 # on its own. The ship gate's flake policy is the `ci` profile's, not this.
 #
-# The per-test kill is 6 x 60s, one period LONGER than cargo-mutants' own
-# `--timeout 300` on the whole test run, so a mutant that hangs a test is
-# stopped by cargo-mutants and reported TIMEOUT (not adjudicated) rather than
-# killed here first and miscounted as caught. A plain hang is still bounded.
+# The per-test kill is 6 x 60s, one period LONGER than cargo-mutants' own 300 s
+# on a mutant's whole test run, so a mutant that hangs a test is stopped by
+# cargo-mutants and reported TIMEOUT (not adjudicated) rather than killed here
+# first and miscounted as caught. A plain hang is still bounded, and in the
+# root shards' unmutated baseline this kill is the only bound (#3710).
 slow-timeout = { period = "60s", terminate-after = 6 }
 retries = 1
 fail-fast = true

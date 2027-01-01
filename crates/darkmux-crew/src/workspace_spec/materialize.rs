@@ -1456,6 +1456,39 @@ mod tests {
         );
     }
 
+    /// Why: #3951.
+    #[test]
+    fn no_fetch_never_reaches_for_a_ref_the_mirror_does_not_have() {
+        let source = init_source_repo();
+        let workdir = TempDir::new().unwrap();
+        materialize(&spec_for("offline", workdir.path(), source.path(), "main"), RO).unwrap();
+        let (out_of_reach, pull_ref) = (commit_a(source.path(), "from a fork"), "refs/pull/7/head");
+        for args in [["update-ref", pull_ref, &out_of_reach], ["reset", "-q", "HEAD~1"]] {
+            assert!(Command::new("git").current_dir(source.path()).args(args).status().unwrap().success(), "{args:?}");
+        }
+
+        let spec = spec_for("offline", workdir.path(), source.path(), pull_ref);
+        let err = materialize(&spec, MaterializeOptions { fetch: false, read_only: true }).unwrap_err().to_string();
+        assert!(err.contains(&format!("ref '{pull_ref}' not found for source 'app'")), "{err}");
+        let fetched = materialize(&spec, RO).expect("with a fetch the same ref resolves");
+        assert_eq!(fetched.sources[0].sha, out_of_reach);
+    }
+
+    /// Why: #3951.
+    #[test]
+    fn a_new_mirror_is_cloned_with_the_heads_and_tags_refspecs() {
+        let source = init_source_repo();
+        let workdir = TempDir::new().unwrap();
+        materialize(&spec_for("refspecs", workdir.path(), source.path(), "main"), RO).unwrap();
+        let out = Command::new("git")
+            .current_dir(workdir.path().join("mirror/app.git"))
+            .args(["config", "--get-all", "remote.origin.fetch"])
+            .output()
+            .unwrap();
+        let configured: Vec<_> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(configured, ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]);
+    }
+
     #[test]
     fn miss_recovery_never_persists_the_pull_heads_refspec_into_mirror_config() {
         let source = init_source_repo();

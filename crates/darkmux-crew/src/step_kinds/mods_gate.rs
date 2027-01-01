@@ -1085,8 +1085,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "--- x.txt\n+++ x.txt\n");
         let w = tree.path().display().to_string();
         assert_eq!(gate_tree_seen(Some(&w), Some(darkmux_sandbox::BackendKind::Docker)).as_deref(), Some("/workspace"));
-        let src = include_str!("mods_gate.rs");
-        assert!(src.contains("let tree_seen = gate_tree_seen(workdir, kind);"));
+        // Why: #3142. The production half only: the searched line is also in this test.
+        let (production, _) = include_str!("mods_gate.rs").split_once("\n#[cfg(test)]\nmod tests").expect("a test module");
+        assert!(production.contains("let tree_seen = gate_tree_seen(workdir, kind);"));
         let real = tree.path().canonicalize().unwrap().display().to_string();
         let host_kit = format!("--- {real}/src1/x.txt\n+++ {real}/src1/x.txt\n");
         let seatbelt = Some(darkmux_sandbox::BackendKind::Seatbelt);
