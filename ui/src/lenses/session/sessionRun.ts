@@ -57,6 +57,7 @@ import type { AbandonReason } from "../../types/generated/AbandonReason";
 import { computeTMax, type RunState } from "../../lib/flow";
 import { runStatusWord, type RunBadgeStatus } from "../../lib/runStatusWord";
 import { DEFAULT_POLICY, NO_PRESENCE, endMs, lifecycleAt, recordedActiveMs, recordedWallMs, shownRunState, type Close, type CloseEdge, type Lifecycle, type LifecyclePolicy, type Presence } from "../../lib/lifecycle";
+import type { KilledBy } from "../../types/generated/KilledBy";
 import type { Run } from "../../types/generated/Run";
 import { runIndex, sessionRun, type RunGroup, type RunRecords } from "../../lib/runRef";
 import { pageWork, recordsOfWork, workLifecycle, type Work } from "../../lib/executions";
@@ -1634,6 +1635,16 @@ function toolExtras(r: LiveStateReading): Partial<LiveTokScope> {
   };
 }
 
+/** Any SIGKILL: a container's memory limit, an outside `kill -9`. */
+const SIGKILL_EXIT = 137;
+
+/** What killed it, as its record says, or `null` when neither that nor its exit code says it was killed: #3772. */
+function killedWith(killedBy: KilledBy | null, exitCode: number | null): string | null {
+  if (killedBy === "inactivity_timeout") return "timeout";
+  if (killedBy === "memory_limit") return "memory limit";
+  return exitCode === SIGKILL_EXIT ? `exit ${SIGKILL_EXIT}` : null;
+}
+
 /** How an errored run ended, for the run-time tile's sub line: only when the
  *  run shows as errored (`state`, the one shown state the pill reads), with
  *  the flow close's detail (killed, the exit code) when that close is the
@@ -1642,7 +1653,8 @@ function toolExtras(r: LiveStateReading): Partial<LiveTokScope> {
 function errorOutcome(state: RunState, edge: CloseEdge | undefined): string | undefined {
   if (state.status !== "error") return undefined;
   if (edge?.kind !== "error") return "errored";
-  if (edge.killed) return "killed (timeout)";
+  const killed = killedWith(edge.killedBy, edge.exitCode);
+  if (killed) return `killed (${killed})`;
   return `errored${edge.exitCode != null ? ` (exit ${edge.exitCode})` : ""}`;
 }
 

@@ -75,13 +75,15 @@ import type { RunState } from "./flow";
 import type { Grain, RunGroup, RunRecords } from "./runRef";
 import type { RunsPolicy } from "../types/generated/RunsPolicy";
 import type { Run } from "../types/generated/Run";
+import type { KilledBy } from "../types/generated/KilledBy";
 
 export type LifecyclePhase = "not_started" | "open" | "waiting" | "closed" | "stale";
 
 /** How a closed attempt ended. */
 export type CloseEdge =
   | { readonly kind: "complete" }
-  | { readonly kind: "error"; readonly killed: boolean; readonly exitCode: number | null }
+  /** `killedBy` as the record says it; `null` when it says nothing, whatever the exit code: #3772. */
+  | { readonly kind: "error"; readonly killedBy: KilledBy | null; readonly exitCode: number | null }
   | { readonly kind: "session_end" }
   /** A budget wait ended because its run was stopped; nothing was sent.
    *  `byOperator` when the record names why (every reason a producer writes
@@ -240,11 +242,10 @@ function completeEdge(r: NormRecord): CloseEdge {
 }
 
 /** A `dispatch.error` / `run.error` / `step.error` edge: the operator's stop
- * when it names one, else an error (killed when the exit code says SIGKILL;
- * a `step.error` carries none, so it is never killed). */
+ * when it names one, else an error. */
 function terminalErrorEdge(r: NormRecord): CloseEdge {
   if (namesAStop(r)) return { kind: "operator_stop" };
-  return { kind: "error", killed: exitCodeOf(r) === 137, exitCode: exitCodeOf(r) };
+  return { kind: "error", killedBy: endPayloadOf(r)?.killed_by ?? null, exitCode: exitCodeOf(r) };
 }
 
 /** The edge a closing record implies; `null` for any other record. */
