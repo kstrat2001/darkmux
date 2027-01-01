@@ -6862,6 +6862,37 @@ fn integrity_check_reports_a_header_without_the_marker_as_a_break_at_line_1() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("--strict"));
 }
 
+/// Why: #3737.
+#[test]
+fn integrity_check_names_a_torn_last_line_and_exits_0_while_a_break_beside_it_exits_2() {
+    let (audit, flows) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let run = |args: &[&str]| {
+        let mut cmd = darkmux_cmd();
+        cmd.env("DARKMUX_AUDIT_DIR", audit.path()).env("DARKMUX_FLOWS_DIR", flows.path()).arg("flow").args(args).output().unwrap()
+    };
+    let note = ["record", "--level", "info", "--category", "work", "--tier", "operator", "--stage", "ship", "--action", "operator.note", "--handle"];
+    for handle in ["first", "second"] {
+        assert!(run(&[&note[..], &[handle]].concat()).status.success());
+    }
+    let day = fs::read_dir(audit.path()).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "jsonl")).unwrap();
+    let whole = fs::read_to_string(&day).unwrap();
+    fs::remove_file(&day).unwrap();
+    fs::write(audit.path().join("2026-01-01.jsonl"), &whole[..whole.len() - 20]).unwrap();
+
+    let out = run(&["integrity-check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("torn last line: line 3 ") && !stdout.contains("BROKEN"), "{stdout}");
+    let v: serde_json::Value = serde_json::from_slice(&run(&["integrity-check", "--json"]).stdout).unwrap();
+    assert_eq!((&v["reports"][0]["torn_last_line"], &v["reports"][0]["records_checked"]), (&3.into(), &1.into()), "{v}");
+
+    fs::write(audit.path().join("2026-01-02.jsonl"), whole.replace("second", "edited")).unwrap();
+    let out = run(&["integrity-check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{stdout}");
+    assert!(stdout.contains("torn last line: line 3 ") && stdout.contains("chain break at line 3"), "{stdout}");
+}
+
 /// Why: #3650.
 #[test]
 fn integrity_check_exits_3_for_an_emptied_day_file_and_for_a_dropped_write() {
