@@ -42,7 +42,7 @@
     <div class="callout warn">
       <strong>Data boundary.</strong> A hosted seat sends its prompt to a third party, including the source the role reads. Use it on public repositories, or on code you are willing to send. Work under a client or employer boundary stays on a local seat or on that organization's own endpoint.
     </div>
-    <p>Copy the API key, then put it in the Keychain. Only the item's name goes in any file. The key goes through a pipe, so no command line shows it, and it is stored whole: the prompt of <code>security add-generic-password -w</code> keeps only 128 characters.</p>
+    <p>Copy the API key, then put it in the Keychain. Only the item's name goes in any file. The key goes through a pipe, so no command line shows it, and a key of up to 4,000 characters is stored whole. The prompt of <code>security add-generic-password -w</code> keeps only 128. A key that holds a <code>"</code> or a <code>\</code> does not survive this command.</p>
     <pre><code>printf 'add-generic-password -U -a "%s" -s darkmux-anthropic -w "%s"\n' "$USER" "$(pbpaste)" | security -i</code></pre>
     <p>Declare the endpoint once under <code>endpoints</code> in <code>~/.darkmux/profiles.json</code>, and a profile whose model names it:</p>
     <pre><code>{ "endpoints": {

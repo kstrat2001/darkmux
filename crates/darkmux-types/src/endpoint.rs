@@ -803,7 +803,7 @@ impl ModelEndpoint {
     /// leaves out: a URL goes on a command line and in errors. Why: #3793.
     pub fn url_basic_auth(&self) -> Option<String> {
         let url = self.url.as_deref().filter(|_| self.kind() == Ok(EndpointKind::Unmanaged))?;
-        split_userinfo(url).map(|(_, userinfo, _)| darkmux_trajectory::auth_key::basic_auth(userinfo))
+        basic_auth_apart(url).1
     }
 
     /// THE chat-completions URL builder. Why: #3162.
@@ -1014,6 +1014,12 @@ fn split_userinfo(url: &str) -> Option<(&str, &str, &str)> {
     let end = url[start..].find(['/', '?', '#']).map_or(url.len(), |at| start + at);
     let at = start + url[start..end].rfind('@')?;
     Some((&url[..start], &url[start..at], &url[at + 1..]))
+}
+
+/// The URL to send to, and the `Authorization` value its user name and password make.
+pub fn basic_auth_apart(url: &str) -> (String, Option<String>) {
+    let value = split_userinfo(url).map(|(_, userinfo, _)| darkmux_trajectory::auth_key::basic_auth(userinfo));
+    (without_userinfo(url), value)
 }
 
 fn without_userinfo(url: &str) -> String {
