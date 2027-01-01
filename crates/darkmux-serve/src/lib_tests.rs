@@ -861,6 +861,7 @@
                 log: "/dev/null".into(),
                 started_at_ms: 1_000,
                 engine_version: "tensorfold-native 1.2.4".into(),
+                model_dir: None,
             };
             darkmux_types::engine_record::write_in(&darkmux_types::engine_record::dir(), &rec).unwrap();
             RecordedServer { child }

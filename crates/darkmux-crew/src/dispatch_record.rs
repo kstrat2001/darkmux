@@ -17,6 +17,8 @@ pub struct DispatchRecord {
     pub engine: Option<darkmux_types::ManagedBackend>,
     /// The flags of the server darkmux started for the model; `None` when it started none.
     pub engine_args: Option<Vec<String>>,
+    /// The model in the server darkmux started; `None` when it started none. Why: #1257.
+    pub served: Option<darkmux_profiles::engine::model_folder::ServedModel>,
     pub killed_by: Option<KilledBy>,
     /// Of the policy the sandbox was started with; `None` for a call with no sandbox. Why: #3312.
     pub network: Option<NetworkReached>,

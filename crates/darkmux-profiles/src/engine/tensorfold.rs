@@ -256,6 +256,12 @@ pub fn has_drafter(engine_args: &[String]) -> bool {
     })
 }
 
+/// As `serve` resolves it in this process's environment; `None` when that is not plain.
+pub fn model_folder(id: &str) -> Option<std::path::PathBuf> {
+    use super::model_folder::{huggingface_folder, huggingface_hub};
+    huggingface_folder(id, huggingface_hub(|k| std::env::var_os(k), dirs::home_dir()).as_deref())
+}
+
 fn expect_schema(doc: &serde_json::Value, what: &str) -> Result<()> {
     match doc.get("schema").and_then(|s| s.as_u64()) {
         Some(1) => Ok(()),
@@ -423,6 +429,7 @@ impl Tensorfold {
             served_name,
             argv,
             engine_version: format!("tensorfold-native {version}"),
+            model_dir: model_folder(&model.id),
         })
     }
 }

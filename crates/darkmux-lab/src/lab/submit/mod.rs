@@ -10,11 +10,11 @@ pub mod upload;
 
 use crate::lab::ending::{EndRecord, Ending};
 use crate::lab::ran_with::RunHardware;
+pub use darkmux_profiles::engine::model_folder::{is_model_file, model_files, mtime_ms, rel_path};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
 /// Each format is written only when a run carries what it added, so an older site keeps taking the rest.
@@ -266,29 +266,6 @@ pub fn commit_at_time(reflog: &str, first_start_ms: u64, last_start_ms: u64) -> 
         return Err("the fixture checkout moved between these runs; submit them separately".into());
     }
     Ok(sha.clone())
-}
-
-/// An engine's own files beside the weights (a lock, a manifest it rewrites) are left out. Why: #3953.
-pub fn is_model_file(name: &str) -> bool {
-    const TENSORS: [&str; 6] = ["safetensors", "gguf", "bin", "npz", "pt", "pth"];
-    const NAMED: [&str; 14] = [
-        "model.safetensors.index.json",
-        "pytorch_model.bin.index.json",
-        "config.json",
-        "generation_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "added_tokens.json",
-        "tokenizer.model",
-        "vocab.json",
-        "merges.txt",
-        "chat_template.jinja",
-        "chat_template.json",
-        "preprocessor_config.json",
-    ];
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    ext.is_some_and(|e| TENSORS.contains(&e.as_str())) || NAMED.contains(&name)
 }
 
 /// The site's `weightsHashOf`: the two must agree. Why: #3342.
@@ -2123,47 +2100,6 @@ fn build_word(b: darkmux_types::BuildKind) -> String {
 
 fn fixture_field(manifest: &Value, key: &str) -> Option<String> {
     manifest.get("fixture")?.get(key)?.as_str().map(str::to_string)
-}
-
-fn mtime_ms(path: &Path) -> Option<u64> {
-    let t = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
-}
-
-/// Links followed, hidden files left out.
-pub fn model_files(path: &Path) -> Vec<PathBuf> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if meta.is_file() {
-        return vec![path.to_path_buf()];
-    }
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return found;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let child = e.path();
-        match std::fs::metadata(&child) {
-            Ok(m) if m.is_dir() => found.extend(model_files(&child)),
-            Ok(m) if m.is_file() && is_model_file(&name) => found.push(child),
-            _ => {}
-        }
-    }
-    found
-}
-
-fn rel_path(root: &Path, file: &Path) -> String {
-    match file.strip_prefix(root) {
-        Ok(rel) if !rel.as_os_str().is_empty() => {
-            rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
-        }
-        _ => file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-    }
 }
 
 #[cfg(test)]

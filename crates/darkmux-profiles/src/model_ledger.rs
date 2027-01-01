@@ -1950,6 +1950,7 @@ mod tests {
             log: home.path().join("tf.log"),
             started_at_ms: 0,
             engine_version: "fake".into(),
+            model_dir: None,
         };
         darkmux_types::engine_record::write_in(&darkmux_types::engine_record::dir(), &rec).unwrap();
         let gathered = gather_servers(&mut Vec::new());

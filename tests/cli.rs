@@ -15781,6 +15781,7 @@ impl StandInServer {
             log: home.join("logs").join(format!("{endpoint}.log")),
             started_at_ms: 1_000,
             engine_version: "tensorfold-native 1.2.4".into(),
+            model_dir: None,
         };
         darkmux_types::engine_record::write_in(&home.join("run").join("engines"), &rec).unwrap();
     }

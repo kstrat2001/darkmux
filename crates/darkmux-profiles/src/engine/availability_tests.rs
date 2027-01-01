@@ -187,6 +187,7 @@ fn darkmuxs_server_with_a_gone_leader_is_not_read_as_someone_elses() {
         log: answer.dirs.logs.join("tf.log"),
         started_at_ms: 0,
         engine_version: "tensorfold-native 1.2.4".into(),
+        model_dir: None,
     };
     engine_record::write_in(&answer.dirs.records, &rec).unwrap();
     let a = answer.judge(&model);
@@ -234,6 +235,7 @@ fn record_for(dirs: &Dirs, endpoint: &str, engine: &str, port: u16, argv: Vec<St
         log: dirs.logs.join("tf.log"),
         started_at_ms: 0,
         engine_version: "tensorfold-native 1.2.4".into(),
+        model_dir: None,
     };
     engine_record::write_in(&dirs.records, &rec).unwrap();
 }

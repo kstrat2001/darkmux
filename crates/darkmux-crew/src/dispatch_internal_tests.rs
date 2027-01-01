@@ -3217,8 +3217,15 @@ S(("127.0.0.1", port), H).serve_forever()
         };
         let target = crate::target::target_for("p".into(), Default::default(), pm).unwrap();
         let saved: Vec<(&str, Option<String>)> =
-            ["DARKMUX_HOME", "DARKMUX_FLOWS_DIR", "DARKMUX_TENSORFOLD_BIN"].iter().map(|k| (*k, std::env::var(k).ok())).collect();
+            ["DARKMUX_HOME", "DARKMUX_FLOWS_DIR", "DARKMUX_TENSORFOLD_BIN", "HF_HUB_CACHE"].iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let repo = home.path().join("hub/models--TensorFold--m");
+        let folder = repo.join("snapshots").join("a".repeat(40));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "a".repeat(40)).unwrap();
+        std::fs::write(folder.join("config.json"), r#"{"quantization": {"bits": 8}}"#).unwrap();
         unsafe {
+            std::env::set_var("HF_HUB_CACHE", home.path().join("hub"));
             std::env::set_var("DARKMUX_HOME", home.path());
             std::env::set_var("DARKMUX_FLOWS_DIR", flows.path());
             std::env::set_var("DARKMUX_TENSORFOLD_BIN", &good);
@@ -3271,7 +3278,10 @@ S(("127.0.0.1", port), H).serve_forever()
         let names = |recs: &[serde_json::Value]| -> Vec<String> {
             recs.iter().filter_map(|r| r.get("action").and_then(|a| a.as_str()).map(str::to_string)).collect()
         };
-        first.expect("the first dispatch succeeds against the started server");
+        let first = first.expect("the first dispatch succeeds against the started server");
+        let served = first.recorded.unwrap().served.expect("darkmux started the server");
+        assert_eq!((served.engine_version.as_deref(), served.quant.as_deref()), (Some("tensorfold-native 1.2.4"), Some("8bit")));
+        assert_eq!(served.folder.unwrap().path, folder);
         let first_actions = names(&actions(&first_session));
         let at = |a: &str| first_actions.iter().position(|x| x == a).unwrap_or_else(|| panic!("{a} in {first_actions:?}"));
         assert!(at("dispatch.start") < at("dispatch.model.start"), "{first_actions:?}");

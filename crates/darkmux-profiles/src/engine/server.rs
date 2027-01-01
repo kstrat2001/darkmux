@@ -24,6 +24,8 @@ pub struct ServerSpec {
     pub served_name: String,
     pub argv: Vec<String>,
     pub engine_version: String,
+    /// Resolved for the process that starts the server, whose environment the server inherits. Why: #1257.
+    pub model_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -561,6 +563,7 @@ fn spawn_and_record(spec: &ServerSpec, dirs: &Dirs) -> Result<EngineRecord, Stri
         log: log_path,
         started_at_ms,
         engine_version: spec.engine_version.clone(),
+        model_dir: spec.model_dir.clone(),
     };
     if let Err(e) = engine_record::write_in(&dirs.records, &rec) {
         kill_spawned(&mut child);
@@ -965,6 +968,7 @@ S(("127.0.0.1", port), H).serve_forever()
             served_name,
             argv,
             engine_version: "fake 1.2.4".into(),
+            model_dir: None,
         }
     }
 
@@ -983,13 +987,14 @@ S(("127.0.0.1", port), H).serve_forever()
     #[test]
     fn a_server_starts_is_reused_and_stops() {
         let f = fixture();
-        let s = spec(&f, "tf", "m/a", free_port(), &[]);
+        let s = ServerSpec { model_dir: Some("/models/a".into()), ..spec(&f, "tf", "m/a", free_port(), &[]) };
         let mut seen = Vec::new();
         let first = ensure(&s, &f.dirs, quick(), &not_held, &mut |p| seen.push(p)).unwrap();
         let Ensured::Started(rec) = first else { panic!("started: {first:?}") };
         assert!(matches!(seen.first(), Some(Progress::Starting)) && matches!(seen.last(), Some(Progress::Ready { .. })), "{seen:?}");
         assert!(answers(s.port, &s.served_name));
         assert_eq!(running(&f.dirs, "tf"), Some(rec.clone()));
+        assert_eq!(rec.model_dir, s.model_dir, "the record says which folder the server was started with");
         let again = ensure(&s, &f.dirs, quick(), &not_held, &mut no_progress()).unwrap();
         assert_eq!(again, Ensured::Reused(rec.clone()), "the same command is reused, not restarted");
         stop(&f.dirs, &rec, quick()).unwrap();
@@ -1101,6 +1106,7 @@ S(("127.0.0.1", port), H).serve_forever()
             log: f.dirs.log_for("tf"),
             started_at_ms: 0,
             engine_version: String::new(),
+            model_dir: None,
         };
         engine_record::write_in(&f.dirs.records, &stale).unwrap();
         assert_eq!(stale.state_now(), ServerState::PidReused);
@@ -1192,6 +1198,7 @@ S(("127.0.0.1", port), H).serve_forever()
             log: f.dirs.log_for("tf"),
             started_at_ms: 0,
             engine_version: String::new(),
+            model_dir: None,
         };
         engine_record::write_in(&f.dirs.records, &rec).unwrap();
         assert_eq!(running(&f.dirs, "tf"), None, "a zombie is not a running server");
@@ -1322,6 +1329,7 @@ S(("127.0.0.1", port), H).serve_forever()
             log: f.dirs.log_for("fl"),
             started_at_ms: 0,
             engine_version: String::new(),
+            model_dir: None,
         };
         let host = |listeners: Vec<u32>| FakePlatform {
             tcp_listeners: vec![(9100, listeners)],
@@ -1409,6 +1417,7 @@ S(("127.0.0.1", port), H).serve_forever()
             log: f.dirs.log_for("fl"),
             started_at_ms: 0,
             engine_version: String::new(),
+            model_dir: None,
         };
         let host = |unreadable: u32| FakePlatform {
             tcp_listeners: vec![(9100, vec![40])],
@@ -1494,6 +1503,7 @@ S(("127.0.0.1", port), H).serve_forever()
             log: f.dirs.log_for("tf"),
             started_at_ms: 0,
             engine_version: String::new(),
+            model_dir: None,
         };
         assert_eq!(rec.state_now(), ServerState::PidReused);
         engine_record::write_in(&f.dirs.records, &rec).unwrap();
@@ -1563,6 +1573,7 @@ S(("127.0.0.1", port), H).serve_forever()
             log: f.dirs.log_for(endpoint),
             started_at_ms: 1_000,
             engine_version: "fake 1.2.4".into(),
+            model_dir: None,
         }
     }
 

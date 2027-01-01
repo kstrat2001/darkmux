@@ -3604,7 +3604,7 @@ fn dispatch_unmanaged(
     let resident = engine_resident(target, &own, &wait, |p| {
         let _ = darkmux_flow::record(build_unmanaged_record(&opts.role_id, session, execution, &pm.id, phase, p));
     });
-    let _engine = match resident {
+    let engine = match resident {
         Ok(ready) => ready,
         Err(refusal) => {
             finish_single_call(
@@ -3627,6 +3627,7 @@ fn dispatch_unmanaged(
             return Err(refusal.into_error());
         }
     };
+    let served = engine.as_ref().map(crate::engine_dispatch::EngineReady::served);
 
     // (#3211) The turn's live evidence, as a container turn has it.
     let mut evidence = crate::direct_stream::TurnEvidence::open(
@@ -3771,6 +3772,7 @@ fn dispatch_unmanaged(
                 timeout_seconds: Some(opts.timeout_seconds),
                 ..crate::dispatch_record::CallRequest::in_body(&req_body)
             },
+            served,
             ..recorded
         })),
     })
@@ -5911,7 +5913,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     // (#3561) Settled before the model is made resident.
     let ask = ToolchainFor { kind: Ok(run.image.kind), workspace: &run.workspace, model: &run.model, endpoint: run.unmanaged_endpoint_raw_label.as_deref() };
     (run.toolchain, run.runtimes) = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
-    let _engine = container_model_resident(
+    let engine = container_model_resident(
         opts,
         execution,
         &model,
@@ -5920,6 +5922,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
         &mut bookend,
         dispatch_start_instant,
     )?;
+    run.recorded.served = engine.as_ref().map(crate::engine_dispatch::EngineReady::served);
 
     let remote_auth = std::mem::take(&mut run.remote_auth);
     // (#3236) After the model load, so an operator's edits then are not the run's, and before the sandbox can write.

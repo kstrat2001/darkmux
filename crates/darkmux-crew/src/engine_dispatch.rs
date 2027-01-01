@@ -9,6 +9,7 @@ use darkmux_flow::payload::DispatchModelPayload;
 use darkmux_types::client_code::ClientCode;
 use darkmux_types::config::BusyPolicy;
 use darkmux_profiles::engine::flint::{self, Rec};
+use darkmux_profiles::engine::model_folder::ServedModel;
 use darkmux_profiles::engine::server::{self, Dirs, Progress, ServerSpec};
 use darkmux_profiles::engine::tensorfold::{self, Tensorfold};
 use darkmux_types::engine_record::{self, EngineRecord};
@@ -306,6 +307,13 @@ pub struct EngineReady {
     pub record: EngineRecord,
     pub started: bool,
     _lease: LeaseGuard,
+}
+
+impl EngineReady {
+    /// Read now, as the dispatch starts.
+    pub fn served(&self) -> ServedModel {
+        ServedModel::of(&self.record)
+    }
 }
 
 pub fn is_engine_server(target: &crate::target::Target) -> bool {

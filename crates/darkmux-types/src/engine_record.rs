@@ -33,6 +33,9 @@ pub struct EngineRecord {
     pub started_at_ms: u64,
     /// The engine's own version line when it started.
     pub engine_version: String,
+    /// The folder it reads its model from, when darkmux knows it. Why: #1257.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_dir: Option<PathBuf>,
 }
 
 /// What a record says about its server now.
@@ -274,6 +277,7 @@ mod tests {
             log: PathBuf::from("/tmp/tf.log"),
             started_at_ms: 1,
             engine_version: "tensorfold-native 1.2.4".into(),
+            model_dir: None,
         }
     }
 

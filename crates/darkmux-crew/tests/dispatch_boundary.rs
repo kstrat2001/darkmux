@@ -969,6 +969,71 @@ fn a_lab_dispatch_returns_what_it_ran_with() {
     }
 }
 
+const FAKE_TENSORFOLD: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo 'tensorfold-native 1.2.5' ;;
+  info) printf 'weights: 0.01 GiB (1024 bytes)\nmemory floor: 0.01 GiB (weights plus a margin)\n' ;;
+  serve) exec python3 -u -c '
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+a = sys.argv[1:]
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({"object": "list", "data": [{"id": a[a.index("--name") + 1]}]}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *args): pass
+class S(HTTPServer):
+    def server_bind(self):
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+S(("127.0.0.1", int(a[a.index("--port") + 1])), H).serve_forever()' "$@" ;;
+esac
+"#;
+
+/// The server runs before the dispatch, so nothing asks how much memory this machine has free. Why: #1257.
+#[test]
+#[serial]
+fn a_lab_dispatch_returns_the_model_in_the_server_darkmux_started() {
+    own_process!();
+    use darkmux_profiles::engine::{server, tensorfold::Tensorfold};
+    let mut rig = Rig::new();
+    let bin = rig.state.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    darkmux_types::test_isolation::publish_executable(&bin, "tensorfold-native", FAKE_TENSORFOLD);
+    let repo = rig.state.join("hub/models--TensorFold--m");
+    let revision = "a".repeat(40);
+    let folder = repo.join("snapshots").join(&revision);
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(repo.join("refs")).unwrap();
+    fs::write(repo.join("refs/main"), &revision).unwrap();
+    fs::write(folder.join("config.json"), r#"{"quantization": {"bits": 4, "group_size": 64}}"#).unwrap();
+    rig.env().set("DARKMUX_TENSORFOLD_BIN", bin.join("tensorfold-native"));
+    let hub = repo.parent().unwrap().to_path_buf();
+    rig.env().set("HF_HUB_CACHE", &hub);
+    let port = closed_port();
+    fs::write(
+        &rig.profiles,
+        json!({"profiles": {"fast": {"models": [{"id": "TensorFold/m", "n_ctx": 32000, "endpoint": "tf"}]}},
+            "endpoints": {"tf": {"managed": "tensorfold", "port": port}}, "default_profile": "fast"})
+        .to_string(),
+    )
+    .unwrap();
+    let tf = Tensorfold::installed();
+    let model = darkmux_types::ProfileModel { id: "TensorFold/m".into(), n_ctx: Some(32000), ..Default::default() };
+    let spec = tf.serve_spec("tf", port, &model, tf.verified_version().unwrap()).unwrap();
+    let started = server::ensure(&spec, &server::Dirs::under_home(), server::Bounds::default(), &|_| false, &mut |_| {}).unwrap();
+    rig.container(ONE_TURN, ENVELOPE, "", 0);
+    let mut o = rig.opts();
+    o.lab_inputs = Some(darkmux_crew::dispatch::LabInputs::Builtin);
+    let (got, stderr) = run(&rig, o);
+    let _ = darkmux_types::child_registry::kill_group(started.record().pid, darkmux_types::child_registry::SIGKILL);
+    let served = got.unwrap_or_else(|e| panic!("{e:#}\n{stderr}")).recorded.unwrap().served.expect("darkmux started the server");
+    assert_eq!((served.engine_version.as_deref(), served.quant.as_deref()), (Some("tensorfold-native 1.2.5"), Some("4bit")));
+    assert_eq!(served.folder.expect("the folder the engine reads").path, folder);
+    assert!(!serde_json::to_string(&rig.flows()).unwrap().contains("snapshots"), "no flow record names the folder");
+}
+
 #[test]
 #[serial]
 fn a_reuse_reads_no_catalog_and_loads_nothing() {
@@ -2077,6 +2142,7 @@ fn engine_server_stand_in(endpoint: &str) -> ServerStandIn {
         log: "/dev/null".into(),
         started_at_ms: 0,
         engine_version: "tensorfold-native 1.2.4".into(),
+        model_dir: None,
     };
     darkmux_types::engine_record::write_in(&darkmux_types::engine_record::dir(), &rec).unwrap();
     ServerStandIn(child)

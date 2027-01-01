@@ -929,6 +929,7 @@ fn rec_status_naming_darkmuxs_port_held_by_a_foreign_listener_is_refused() {
         log: r.dirs.log_for("fl"),
         started_at_ms: 0,
         engine_version: "rec 0.1.0".into(),
+        model_dir: None,
     };
     engine_record::write_in(&r.dirs.records, &record).unwrap();
     assert!(server::running(&r.dirs, "fl").is_some(), "the fixture holds: darkmux's record is live");
