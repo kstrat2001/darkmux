@@ -7557,7 +7557,7 @@ mod tests {
         darkmux_types::run_in_own_process!();
         let tmp = tempfile::TempDir::new().unwrap();
         let bin = tmp.path().join("security");
-        fs::write(&bin, "#!/bin/sh\nprintf ' Bearer top\\n'\n").unwrap();
+        fs::write(&bin, "#!/bin/sh\necho 'password: \" Bearer top\"' >&2\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::var("PATH").unwrap();
         unsafe {

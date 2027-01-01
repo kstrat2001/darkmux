@@ -378,15 +378,30 @@ pub const KEYCHAIN_READ_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 const KEYCHAIN_READ_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-#[derive(Debug)]
 pub enum KeychainRead {
+    /// Byte for byte as stored.
     Found(String),
+    /// Read, but not text. Why: #4026.
+    NotText,
     Absent,
     TimedOut,
     Unavailable,
 }
 
-/// Every `security` call in a dispatch goes through this one bound: #1311.
+// Hand-written so `{:?}` cannot show the value: #4026.
+impl std::fmt::Debug for KeychainRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Found(_) => "Found(***)",
+            Self::NotText => "NotText",
+            Self::Absent => "Absent",
+            Self::TimedOut => "TimedOut",
+            Self::Unavailable => "Unavailable",
+        })
+    }
+}
+
+/// The one read of a Keychain secret, bounded: #1311, #4026.
 pub fn read_keychain_bounded(
     item: &str,
     account: Option<&str>,
@@ -397,7 +412,8 @@ pub fn read_keychain_bounded(
     if let Some(user) = account {
         cmd.args(["-a", user]);
     }
-    cmd.args(["-s", item, "-w"]);
+    // Never `-w`, whose output cannot tell a value it wrote as hex from one that is hex. Why: #4026.
+    cmd.args(["-s", item, "-g"]);
     run_security_bounded(cmd, timeout)
 }
 
@@ -406,10 +422,33 @@ fn keychain_outcome(exit_success: bool, drained: Option<Vec<u8>>) -> KeychainRea
     if !exit_success {
         return KeychainRead::Absent;
     }
-    match drained {
-        Some(bytes) => KeychainRead::Found(String::from_utf8_lossy(&bytes).into_owned()),
+    match drained.and_then(|written| stored_value(&written)) {
+        Some(value) => String::from_utf8(value).map_or(KeychainRead::NotText, KeychainRead::Found),
         None => KeychainRead::Unavailable,
     }
+}
+
+/// The value in what `security … -g` writes to stderr: `password: "<value>"`, `password: 0x<hex>  "<shown>"` for
+/// one with any other byte than plain printable ASCII, or `password: ` for an empty one. Why: #4026.
+fn stored_value(written: &[u8]) -> Option<Vec<u8>> {
+    let shown = written.split(|b| *b == b'\n').find_map(|line| line.strip_prefix(b"password: "))?;
+    if let Some(hex) = shown.strip_prefix(b"0x") {
+        return bytes_of_hex(hex.split(|b| *b == b' ').next()?);
+    }
+    if shown.is_empty() {
+        return Some(Vec::new());
+    }
+    shown.strip_prefix(b"\"")?.strip_suffix(b"\"").map(<[u8]>::to_vec)
+}
+
+fn bytes_of_hex(hex: &[u8]) -> Option<Vec<u8>> {
+    let digit = |b: &u8| char::from(*b).to_digit(16);
+    hex.chunks(2)
+        .map(|pair| match pair {
+            [high, low] => u8::try_from(digit(high)? * 16 + digit(low)?).ok(),
+            _ => None,
+        })
+        .collect()
 }
 
 fn run_security_bounded(
@@ -426,17 +465,17 @@ fn run_security_bounded(
     };
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
-    // The read's error is propagated, never discarded: #1965.
-    let out_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+    // The value's stream, never inherited or logged; a read error is propagated, never discarded: #1311, #1965.
+    let value_handle = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
         let mut buf = Vec::new();
-        if let Some(mut p) = out_pipe {
+        if let Some(mut p) = err_pipe {
             p.read_to_end(&mut buf)?;
         }
         Ok(buf)
     });
-    // stderr is captured, never inherited or logged: #1311.
-    let err_handle = std::thread::spawn(move || {
-        if let Some(mut p) = err_pipe {
+    // The item's attributes, drained so `security` never blocks on a full pipe.
+    let attributes_handle = std::thread::spawn(move || {
+        if let Some(mut p) = out_pipe {
             let _ = p.read_to_end(&mut Vec::new());
         }
     });
@@ -444,8 +483,8 @@ fn run_security_bounded(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let drained = out_handle.join().ok().and_then(|r| r.ok());
-                let _ = err_handle.join();
+                let drained = value_handle.join().ok().and_then(|r| r.ok());
+                let _ = attributes_handle.join();
                 return keychain_outcome(status.success(), drained);
             }
             Ok(None) => {
@@ -490,6 +529,11 @@ pub fn keychain_timeout_warning(item: &str, elapsed_ms: u128, without_it: Withou
     )
 }
 
+/// Names the item, never the value. Why: #4026.
+pub fn keychain_not_text(item: &str) -> String {
+    format!("Keychain item `{item}` holds bytes that are not UTF-8 text, so it is not used: store the value again")
+}
+
 /// Surrounding whitespace is dropped, and an empty item reads as none.
 fn trimmed_secret(stored: String) -> Option<String> {
     Some(stored.trim().to_string()).filter(|v| !v.is_empty())
@@ -512,14 +556,18 @@ fn read_optional_keychain_secret(item: &str, without_it: WithoutSecret) -> Optio
     let ms = start.elapsed().as_millis();
     let tag = match &outcome {
         KeychainRead::Found(_) => "found",
+        KeychainRead::NotText => "not-text",
         KeychainRead::Absent => "absent",
         KeychainRead::TimedOut => "timeout",
         KeychainRead::Unavailable => "unavailable",
     };
     mark(&format!("done tier=keychain outcome={tag} elapsed_ms={ms}"));
     match outcome {
-        // `security -w` ends what it prints with one newline.
-        KeychainRead::Found(v) => Some(v.strip_suffix('\n').map(str::to_string).unwrap_or(v)),
+        KeychainRead::Found(v) => Some(v),
+        KeychainRead::NotText => {
+            eprintln!("[darkmux] WARNING: {}", keychain_not_text(item));
+            None
+        }
         KeychainRead::Absent | KeychainRead::Unavailable => None,
         KeychainRead::TimedOut => {
             eprintln!("{}", keychain_timeout_warning(item, ms, without_it));
@@ -1862,10 +1910,30 @@ mod tests {
 
     #[test]
     fn a_clean_read_still_yields_the_secret() {
-        match super::keychain_outcome(true, Some(b"super-secret-value".to_vec())) {
+        match super::keychain_outcome(true, Some(b"password: \"super-secret-value\"\n".to_vec())) {
             KeychainRead::Found(v) => assert_eq!(v, "super-secret-value"),
             other => panic!("expected Found, got {other:?}"),
         }
+    }
+
+    /// As `security` writes them, recorded from a throwaway keychain file. Why: #4026.
+    #[test]
+    fn a_value_written_as_hex_is_decoded_and_one_that_is_hex_is_not() {
+        let read = |written: &[u8]| super::keychain_outcome(true, Some([b"a warning\n", written, b"\n"].concat()));
+        for (written, value) in [
+            (r#"password: "42656172657220636166c3a9""#, "42656172657220636166c3a9"),
+            (r#"password: 0x42656172657220636166C3A9  "Bearer caf\303\251""#, "Bearer caf\u{e9}"),
+            (r#"password: "0x4265""#, "0x4265"),
+            (r#"password: 0x610A62  "a\012b""#, "a\nb"),
+            ("password: ", ""),
+        ] {
+            assert!(matches!(read(written.as_bytes()), KeychainRead::Found(v) if v == value), "{written}");
+        }
+        assert!(matches!(read(br#"password: 0xFFFE61  "\377\376a""#), KeychainRead::NotText));
+        for unknown in ["password: 0x4", "password: 0xZZ", "password: \"open", "secret: \"v\""] {
+            assert!(matches!(read(unknown.as_bytes()), KeychainRead::Unavailable), "{unknown}");
+        }
+        assert_eq!(format!("{:?}", read(br#"password: "v""#)), "Found(***)");
     }
 
     #[test]
@@ -1892,9 +1960,9 @@ mod tests {
     }
 
     #[test]
-    fn run_security_bounded_returns_stdout_on_success() {
+    fn run_security_bounded_returns_the_value_from_stderr_on_success() {
         let mut cmd = Command::new("sh");
-        cmd.args(["-c", "printf 'super-secret-value'"]);
+        cmd.args(["-c", "echo 'password: \"an attribute\"'; echo 'password: \"super-secret-value\"' >&2"]);
         match run_security_bounded(cmd, Duration::from_secs(5)) {
             KeychainRead::Found(v) => assert_eq!(v, "super-secret-value"),
             other => panic!("expected Found, got {other:?}"),
@@ -3879,6 +3947,8 @@ mod tests {
         assert_eq!(at, "redis://:p%40ss%2Fw%26rd@h:6379");
         assert!(!at.contains("p@ss"), "raw `@` must not appear in the assembled URL");
         assert_eq!(redact_url_creds(&at), "redis://:***@h:6379", "no tail leaks past redaction");
+        let accent = redis::Client::open(assemble_redis_url("h", 6379, None, Some("caf\u{e9}"))).unwrap();
+        assert_eq!(accent.get_connection_info().redis.password.as_deref(), Some("caf\u{e9}"), "#4026");
     }
 
     #[test]

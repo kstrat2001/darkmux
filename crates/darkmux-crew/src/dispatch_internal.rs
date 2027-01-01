@@ -2619,6 +2619,7 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
     let ms = start.elapsed().as_millis();
     let secret = match outcome {
         darkmux_flow::KeychainRead::Found(v) => v.trim_end_matches('\n').to_string(),
+        darkmux_flow::KeychainRead::NotText => bail!("{}", darkmux_flow::keychain_not_text(keychain)),
         darkmux_flow::KeychainRead::Absent => bail!(
             "Keychain item `{keychain}` not found on this machine (this machine is the keymaster \
              for the endpoint). Add it with:\n  \

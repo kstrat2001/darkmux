@@ -1747,6 +1747,62 @@ fn the_brew_wrapper_passes_no_bind_or_port_flag() {
     );
 }
 
+/// The wrapper, run with a stand-in `security` and a stand-in daemon that prints the Redis URL it was given.
+#[cfg(unix)]
+fn brew_wrapper_given(dir: &std::path::Path, security: &str) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let daemon = dir.join("darkmux");
+    let wrapper = dir.join("wrapper");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/homebrew/darkmux-serve-wrapped");
+    let body = std::fs::read_to_string(source).unwrap();
+    let body = ["/opt/homebrew/bin/darkmux", "/usr/local/bin/darkmux"]
+        .iter()
+        .fold(body, |body, installed| body.replace(installed, &daemon.display().to_string()));
+    assert!(!body.contains("=/opt/homebrew") && !body.contains("=/usr/local"), "never the installed darkmux");
+    for (path, text) in [
+        (&daemon, "#!/bin/sh\nprintf '%s' \"$DARKMUX_REDIS_URL\"\n"),
+        (&dir.join("security"), security),
+        (&wrapper, body.as_str()),
+    ] {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    std::process::Command::new("zsh")
+        .arg("-f")
+        .arg(&wrapper)
+        .env("PATH", path)
+        .env("USER", "nobody")
+        .env_remove("DARKMUX_REDIS_URL")
+        .output()
+        .unwrap()
+}
+
+/// `security`'s answers, as recorded from a throwaway keychain. Why: #4026.
+#[cfg(unix)]
+#[test]
+fn the_brew_wrapper_passes_the_redis_password_as_it_was_stored() {
+    if std::process::Command::new("zsh").arg("-fc").arg(":").status().is_err() {
+        return;
+    }
+    let stored = |w: &str, g: &str| {
+        format!("#!/bin/sh\ncase \" $* \" in\n*' -w '*) echo '{w}';;\n*) echo 'keychain: \"k\"'; echo 'password: {g}' >&2;;\nesac\n")
+    };
+    let hex = "42656172657220636166c3a9";
+    let tmp = TempDir::new().unwrap();
+    for (security, url) in [
+        (stored("plain", "\"plain\""), "redis://:plain@127.0.0.1:6379".to_string()),
+        (stored(hex, &format!("\"{hex}\"")), format!("redis://:{hex}@127.0.0.1:6379")),
+        (stored("636166c3a9", "0x636166C3A9  \"caf\\303\\251\""), "redis://:caf\u{e9}@127.0.0.1:6379".to_string()),
+        ("#!/bin/sh\necho 'security: not found' >&2\nexit 44\n".to_string(), String::new()),
+    ] {
+        let out = brew_wrapper_given(tmp.path(), &security);
+        assert_eq!((out.status.code(), String::from_utf8(out.stdout).unwrap()), (Some(0), url), "{security}");
+    }
+    let broken = brew_wrapper_given(tmp.path(), &stored("610a62", "0x610A62  \"a\\012b\""));
+    assert_eq!(broken.status.code(), Some(78), "a line break cannot go in a URL");
+}
+
 /// Why: #1426.
 #[test]
 fn machine_status_remote_degraded_peer_is_not_healthy_empty() {
