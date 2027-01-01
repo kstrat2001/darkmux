@@ -144,7 +144,7 @@ export function LabRunDetail({
       );
       if (cancelled) return;
 
-      let gotLines = 0;
+      let moved = false;
       if (result.ok) {
         failCountRef.current = 0;
         setPollUnreachable(false);
@@ -152,11 +152,14 @@ export function LabRunDetail({
         if (Array.isArray(body.lines) && body.lines.length) {
           const lines = ingest(body.lines);
           setEvents((prev) => prev.concat(lines));
-          gotLines = body.lines.length;
         }
-        if (typeof body.next_offset === "number") offsetRef.current = body.next_offset;
+        if (typeof body.next_offset === "number") {
+          moved = body.next_offset !== offsetRef.current;
+          offsetRef.current = body.next_offset;
+        }
         if (body.finished) setFinished(true);
-        if (body.finished && gotLines === 0) return; // fully drained a finished run — stop polling
+        // Not "no lines": a part too large to read moves on with none. Why: #3752.
+        if (body.finished && !moved) return;
       } else {
         // Transient retry either way — but after `LAB_POLL_FAILURE_THRESHOLD`
         // CONSECUTIVE misses, surface it: a dead daemon must not stay
@@ -165,7 +168,7 @@ export function LabRunDetail({
         failCountRef.current += 1;
         if (failCountRef.current >= LAB_POLL_FAILURE_THRESHOLD) setPollUnreachable(true);
       }
-      timer = setTimeout(poll, gotLines ? LAB_POLL_BACKFILL_MS : LAB_POLL_STEADY_MS);
+      timer = setTimeout(poll, moved ? LAB_POLL_BACKFILL_MS : LAB_POLL_STEADY_MS);
     }
 
     poll();

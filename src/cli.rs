@@ -446,7 +446,8 @@ pub(crate) enum Cmd {
         /// The free-text message to route.
         text: String,
         /// Print the resolved route + what WOULD be invoked, and execute
-        /// nothing.
+        /// nothing. Text that names no mission config would go to the
+        /// answering seat: that seat is named, and sent nothing.
         #[arg(long)]
         dry_run: bool,
     },

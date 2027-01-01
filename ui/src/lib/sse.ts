@@ -25,9 +25,10 @@ import { ingestRecord, type NormRecord } from "./ingest";
  * sees no behavior difference from the new, optional 5th parameter.
  */
 
-/** How often a hidden tab writes its streamed records: it runs no animation
- *  frames, and nothing paints there, so a coarse timer is enough. */
-const HIDDEN_FLUSH_MS = 1_000;
+/** The longest a streamed record waits to be written. A tab may run no
+ *  animation frames (hidden, throttled, a headless browser that draws
+ *  nothing), and nothing paints there, so a coarse timer is enough. */
+const MAX_FLUSH_WAIT_MS = 1_000;
 
 export interface FlowTailHandle {
   close: () => void;
@@ -79,9 +80,9 @@ export function startFlowTail(
   let source: EventSource | null = null;
   // Records parsed since the last cache write. Every write re-merges the
   // whole 24h window downstream (`useFlowWindow`), so a burst of records is
-  // one write per animation frame, not one per record. A hidden tab runs no
-  // frames, so there the write waits on a timer instead, and a tab going
-  // hidden writes whatever was waiting for its frame.
+  // one write per animation frame, not one per record. A timer stands beside
+  // the frame for a tab that runs none; whichever comes first writes, and a
+  // tab going hidden writes whatever was waiting.
   let pending: NormRecord[] = [];
   let frame: number | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -94,9 +95,9 @@ export function startFlowTail(
   };
 
   const schedule = () => {
-    if (frame !== null || timer !== null) return;
-    if (document.visibilityState === "hidden") timer = setTimeout(flush, HIDDEN_FLUSH_MS);
-    else frame = requestAnimationFrame(flush);
+    if (timer !== null) return;
+    timer = setTimeout(flush, MAX_FLUSH_WAIT_MS);
+    frame = requestAnimationFrame(flush);
   };
 
   const flush = () => {

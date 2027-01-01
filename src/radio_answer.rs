@@ -104,8 +104,8 @@ impl Sections {
             + self.shelf.iter().map(|s| s.chars().count()).sum::<usize>()
     }
 
-    /// Drop order: help, shelf (oldest first), board, fleet, deep artifact, config, catalog. Unreachable from
-    /// [`assemble_grounding`] while the per-section caps sum under the hard cap; kept for when they do not. Why: #1698.
+    /// Drop order: shelf (oldest first), board, fleet, help, deep artifact, config, catalog. The per-section caps
+    /// together exceed the hard cap, so a full shelf and a named artifact reach it. Why: #1698, #3733.
     fn enforce_budget(&mut self) {
         while self.total_chars() > HARD_CAP_CHARS {
             // Radio is interactive help, so "how do I" grounding outlives "what am I working on"; a named artifact outlives all three.
@@ -1945,7 +1945,7 @@ mod tests {
 
 
     #[test]
-    fn enforce_budget_drops_help_and_shelf_tail_before_a_named_artifact() {
+    fn enforce_budget_drops_shelf_board_fleet_then_help_before_a_named_artifact() {
         // Every section within its own cap, the total past the hard cap: help and shelf tail yield before a named artifact.
         let big = |n: usize| "x".repeat(n);
         let mut sections = Sections {
@@ -1962,8 +1962,8 @@ mod tests {
         sections.help = Some(big(HARD_CAP_CHARS));
         sections.shelf = vec![big(20_000), big(20_000), big(20_000)];
         sections.enforce_budget();
-        assert!(sections.help.is_none(), "help must be dropped first");
-        assert!(sections.shelf.len() < 3, "shelf tail must shrink");
+        assert!(sections.help.is_none(), "help goes once the shelf, board and fleet are gone");
+        assert!(sections.shelf.is_empty() && sections.board.is_none() && sections.fleet.is_none(), "they go before help");
         assert_eq!(
             sections.deep_artifact.as_deref(),
             Some("THE NAMED ARTIFACT"),

@@ -123,6 +123,37 @@ describe("LabRunDetail", () => {
     expect(screen.getAllByText("3 → 3").length).toBe(2);
   });
 
+  // Why: #3752. An oversized line moves `next_offset` with nothing to show for it.
+  it("reads on past a part with no events in a finished run, and stops at its end", async () => {
+    vi.useFakeTimers();
+    const asked: number[] = [];
+    const parts: Record<number, { lines: unknown[]; next_offset: number }> = {
+      0: { lines: [{ ts: "1", action: "step.result", payload: { step_id: "bundle" } }], next_offset: 100 },
+      100: { lines: [], next_offset: 9000 },
+      9000: { lines: [{ ts: "2", action: "step.result", payload: { step_id: "verify" } }], next_offset: 9100 },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (!url.startsWith("/lab/run/events")) {
+          return Promise.resolve(new Response(JSON.stringify({ dir: "d1", reviews: [], scores: {} }), { status: 200 }));
+        }
+        const offset = Number(new URL(url, "http://localhost").searchParams.get("offset"));
+        asked.push(offset);
+        const part = parts[offset] ?? { lines: [], next_offset: offset };
+        return Promise.resolve(new Response(JSON.stringify({ ...part, finished: true }), { status: 200 }));
+      }),
+    );
+    renderDetail("d1");
+    for (let i = 0; i < 8; i++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(LAB_POLL_STEADY_MS);
+      });
+    }
+    expect(screen.getAllByText("verify").length).toBeGreaterThan(0);
+    expect(asked).toEqual([0, 100, 9000, 9100]);
+  });
+
   it("calls onBack when the '‹ runs' link is activated", async () => {
     mockFetch({});
     const onBack = vi.fn();
@@ -211,6 +242,12 @@ describe("LabRunDetail", () => {
     expect(eventsCalls).toBe(4);
     expect(screen.getByText("running")).toBeInTheDocument();
     expect(screen.queryByText(/daemon unreachable/i)).not.toBeInTheDocument();
+
+    // A run still going is asked again though nothing was new.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LAB_POLL_STEADY_MS);
+    });
+    expect(eventsCalls).toBe(5);
   });
 
   /**

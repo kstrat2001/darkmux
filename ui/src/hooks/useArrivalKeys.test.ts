@@ -56,6 +56,33 @@ describe("useArrivalKeys (#2878)", () => {
     expect(result.current.has("b")).toBe(false);
   });
 
+  // The first load brings a whole day: a timer and a render for each of its records held up everything behind them.
+  it("records that arrive together expire together, on one timer and one render", () => {
+    vi.useFakeTimers();
+    let renders = 0;
+    const { result, rerender } = renderHook(({ keys }) => { renders += 1; return useArrivalKeys(keys, "scope-a", 500); }, { initialProps: { keys: [] as string[] } });
+    rerender({ keys: Array.from({ length: 900 }, (_, i) => `k${i}`) });
+    expect(result.current.size).toBe(900);
+    expect(vi.getTimerCount()).toBe(1);
+    renders = 0;
+    act(() => { vi.advanceTimersByTime(500); });
+    expect(result.current.size).toBe(0);
+    expect(renders).toBe(1);
+  });
+
+  it("a key that left and came back keeps its highlight for a whole hold of its own", () => {
+    vi.useFakeTimers();
+    const { result, rerender } = renderHook(({ keys }) => useArrivalKeys(keys, "scope-a", 500), { initialProps: { keys: [] as string[] } });
+    rerender({ keys: ["a", "b"] });
+    act(() => { vi.advanceTimersByTime(300); });
+    rerender({ keys: ["b"] });
+    rerender({ keys: ["a", "b"] });
+    act(() => { vi.advanceTimersByTime(200); });
+    expect([...result.current]).toEqual(["a"]);
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(result.current.size).toBe(0);
+  });
+
   it("a resetKey change re-arms as a fresh mount — a whole new data set is never treated as a burst of arrivals", () => {
     vi.useFakeTimers();
     const { result, rerender } = renderHook(({ keys, scope }) => useArrivalKeys(keys, scope), {

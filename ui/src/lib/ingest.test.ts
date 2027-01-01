@@ -98,6 +98,8 @@ describe("ingest: the typed fields", () => {
     expect((r as unknown as { live_cadence_ms: number }).live_cadence_ms).toBe(250);
     expect(wireOf(r)).not.toHaveProperty("tMs");
     expect(wireOf(r).ts).toBe(at(0));
+    const relayed = raw("dispatch.start", 0, { hub_id: "1765000000000-3" });
+    expect(wireOf(ingest([relayed])[0])).toEqual(relayed);
   });
 
   it("parses ts once into tMs, null when missing or unparseable", () => {

@@ -275,6 +275,149 @@ describe("useLiveTail", () => {
       unmount();
     });
 
+    // A peer whose clock runs ahead says nothing of when its record was written. Why: #3773.
+    it.each([["2026-08-09T14:00:00Z"], ["2026-08-09T12:10:00Z"]])("a record stamped %s, ahead of this clock, never moves the cut", async (ahead) => {
+      const queryClient = seeded();
+      queryClient.setQueryData(queryKeys.flowTail("2026-08-09"), (prev: unknown[] | undefined) => [
+        ...(prev ?? []),
+        { action: "dispatch.start", ts: ahead, execution_id: "exec-ahead", tMs: Date.parse(ahead) },
+      ]);
+      const { calls, impl } = makeFetchImpl(() => ({ ok: true, data: envelope([]) }));
+      const { unmount } = renderHook(() => useLiveTail(true, { eventSourceFactory: factory, fetchImpl: impl, tickMs: 5000 }), {
+        wrapper: wrapper(queryClient),
+      });
+      await act(async () => {
+        MockEventSource.instances[0].open();
+        MockEventSource.instances[0].open();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(sinceOf(calls, "2026-08-09")).toBe("2026-08-09T11:29:00Z");
+      unmount();
+    });
+
+    describe("with a peer's record stamped ahead, now past its stamp", () => {
+      // This machine's newest is from 11:00; the peer's was written at 10:55 and stamped 11:55. Why: #3773.
+      const start = (respond: Parameters<typeof makeFetchImpl>[0]) => {
+        vi.setSystemTime(new Date("2026-08-09T11:00:00Z"));
+        const queryClient = new QueryClient();
+        const at = (ts: string, id: string) => ({ action: "dispatch.start", ts, execution_id: id, tMs: Date.parse(ts) });
+        queryClient.setQueryData(queryKeys.flowTail("2026-08-09"), [at("2026-08-09T11:00:00Z", "exec-own"), at("2026-08-09T11:55:00Z", "exec-peer")]);
+        const { calls, impl } = makeFetchImpl(respond);
+        const hook = renderHook(() => useLiveTail(true, { eventSourceFactory: factory, fetchImpl: impl, tickMs: 5000 }), { wrapper: wrapper(queryClient) });
+        act(() => MockEventSource.instances[0].open());
+        const reopensAt = async (time: string) => {
+          calls.length = 0;
+          vi.setSystemTime(new Date(time));
+          await act(async () => {
+            MockEventSource.instances[0].open();
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          return sinceOf(calls, "2026-08-09");
+        };
+        return { es: MockEventSource.instances[0], reopensAt, unmount: hook.unmount };
+      };
+      const answers = () => ({ ok: true as const, data: envelope([]) });
+      const fails = () => ({ ok: false as const, status: 503, message: "down" });
+
+      it("the catch-up is measured from when the stream last spoke", async () => {
+        const { es, reopensAt, unmount } = start(answers);
+        act(() => es.error());
+        expect(await reopensAt("2026-08-09T12:00:00Z")).toBe("2026-08-09T10:30:00Z");
+        unmount();
+      });
+
+      it("a message moves it on", async () => {
+        const { es, reopensAt, unmount } = start(answers);
+        vi.setSystemTime(new Date("2026-08-09T11:40:00Z"));
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T11:02:00Z", execution_id: "exec-2" })));
+        act(() => es.error());
+        expect(await reopensAt("2026-08-09T12:00:00Z")).toBe("2026-08-09T11:10:00Z");
+        unmount();
+      });
+
+      it.each([
+        ["no answer", fails],
+        ["an answer for yesterday only", (path: string) => (path.startsWith("/flow/2026-08-08") ? answers() : fails())],
+      ])("a catch-up that got %s leaves the gap to the next one, whatever the stream says since", async (_what, respond) => {
+        const { es, reopensAt, unmount } = start(respond);
+        act(() => es.error());
+        expect(await reopensAt("2026-08-09T12:00:00Z")).toBe("2026-08-09T10:30:00Z");
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:00:00Z", execution_id: "exec-3" })));
+        expect(await reopensAt("2026-08-09T12:05:00Z")).toBe("2026-08-09T10:30:00Z");
+        unmount();
+      });
+
+      it("a stream that drops again during a catch-up still has a gap", async () => {
+        let up = true;
+        const { es, reopensAt, unmount } = start(() => (up ? answers() : fails()));
+        act(() => es.error());
+        vi.setSystemTime(new Date("2026-08-09T12:00:00Z"));
+        await act(async () => {
+          es.open();
+          es.error();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        up = false;
+        await reopensAt("2026-08-09T12:10:00Z");
+        await act(async () => {
+          es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:10:00Z", execution_id: "exec-4" }));
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(await reopensAt("2026-08-09T12:15:00Z")).toBe("2026-08-09T11:30:00Z");
+        unmount();
+      });
+
+      // `sse.ts` opens a new stream when the tab shows again, and the old one reports no error.
+      it("a stream reopened without an error has a gap too", async () => {
+        const { es, reopensAt, unmount } = start(fails);
+        expect(await reopensAt("2026-08-09T12:00:00Z")).toBe("2026-08-09T10:30:00Z");
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:00:00Z", execution_id: "exec-5" })));
+        expect(await reopensAt("2026-08-09T12:05:00Z")).toBe("2026-08-09T10:30:00Z");
+        unmount();
+      });
+
+      it("an answer asked for before the drop closes nothing after it", async () => {
+        let held: (() => void)[] | null = [];
+        const respond = () => (held ? new Promise((done) => held!.push(() => done(answers()))) : fails());
+        const { es, reopensAt, unmount } = start(respond as unknown as Parameters<typeof makeFetchImpl>[0]);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20_000); // the backstop asks for the first of its two days
+        });
+        const [first] = held!;
+        expect(first).toBeDefined();
+        act(() => es.error());
+        // The second day is asked for and answered later still, after the stream is back and its own catch-up failed.
+        vi.setSystemTime(new Date("2026-08-09T12:00:00Z"));
+        await act(async () => {
+          first();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        const second = held![1];
+        held = null;
+        await reopensAt("2026-08-09T12:00:00Z");
+        await act(async () => {
+          second();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:00:00Z", execution_id: "exec-6" })));
+        expect(await reopensAt("2026-08-09T12:05:00Z")).toBe("2026-08-09T10:30:20Z");
+        unmount();
+      });
+
+      it("one that was answered closes it", async () => {
+        const { es, reopensAt, unmount } = start(answers);
+        act(() => es.error());
+        await reopensAt("2026-08-09T12:00:00Z");
+        vi.setSystemTime(new Date("2026-08-09T12:20:00Z"));
+        act(() => es.emit(JSON.stringify({ action: "dispatch.start", ts: "2026-08-09T12:20:00Z", execution_id: "exec-7" })));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+        expect(await reopensAt("2026-08-09T12:25:00Z")).toBe("2026-08-09T11:50:00Z");
+        unmount();
+      });
+    });
+
     it("the reconcile after a reconnect still reaches back thirty minutes", async () => {
       const queryClient = seeded();
       const { calls, impl } = makeFetchImpl(() => ({ ok: true, data: envelope([]) }));

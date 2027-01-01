@@ -16,7 +16,7 @@ fn row(name: &str, message: String) -> Check {
     Check { name: name.into(), status: Status::Pass, message, hint: None }
 }
 
-pub(crate) fn check_clients_settings() -> Vec<Check> {
+pub(crate) fn check_clients_settings(sandbox: &Result<darkmux_sandbox::BackendKind, String>) -> Vec<Check> {
     let (profiles, ps) = ca::clients_profiles_with_source();
     let (enabled, es) = ca::clients_preview_enabled_with_source();
     let (minutes, ms) = ca::clients_preview_idle_minutes_with_source();
@@ -24,7 +24,7 @@ pub(crate) fn check_clients_settings() -> Vec<Check> {
     let (dialog, ds) = ca::clients_pairing_dialog_with_source();
     vec![
         row("clients.profiles", profiles_message(profiles, ps)),
-        row("clients.preview.enabled", preview_message(enabled, es)),
+        row("clients.preview.enabled", preview_message(enabled, es, sandbox)),
         row("clients.preview.idle_minutes", idle_message(minutes, ms)),
         row("clients.pairing.verified_teams", teams_message(&teams, ts)),
         row("clients.pairing.dialog", dialog_message(dialog, ds)),
@@ -220,10 +220,14 @@ fn profiles_message(profiles: Option<Vec<String>>, source: Source) -> String {
     }
 }
 
-fn preview_message(enabled: bool, source: Source) -> String {
+fn preview_message(enabled: bool, source: Source, sandbox: &Result<darkmux_sandbox::BackendKind, String>) -> String {
     let from = tier(source, "DARKMUX_CLIENTS_PREVIEW_ENABLED");
     if enabled {
-        format!("on ({from}): a paired app may start a preview of a workspace's own code, in a container")
+        let place = match sandbox {
+            Ok(kind) => darkmux_sandbox::placed_in(*kind),
+            Err(_) => "the sandbox `runtime.sandbox` names, which this machine cannot use".to_string(),
+        };
+        format!("on ({from}): a paired app may start a preview of a workspace's own code, in {place}")
     } else {
         format!("off ({from}): previews are refused; `darkmux config set clients.preview.enabled true` allows them")
     }
@@ -241,6 +245,18 @@ fn idle_message(minutes: u64, source: Source) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Why: #3782.
+    #[test]
+    fn the_preview_row_names_the_sandbox_in_use() {
+        use darkmux_sandbox::BackendKind;
+        let on = |sandbox| preview_message(true, Source::Config, &sandbox);
+        assert!(on(Ok(BackendKind::Docker)).contains("in a Docker container"));
+        let host = on(Ok(BackendKind::Seatbelt));
+        assert!(host.contains("in the `seatbelt` sandbox") && !host.contains("container"), "{host}");
+        let none = on(Err("no sandbox-exec".into()));
+        assert!(none.contains("cannot use") && !none.contains("container"), "{none}");
+    }
 
     const KEYS: [&str; 5] = [
         "DARKMUX_CLIENTS_PROFILES",
@@ -262,7 +278,7 @@ mod tests {
             }
         }
         let _guard = darkmux_types::config_access::set_config_for_test(cfg);
-        let rows = check_clients_settings();
+        let rows = check_clients_settings(&Ok(darkmux_sandbox::BackendKind::Seatbelt));
         for (k, v) in KEYS.iter().zip(prev) {
             unsafe {
                 match v {

@@ -556,6 +556,7 @@ IntegrityReport
   writer_schema_version?: string | null
   torn_tails?: string[]
   chain_restarted?: boolean
+  torn_last_line?: uint64 | null
 Knob
   value: KnobValue | null
   source: KnobSource
