@@ -968,6 +968,15 @@ fn a_cut_turn_delivers_the_whole_answer_and_only_the_answer() {
         ("a bare tag inside a line of a template endpoint's answer", RESTARTS, &[("", "R\n</think>\n\nAns one ")], ("", "names </think> here."), "\n\nAns one names </think> here."),
         ("one thought in both channels, in an open fence", RESTARTS, &[("R", "Use:\n```\n")], ("S", "<think>\nS\n</think>\nx\n```\nDone."), "Use:\n```\nx\n```\nDone."),
         ("a literal opener the answer leads up to", CONTINUES, &[("R", "An example:\n"), ("", "<think>\nplan ")], ("", "more"), "An example:\n<think>\nplan more"),
+        ("an answer, then an inline thought cut before its close", CONTINUES, &[("", "Ans one "), ("", "<think>\nR2 ")], ("", "more\n</think>\n\nand two."), "Ans one \n\nand two."),
+        ("an answer, then an inline thought cut twice", CONTINUES, &[("", "Ans one "), ("", "<think>\nR2 "), ("", "more ")], ("", "still\n</think>\n\nand two."), "Ans one \n\nand two."),
+        ("an answer, then a thought in the field closed in the text", CONTINUES, &[("", "Ans one "), ("R2", "")], ("", "more\n</think>\n\nand two."), "Ans one \n\nand two."),
+        // A known limit: a template's thought cut before its close reads the same (#3974).
+        ("a bare tag on its own line, and nothing ever marked as thought", BOTH, &[("", "The tag is\n")], ("", "</think>\non its own line."), "\non its own line."),
+        ("a tag in a tilde fence", BOTH, &[("", "Use:\n~~~\n")], ("", "</think>\n~~~\nDone."), "Use:\n~~~\n</think>\n~~~\nDone."),
+        ("a think block in an open tilde fence", CONTINUES, &[("R", "Use:\n~~~\n"), ("", "<think>\nplan ")], ("", "more\n</think>\n~~~\nDone."), "Use:\n~~~\n<think>\nplan more\n</think>\n~~~\nDone."),
+        ("a tilde rule inside a line is no fence", BOTH, &[("", "R ~~~ one ")], ("", "R two\n</think>\n\nAns"), "\n\nAns"),
+        ("a heading underlined in tildes", BOTH, &[("", "Plan\n~~~~\nR one ")], ("", "R two\n</think>\n\nAns"), "\n\nAns"),
         ("blank reasoning and an answer", BOTH, &[("", "<think>\n \n</think>\nAns one ")], ("", "and two."), "Ans one and two."),
         ("a template endpoint's answer naming the tag", BOTH, &[("", "R\n</think>\n\nUse ")], ("", "`</think>` last."), "\n\nUse `</think>` last."),
         (

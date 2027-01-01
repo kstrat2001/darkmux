@@ -169,7 +169,9 @@ pub fn leading_unopened_thought(content: &str) -> Option<LeadingThink<'_>> {
 }
 
 pub fn in_code_block(text: &str) -> bool {
-    text.matches("```").count() % 2 == 1
+    // Why not a longer run of tildes: it underlines a heading, #3974.
+    let tilde_fences = text.lines().filter(|line| line.starts_with("~~~") && !line.starts_with("~~~~"));
+    text.matches("```").count() % 2 == 1 || tilde_fences.count() % 2 == 1
 }
 
 /// A think block opened after the thought closed, unless `answer` leads up to a literal one: #3965.

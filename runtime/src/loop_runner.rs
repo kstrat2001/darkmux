@@ -595,7 +595,9 @@ impl TurnAccum {
     fn absorb_unmarked(&mut self, content: &str) {
         if let Some(at) = self.end_of_thought(content) {
             // Why the earlier slices were thought too: the template opened it before them, #3974.
-            self.thought.push_str(&std::mem::take(&mut self.answer));
+            if self.marks == Some(crate::cut_turn::ThinkMarks::Template) {
+                self.thought.push_str(&std::mem::take(&mut self.answer));
+            }
             self.bank_closing(&content[..at], &content[at + crate::budget_request::THINK_CLOSE.trim().len()..]);
         } else if self.is_reasoning {
             self.thought.push_str(content);
