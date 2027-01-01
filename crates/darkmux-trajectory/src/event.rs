@@ -325,6 +325,22 @@ pub struct ModelCompleted {
     /// The runtime's estimate for a call it cut itself, which has no `usage`. Why: #3018.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completion_estimate: Option<u64>,
+    /// Absent when the server ended the reply itself, and below trajectory 1.3. Why: #3999, #3746.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_fault: Option<StreamFault>,
+}
+
+/// How a streamed reply broke off on the server's side. The loop reads it no differently. Why: #3746.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamFault {
+    /// The connection ended with neither a finish reason nor the stream's own end mark.
+    ClosedEarly,
+    /// No output for the whole read timeout.
+    WentSilent,
+    /// From a newer darkmux; never written.
+    #[serde(other)]
+    Unknown,
 }
 
 impl ModelCompleted {

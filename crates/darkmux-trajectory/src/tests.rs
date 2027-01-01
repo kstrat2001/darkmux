@@ -95,11 +95,13 @@ fn a_written_event_reads_back_equal() {
         reported_model: None,
         calls_planned: true,
         completion_estimate: Some(7),
+        stream_fault: Some(StreamFault::WentSilent),
     });
     let line = serde_json::to_string(&e).unwrap();
     assert_eq!(parse_line(&line), Some(e));
     let v: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(v.get("reported_model").is_none(), "absent, never null: {line}");
+    assert_eq!(v["stream_fault"], "went_silent");
     assert!(v["usage"]["reasoning_tokens"].is_null(), "an unreported count is null, never 0: {line}");
     let rest = TrajectoryEvent::Rest(Rest { seq: 1, ts: 2, ms: 3, reason: RestReason::TurnDelay, state: None });
     let v = serde_json::to_value(&rest).unwrap();

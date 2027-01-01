@@ -95,13 +95,20 @@ pub enum EscalationReason {
     MalformedToolCallsExhausted,
     /// Why: #3707.
     CycleUnbroken,
+    /// A recovery budget that silent streams had a share in is not the model's to answer for: #3999.
+    EndpointWentSilent,
+}
+
+/// The model's reason, unless silent streams spent part of its budget: #3999.
+pub(crate) fn stall_reason(silent: u32, models: EscalationReason) -> EscalationReason {
+    if silent > 0 { EscalationReason::EndpointWentSilent } else { models }
 }
 
 pub fn escalation_reason_str(reason: EscalationReason) -> &'static str {
     ESCALATION_REASON_STRS.iter().find(|(r, _)| *r == reason).map_or(ESCALATION_UNLISTED, |(_, s)| s)
 }
 
-const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
+const ESCALATION_REASON_STRS: [(EscalationReason, &str); 11] = [
     (EscalationReason::CompactionLimitReached, "escalation_compaction_limit_reached"),
     (EscalationReason::CompactionUnproductive, "escalation_compaction_unproductive"),
     (EscalationReason::CompactionRereadLoop, "escalation_compaction_reread_loop"),
@@ -112,6 +119,7 @@ const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
     (EscalationReason::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
     (EscalationReason::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
     (EscalationReason::CycleUnbroken, "escalation_cycle_unbroken"),
+    (EscalationReason::EndpointWentSilent, "escalation_endpoint_went_silent"),
 ];
 
 const ESCALATION_UNLISTED: &str = "escalation_unlisted";
@@ -1241,7 +1249,7 @@ pub(crate) const STREAM_TICK: std::time::Duration = std::time::Duration::from_se
 /// #2889, #3210.
 fn between_chunks(
     event: &crate::lmstudio::StreamEvent,
-    accumulator: &ChunkAccumulator,
+    accumulator: &mut ChunkAccumulator,
     trajectory: &mut Trajectory,
     seq: u32,
     prompt_processed: &mut u64,
@@ -1268,6 +1276,7 @@ fn between_chunks(
                 *inactivity_soft_warning_fired_in_window = false;
             }
         }
+        crate::lmstudio::StreamEvent::Done => accumulator.mark_end(),
         crate::lmstudio::StreamEvent::Chunk(_) => {}
     }
 }
@@ -1347,7 +1356,7 @@ fn run_streaming_turn(
             Ok(event) => {
                 between_chunks(
                     &event,
-                    &accumulator,
+                    &mut accumulator,
                     trajectory,
                     seq,
                     &mut prompt_processed,
@@ -1447,6 +1456,7 @@ fn run_streaming_turn(
             choice.finish_reason = "length".to_string();
         }
         response.usage = None;
+        response.stream_fault = (cut == CutSource::RuntimeAbort(AbortReason::Silent)).then_some(darkmux_trajectory::StreamFault::WentSilent);
     }
     let estimated_completion_tokens = matches!(cut, CutSource::RuntimeAbort(_))
         .then(|| estimated_tokens(generated_bytes));
@@ -1743,9 +1753,10 @@ impl ContinuationLimit {
         }
     }
 
-    fn reason(self) -> EscalationReason {
+    /// Only the budget counts a silent cut; the window counts tokens the model wrote: #3999.
+    fn reason(self, silent_cuts: u32) -> EscalationReason {
         match self {
-            Self::GenerationBudget => EscalationReason::GenerationCheckpointBudgetExhausted,
+            Self::GenerationBudget => stall_reason(silent_cuts, EscalationReason::GenerationCheckpointBudgetExhausted),
             Self::ContextWindow => EscalationReason::TurnContinuationsExhausted,
         }
     }
@@ -1762,6 +1773,7 @@ struct ContinuationFacts<'a> {
     generation_continuations: u32,
     max_generation_continuations: u32,
     answer_max_tokens: u32,
+    silent_cuts: u32,
 }
 
 fn continuation_limit_outcome(
@@ -1796,13 +1808,13 @@ fn continuation_limit_outcome(
     );
     trajectory.append_escalation_triggered(
         f.turns,
-        escalation_reason_str(limit.reason()),
+        escalation_reason_str(limit.reason(f.silent_cuts)),
         f.model,
         f.latest_prompt_tokens,
     );
     LoopOutcome {
         final_answer,
-        terminal_reason: TerminalReason::EscalationTriggered(limit.reason()),
+        terminal_reason: TerminalReason::EscalationTriggered(limit.reason(f.silent_cuts)),
         messages,
         turn_delay_effective_ms: f.turn_delay_ms,
         failed_to_run,
@@ -6984,7 +6996,8 @@ mod tests {
             | R::GenerationCheckpointBudgetExhausted
             | R::TurnContinuationsExhausted
             | R::MalformedToolCallsExhausted
-            | R::CycleUnbroken => r,
+            | R::CycleUnbroken
+            | R::EndpointWentSilent => r,
         };
         let all = [
             R::CompactionLimitReached,
@@ -6997,6 +7010,7 @@ mod tests {
             R::TurnContinuationsExhausted,
             R::MalformedToolCallsExhausted,
             R::CycleUnbroken,
+            R::EndpointWentSilent,
         ];
         for r in all {
             let s = escalation_reason_str(named(r));
@@ -7015,6 +7029,7 @@ mod tests {
             (R::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
             (R::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
             (R::CycleUnbroken, "escalation_cycle_unbroken"),
+            (R::EndpointWentSilent, "escalation_endpoint_went_silent"),
         ] {
             assert_eq!(escalation_reason_str(r), wire, "{r:?}");
         }
@@ -12065,6 +12080,10 @@ mod tool_writing_tests;
 #[cfg(test)]
 #[path = "prompt_progress_tests.rs"]
 mod prompt_progress_tests;
+
+#[cfg(test)]
+#[path = "stream_fault_tests.rs"]
+mod stream_fault_tests;
 
 #[cfg(test)]
 #[path = "loop_characterization_tests.rs"]

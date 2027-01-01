@@ -196,6 +196,7 @@ pub fn response(reply: &Value) -> Result<ChatResponse> {
             finish_reason: finish_reason(reply.get("stop_reason").and_then(Value::as_str).unwrap_or("end_turn")),
         }],
         usage: reply.get("usage").map(usage_counts),
+        stream_fault: None,
     })
 }
 
