@@ -558,7 +558,7 @@ pub struct ResolvedRule {
     pub receiver_rejected_path: PathBuf,
     /// Re-validated at every POST. `None` for a `file` rule: #2135, #2183.
     pub target_kind: Option<HookTargetKind>,
-    /// As read at load; [`SecretStore`] holds the copy that is read again: #2135, #3986.
+    /// As configured; [`SecretStore`] holds the copy that is read: #2135, #3986, #4022.
     pub secrets: RuleSecrets,
     pub file_dir: Option<PathBuf>,
     pub transform: Option<Arc<crate::hook_transform::LoadedAdapter>>,
@@ -579,15 +579,20 @@ impl RuleSecrets {
         Self { signing: crate::ResolvedHookSecret::NotConfigured, headers: Vec::new() }
     }
 
-    /// Reads only what could not be read before: a secret that was read is kept until the process ends, as one
-    /// read at load is. Why: #2135, #3986.
+    /// Nothing has been tried yet, so the rule neither sends nor says that it waits. Why: #4022.
+    fn unread(&self) -> bool {
+        let mut all = self.headers.iter().map(|(_, _, value)| value).chain([&self.signing]);
+        all.any(|secret| matches!(secret, crate::ResolvedHookSecret::Unread { .. }))
+    }
+
+    /// Reads only what was not read before: a secret that was read is kept until the process ends. Why: #2135, #3986.
     fn read_missing(&mut self, read: &dyn Fn(&str) -> crate::ResolvedHookSecret) {
-        use crate::ResolvedHookSecret::{InvalidHeader, Unreadable};
-        if let Unreadable { item } = &self.signing {
+        use crate::ResolvedHookSecret::{InvalidHeader, Unread, Unreadable};
+        if let Unread { item } | Unreadable { item } = &self.signing {
             self.signing = read(item).for_signing(item);
         }
         for (_, _, value) in &mut self.headers {
-            if let Unreadable { item } | InvalidHeader { item, .. } = value {
+            if let Unread { item } | Unreadable { item } | InvalidHeader { item, .. } = value {
                 *value = read(item).for_header(item);
             }
         }
@@ -614,8 +619,8 @@ impl RuleSecrets {
 
 type SecretReader = Arc<dyn Fn(&str) -> crate::ResolvedHookSecret + Send + Sync>;
 
-/// All rules share one drainer thread and a locked Keychain can hold a read for `KEYCHAIN_READ_TIMEOUT`, so a
-/// missing secret is read again on its own thread, one at a time per rule. Why: #3986.
+/// All rules share one drainer thread and a locked Keychain can hold a read for `KEYCHAIN_READ_TIMEOUT`, so
+/// every read, the first included, has its own thread, one at a time per rule. Why: #3986, #4022.
 struct SecretStore {
     known: RuleSecrets,
     reading: Option<std::sync::mpsc::Receiver<RuleSecrets>>,
@@ -627,7 +632,7 @@ impl SecretStore {
     fn poll(&mut self) -> SecretsNow {
         use std::sync::mpsc::TryRecvError;
         match self.reading.take() {
-            None if self.known.unreadable().is_some() => self.reading = self.start_read(),
+            None if self.known.unread() || self.known.unreadable().is_some() => self.reading = self.start_read(),
             None => {}
             Some(result) => match result.try_recv() {
                 Ok(secrets) => self.known = secrets,
@@ -638,7 +643,7 @@ impl SecretStore {
         SecretsNow { secrets: self.known.clone(), reading: self.reading.is_some() }
     }
 
-    /// Detached: the process may end while it runs.
+    /// Detached: the process may end while it runs, and the read's `security` ends with it. Why: #4022.
     fn start_read(&self) -> Option<std::sync::mpsc::Receiver<RuleSecrets>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let (mut secrets, reader) = (self.known.clone(), self.reader.clone());
@@ -719,7 +724,7 @@ pub fn resolve_rules(rules: &[HookRule], outbox_dir: &Path) -> Result<Vec<Resolv
 }
 
 /// The signature goes out only with the attribution headers, so a rule without them needs no secret. Why: #3986.
-fn signing_secret_at_load(index: usize, r: &HookRule, attribution_headers: bool) -> crate::ResolvedHookSecret {
+fn signing_secret_named(index: usize, r: &HookRule, attribution_headers: bool) -> crate::ResolvedHookSecret {
     if attribution_headers {
         crate::resolve_hook_signing_secret(index, r.signing_secret_keychain_item.as_deref())
     } else {
@@ -751,7 +756,7 @@ pub fn resolve_one_rule(index: usize, r: &HookRule, outbox_dir: &Path) -> Result
     let dropped_appends_path = dropped_appends_path(outbox_dir, &key);
     let receiver_rejected_path = receiver_rejected_path(outbox_dir, &key);
     let attribution_headers = r.attribution_headers.unwrap_or(true);
-    let signing = signing_secret_at_load(index, r, attribution_headers);
+    let signing = signing_secret_named(index, r, attribution_headers);
     let transform = match &r.transform {
         Some(name) if !name.trim().is_empty() => {
             let adapters_dir = darkmux_types::config_access::hooks_adapters_dir();
@@ -2161,7 +2166,8 @@ impl RuleRuntime {
         if Instant::now() < *self.next_leftover_check.lock().unwrap() {
             return;
         }
-        if self.waits_for(&self.known_secrets()).is_some() {
+        let known = self.known_secrets();
+        if known.unread() || self.waits_for(&known).is_some() {
             return;
         }
         *self.next_leftover_check.lock().unwrap() = Instant::now() + MAX_BACKOFF;
@@ -2504,6 +2510,9 @@ fn drain_rule(rt: &RuleRuntime, report_sink: &dyn FlowSink) -> bool {
     let Some(pending) = next_pending_line(&rt.rule.outbox_path, cursor) else {
         return false;
     };
+    if !first_read_done(rt) {
+        return false;
+    }
     let (line, new_cursor) = (pending.text(), pending.next);
     let delivery_id = delivery_id_for_line(&line);
     Pending { rt, report_sink, line: &line, utf8: pending.is_utf8(), raw: &pending.raw, new_cursor, delivery_id }.deliver();
@@ -2534,6 +2543,19 @@ fn stall_cleared(rt: &RuleRuntime) -> bool {
     rt.consecutive_busy.store(0, Ordering::Release);
     reset_backoff(rt);
     true
+}
+
+/// The first read starts here, with a record to send, and what it finds is known before anything is sent or said
+/// to wait. Why: #4022.
+fn first_read_done(rt: &RuleRuntime) -> bool {
+    if !rt.known_secrets().unread() {
+        return true;
+    }
+    let now = rt.secrets_now();
+    if now.secrets.unread() && !now.reading {
+        apply_backoff(rt);
+    }
+    !now.secrets.unread()
 }
 
 /// While a read runs, the next poll only looks for its result; a read that failed backs off. Why: #3986.
@@ -7102,7 +7124,17 @@ mod tests {
     }
 
     fn runtime_for(rule: &HookRule, outbox_dir: &Path) -> RuleRuntime {
-        RuleRuntime::new(resolve_one_rule(0, rule, outbox_dir).unwrap())
+        after_first_read(RuleRuntime::new(resolve_one_rule(0, rule, outbox_dir).unwrap()))
+    }
+
+    /// As a drainer leaves it once its first record asked for the secrets.
+    fn after_first_read(rt: RuleRuntime) -> RuleRuntime {
+        if rt.known_secrets().unread() {
+            rt.secrets_now();
+            finish_read(&rt);
+            rt.secrets_now();
+        }
+        rt
     }
 
     fn enqueue(rt: &RuleRuntime) {
@@ -7120,6 +7152,10 @@ mod tests {
     }
 
     fn runtime_reading(rule: &HookRule, outbox_dir: &Path, keychain: &FakeKeychain) -> RuleRuntime {
+        after_first_read(runtime_at_load(rule, outbox_dir, keychain))
+    }
+
+    fn runtime_at_load(rule: &HookRule, outbox_dir: &Path, keychain: &FakeKeychain) -> RuleRuntime {
         let keychain = keychain.clone();
         let resolved = resolve_one_rule(0, rule, outbox_dir).unwrap();
         RuleRuntime::with_secret_reader(resolved, Arc::new(move |item| answer(&keychain, item)))
@@ -7160,7 +7196,7 @@ mod tests {
             let rt = runtime_reading(&rule, tmp.path(), &keychain);
             enqueue(&rt);
             drain_now(&rt);
-            assert!(rt.secrets.lock().unwrap().reading.is_none(), "the one at load just failed: the next waits out the backoff");
+            assert!(rt.secrets.lock().unwrap().reading.is_none(), "the first just failed: the next waits out the backoff");
             let backoff = *rt.backoff.lock().unwrap();
             drain_through_a_read(&rt);
             assert_eq!((rt.stall(), receiver.request_count()), (Some(stall), 0), "a read that failed clears nothing");
@@ -7226,9 +7262,34 @@ mod tests {
     fn a_rule_with_nothing_to_send_does_not_read_the_keychain() {
         let rule = HookRule { http: Some("http://127.0.0.1:1/events".to_string()), ..rule_signing_with_no_such_item() };
         let tmp = tempfile::TempDir::new().unwrap();
-        let rt = runtime_reading(&rule, tmp.path(), &FakeKeychain::default());
+        let rt = runtime_at_load(&rule, tmp.path(), &FakeKeychain::default());
         drain_now(&rt);
         assert!(rt.secrets.lock().unwrap().reading.is_none());
+    }
+
+    /// Why: #4022.
+    #[test]
+    #[serial_test::serial]
+    fn the_first_record_starts_the_first_read_and_goes_out_with_what_it_finds() {
+        let receiver = HookReceiver::start();
+        let rule = HookRule { http: Some(receiver.url("/events")), headers: keychain_header("X-Api-Key"), ..rule_signing_with_no_such_item() };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let keychain = FakeKeychain::default();
+        *keychain.lock().unwrap() = Some("k");
+        let rt = runtime_at_load(&rule, tmp.path(), &keychain);
+        enqueue(&rt);
+        write_cursor_write_status(&rt.rule.last_status_path, 0, Some(StallReason::SigningSecretUnreadable));
+        drain_now(&rt);
+        assert_eq!((rt.stall(), receiver.request_count()), (None, 0), "nothing is sent, and nothing is said to have failed");
+        assert_eq!(*rt.backoff.lock().unwrap(), INITIAL_BACKOFF, "a read that runs is looked at on every poll");
+        let left = summary_of(&rule, tmp.path()).stall;
+        assert_eq!(left, Some(StallReason::SigningSecretUnreadable), "it cannot tell yet whether that has passed");
+
+        finish_read(&rt);
+        drain_now(&rt);
+        assert!(receiver.headers()[0].contains_key("x-darkmux-signature") && receiver.headers()[0].contains_key("x-api-key"));
+        let after = summary_of(&rule, tmp.path());
+        assert_eq!((after.stall, after.undelivered), (None, 0));
     }
 
     /// The receiver is down in these, so no delivery rewrites the status.
@@ -7342,6 +7403,11 @@ mod tests {
         });
         let rt = RuleRuntime::with_secret_reader(resolve_one_rule(0, &rule, tmp.path()).unwrap(), reader);
         enqueue(&rt);
+        let waits_longer = || {
+            drain_now(&rt);
+            *rt.backoff.lock().unwrap() > INITIAL_BACKOFF
+        };
+        assert!(wait_until(waits_longer, Duration::from_secs(20)), "not on every poll");
         let delivered = || {
             drain_now(&rt);
             receiver.request_count() == 1
@@ -7357,7 +7423,7 @@ mod tests {
             let tmp = tempfile::TempDir::new().unwrap();
             let keychain = FakeKeychain::default();
             let rt = runtime_reading(&rule, tmp.path(), &keychain);
-            // What the read will find; the one at load found nothing.
+            // What the read will find; the first found nothing.
             *keychain.lock().unwrap() = Some("k");
             enqueue(&rt);
             rt.set_stall(Some(first));
@@ -7548,11 +7614,11 @@ mod tests {
         assert_eq!((after.stall, after.last_error, after.undelivered), (None, None, 1));
     }
 
-    /// At load, through a stand-in `security`; a host with no Keychain cannot read the item at all. Why: #3792.
+    /// Through a stand-in `security`; a host with no Keychain cannot read the item at all. Why: #3792.
     #[cfg(unix)]
     #[test]
     #[serial_test::serial]
-    fn a_bad_header_secret_at_load_stops_neither_its_sink_nor_the_other_rules() {
+    fn a_bad_header_secret_stops_neither_its_sink_nor_the_other_rules() {
         use std::os::unix::fs::PermissionsExt;
         darkmux_types::run_in_own_process!();
         let tmp = tempfile::TempDir::new().unwrap();
@@ -7567,8 +7633,11 @@ mod tests {
         let bad = HookRule { signing_secret_keychain_item: None, headers: keychain_header("Authorization"), ..waiting_rule_with_no_receiver() };
         let signed = HookRule { headers: None, ..waiting_rule_with_no_receiver() };
         let rules = [bad.clone(), HookRule { headers: None, ..bad }, signed];
-        let resolved = resolve_isolating_rules(&rules, tmp.path()).unwrap();
-        assert_eq!(resolved.len(), 3);
+        let mut resolved = resolve_isolating_rules(&rules, tmp.path()).unwrap();
+        assert_eq!(resolved.iter().map(|r| r.secrets.unread()).collect::<Vec<_>>(), [true, false, true], "#4022");
+        for rule in &mut resolved {
+            rule.secrets.read_missing(&crate::keychain_backed);
+        }
         if let crate::ResolvedHookSecret::Ready(s) = &resolved[2].secrets.signing {
             assert_eq!(s.expose_for_hmac(), "Bearer top", "a signing secret is trimmed");
         }

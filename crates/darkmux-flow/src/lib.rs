@@ -459,7 +459,11 @@ fn run_security_bounded(
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let mut child = match cmd.spawn() {
+    #[cfg(unix)]
+    let spawned = darkmux_types::child_registry::spawn_until_exit(&mut cmd);
+    #[cfg(not(unix))]
+    let spawned = cmd.spawn();
+    let mut child = match spawned {
         Ok(c) => c,
         Err(_) => return KeychainRead::Unavailable,
     };
@@ -703,7 +707,7 @@ pub fn serve_token_present() -> bool {
     serve_token().is_some()
 }
 
-// Why each rule's Keychain item is read at `resolve_rules` time, uncached: #2135.
+// Why a rule's Keychain item is read uncached, and only once the rule has a record to send: #2135, #4022.
 
 #[derive(Clone)]
 pub struct RawHookSecret(String);
@@ -740,6 +744,8 @@ fn keychain_hook_secret(_item: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub enum ResolvedHookSecret {
     NotConfigured,
+    /// Named, and not read yet. Why: #4022.
+    Unread { item: String },
     Ready(RawHookSecret),
     Unreadable { item: String },
     /// Read, but no header can carry it; `why` never quotes the value. Why: #3792.
@@ -784,7 +790,7 @@ fn header_value_fault(value: &str) -> Option<&'static str> {
     }
 }
 
-/// Env secret, then the rule's Keychain item, then not configured: #2135, #3986.
+/// Env secret, then the rule's Keychain item (not read here), then not configured: #2135, #3986, #4022.
 pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str>) -> ResolvedHookSecret {
     let env_key = format!("DARKMUX_HOOK_SECRET_{rule_index}");
     // Why: #2643.
@@ -796,7 +802,7 @@ pub fn resolve_hook_signing_secret(rule_index: usize, keychain_item: Option<&str
     let Some(item) = keychain_item.map(str::trim).filter(|s| !s.is_empty()) else {
         return ResolvedHookSecret::NotConfigured;
     };
-    keychain_backed(item).for_signing(item)
+    ResolvedHookSecret::Unread { item: item.to_string() }
 }
 
 /// As stored: the caller takes it [`ResolvedHookSecret::for_signing`] or [`ResolvedHookSecret::for_header`].
@@ -809,14 +815,14 @@ pub(crate) fn keychain_backed(item: &str) -> ResolvedHookSecret {
 
 // Why header values reuse `RawHookSecret`, with `is_secret` beside it: #2183.
 
-/// `true` for a Keychain value, which no dump may show: #2183, #3986.
+/// `true` for a Keychain value, which no dump may show and which is not read here: #2183, #3986, #4022.
 pub fn resolve_hook_header_secret(v: &darkmux_types::config::HeaderValue) -> (bool, ResolvedHookSecret) {
     match v {
         darkmux_types::config::HeaderValue::Literal(s) => {
             (false, ResolvedHookSecret::Ready(RawHookSecret::new(s.clone())))
         }
         darkmux_types::config::HeaderValue::Keychain { keychain_item } => {
-            (true, keychain_backed(keychain_item).for_header(keychain_item))
+            (true, ResolvedHookSecret::Unread { item: keychain_item.clone() })
         }
     }
 }
