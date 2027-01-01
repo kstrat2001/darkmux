@@ -4213,6 +4213,83 @@ mod tests {
         assert!(said.contains("stopped at the run's wall-clock bound") && !said.contains("operator"), "{said}");
     }
 
+    /// This process's stdin and stdout on a terminal of its own until `restore`.
+    struct OwnTerminal {
+        operator: std::fs::File,
+        stdout: libc::c_int,
+    }
+
+    impl OwnTerminal {
+        fn take() -> Self {
+            let (mut operator, mut terminal) = (0, 0);
+            // SAFETY: each call writes only descriptors this process owns.
+            let made = unsafe {
+                libc::openpty(&mut operator, &mut terminal, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            // SAFETY: as above.
+            let (stdout, stdin) = unsafe { (libc::dup(1), libc::dup2(terminal, 0)) };
+            // SAFETY: as above.
+            assert_eq!((made, stdin, unsafe { libc::dup2(terminal, 1) }), (0, 0, 1));
+            // SAFETY: `openpty` made it, and nothing else owns it.
+            Self { operator: unsafe { std::os::fd::FromRawFd::from_raw_fd(operator) }, stdout }
+        }
+
+        /// Reads on after `text`, so the process never blocks on a full terminal.
+        fn on_seeing(&self, text: &'static str, then: impl Fn() + Send + 'static) {
+            let mut screen = self.operator.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (mut shown, mut buf) = (String::new(), [0u8; 4096]);
+                while let Ok(n @ 1..) = std::io::Read::read(&mut screen, &mut buf) {
+                    let seen = shown.contains(text);
+                    shown.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if !seen && shown.contains(text) {
+                        then();
+                    }
+                }
+            });
+        }
+
+        fn restore(self) {
+            std::io::Write::flush(&mut std::io::stdout()).unwrap();
+            // SAFETY: both are open descriptors of this process.
+            assert_eq!(unsafe { libc::dup2(self.stdout, 1) }, 1);
+        }
+    }
+
+    /// The bound fires once the prompt is on the terminal, so no load on the host can make it fire first. Why: #3744.
+    #[test]
+    #[serial_test::serial]
+    fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
+        darkmux_types::run_in_own_process!();
+        let guard = LaunchTestGuard::new();
+        let ran = guard._tmp_crew.path().join("ran");
+        let shell = |id: &str| serde_json::json!({ "id": id, "kind": "procedural.shell", "config": { "command": format!(": > '{}'", ran.display()) } });
+        let mut gated = shell("a-step");
+        gated["gate"] = "operator".into();
+        let config = serde_json::json!({
+            "id": "bound-gate", "name": "Bound gate", "schema_version": "2.3",
+            "phases": [{ "id": "p1", "tasks": [{ "id": "a", "steps": [gated] }] }, { "id": "p2", "tasks": [{ "id": "c", "steps": [shell("c-step")] }] }],
+        });
+        guard.write_config("bound-gate", &config.to_string());
+        let terminal = OwnTerminal::take();
+        terminal.on_seeing("Approve? [y/N]", darkmux_types::interrupt::mark_bound_exceeded);
+        let exit = launch("bound-gate", None, &[], None);
+        terminal.restore();
+        assert_eq!(exit.unwrap(), 0, "a time limit is no signal");
+        assert!(!ran.exists(), "nothing was approved");
+
+        let mission = single_mission_id();
+        let status = crew::loader::load_missions().unwrap()[0].status;
+        assert_eq!(status, crew::types::MissionStatus::Finalized);
+        let envelope = crew::lifecycle::load_envelope(&mission).unwrap().unwrap();
+        assert_eq!((envelope.status, &envelope.stop_reason), (crew::envelope::MissionOutcomeStatus::Degraded, &None), "{envelope:?}");
+        assert!(envelope.reason.as_deref().unwrap().contains("mission wall-clock bound of"), "{envelope:?}");
+        let phases: Vec<_> = crew::loader::load_phases().unwrap().iter().map(|p| p.status).collect();
+        assert_eq!(phases, [PhaseStatus::Abandoned, PhaseStatus::Abandoned]);
+        let steps = crew::lifecycle::load_steps_for_phase(&mission, &envelope.phases[0].phase_id).unwrap();
+        assert_eq!((steps[0].status, &steps[0].stop_reason), (NodeStatus::Error, &None));
+    }
+
     /// Why: #1893.
     #[test]
     #[serial_test::serial]

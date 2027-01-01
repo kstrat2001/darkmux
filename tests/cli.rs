@@ -4757,18 +4757,6 @@ fn aborting_the_phase_that_waits_for_sign_off_needs_no_answer() {
     assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
 }
 
-#[test]
-fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
-    let (mut launch, _terminal) = launch_at_the_sign_off_prompt_with(&[("DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS", "5")]);
-    assert_eq!((launch.exit_code(), launch.ran()), (Some(0), vec![]), "a time limit is no signal, and nothing was approved");
-    assert_eq!(launch.json("mission.json")["status"], "finalized");
-    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
-    assert_eq!(launch.step("one", "a-step"), ("error".to_string(), None));
-    let envelope = launch.json("envelope.json");
-    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"degraded".into(), &serde_json::Value::Null), "{envelope}");
-    assert!(envelope["reason"].as_str().unwrap().contains("wall-clock bound of 5s reached"), "{envelope}");
-}
-
 /// The CPU time a process has used, in seconds, from `ps`'s `[[hh:]mm:]ss[.cc]`.
 fn cpu_seconds(pid: u32) -> f64 {
     let out = std::process::Command::new("ps").args(["-o", "time=", "-p", &pid.to_string()]).output().unwrap();
