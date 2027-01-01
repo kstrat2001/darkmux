@@ -82,6 +82,7 @@ pub mod records_emitted;
 pub mod resourcing;
 // (#3363) The one role resolution every dispatch path makes, and the
 // prompt provenance `dispatch.start` records.
+pub mod project_roles;
 pub(crate) mod role_inputs;
 // (#1959) The rule registry: a named property bound to files by glob, with match and no-match prose.
 pub mod rules;

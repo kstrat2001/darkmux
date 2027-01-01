@@ -49,27 +49,8 @@ pub fn forget_git_dir(base: &Path, name: &str) {
 
 /// A real directory (not a link) outside the work tree; `None` with no record, so no git runs there at all.
 pub fn work_copy_of(base: &Path, name: &str, work_tree: &Path) -> Option<WorkCopy> {
-    let record = git_dir_record(base, name);
-    if !std::fs::symlink_metadata(&record).ok()?.is_file() {
-        return None;
-    }
-    let git_dir = PathBuf::from(
-        std::fs::read_to_string(&record)
-            .ok()?
-            .trim_end_matches('\n'),
-    );
-    let meta = std::fs::symlink_metadata(&git_dir).ok()?;
-    if !meta.is_dir() {
-        return None;
-    }
-    let (canon_git, canon_tree) = (git_dir.canonicalize().ok()?, work_tree.canonicalize().ok()?);
-    if canon_git.starts_with(&canon_tree) {
-        return None;
-    }
-    Some(WorkCopy {
-        work_tree: canon_tree,
-        git_dir: canon_git,
-    })
+    let (git_dir, work_tree) = darkmux_types::project_files::recorded_git_dir(&git_dir_record(base, name), work_tree)?;
+    Some(WorkCopy { work_tree, git_dir })
 }
 
 /// Read from the `.git` file `git worktree add` just wrote, before any run; only under `<common>/worktrees/`.

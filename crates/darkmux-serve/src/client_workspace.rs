@@ -690,6 +690,7 @@ pub fn record_source(base: &Path, name: &str, checkout: &Path) -> Result<(), Str
     crate::client_unsaved::forget_copied(base, name);
     forget_template_commit(base, name);
     forget_cloned(base, name);
+    forget_approved_roles(base, name);
     let path = source_record(base, name);
     let _ = std::fs::remove_file(&path);
     std::fs::OpenOptions::new()
@@ -849,6 +850,29 @@ pub fn template_commit_of(base: &Path, name: &str) -> Option<String> {
     let text = std::fs::read_to_string(&path).ok()?;
     let commit = text.trim_end_matches('\n');
     is_commit_sha(commit).then(|| commit.to_string())
+}
+
+/// Why: #4056.
+fn approved_roles_record(base: &Path, name: &str) -> PathBuf {
+    base.join(format!(".{name}.roles"))
+}
+
+/// One line per approved version: `<sha256> <path>`. Why: #4056.
+pub fn record_approved_role_file(base: &Path, name: &str, path: &str, sha256: &str) {
+    let line = format!("{sha256} {path}");
+    let mut lines = recorded_lines(&approved_roles_record(base, name));
+    if !lines.contains(&line) {
+        lines.push(line);
+        record_lines(&approved_roles_record(base, name), &lines);
+    }
+}
+
+pub fn is_approved_role_file(base: &Path, name: &str, path: &str, sha256: &str) -> bool {
+    recorded_lines(&approved_roles_record(base, name)).contains(&format!("{sha256} {path}"))
+}
+
+pub fn forget_approved_roles(base: &Path, name: &str) {
+    let _ = std::fs::remove_file(approved_roles_record(base, name));
 }
 
 fn bot_record(base: &Path, name: &str) -> PathBuf {
@@ -1443,6 +1467,7 @@ fn held_elsewhere(git: &darkmux_types::host_git::HostGit, branch: &str, lost: &[
 
 fn forget_records(base: &Path, name: &str) {
     forget_source(base, name);
+    forget_approved_roles(base, name);
     forget_bot(base, name);
     forget_owner(base, name);
     forget_sent(base, name);

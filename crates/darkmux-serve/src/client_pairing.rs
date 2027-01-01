@@ -639,6 +639,8 @@ pub(crate) fn client_name_for(device: &str, taken: &[String]) -> String {
 pub struct WorkSpec {
     pub work_id: String,
     pub role: String,
+    /// (#4056) The commit `role` is read from, as the workspace's own role.
+    pub project_commit: Option<String>,
     pub profile: String,
     pub workdir: Option<PathBuf>,
     pub message: String,
@@ -2291,7 +2293,13 @@ fn checked_workdir(state: &ClientServerState, w: &str) -> Result<PathBuf, Refuse
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkBody {
-    role: String,
+    /// One of this machine's roles. Send it or `project_role`.
+    #[serde(default)]
+    role: Option<String>,
+    /// (#4056) The workspace's own role, `.darkmux/roles/<id>.*` in its
+    /// repository; needs `workspace`.
+    #[serde(default)]
+    project_role: Option<String>,
     message: String,
     /// Absent or null: resolved as `darkmux dispatch <role>` would.
     #[serde(default)]
@@ -2484,9 +2492,9 @@ fn admit(
     client: &ApprovedClient,
     req: WorkBody,
 ) -> Result<(WorkSpec, Arc<CancelFlag>, Option<crate::client_workspace::NameHold>), Refused> {
-    check_role(state, &req.role)?;
     let workdir = admitted_workdir(state, client, &req)?;
-    let profile = admitted_profile(state, &req)?;
+    let role = admitted_role(state, &req, workdir.as_deref())?;
+    let profile = admitted_profile(state, &role.base, req.profile.as_deref())?;
     let work_id = format!("w-{}", random_hex(8).map_err(internal)?);
     let now = (state.now)();
     let git = workdir.as_deref().and_then(|w| work_copy_for(state, w));
@@ -2516,7 +2524,7 @@ fn admit(
             undoing: false,
             continues,
             title: work_title(&req),
-            role: req.role.clone(),
+            role: role.id.clone(),
             commit: None,
             files: Vec::new(),
             branch: None,
@@ -2531,7 +2539,8 @@ fn admit(
     }
     let spec = WorkSpec {
         work_id,
-        role: req.role,
+        role: role.id,
+        project_commit: role.project_commit,
         profile,
         workdir,
         message: req.message,
@@ -2603,9 +2612,81 @@ fn forbidden(e: impl Into<String>) -> Refused {
     refuse(StatusCode::FORBIDDEN, ClientCode::Forbidden, e)
 }
 
-fn admitted_profile(state: &ClientServerState, req: &WorkBody) -> Result<String, Refused> {
+/// The role a run names, and the one whose model binding and local check it takes. Why: #4056.
+struct AdmittedRole {
+    id: String,
+    base: String,
+    project_commit: Option<String>,
+}
+
+fn admitted_role(state: &ClientServerState, req: &WorkBody, workdir: Option<&Path>) -> Result<AdmittedRole, Refused> {
+    let bad = |m: &str| refuse(StatusCode::BAD_REQUEST, ClientCode::BadRequest, m);
+    match (&req.role, &req.project_role) {
+        (Some(_), Some(_)) => Err(bad("send `role` or `project_role`, not both")),
+        (None, None) => Err(bad("`role` is missing")),
+        (Some(role), None) => {
+            check_role(state, role)?;
+            Ok(AdmittedRole { id: role.clone(), base: role.clone(), project_commit: None })
+        }
+        (None, Some(id)) => match (req.workspace.as_deref(), workdir) {
+            (Some(name), Some(dir)) => project_role(state, name, dir, id),
+            _ => Err(bad("`project_role` needs the `workspace` it belongs to")),
+        },
+    }
+}
+
+/// Read from the work copy's `HEAD` commit, and run only in a version that was approved. Why: #4056.
+fn project_role(state: &ClientServerState, name: &str, dir: &Path, id: &str) -> Result<AdmittedRole, Refused> {
+    let bad = |e: anyhow::Error| refuse(StatusCode::BAD_REQUEST, ClientCode::BadRequest, format!("{e:#}"));
+    let wc = work_copy_for(state, dir)
+        .ok_or_else(|| refuse(StatusCode::CONFLICT, ClientCode::Conflict, "darkmux holds no repository for this workspace"))?;
+    let head = git_line(&wc, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+        .ok_or_else(|| bad(anyhow!("workspace {name} has no commit, so no project role `{id}`")))?;
+    let git = darkmux_types::host_git::HostGit::held_git_dir(&wc.git_dir);
+    let (json, md) = darkmux_crew::project_roles::read_files(&git, &head, id).map_err(bad)?;
+    let base = darkmux_crew::project_roles::base_of(&json, id).map_err(bad)?;
+    both_approved(state, name, dir, id, [&json, &md])?;
+    check_role(state, &base)?;
+    darkmux_crew::project_roles::check_base_here(name, id, &base).map_err(bad)?;
+    Ok(AdmittedRole { id: id.to_string(), base, project_commit: Some(head) })
+}
+
+fn both_approved(state: &ClientServerState, name: &str, dir: &Path, id: &str, texts: [&String; 2]) -> Result<(), Refused> {
+    let worktrees = (state.worktrees_base)().map_err(|e| Box::new(internal(anyhow!(e))))?;
+    let paths = darkmux_crew::project_roles::role_paths(id);
+    match paths.iter().zip(texts).find(|(path, text)| !approved_role_file(&worktrees, name, dir, path, text)) {
+        None => Ok(()),
+        Some((path, _)) => Err(refuse(
+            StatusCode::CONFLICT,
+            ClientCode::ProjectRoleNotApproved,
+            format!("{path} in workspace {name} was changed since it was approved, so it does not run. Approve the change, or undo it"),
+        )),
+    }
+}
+
+/// Approved: saved through the file route, or as the workspace started (its template's or clone's commit, or
+/// your own checkout's). Why: #4056.
+fn approved_role_file(base: &Path, name: &str, dir: &Path, path: &str, text: &str) -> bool {
+    use crate::client_workspace as ws;
+    if ws::is_approved_role_file(base, name, path, &darkmux_flow::sha256_hex(text.as_bytes())) {
+        return true;
+    }
+    let cap = darkmux_types::user_files::MAX_USER_FILE_BYTES;
+    let committed = |git: &darkmux_types::host_git::HostGit, commit: &str| {
+        darkmux_types::project_files::read_committed(git, commit, path, cap).is_ok_and(|b| b == text.as_bytes())
+    };
+    let started = ws::template_commit_of(base, name).or_else(|| ws::cloned_commit_of(base, name));
+    if let (Some(commit), Some(wc)) = (started, crate::client_git::work_copy_of(base, name, dir)) {
+        return committed(&darkmux_types::host_git::HostGit::held_git_dir(&wc.git_dir), &commit);
+    }
+    let Ok(checkout) = ws::own_checkout_of(base, name, dir) else { return false };
+    let git = darkmux_types::host_git::HostGit::trusted(&checkout);
+    git.stdout(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).is_some_and(|head| committed(&git, &head))
+}
+
+fn admitted_profile(state: &ClientServerState, role: &str, requested: Option<&str>) -> Result<String, Refused> {
     let policy = policy_or_503(state)?;
-    let profile = (state.resolve_profile)(&req.role, req.profile.as_deref()).map_err(forbidden)?;
+    let profile = (state.resolve_profile)(role, requested).map_err(forbidden)?;
     if profile.contains('@') {
         return Err(forbidden(format!(
             "profile {profile} names another machine; client work runs here only"
@@ -2614,7 +2695,7 @@ fn admitted_profile(state: &ClientServerState, req: &WorkBody) -> Result<String,
     match &policy {
         Some(allowed) => check_granted(allowed, &profile)?,
         // Unset: the role's own profile (an omitted one) is judged like a named one. Why: #3447.
-        None => check_local(state, &req.role, &profile)?,
+        None => check_local(state, role, &profile)?,
     }
     Ok(profile)
 }
@@ -3260,6 +3341,7 @@ fn forget_clone(base: &Path, name: &str) {
     crate::client_git::forget_git_dir(base, name);
     crate::client_workspace::forget_template_commit(base, name);
     crate::client_workspace::forget_cloned(base, name);
+    crate::client_workspace::forget_approved_roles(base, name);
     crate::client_workspace::forget_owner(base, name);
     crate::client_workspace::forget_bot(base, name);
 }
@@ -3408,6 +3490,7 @@ fn place_clone(
     // A clone is no checkout of the user's: no source record, whatever an earlier one had. Why: #3496.
     crate::client_workspace::forget_source(base, name);
     crate::client_workspace::forget_template_commit(base, name);
+    crate::client_workspace::forget_approved_roles(base, name);
     cg::record_git_dir(base, name, &git_dir)
         .and_then(|()| crate::client_workspace::record_bot(base, name, made.bot.exact))
         .and_then(|()| crate::client_workspace::record_owner(base, name, made.client))
@@ -4865,13 +4948,27 @@ fn file_checked(st: &ClientServerState, client: &ApprovedClient, name: &str, req
     let _in_use = held_work_copy(st, Some(&wc))?;
     let work_id = format!("w-{}", random_hex(8).map_err(|e| Box::new(internal(e)))?);
     let held = hold_for_edit(st, client, &dir, &wc, &work_id, format!("file {}", file.path))?;
-    let landed = held.finish(file_in(st, &wc, &file, &work_id))?;
+    let landed = held.finish(file_in(st, (name, &wc), &file, &work_id).inspect(|_| approve_if_role(st, name, &file)))?;
     Ok(FileReply {
         path: landed.files.into_iter().next().unwrap_or(file.path),
         work_id: Some(landed.work_id),
         commit: Some(landed.commit),
         branch: Some(landed.branch),
     })
+}
+
+/// A project role's file saved here was approved by the person who saved it. Why: #4056.
+fn approve_if_role(st: &ClientServerState, name: &str, file: &Image) {
+    let Some(rest) = file.path.strip_prefix(darkmux_types::project_files::ROLES_DIR).and_then(|r| r.strip_prefix('/')) else {
+        return;
+    };
+    if rest.contains('/') {
+        return;
+    }
+    if let Ok(base) = (st.worktrees_base)() {
+        let sha = darkmux_flow::sha256_hex(&file.bytes);
+        crate::client_workspace::record_approved_role_file(&base, name, &file.path, &sha);
+    }
 }
 
 fn file_of(req: &FileBody) -> Result<Image, Refused> {
@@ -4884,9 +4981,10 @@ fn file_of(req: &FileBody) -> Result<Image, Refused> {
     Ok(Image { path, bytes })
 }
 
-fn file_in(st: &ClientServerState, wc: &WorkCopy, file: &Image, work_id: &str) -> Result<EditDone, Refused> {
+fn file_in(st: &ClientServerState, (name, wc): (&str, &WorkCopy), file: &Image, work_id: &str) -> Result<EditDone, Refused> {
     onto_own_branch(st, Some(wc))?;
     if image_already_there(wc, file)? {
+        approve_if_role(st, name, file);
         let same = FileReply { path: file.path.clone(), work_id: None, commit: None, branch: None };
         return Err(Box::new(Json(same).into_response()));
     }
@@ -5519,6 +5617,10 @@ pub(crate) fn dispatch_args(spec: &WorkSpec) -> Vec<std::ffi::OsString> {
     if let Some(w) = &spec.workdir {
         args.push("--workdir".into());
         args.push(w.clone().into_os_string());
+    }
+    if let Some(commit) = &spec.project_commit {
+        args.push("--project-role".into());
+        args.push(commit.into());
     }
     args.extend([
         "--json".into(),

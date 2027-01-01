@@ -425,6 +425,7 @@ impl StepKind for MissionCoderStepKind {
             model_base_url_override: None,
             // Attributes this seat's live records to the coder card: the dispatch runs under its phase's session. Why: #1483.
             step_id: Some(step.id.clone()),
+            project_role_commit: None,
             system_prompt_override: None,
             lab_inputs: None,
         };

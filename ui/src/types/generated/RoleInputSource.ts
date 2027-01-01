@@ -3,4 +3,4 @@
 /**
  * (#3363) Where a lab dispatch's role came from.
  */
-export type RoleInputSource = "eval" | "builtin" | "legacy_root" | "unknown";
+export type RoleInputSource = "eval" | "builtin" | "legacy_root" | "project" | "unknown";

@@ -169,6 +169,7 @@ fn dispatch_panic_mid_run_leaves_no_tailer_sampler_watchdog_thread() {
         // Skips the host-side compactor-residency block, so only the sampler calls `lms`; the URL is never dialed.
         model_base_url_override: Some("http://127.0.0.1:1/v1".to_string()),
         step_id: None,
+        project_role_commit: None,
         system_prompt_override: None,
         lab_inputs: None,
     };

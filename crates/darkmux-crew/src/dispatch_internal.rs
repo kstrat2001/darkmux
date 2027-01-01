@@ -4857,6 +4857,11 @@ pub(crate) fn workspace_read_only_for(opts: &DispatchOpts) -> bool {
 }
 
 /// (#3682) An empty palette is the runtime's whole catalog, so it is not read-only.
+/// No tool at all, not even one only an `allow` names. Why: #4056.
+pub(crate) fn palette_has_no_tools(palette: &crate::types::ToolPalette) -> bool {
+    palette.allow.is_empty() && compute_runtime_allowed_tools(palette).is_some_and(|tools| tools.is_empty())
+}
+
 pub(crate) fn palette_is_read_only(palette: &crate::types::ToolPalette) -> bool {
     compute_runtime_allowed_tools(palette).is_some_and(|tools| !tools.iter().any(|t| t == "write" || t == "edit"))
 }

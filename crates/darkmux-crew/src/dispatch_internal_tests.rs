@@ -2920,6 +2920,7 @@
             sandbox: None,
             model_base_url_override: None,
             step_id: None,
+            project_role_commit: None,
             system_prompt_override: None,
             lab_inputs: None,
         }

@@ -74,11 +74,14 @@ pub enum ClientCapability {
     /// (#4051) The built-in `advisor` role: no tools, it answers from its
     /// message alone.
     AdvisorRole,
+    /// (#4056) `POST /client/work` takes `project_role`: a role the
+    /// workspace's project carries, run once its files are approved.
+    ProjectRoles,
 }
 
 impl ClientCapability {
     /// Every capability, in declaration order: what `whoami` lists.
-    pub const ALL: [ClientCapability; 18] = [
+    pub const ALL: [ClientCapability; 19] = [
         ClientCapability::CleanPreview,
         ClientCapability::TemplateWorkspace,
         ClientCapability::Continues,
@@ -97,6 +100,7 @@ impl ClientCapability {
         ClientCapability::WorkspaceFile,
         ClientCapability::NewTask,
         ClientCapability::AdvisorRole,
+        ClientCapability::ProjectRoles,
     ];
 }
 
@@ -137,6 +141,7 @@ mod tests {
                 "workspace_file",
                 "new_task",
                 "advisor_role",
+                "project_roles",
             ]
         );
         for c in ClientCapability::ALL {
