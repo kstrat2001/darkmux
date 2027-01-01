@@ -508,7 +508,7 @@ fn torn_last_lines_note(reports: &[darkmux_flow::IntegrityReport]) -> String {
     if torn.is_empty() {
         return String::new();
     }
-    format!("; the last write of {} day file(s) was interrupted, so its record is not verified: {}", torn.len(), torn.join(", "))
+    format!("; the last line of {} day file(s) looks like the start of an interrupted write, or was cut, so it is not verified: {}", torn.len(), torn.join(", "))
 }
 
 /// A `restarted` day file was emptied, or had its first line set aside.
@@ -8694,7 +8694,7 @@ mod tests {
         let torn = darkmux_flow::IntegrityReport { torn_last_line: Some(5), ..mk_clean_report(3) };
         let check = summarize_audit_reports(std::slice::from_ref(&torn));
         assert_eq!(check.status, Status::Pass, "{}", check.message);
-        assert!(check.message.contains("interrupted") && check.message.contains("2026-08-11.jsonl"), "{}", check.message);
+        assert!(check.message.contains("interrupted write, or was cut") && check.message.contains("2026-08-11.jsonl"), "{}", check.message);
         let broken = darkmux_flow::IntegrityReport { chain_valid: false, break_at_line: Some(4), ..mk_clean_report(3) };
         assert_eq!(summarize_audit_reports(&[torn, broken]).status, Status::Fail);
     }

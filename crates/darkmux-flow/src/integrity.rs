@@ -499,9 +499,9 @@ fn walk_records(mut report: IntegrityReport, seed: String, records: &[&[u8]], en
     let mut expected_prev = seed;
     for (n, line) in records.iter().enumerate() {
         let at_line = n as u64 + 2; // 1-indexed, after the header
-        if ends_mid_line && n + 1 == records.len() && is_cut_record(line) {
-            report.torn_last_line = Some(at_line);
-            return report;
+        let may_be_cut = ends_mid_line && n + 1 == records.len();
+        if let Some(links) = may_be_cut.then(|| links_of_cut_record(line)).flatten() {
+            return cut_at(report, at_line, links.iter().find_map(|link| check_link(link, &expected_prev).err()));
         }
         report.records_checked += 1;
         match verified_hash(line, &expected_prev) {
@@ -512,26 +512,68 @@ fn walk_records(mut report: IntegrityReport, seed: String, records: &[&[u8]], en
     report
 }
 
-/// The start of a record a write never finished. A last line that is whole but for its newline is judged as any
-/// other, so an edited record never reads as cut: #3737.
-fn is_cut_record(tail: &[u8]) -> bool {
-    const HASH_LEN: usize = 64;
-    let (hash, rest) = tail.split_at(tail.len().min(HASH_LEN));
-    let hex = hash.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
-    hex && match rest {
-        [] => true,
-        [b' ', json @ ..] => json.is_empty() || (json[0] == b'{' && ends_inside_its_json(json)),
-        _ => false,
+fn cut_at(mut report: IntegrityReport, at_line: u64, wrong_link: Option<String>) -> IntegrityReport {
+    if let Some(reason) = wrong_link {
+        report.records_checked += 1;
+        return report.broken_at(at_line, reason);
     }
+    report.torn_last_line = Some(at_line);
+    report
 }
 
-fn ends_inside_its_json(json: &[u8]) -> bool {
+/// Each whole `prev_hash` in a last line that starts as a write does and stops before its end; `None` for any other
+/// line, one whole but for its newline included, which is judged as every record is. Why: #3737.
+fn links_of_cut_record(tail: &[u8]) -> Option<Vec<String>> {
+    const HASH_LEN: usize = 64;
+    const RECORD_START: &[u8] = b" {\"ts\":\"";
+    let (hash, rest) = tail.split_at(tail.len().min(HASH_LEN));
+    let hex = hash.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b));
+    let as_written = RECORD_START.starts_with(rest) || rest.starts_with(RECORD_START);
+    if !hex || !as_written {
+        return None;
+    }
+    links_of_cut_json(rest)
+}
+
+fn links_of_cut_json(json: &[u8]) -> Option<Vec<String>> {
     let text = match std::str::from_utf8(json) {
         Ok(_) => json,
         Err(cut) if cut.error_len().is_none() => &json[..cut.valid_up_to()],
-        Err(_) => return false,
+        Err(_) => return None,
     };
-    serde_json::from_slice::<serde_json::Value>(text).is_err_and(|e| e.is_eof())
+    let mut links = Vec::new();
+    let read = serde::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_slice(text), LinksSeen(&mut links));
+    read.is_err_and(|e| e.is_eof()).then_some(links)
+}
+
+/// Keeps what it read when the text then ends. Only the record's own `prev_hash`, never one inside its payload.
+struct LinksSeen<'a>(&'a mut Vec<String>);
+
+impl<'de> serde::de::Visitor<'de> for LinksSeen<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a record")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
+        while let Some(key) = fields.next_key::<String>()? {
+            match key.as_str() {
+                "prev_hash" => self.0.push(fields.next_value()?),
+                _ => fields.next_value::<serde_json::Value>().map(|_| ())?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_link(stored_prev: &str, expected_prev: &str) -> std::result::Result<(), String> {
+    if stored_prev == expected_prev {
+        return Ok(());
+    }
+    Err(format!(
+        "prev_hash mismatch: stored `{stored_prev}` != expected `{expected_prev}` (audit log has been edited or a write was interleaved)"
+    ))
 }
 
 /// The record's own hash once it links and holds, or why it does not.
@@ -548,11 +590,7 @@ fn verified_hash(line: &[u8], expected_prev: &str) -> std::result::Result<String
     }
     let parsed: serde_json::Value = serde_json::from_str(record_json).map_err(|e| format!("unparseable JSON: {e}"))?;
     let stored_prev = parsed.get("prev_hash").and_then(|v| v.as_str()).unwrap_or_default();
-    if stored_prev != expected_prev {
-        return Err(format!(
-            "prev_hash mismatch: stored `{stored_prev}` != expected `{expected_prev}` (audit log has been edited or a write was interleaved)"
-        ));
-    }
+    check_link(stored_prev, expected_prev)?;
     // THE content check: the literal bytes, and no excused-mismatch path, ever: #1769.
     let recomputed = audit_hash_of_bytes(record_json.as_bytes());
     if recomputed != stored_hash {
@@ -704,10 +742,9 @@ pub struct IntegrityReport {
     /// aside and is not flagged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub chain_restarted: bool,
-    /// (#3737) The 1-indexed file line of a last line a write never finished
-    /// (the machine or darkmux stopped mid-write, and nothing was written to
-    /// that day file since). It is in no count and was not verified; the
-    /// lines before it were. Not a break.
+    /// (#3737) The 1-indexed file line of a last line that stops mid-record: a
+    /// write that was interrupted, or a cut, which read the same. It is in no
+    /// count and was not verified; the lines before it were. Not a break.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torn_last_line: Option<u64>,
 }

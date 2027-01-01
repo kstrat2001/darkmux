@@ -6882,7 +6882,7 @@ fn integrity_check_names_a_torn_last_line_and_exits_0_while_a_break_beside_it_ex
     let out = run(&["integrity-check"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    assert!(stdout.contains("torn last line: line 3 ") && !stdout.contains("BROKEN"), "{stdout}");
+    assert!(stdout.contains("torn last line: line 3 looks like the start of an interrupted write, or was cut") && !stdout.contains("BROKEN"), "{stdout}");
     let v: serde_json::Value = serde_json::from_slice(&run(&["integrity-check", "--json"]).stdout).unwrap();
     assert_eq!((&v["reports"][0]["torn_last_line"], &v["reports"][0]["records_checked"]), (&3.into(), &1.into()), "{v}");
 

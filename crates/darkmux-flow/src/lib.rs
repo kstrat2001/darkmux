@@ -4839,7 +4839,10 @@ mod tests {
     fn a_last_line_cut_anywhere_is_torn_not_a_break() {
         let (_t, path) = torn_chain(2);
         let before = std::fs::read(&path).unwrap();
-        append_one(&path, "caf\u{e9} \u{1f980} \"q\" \\ ");
+        let mut rec = minimal_record();
+        rec.handle = "caf\u{e9} \u{1f980} \"q\" \\ \u{1} ".to_string();
+        rec.payload = Some(serde_json::from_value(serde_json::json!({"n": [-1.5e-70, 0, true, null, {}], "prev_hash": "x"})).unwrap());
+        crate::integrity::audit_record_at(&rec, &path).unwrap();
         let whole = std::fs::read(&path).unwrap();
         for end in before.len() + 1..whole.len() - 1 {
             std::fs::write(&path, &whole[..end]).unwrap();
@@ -4883,6 +4886,46 @@ mod tests {
         assert!(!integrity_check_file(&path).unwrap().chain_valid, "a byte no cut leaves behind");
     }
 
+    /// Its link is still readable, so it is checked. Why: #3737.
+    #[test]
+    fn a_cut_last_line_that_links_to_another_record_is_a_break() {
+        let (_t, path) = torn_chain(4);
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let report_of = |text: String| {
+            std::fs::write(&path, text).unwrap();
+            integrity_check_file(&path).unwrap()
+        };
+        let edited = lines[4].replace("rec-3", "rec-X");
+        let two_gone = report_of(format!("{}\n{}\n{}", lines[0], lines[1], &edited[..edited.len() - 1]));
+        assert_eq!((two_gone.chain_valid, two_gone.break_at_line, two_gone.torn_last_line), (false, Some(3), None), "{two_gone:?}");
+        let reason = two_gone.break_reason.unwrap();
+        assert!(reason.contains("prev_hash mismatch") && !reason.contains("unparseable"), "{reason}");
+
+        let real = &lines[4][..lines[4].len() - 1];
+        let ours = lines[4].split("\"prev_hash\":\"").nth(1).unwrap()[..64].to_string();
+        let other = "0".repeat(64);
+        let twice = format!("{real},\"prev_hash\":\"{other}\"");
+        assert!(!report_of(format!("{}\n{twice}", lines[..4].join("\n"))).chain_valid, "a second link that is wrong");
+        let nested = lines[4].replace("\"prev_hash\"", &format!("\"payload\":{{\"prev_hash\":\"{other}\"}},\"prev_hash\""));
+        assert_eq!(report_of(format!("{}\n{}", lines[..4].join("\n"), &nested[..nested.len() - 1])).torn_last_line, Some(5), "only its own link counts");
+        let hidden = nested.replace(&other, &ours).replacen(&format!("}},\"prev_hash\":\"{ours}"), &format!("}},\"prev_hash\":\"{other}"), 1);
+        assert!(!report_of(format!("{}\n{}", lines[..4].join("\n"), &hidden[..hidden.len() - 1])).chain_valid, "nor does a right one inside it");
+    }
+
+    /// Why: #3737.
+    #[test]
+    fn a_last_line_no_write_begins_with_is_a_break() {
+        let (_t, path) = torn_chain(2);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let hash = "0".repeat(64);
+        for tail in ["{\"note\":\"x", "{\"t\"", "{ \"ts\":\"2026", "{\"ts\":1", "[", "{\"ts\":\"2026\"]"] {
+            std::fs::write(&path, format!("{before}{hash} {tail}")).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert_eq!((report.chain_valid, report.break_at_line, report.torn_last_line), (false, Some(4), None), "{tail}");
+        }
+    }
+
     /// A first write cut in its header reads as the restart the next write makes of it. Why: #3737.
     #[test]
     fn a_header_cut_at_rest_is_a_restart_with_nothing_verified() {
@@ -4892,6 +4935,15 @@ mod tests {
         let report = integrity_check_file(&path).unwrap();
         assert!(report.chain_valid && report.chain_restarted, "{report:?}");
         assert_eq!((report.records_checked, report.torn_last_line), (0, Some(1)));
+
+        std::fs::write(&path, &header).unwrap();
+        let report = integrity_check_file(&path).unwrap();
+        assert_eq!((report.chain_valid, report.chain_restarted, report.torn_last_line), (true, false, None), "only its newline is missing");
+        for foreign in ["not a header", "{\"_type\":\"other\"", "{\"_type\":\"schema\"}"] {
+            std::fs::write(&path, foreign).unwrap();
+            let report = integrity_check_file(&path).unwrap();
+            assert_eq!((report.chain_valid, report.break_at_line, report.torn_last_line), (false, Some(1), None), "{foreign}");
+        }
     }
 
     /// A folder where a day file should be, so the case holds for root too. Why: #3737.
