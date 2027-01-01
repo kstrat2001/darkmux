@@ -942,6 +942,7 @@ pub struct Stated {
     pub engine_version: Option<String>,
     pub quant: Option<String>,
     pub weights_dir: Option<PathBuf>,
+    /// Only to refuse it with the reason. Why: #1257.
     pub darkmux_version: Option<String>,
     pub commit: Option<String>,
     /// For a run whose recorded hardware is missing or wrong. Why: #3397.
@@ -1477,18 +1478,13 @@ fn one_fixture(inputs: &[Input]) -> Result<PathBuf> {
     Ok(source)
 }
 
-/// What a run recorded of itself is never the user's to state.
-fn refuse_stated_version(inputs: &[Input], stated: &Stated) -> Result<()> {
-    if stated.darkmux_version.is_none() {
-        return Ok(());
-    }
-    let recorded: Vec<String> =
-        inputs.iter().filter_map(|i| Some(format!("{} (darkmux {})", i.run_id, recorded_build(&i.manifest)?.version))).collect();
-    if !recorded.is_empty() {
+/// The site checks the version against its tag's commit, which nobody can state for a run. Why: #1257.
+fn refuse_stated_version(stated: &Stated) -> Result<()> {
+    if stated.darkmux_version.is_some() {
         bail!(
-            "not submitted: --darkmux-version is for a run that did not record which darkmux ran it, and these did: {}. \
-             Leave it out, or submit the runs that need it in a `lab submit` of their own",
-            recorded.join(", ")
+            "not submitted: --darkmux-version cannot make a run shareable: the evals site takes only a run that recorded \
+             the tagged release that ran it, with its commit, and a typed version has none. Run it again with \
+             darkmux 5.4 or later, which records this, and share that run"
         );
     }
     Ok(())
@@ -1638,7 +1634,7 @@ impl Machine {
     }
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
-        refuse_stated_version(inputs, stated)?;
+        refuse_stated_version(stated)?;
         let mut served = Vec::new();
         let mut refused = Vec::new();
         for input in inputs {
@@ -1703,7 +1699,7 @@ impl Machine {
             Some(_) => (None, None, None),
             None => self.model_on_this_side(input, served, stated, caches, &model_id, &mut why, progress)?,
         };
-        let ran_by = ran_by(&input.manifest, stated, &mut why);
+        let ran_by = ran_by(&input.manifest, &mut why);
         let os = recorded_os(&input.manifest, &mut why);
         let engine = match &served.provider {
             Some(p) => EngineFields { engine: Some(p.clone()), ..Default::default() },
@@ -1778,13 +1774,9 @@ impl Machine {
     }
 }
 
-/// A stated version says nothing of what built it.
-fn ran_by(manifest: &Value, stated: &Stated, why: &mut Vec<String>) -> RanBy {
+fn ran_by(manifest: &Value, why: &mut Vec<String>) -> RanBy {
     let Some(b) = recorded_build(manifest) else {
-        if let Some(v) = &stated.darkmux_version {
-            return RanBy { version: Some(v.clone()), ..Default::default() };
-        }
-        why.push("the run did not record which darkmux ran it (pass --darkmux-version)".to_string());
+        why.push("the run did not record which darkmux ran it, and the evals site takes only a run that names its tagged release".to_string());
         return RanBy::default();
     };
     RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
@@ -1853,7 +1845,6 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
     let here = served.provider.is_none();
     let machine = ran::recorded_hardware(&input.manifest).is_none() && stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine);
     [
-        ("darkmuxVersion", recorded_build(&input.manifest).is_none() && stated.darkmux_version.is_some()),
         ("machine", machine),
         ("hardware", here && !served.lmstudio && stated.hardware.is_some()),
         ("engine", here && stated.engine.is_some()),

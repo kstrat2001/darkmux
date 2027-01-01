@@ -632,17 +632,24 @@ fn an_old_run_is_shared_in_an_old_format_and_the_submitter_is_told_what_it_canno
         assert_eq!(r["stack"][k], Value::Null, "{k}");
     }
     assert!(r["darkmuxVersion"].is_null() && r.get(ran::READ_AT_SUBMIT).is_none() && r.get(ran::STATED).is_none(), "{r}");
-    for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it (pass --darkmux-version)"] {
+    for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it, and the evals site takes only a run that names its tagged release"] {
         assert!(built.notes[0].contains(why), "{why}: {}", built.notes[0]);
     }
     let unmarked = "old: the run did not record its machine, so this one is named as it is now: a format 5 bundle has no mark for that";
     assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
 
-    let typed = Stated { hardware: Some(SubmittingMachine), darkmux_version: Some("5.3.0".into()), ..Default::default() };
+    let typed = Stated { hardware: Some(SubmittingMachine), ..Default::default() };
     let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &typed).unwrap();
-    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["darkmuxVersion"]), (&json!(5), &json!("5.3.0")));
-    let unmarked = "old: you stated darkmuxVersion, machine: a format 5 bundle has no mark for that";
+    assert_eq!(built.bundle["formatVersion"], 5);
+    let unmarked = "old: you stated machine: a format 5 bundle has no mark for that";
     assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
+
+    // Why: #1257. No site takes a version with no commit and build, which is all a user can type.
+    let typed = Stated { darkmux_version: Some("5.3.0".into()), ..Default::default() };
+    for run in [run.clone(), b.run("new", "darkmux:m1", json!({}))] {
+        let e = b.gather(&machine, &[run], &typed).unwrap_err().to_string();
+        assert!(e.contains("--darkmux-version cannot make a run shareable") && e.contains("darkmux 5.4 or later"), "{e}");
+    }
 
     let mut linux = b.machine(Some(b.provenance()));
     linux.here.chip = Some("AMD Ryzen 9".into());
@@ -710,7 +717,7 @@ fn what_the_operator_states_stands_in_for_what_the_machine_cannot_say() {
         engine_version: Some("0.9".into()),
         quant: Some("q8".into()),
         weights_dir: Some(b.weights.clone()),
-        darkmux_version: Some("5.3.0".into()),
+        darkmux_version: None,
         commit: Some(git(&b.fixture, &["rev-parse", "--short", "HEAD"])),
         hardware: None,
     };
@@ -721,7 +728,6 @@ fn what_the_operator_states_stands_in_for_what_the_machine_cannot_say() {
     assert_eq!(r1["stack"]["engineVersion"], "0.9");
     assert_eq!(r1["stack"]["quant"], "q8");
     assert!(r1["stack"]["weightsHash"].is_string());
-    assert_eq!((r1["darkmuxVersion"].as_str(), r1["darkmuxCommit"].as_str()), (Some("5.3.0"), None), "a stated version says nothing of its build");
     assert_eq!(built.bundle["fixture"]["commitSha"], git(&b.fixture, &["rev-parse", "HEAD"]), "a stated short sha is resolved");
 }
 

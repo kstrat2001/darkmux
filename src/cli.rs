@@ -1680,8 +1680,9 @@ pub(crate) enum LabCmd {
         /// LM Studio's are not found.
         #[arg(long = "weights-dir")]
         weights_dir: Option<String>,
-        /// The darkmux version that ran the runs, for runs from before 5.4,
-        /// which did not record it. Refused for a run that did.
+        /// Always refused: the evals site takes only a run that recorded the
+        /// tagged darkmux release that ran it, with its commit, and a typed
+        /// version has none. darkmux records this since 5.4.
         #[arg(long = "darkmux-version")]
         darkmux_version: Option<String>,
         /// Which machine served the runs, for a run on an endpoint darkmux's

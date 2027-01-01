@@ -185,18 +185,15 @@ fn what_the_user_typed_is_marked_and_what_the_run_recorded_cannot_be_typed() {
         engine: Some("rec".into()),
         engine_version: Some("0.9".into()),
         quant: Some("q8".into()),
-        darkmux_version: Some("5.3.0".into()),
         hardware: Some(darkmux_types::Hardware::SubmittingMachine),
         ..Default::default()
     };
     let (built, _) = b.gather(&machine, &[old], &typed).unwrap();
-    assert_eq!(built.bundle["runs"][0]["stated"], json!(["darkmuxVersion", "machine", "engine", "engineVersion", "quant"]));
-    let marked = "old: you stated darkmuxVersion, machine, engine, engineVersion, quant: the bundle marks that";
+    assert_eq!(built.bundle["runs"][0]["stated"], json!(["machine", "engine", "engineVersion", "quant"]));
+    let marked = "old: you stated machine, engine, engineVersion, quant: the bundle marks that";
     assert!(built.notes.iter().any(|n| n == marked), "{:?}", built.notes);
 
     let new = b.run("new", "darkmux:flint", flint(json!({})));
-    let e = b.gather(&machine, std::slice::from_ref(&new), &typed).unwrap_err().to_string();
-    assert!(e.contains("these did: new (darkmux 5.4.0)"), "{e}");
     let (built, _) = b.gather(&machine, &[new], &Stated::default()).unwrap();
     assert_eq!(built.bundle["runs"][0]["stated"], json!([]));
 }

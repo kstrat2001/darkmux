@@ -463,7 +463,7 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 | `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model`, and `passed` is false, or `limit`, and `passed` is the grader's verdict. |
 | `graderSha256` | The SHA-256 of the eval document that graded. `lab submit` refuses a run that another document than its own graded, so it is always `workloadSha256`. |
 | `servedModels` | Every model the replies named, null for one whose name is withheld. With more than one, `stack.servedModel` is null. |
-| `stated` | The keys whose value the submitter typed: `darkmuxVersion`, `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
+| `stated` | The keys whose value the submitter typed: `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
 | `network` | `model-endpoint` when the run's sandbox could reach no machine but the one it ran on and the model's endpoint, `open` when nothing held it to that. |
 | `brokenReplies` | How many replies the server broke off before the last one: closed with no end, or gone silent. |
 | `readAtSubmit` | What the run did not record and was read from the submitting machine: `machine`, or nothing. |
