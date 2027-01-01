@@ -4436,6 +4436,10 @@ impl AbortableLaunch {
         serde_json::from_str(&fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
     }
 
+    fn phase_id(&self, phase: &str) -> String {
+        format!("{}-{phase}", self.mission_id)
+    }
+
     fn phase_status(&self, phase: &str) -> serde_json::Value {
         self.json(&format!("phases/{}-{phase}.json", self.mission_id))["status"].clone()
     }
@@ -5439,6 +5443,31 @@ fn a_shell_step_that_outlasts_the_quiet_window_keeps_its_mission_running_until_i
     signal_to(&launch.child, libc::SIGKILL);
     launch.child.wait().unwrap();
     launch.wait_for("the dead launch to read abandoned", |l| status(l) == "abandoned");
+}
+
+/// Why: #4039.
+#[test]
+fn aborting_the_phase_of_a_hosted_call_ends_the_call() {
+    let stub = HangingStubServer::start();
+    let task = serde_json::json!({
+        "id": "a", "role_id": "pr-reviewer",
+        "steps": [{ "id": "a-step", "kind": "dispatch.internal", "config": { "message": "hang" } }],
+    });
+    let phases = serde_json::json!([{ "id": "one", "tasks": [task] }, { "id": "two", "tasks": [shell_task("c", &[], "true")] }]);
+    let profiles = hanging_endpoint_profiles_json(stub.port);
+    let launch = AbortableLaunch::launching(phases, |_, home| fs::write(home.join("profiles.json"), profiles).unwrap());
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    let mut launch = launch.minted();
+    let phase = launch.phase_id("one");
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &phase]);
+    assert!(stub.wait_for_a_connection_to_close(std::time::Duration::from_secs(10)), "the call outlived its phase");
+    assert_eq!(launch.exit_code(), Some(0));
+    assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+    assert_eq!(launch.ran(), ["c"], "the next phase still runs");
+    let records = flow_actions(&launch.flows);
+    assert_eq!(stops_named(&records, "dispatch.error"), ["darkmux mission abort --phase"]);
+    let failed = records.iter().find(|r| r["action"] == "dispatch.error").unwrap();
+    assert!(failed.to_string().contains("interrupted by `darkmux mission abort --phase`: the request to"), "{failed}");
 }
 
 /// Waits for the stub's connection first, so the bound provably fires mid-dispatch. Why: #2678.

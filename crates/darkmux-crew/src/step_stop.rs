@@ -172,13 +172,18 @@ pub(crate) fn sleep(span: Duration) {
     }
 }
 
-/// Ends `child` once its call is canceled; the caller then reaps it as usual.
-pub(crate) fn kill_if_canceled(child: &mut std::process::Child) {
-    if CALL.with_borrow(Option::is_none) {
+/// The caller canceled it, or the step it works for was aborted. An interrupt is the reap watchdog's. Why: #3923, #4039.
+pub(crate) fn is_unwanted_lately() -> bool {
+    is_canceled() || SCOPE.with_borrow_mut(|s| s.as_mut().is_some_and(Scope::abort_lately))
+}
+
+/// Ends `child` once its call is unwanted; the caller then reaps it as usual.
+pub(crate) fn kill_if_unwanted(child: &mut std::process::Child) {
+    if CALL.with_borrow(Option::is_none) && SCOPE.with_borrow(Option::is_none) {
         return;
     }
     while matches!(child.try_wait(), Ok(None)) {
-        if is_canceled() {
+        if is_unwanted_lately() {
             let _ = child.kill();
             return;
         }
@@ -220,7 +225,7 @@ pub fn is_stopped() -> bool {
 }
 
 pub(crate) fn is_stopped_lately() -> bool {
-    interrupt::is_set() || is_canceled() || SCOPE.with_borrow_mut(|s| s.as_mut().is_some_and(Scope::abort_lately))
+    interrupt::is_set() || is_unwanted_lately()
 }
 
 pub fn interrupted_by() -> String {
