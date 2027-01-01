@@ -3711,7 +3711,7 @@ fn acp_sigterm_reaps_children_and_exits_143() {
 /// `darkmux acp` as an editor drives it, over its own home and flow directory. Why: #3794.
 struct EditorHost {
     child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    stdin: Option<std::process::ChildStdin>,
     lines: std::sync::mpsc::Receiver<serde_json::Value>,
     home: tempfile::TempDir,
 }
@@ -3749,14 +3749,14 @@ impl EditorHost {
                 }
             }
         });
-        let stdin = child.stdin.take().unwrap();
+        let stdin = child.stdin.take();
         Self { child, stdin, lines, home }
     }
 
     fn send(&mut self, id: u32, method: &str, params: serde_json::Value) {
         use std::io::Write;
         let request = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        writeln!(self.stdin, "{request}").unwrap();
+        writeln!(self.stdin.as_mut().unwrap(), "{request}").unwrap();
     }
 
     fn next_where(&self, what: &str, wanted: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
@@ -3832,6 +3832,22 @@ fn stopping_the_editors_agent_ends_a_panel_run_that_waits_for_sign_off() {
     let mut host = EditorHost::start(&[panel_config(gated)], "{\"profiles\":{}}");
     host.prompt("/mission launch panel-wait");
     host.next_where("the sign-off request", |l| l["method"] == "session/request_permission");
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Why: #3794.
+#[test]
+fn an_agent_whose_editor_is_gone_still_ends_its_panel_run_on_a_signal() {
+    let step = serde_json::json!({ "id": "s", "kind": "procedural.shell", "config": { "command": "sleep 60" } });
+    let mut host = EditorHost::start(&[panel_config(step)], "{\"profiles\":{}}");
+    host.prompt("/mission launch panel-wait");
+    host.wait_for_record("step.start");
+    drop(host.stdin.take());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(host.child.try_wait().unwrap().is_none(), "a run the editor left goes on");
     let (code, took, records) = host.stop();
     assert_eq!(code, Some(143));
     assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");

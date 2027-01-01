@@ -369,7 +369,12 @@ pub fn run() -> Result<i32> {
     rt.block_on(async {
         // Why: #2476, #2627.
         tokio::spawn(host_shutdown_reap_loop(reap_on_host_shutdown));
-        serve(router, SeatCalls { call: answerer, scope, busy, fleet }, Arc::new(IdleState::new()), AcpStdio::new()).await
+        let served = serve(router, SeatCalls { call: answerer, scope, busy, fleet }, Arc::new(IdleState::new()), AcpStdio::new()).await;
+        // A run the editor left goes on, and only this runtime hears the signal that ends it. Why: #3794.
+        while own_runs() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        served
     })?;
     Ok(0)
 }
@@ -377,7 +382,7 @@ pub fn run() -> Result<i32> {
 /// Only how long this process watches before exiting, never a kill budget: the finalize is fsync-bound. Why: #2627.
 const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Panel runs and radio answers on this process's threads: `process::exit` would cut off their terminal records. Why: #3794.
+/// Panel runs and radio's calls on this process's threads: `process::exit` would cut off their last records. Why: #3794.
 static IN_PROCESS_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 struct InProcessRun;
@@ -393,6 +398,18 @@ impl Drop for InProcessRun {
     fn drop(&mut self) {
         IN_PROCESS_RUNS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+fn own_runs() -> usize {
+    IN_PROCESS_RUNS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Kills on every poll: a run may start its child after the last one. Why: #3794.
+fn own_runs_end_by(deadline: std::time::Instant, spare: &std::collections::BTreeSet<u32>) -> bool {
+    wait_until(deadline, || {
+        darkmux_types::child_registry::kill_all_except(darkmux_types::child_registry::SIGKILL, spare);
+        own_runs() == 0
+    })
 }
 
 /// Polls `over` until it holds or `deadline` passes; answers whether it held.
@@ -435,15 +452,11 @@ fn reap_on_host_shutdown(signo: i32) {
             SHUTDOWN_GRACE.as_secs()
         );
     }
-    // Killed on every poll: a run may have spawned its child after the first kill.
-    let runs_ended = || {
-        darkmux_types::child_registry::kill_all_except(darkmux_types::child_registry::SIGKILL, &launch_pids);
-        IN_PROCESS_RUNS.load(std::sync::atomic::Ordering::SeqCst) == 0
-    };
-    if !wait_until(deadline, runs_ended) {
+    if !own_runs_end_by(deadline, &launch_pids) {
         eprintln!(
-            "[darkmux-acp] a command this agent ran did not stop within {}s: its run has no ending recorded \
-             and will read as abandoned in `darkmux run list`",
+            "[darkmux-acp] {} command(s) or answer(s) did not stop within {}s, and darkmux exits without waiting \
+             for them. A run on this machine that they leave without an ending will read as abandoned in `darkmux run list`",
+            own_runs(),
             SHUTDOWN_GRACE.as_secs()
         );
     }
@@ -1008,7 +1021,9 @@ async fn routed_decision(
     router_call: RouterCall,
 ) -> Result<crate::radio::RouteDecision> {
     let text_owned = text.to_string();
+    let running = InProcessRun::begin();
     let mut routing = tokio::task::spawn_blocking(move || {
+        let _running = running;
         match crate::radio::compile_catalog() {
             Ok(catalog) => {
                 crate::radio::route_and_record(&text_owned, &catalog, crate::radio::RadioSurface::Panel, &mut |message: &str| {
@@ -4211,6 +4226,27 @@ mod tests {
     fn shutdown_exit_code_is_128_plus_the_signal() {
         assert_eq!(shutdown_exit_code(libc::SIGINT), 130);
         assert_eq!(shutdown_exit_code(libc::SIGTERM), 143);
+    }
+
+    /// Why: #3794.
+    #[test]
+    #[serial_test::serial]
+    fn a_child_a_run_starts_during_the_shutdown_is_killed_too() {
+        darkmux_types::run_in_own_process!();
+        let running = InProcessRun::begin();
+        let run = std::thread::spawn(move || {
+            let _running = running;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+            darkmux_types::child_registry::register(child.id());
+            child.wait().unwrap().code()
+        });
+        let soon = |seconds| std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        assert!(own_runs_end_by(soon(10), &Default::default()));
+        assert_eq!(run.join().unwrap(), None, "killed, not finished");
+
+        let _stuck = InProcessRun::begin();
+        assert!(!own_runs_end_by(soon(0), &Default::default()), "a run that never ends is not waited for forever");
     }
 
     /// Why: #2476.
