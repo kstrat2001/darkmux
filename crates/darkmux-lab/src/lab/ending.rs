@@ -109,7 +109,7 @@ impl Ending {
     pub fn refusal(&self) -> Option<String> {
         match self {
             Self::Finished | Self::Broke { .. } => None,
-            Self::Infrastructure(cause) => Some(format!("the model did not cause its end, so it is no result of the model's: {cause}")),
+            Self::Infrastructure(cause) => Some(format!("it broke before the model could finish, so it says nothing of the model: {cause}")),
             Self::Unknown(what) => Some(format!("darkmux cannot tell what ended it, and it does not guess: {what}")),
         }
     }

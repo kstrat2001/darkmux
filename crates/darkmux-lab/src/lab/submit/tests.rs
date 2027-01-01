@@ -535,6 +535,7 @@ impl Bench {
             here: RunHardware { chip: Some("Apple M4 Max".into()), ram_gb: Some(64), machine_id: Some("f".repeat(64)), ..Default::default() },
             provenance: Box::new(move |m| (m == "m1").then(|| provenance.clone()).flatten()),
             identifying: Vec::new(),
+            ledger: unshared::Ledger { runs_dir: self.root.path().join("runs"), site: DEFAULT_SITE.into() },
         }
     }
 
@@ -806,7 +807,7 @@ fn no_weights_where_there_is_no_folder() {
 
 #[test]
 fn gather_here_refuses_before_it_reads_anything() {
-    let err = gather(&[], &Stated::default(), &mut |_| {}).unwrap_err().to_string();
+    let err = gather(&[], &Stated::default(), DEFAULT_SITE, &mut |_| {}).unwrap_err().to_string();
     assert!(err.contains("name at least one lab run"), "{err}");
 }
 
@@ -994,7 +995,7 @@ fn a_run_the_model_broke_is_shared_as_a_fail_with_its_reason() {
     )
     .unwrap();
     let e = b.gather(&machine, &[server], &Stated::default()).unwrap_err().to_string();
-    assert!(e.contains("server: the model did not cause its end") && e.contains("dispatch failed: HTTP 503"), "{e}");
+    assert!(e.contains("server: it broke before the model could finish") && e.contains("dispatch failed: HTTP 503"), "{e}");
 }
 
 /// Why: #3774.

@@ -5,6 +5,7 @@ pub use darkmux_types::sha256;
 pub(crate) mod content;
 pub mod isolation;
 pub mod ran;
+pub mod unshared;
 pub mod upload;
 
 use crate::lab::ending::{Ending, Facts};
@@ -768,6 +769,11 @@ pub fn site_refusals(bundle: &Value) -> Vec<String> {
     if version.is_none() {
         r.errs.push(format!("formatVersion: the site reads versions 1 to {BUNDLE_FORMAT_VERSION}"));
     }
+    match (bundle.get(unshared::UNSHARED).is_some(), version.unwrap_or(BUNDLE_FORMAT_VERSION) >= ran::RAN_SINCE) {
+        (true, false) => r.errs.push(format!("unshared: unknown key below format {}", ran::RAN_SINCE)),
+        (false, true) => r.errs.push("unshared: missing (use null when not counted)".to_string()),
+        _ => {}
+    }
     let runs = bundle["runs"].as_array().cloned().unwrap_or_default();
     let mut keys = BTreeSet::new();
     for (i, run) in runs.iter().enumerate() {
@@ -941,8 +947,9 @@ pub struct Built {
     pub fixture: String,
 }
 
-pub fn gather(runs: &[String], stated: &Stated, progress: &mut dyn FnMut(&str)) -> Result<Built> {
-    gather_on(&Machine::here(), runs, stated, &darkmux_types::config_access::flows_dir(), progress)
+/// `site` is where the bundle goes: the runs it already has are not counted as left out.
+pub fn gather(runs: &[String], stated: &Stated, site: &str, progress: &mut dyn FnMut(&str)) -> Result<Built> {
+    gather_on(&Machine::here(site)?, runs, stated, &darkmux_types::config_access::flows_dir(), progress)
 }
 
 pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Built> {
@@ -958,7 +965,15 @@ pub fn gather_on(machine: &Machine, runs: &[String], stated: &Stated, flows_dir:
     name_eval_workloads(&mut bundled, &workloads);
     notes.extend(share_criteria(&mut bundled, &inputs, &workloads));
     notes.extend(share_isolation(&mut bundled, &inputs, &workloads));
-    let bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
+    let (left_out, counted) = unshared::count(&machine.ledger, flows_dir, &inputs);
+    let mut bundle = assemble(&repo, &commit_sha, &fixture_manifest, bundled)?;
+    if bundle["formatVersion"] == ran::RAN_SINCE {
+        bundle[unshared::UNSHARED] = left_out;
+        notes.extend(counted);
+    } else {
+        // Why: #3395. An older format has no place for it, so it is for the submitter to read.
+        notes.extend(counted.into_iter().map(|n| format!("{n}; the bundle does not say so")));
+    }
     refuse_unshareable_bundle(&bundle, &machine.identifying)?;
     notes.extend(format_note(&bundle));
     Ok(Built { fixture: fixture_label(&repo, &commit_sha, &bundle), bundle, notes })
@@ -1338,6 +1353,25 @@ fn read_runs(runs: &[String], flows_dir: &Path) -> Result<Vec<Input>> {
     Ok(inputs)
 }
 
+struct Stats {
+    roles: Vec<darkmux_flow::payload::DispatchRoleInputs>,
+    value: Value,
+}
+
+fn stats_of(dir: &Path, flows_dir: &Path) -> Result<Stats> {
+    let stats = crate::lab::stats::compute_from_dir(dir, flows_dir)?;
+    Ok(Stats { roles: stats.roles.clone(), value: serde_json::to_value(stats)? })
+}
+
+/// Why a run cannot be shared, whatever else is in its bundle.
+fn refusal_of(ending: &Ending, manifest: &Value, stats: &Value) -> Option<String> {
+    end_refusal(ending, manifest, stats)
+        .or_else(|| loop_changed(manifest))
+        .or_else(|| regraded_by_another(manifest))
+        // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
+        .or_else(|| isolation::regrade_moved(manifest))
+}
+
 fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, String>> {
     let dir = crate::lab::inspect::resolve_run_dir(run);
     let run_id = dir.file_name().map_or_else(|| run.to_string(), |n| n.to_string_lossy().into_owned());
@@ -1346,17 +1380,12 @@ fn read_run(run: &str, flows_dir: &Path) -> Result<std::result::Result<Input, St
         return Ok(Err(format!("{run_id}: no manifest.json, so it ended before the eval ran{error}")));
     };
     let manifest: Value = serde_json::from_str(&text).with_context(|| format!("{run_id}: reading manifest.json"))?;
-    let (roles, stats) = match crate::lab::stats::compute_from_dir(&dir, flows_dir) {
-        Ok(s) => (s.roles.clone(), serde_json::to_value(s)?),
+    let Stats { roles, value: stats } = match stats_of(&dir, flows_dir) {
+        Ok(s) => s,
         Err(e) => return Ok(Err(format!("{run_id}: its numbers cannot be read ({e:#})"))),
     };
-    // A verdict a regrade reached elsewhere is not the run's. Why: #3832.
     let ending = Ending::of(&Facts::read(&dir, &manifest, stats.get("result").and_then(Value::as_str)));
-    let refused = end_refusal(&ending, &manifest, &stats)
-        .or_else(|| loop_changed(&manifest))
-        .or_else(|| regraded_by_another(&manifest))
-        .or_else(|| isolation::regrade_moved(&manifest));
-    Ok(match refused {
+    Ok(match refusal_of(&ending, &manifest, &stats) {
         Some(why) => Err(format!("{run_id}: {why}")),
         None => Ok(Input { run_id, dir, roles, manifest, stats, ending }),
     })
@@ -1441,6 +1470,7 @@ pub struct Machine {
     pub provenance: ProvenanceOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
+    pub ledger: unshared::Ledger,
 }
 
 /// Each name also counts by its own words: "Kain’s MacBook Pro" is named by "Kain" too. Why: #3346.
@@ -1507,10 +1537,10 @@ pub fn refuse_other_chip(run_id: &str, chip: Option<&str>) -> Result<()> {
 }
 
 impl Machine {
-    fn here() -> Self {
+    fn here(site: &str) -> Result<Self> {
         let platform = darkmux_platform::current();
         let lmstudio = darkmux_profiles::engine::lmstudio();
-        Machine {
+        Ok(Machine {
             here: RunHardware::of(platform),
             provenance: Box::new(move |model| lmstudio.provenance(model).ok().flatten()),
             identifying: identifying_here(
@@ -1520,7 +1550,11 @@ impl Machine {
                 dirs::home_dir(),
                 git_user_name(),
             ),
-        }
+            ledger: unshared::Ledger {
+                runs_dir: darkmux_types::config_access::lab_dir(),
+                site: upload::Origin::of(site)?.to_string(),
+            },
+        })
     }
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
