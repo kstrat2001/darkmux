@@ -336,6 +336,35 @@ fn lm_studio_with_its_server_off_is_startable_not_resident() {
     assert_eq!(held(LmStudioServer::Unknown).judge(&lms_model()), Availability::resident());
 }
 
+/// Why: #3731. The listing says what the dispatch does, and both name the fix for where the address is set.
+#[test]
+#[serial_test::serial]
+fn lm_studio_on_another_port_is_unavailable_naming_the_port_it_runs_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let lms = dir.path().join("lms");
+    std::fs::write(
+        &lms,
+        "#!/bin/sh\ncase \"$1\" in\n  ps) echo '[]';;\n  ls) echo '[{\"modelKey\":\"qwen\"}]';;\n  server) echo '{\"running\":true,\"port\":1234}';;\nesac\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&lms, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let asked = |port: u16| {
+        let url = format!("http://localhost:{port}");
+        with_env(&[("DARKMUX_LMS_BIN", lms.to_str().unwrap()), ("DARKMUX_LMSTUDIO_URL", &url)], || {
+            (LmStudioAnswer::ask().judge(&lms_model()), crate::engine::ensure_lmstudio_server().map_err(|e| e.to_string()))
+        })
+    };
+    let (listed, dispatched) = asked(free_port());
+    assert_eq!((state(&listed), code(&listed)), (AvailabilityState::Unavailable, Some("engine_unavailable")), "{listed:?}");
+    let why = listed.reason.unwrap();
+    assert!(why.contains("runs on port 1234") && why.contains("Set DARKMUX_LMSTUDIO_URL=http://localhost:1234"), "{why}");
+    assert_eq!(dispatched, Err(why));
+    let forwarder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (listed, dispatched) = asked(forwarder.local_addr().unwrap().port());
+    assert_eq!((listed, dispatched), (Availability::startable(), Ok(crate::engine::ServerStart::NotNeeded)));
+}
+
 /// Why: #3578.
 #[test]
 #[serial_test::serial]

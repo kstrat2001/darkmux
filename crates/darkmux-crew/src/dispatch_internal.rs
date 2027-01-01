@@ -10715,7 +10715,7 @@ pub(crate) fn ensure_model_loaded_at_ctx_from(pm: &darkmux_types::ProfileModel, 
 
 /// (#3578) A failed start refuses the dispatch `engine_unavailable`, naming the command, never a refused connection.
 pub(crate) fn lmstudio_server_for_dispatch(
-    outcome: std::result::Result<engine::ServerStart, engine::ServerStartFailed>,
+    outcome: std::result::Result<engine::ServerStart, engine::ServerNotReady>,
     port: Option<u16>,
     sink: &mut dyn FnMut(darkmux_flow::FlowRecord),
 ) -> Result<()> {
@@ -10734,10 +10734,12 @@ pub(crate) fn lmstudio_server_for_dispatch(
             sink(machine_record(Level::Info, Payload::MachineEngineServerStart(payload(command, Some(elapsed_ms), None))));
             Ok(())
         }
-        Err(failed) => {
-            let p = payload(failed.command.clone(), None, Some(failed.detail.clone()));
-            sink(machine_record(Level::Error, Payload::MachineEngineServerError(p)));
-            Err(crate::engine_dispatch::refuse(darkmux_types::client_code::ClientCode::EngineUnavailable, failed.to_string()).into())
+        Err(why) => {
+            if let engine::ServerNotReady::StartFailed(failed) = &why {
+                let p = payload(failed.command.clone(), None, Some(failed.detail.clone()));
+                sink(machine_record(Level::Error, Payload::MachineEngineServerError(p)));
+            }
+            Err(crate::engine_dispatch::refuse(darkmux_types::client_code::ClientCode::EngineUnavailable, why.to_string()).into())
         }
     }
 }

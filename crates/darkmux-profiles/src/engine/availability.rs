@@ -319,6 +319,9 @@ impl EngineAnswer for LmStudioAnswer {
             Ok(l) => l,
             Err(e) => return Availability::unknown(format!("LM Studio did not answer: {e}")),
         };
+        if let super::LmStudioServer::OnPort(port) = self.server {
+            return Availability::refused(ClientCode::EngineUnavailable, crate::lms::on_port_reason(port));
+        }
         let key = darkmux_gestalt::bare_model_key(&model.id).to_string();
         if reuses_darkmuxs_instance(loaded, model, &key, n_ctx) {
             // Why: #3578.
