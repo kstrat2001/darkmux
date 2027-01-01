@@ -314,11 +314,14 @@ itself is `fixture.workload_sha256`. A run started by an older darkmux has no `e
 config or machine:
 
 - `ran_with.models`: each model with the context window it was really served with, and where that came from;
-- `ran_with.limits`: every limit with its value and where it was set (the `bounds` of `dispatch.start`);
-- `ran_with.request`: the reply cap, temperature, effort and timeout as the requests carried them;
-- `ran_with.compaction` and `ran_with.engine_args` (a server darkmux started itself);
+- `ran_with.limits`: every limit with its value and where it was set (the `bounds` of `dispatch.start`), the
+  sandbox's memory limit among them;
+- `ran_with.request`: what the requests carried and the loop used: the reply cap, temperature, effort, timeout,
+  both check-in intervals, the stall budget, and how a cut-off reply was handed back;
+- `ran_with.compaction`, `ran_with.engine` (the engine, when darkmux manages it) and `ran_with.engine_args` (a
+  server darkmux started itself);
 - `ran_with.system_sha256` and `ran_with.role`: hashes of the whole system prompt and of the role's files;
-- `hardware`: chip, RAM, cores, the Mac's model, and `machine_id`, a one-way hash of its hardware id;
+- `hardware`: chip, RAM, cores and the Mac's model, and no id of the machine;
 - `killed_by`: what darkmux ended the run for, when it did.
 
 **How it ended.** `lab submit` reads one classification of every ending:
@@ -326,10 +329,20 @@ config or machine:
 | What ended the run | Shared? |
 |---|---|
 | The model stopped by itself | Yes, with its grade. |
-| The model broke it: malformed, refused or empty tool calls, an unbroken loop, a reply with no end, the sandbox's memory limit | Yes, as a fail, with the reason. |
-| A limit the run was given: turns, total tokens, number of compactions | Yes, as a fail, with the reason. |
-| Anything else darkmux knows: an error from the model server, a server that went silent, a stop by you, a compaction that made no room | No. The refusal names the cause. |
+| The model broke it: malformed, refused or empty tool calls, an unbroken loop, a reply with no end, the sandbox's memory limit after a command of the model's | Yes, as a fail, with the reason. |
+| A limit the run was given: turns, total tokens, the cap of its one reply, number of compactions | Yes, as a fail, with the reason. |
+| Anything else darkmux knows: an error from the model server, a server that went silent or closed the last reply with no finish reason and no end, a memory limit reached before the model ran a command, a stop by you, a compaction that made no room | No. The refusal names the cause. |
 | An ending this darkmux does not know | No. It is never guessed. |
+
+A server that closes a reply with neither a finish reason nor the stream's end is still read as a finished reply,
+so the loop behaves as before; the trajectory records it (`stream_fault`). When it happened before the last reply
+the run went on, so it is shared with the count (`brokenReplies`). A server that sends a finish reason and never
+`[DONE]` is not such a case.
+
+Only Seatbelt says when the sandbox's memory limit ended a run. There darkmux stops the largest commands first, so a
+command fails with exit code 137 and the run goes on; it ends the run only when that did not help. Docker's limit is
+the kernel's: it ends one command with exit code 137 and says nothing, and when it takes the whole container the run
+has no reason darkmux knows, so it is refused. Landlock holds no memory limit.
 
 **Telemetry.** The internal runtime and dispatch emit it as `category=telemetry` flow records on the flow
 stream, with no flag and no sidecar file (#557). Sources include `lms`, `host`, `tokens`, `context`,
@@ -394,9 +407,13 @@ that carries what its runs recorded, so its `formatVersion` depends on them:
   tests; runtime versions are recorded since 5.14.
 
 - **Format 9**: a criterion was not graded.
-- **Format 10**: a run recorded [what it ran with](#what-each-run-ran-with-format-10), was broken by the model or
-  by a limit, was answered by more than one model, or did not record its machine. Every run from a darkmux that
-  records these is format 10, so a site that reads formats up to 9 refuses it.
+- **Format 10**: a run recorded [what it ran with](#what-each-run-ran-with-format-10), or was broken by the model
+  or by a limit. Every run from a darkmux that records these is format 10, so a site that reads formats up to 9
+  refuses it.
+
+A run from before that still goes out in the format it always did, and a site that reads up to 9 takes it. Those
+formats have no place for a mark, so `lab submit` tells you instead: that the machine is this one as of the submit,
+that a value is one you typed, or that more than one model answered.
 
 Each run of a format 7 or later bundle also names the model the endpoint said answered (so an alias such as a
 model family name resolves to the exact version) and the `reasoning_effort` the dispatch actually sent, or
@@ -411,18 +428,20 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 
 | Key | Value |
 |---|---|
-| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engineArgs`, `systemSha256`, `role`. |
+| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`. |
 | `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model` or `limit`, and `passed` is false. |
 | `graderSha256` | The SHA-256 of the eval document that graded. |
 | `servedModels` | Every model the replies named. With more than one, `stack.servedModel` is null. |
 | `stated` | The keys whose value the submitter typed: `darkmuxVersion`, `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
 | `network` | `model-endpoint` when the run's sandbox could reach nothing but the model's endpoint and itself, `open` when nothing held it to that. |
-| `stack.machineId` | The one-way hash of the machine's hardware id. `stack.chip` may be null from this format on. |
+| `brokenReplies` | How many replies the server broke off before the last one: closed with no end, or gone silent. |
+| `readAtSubmit` | What the run did not record and was read from the submitting machine: `machine`, or nothing. |
 
 The bundle itself carries `unshared`, null when it could not be counted: for each setup in the bundle, how many
 more runs of the same setup and eval content this machine has that were not shared, as `passed`, `failed` and
-`refused`, with `reportedBy: "submitter"`. Two runs are of one setup when their model, context window, reply cap
-and effort do not differ; a value one of them did not record is no difference. A run that ended before darkmux
+`refused`, with `reportedBy: "submitter"`. Two runs are of one setup when their model, who served it (the engine,
+its arguments, the provider or the endpoint), context window, reply cap, effort, machine and sandbox do not differ;
+a value one of them did not record is no difference. No run records its model's quantization. A run that ended before darkmux
 wrote a manifest is matched by its workload and profile names. `listed` holds each such run's key (the SHA-256
 of its id) and outcome, at most 200, so the site can leave out the ones it has. A run's folder gets a
 `shared.json` once a site took it; runs shared before darkmux wrote that file count as not shared.
