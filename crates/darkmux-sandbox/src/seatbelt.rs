@@ -77,7 +77,7 @@ echo $$ > "$d/pid" && st=$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p $$) && 
 {GUARD} "$$" </dev/null >/dev/null 2>&1 &
 guard=$!
 watch=
-if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d/limit" "$memtext" </dev/null >/dev/null 2>&1 & watch=$!; fi
+if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d" "$memtext" </dev/null >/dev/null 2>&1 & watch=$!; fi
 [ ! -f "$d/link" ] || /usr/bin/ipcs -m -s > "$d/ipc-before" 2>/dev/null || { {RM}; exit 125; }
 trap : TERM INT HUP
 [ -z "$wd" ] || cd "$wd" || { {RM}; exit 125; }
@@ -94,20 +94,39 @@ fi
   exec /usr/bin/perl -e '{CARRY}' /usr/bin/sandbox-exec -f "$d/profile.sb" "$@" ); } 3>&2 2>"$d/notice"
 rc=$?
 [ -z "$watch" ] || { kill -s TERM "$watch"; wait "$watch"; } 2>/dev/null
-if [ -f "$d/limit" ]; then cat "$d/limit" >&2; else cat "$d/notice" >&2 2>/dev/null; fi
+[ ! -f "$d/limit" ] || /usr/bin/sed 's/^/seatbelt: /' "$d/limit" | /usr/bin/tail -n 20 >&2
+if [ -f "$d/stopped" ]; then cat "$d/stopped" >&2; else
+  [ ! -f "$d/limit" ] || echo "seatbelt: to give a sandbox more memory: darkmux config set sandbox.memory <size>, e.g. 16g" >&2
+  cat "$d/notice" >&2 2>/dev/null
+fi
 g=$$
 "#;
 
-/// The memory watch: detection with a window, not a boundary (macOS has no settable ceiling): #3643.
+/// The memory watch: detection with a window, not a boundary (macOS has no settable ceiling): #3643. It stops the
+/// largest processes, the program (the launcher's own child) only when nothing else can help: #3999.
 /// `SIGTERM` ends it before the launcher cleans up, which it would kill: #3977. No single quote: it runs inside one.
 const WATCH: &str = concat!(
-    r#"/usr/bin/perl -e '$SIG{TERM} = sub { exit 0 }; my ($l, $cap, $g, $f, $limit) = @ARGV; my %keep = ($$ => 1, $l => 1, $g => 1); "#,
+    r#"/usr/bin/perl -e '$SIG{TERM} = sub { exit 0 }; my ($l, $cap, $g, $d, $limit) = @ARGV; my %keep = ($$ => 1, $l => 1, $g => 1); "#,
     r#"sub human { my $b = shift; my $t = $b >= 2 ** 30 ? sprintf("%.1f GiB", $b / 2 ** 30) : sprintf("%.1f MiB", $b / 2 ** 20); $t =~ s/\.0 / /; $t } "#,
-    r#"sub mine { map { $_->[0] } grep { $_->[0] > 1 && $_->[2] !~ /^Z/ && syscall(310, $_->[0] + 0) == $l } map { [split] } `/bin/ps -A -o pid=,rss=,stat=` } "#,
-    r#"sub held { my $sum = 0; for (`/bin/ps -A -o pid=,rss=,stat=`) { my ($p, $r, $s) = split; $sum += $r * 1024 if $p > 1 && $s !~ /^Z/ && syscall(310, $p + 0) == $l; } $sum } "#,
-    r#"while (getppid() == $l) { my $sum = held(); if ($sum > $cap) { open(F, ">", $f); printf F "seatbelt: the job was stopped: its processes used %s of memory, over the %s sandbox memory limit (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g\n", human($sum), $limit; close(F); "#,
-    r#"for (1 .. 200) { my @p = grep { !$keep{$_} } mine(); last unless @p; kill("KILL", @p); select(undef, undef, undef, 0.01); } exit 0; } select(undef, undef, undef, 1); }'"#
+    r#"sub mine { my %h; for (`/bin/ps -A -o pid=,ppid=,rss=,stat=,ucomm=`) { my ($p, $up, $r, $s, $n) = split(" ", $_, 5); "#,
+    r#"next if $p < 2 || $keep{$p} || $up == $$ || $s =~ /^Z/ || syscall(310, $p + 0) != $l; $n =~ s/[^\w.+-]//g; $h{$p} = [$r * 1024, $up == $l, $n] } %h } "#,
+    r#"sub note { my ($f, $t) = @_; open(my $h, ">>", "$d/$f") or return; print $h "$t\n"; close $h } "#,
+    r#"sub over { my ($until, %gone) = (time + 3); while (1) { my %h = mine(); delete @h{keys %gone}; my $sum = 0; $sum += $_->[0] for values %h; return if $sum <= $cap; "#,
+    r#"my $over = human($sum) . " of memory, over the $limit sandbox memory limit"; "#,
+    r#"my @others = sort { $h{$b}[0] <=> $h{$a}[0] } grep { !$h{$_}[1] } keys %h; "#,
+    r#"if (!@others || time >= $until || grep { $_->[1] && $_->[0] > $cap } values %h) { note("stopped", "seatbelt: the job was stopped: its processes used $over (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g"); "#,
+    r#"for (1 .. 200) { my %p = mine(); last unless %p; kill("KILL", keys %p); select(undef, undef, undef, 0.01) } exit 0 } "#,
+    r#"my $left = $sum; while ($left > $cap && @others) { my $p = shift @others; $left -= $h{$p}[0]; $gone{$p} = 1; "#,
+    r#"note("limit", "$h{$p}[2] was stopped while it held " . human($h{$p}[0]) . ": all processes together used $over"); kill("KILL", $p) } select(undef, undef, undef, 0.02) } } "#,
+    r#"while (getppid() == $l) { over(); select(undef, undef, undef, 1); }'"#
 );
+
+/// How [`WATCH`]'s last words begin when it ended the whole sandbox.
+pub(crate) const STOPPED_FOR_MEMORY: &str = "seatbelt: the job was stopped: its processes used ";
+
+/// Where [`WATCH`] says what it stopped, one line each: in the sandbox's directory, which the sandbox cannot write,
+/// so it can only be read there: #3999.
+const NOTICE: &str = "limit";
 
 /// Perl ending every process in session `$ARGV[0]` but itself (`getsid` is system call 310): #3565.
 /// No single quote: it runs inside one.
@@ -287,6 +306,7 @@ impl SeatbeltBackend {
         p.push_str("(deny file-read* file-write* (regex #\"^/dev/ttys\"))\n");
         p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))\n");
         p.push_str(&format!("(allow file-read* file-write* {})\n", subpath(&canonical(&dir.join("tmp")))));
+        p.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical(&dir.join(NOTICE)).to_string_lossy())));
         p.push_str(&Self::mount_rules(policy));
         if let Some(program) = &policy.entrypoint {
             if Path::new(program).is_absolute() {
@@ -808,6 +828,10 @@ impl SandboxBackend for SeatbeltBackend {
     /// Why: #3847.
     fn host_reads(&self, path: &Path) -> bool {
         reads_as_given(path, |p| SYSTEM_READ.iter().any(|s| p.starts_with(s)) && !DENIED_READ.iter().any(|s| p.starts_with(s)))
+    }
+
+    fn memory_notice(&self, name: &str) -> Option<PathBuf> {
+        dir_of(name).map(|d| d.join(NOTICE))
     }
 
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {

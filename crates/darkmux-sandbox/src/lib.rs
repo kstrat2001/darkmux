@@ -187,6 +187,14 @@ pub fn says_name_taken(handle: &SandboxHandle, stderr: &str) -> bool {
     stderr.lines().any(|l| l.starts_with(refusal) && l.ends_with(&ends))
 }
 
+/// Whether this backend ended the whole sandbox for its memory, read from its own last words. Docker's limit is the
+/// kernel's and says nothing. Why: #3999, #3772.
+pub fn ended_for_memory(handle: &SandboxHandle, status: &std::process::ExitStatus, stderr: &str) -> bool {
+    handle.backend == BackendKind::Seatbelt
+        && status.code() == Some(137)
+        && stderr.trim_end().lines().next_back().is_some_and(|l| l.starts_with(seatbelt::STOPPED_FOR_MEMORY))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Having {
     /// Carrying this label key, whatever its value.
@@ -415,6 +423,13 @@ pub trait SandboxBackend: Send + Sync {
     fn host_reads(&self, path: &std::path::Path) -> bool {
         let _ = path;
         false
+    }
+
+    /// (#3999) A file the sandbox named `name` can read and not write, where this backend says which of its processes
+    /// it stopped for memory, one line each; `None` where the kernel stops them and says nothing.
+    fn memory_notice(&self, name: &str) -> Option<PathBuf> {
+        let _ = name;
+        None
     }
 
     /// Killing the command need not stop the sandbox: a caller whose run was cut short removes it.

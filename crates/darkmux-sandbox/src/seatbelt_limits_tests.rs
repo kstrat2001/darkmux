@@ -107,6 +107,50 @@ fn a_sandbox_over_its_memory_limit_is_stopped() {
     assert!(String::from_utf8_lossy(&ok.stdout).contains("survived"), "under its limit it runs: {ok:?}");
 }
 
+fn shell(name: &str, memory: &str, script: &str) -> std::process::Output {
+    let mut p = perl(name, Limits { memory: Some(memory.into()), pids: None }, "");
+    p.entrypoint = Some("/bin/sh".into());
+    let notice = SeatbeltBackend.memory_notice(name).unwrap();
+    p.env = vec![("NOTICE".into(), notice.to_string_lossy().into_owned())];
+    p.command = vec!["-c".into(), script.into()];
+    SeatbeltBackend.run(&p).0.output().unwrap()
+}
+
+/// Why: #3999. As under Docker, where the kernel kills the largest process and the rest of the container goes on.
+#[test]
+#[serial_test::serial]
+fn a_command_over_the_memory_limit_ends_alone_and_its_sandbox_reads_why() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    let hold = HOLD_128_MIB.replace('"', "\\\"");
+    let script = format!("/usr/bin/perl -e \"{}\"; echo code $?; cat \"$NOTICE\"; (echo forged >> \"$NOTICE\") 2>/dev/null || echo unwritable", hold.replace('$', "\\$"));
+    let out = shell("darkmux-limits-command", "64m", &script);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "the sandbox ended with the command: {out:?}");
+    assert!(stdout.starts_with("code 137\nperl was stopped while it held "), "{out:?}");
+    assert!(stdout.contains("over the 64 MiB sandbox memory limit\nunwritable\n"), "{out:?}");
+    assert!(stderr.contains("seatbelt: perl was stopped while it held ") && !stderr.contains("the job was stopped"), "{stderr}");
+    assert!(stderr.lines().any(|l| l.contains("darkmux config set sandbox.memory <size>")), "the operator's remedy: {stderr}");
+    let fits = shell("darkmux-limits-command", "512m", &script);
+    assert!(String::from_utf8_lossy(&fits.stdout).starts_with("survived\ncode 0\nunwritable"), "under its limit: {fits:?}");
+}
+
+/// Why: #3999. Only as many as bring the sandbox back under its limit, the largest first.
+#[test]
+#[serial_test::serial]
+fn only_the_processes_over_the_memory_limit_are_stopped() {
+    if !SeatbeltBackend::available() {
+        return;
+    }
+    let _state = StateDir::new();
+    let hold = |mib: u32, name: &str| format!("/usr/bin/perl -e 'my $x = q(a) x ({mib} * 1024 * 1024); sleep 4; print qq({name} lived\\n)' & ");
+    let out = shell("darkmux-limits-largest", "120m", &format!("{}{}wait; echo done", hold(20, "small"), hold(160, "large")));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("small lived") && stdout.contains("done") && !stdout.contains("large lived"), "{out:?}");
+}
+
 #[test]
 #[serial_test::serial]
 fn a_started_sandbox_is_held_to_its_memory_limit() {

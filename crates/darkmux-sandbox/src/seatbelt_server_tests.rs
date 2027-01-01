@@ -486,8 +486,8 @@ fn a_local_server_over_its_memory_limit_is_cleaned_up() {
         let _state = StateDir::new();
         let mut p = server(&format!("darkmux-server-over-memory-{round}"), true);
         p.limits.memory = Some("60m".into());
-        let hog = "if (!fork) { my $x = q(x) x 300_000_000; sleep 30; exit }";
-        p.command = vec!["-e".into(), FAKE_POSTGRES.replace("else { sleep 30 }", &format!("else {{ {hog} sleep 30 }}")), "serve".into()];
+        let hog = "else { my $x = q(x) x 300_000_000; sleep 30 }";
+        p.command = vec!["-e".into(), FAKE_POSTGRES.replace("else { sleep 30 }", hog), "serve".into()];
         let (mut cmd, _) = SeatbeltBackend.run(&p);
         let out = cmd.output().unwrap();
         let fixture = fixture_in(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|| panic!("{out:?}"));

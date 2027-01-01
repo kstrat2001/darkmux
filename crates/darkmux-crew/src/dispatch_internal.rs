@@ -1676,6 +1676,8 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
     if out_at != mounts[1].at {
         env.push(("DARKMUX_RUNTIME_OUT_DIR".to_string(), out_at.clone()));
     }
+    // (#3999) So a command the sandbox stopped for memory says so in its own result.
+    env.extend(backend.memory_notice(&config.container_name).map(|f| ("DARKMUX_RUNTIME_MEMORY_NOTICE".to_string(), f.to_string_lossy().into_owned())));
     let injected = config.runtime_binary.as_deref().filter(|_| config.inject).map(runtime_injection_mount);
     let entrypoint = injected.as_ref().map(|m| backend.place(m));
     mounts.extend(injected);
@@ -6501,9 +6503,20 @@ fn stop_session_emitter(session_emitter: Option<darkmux_flow::session_presence::
     }
 }
 
+/// Why: #3772.
+fn killed_by(exit_code: i32, timed_out: bool, over_memory: bool) -> Option<darkmux_flow::payload::KilledBy> {
+    use darkmux_flow::payload::KilledBy;
+    match (exit_code, timed_out, over_memory) {
+        (0, _, _) | (_, false, false) => None,
+        (_, true, _) => Some(KilledBy::InactivityTimeout),
+        (_, false, true) => Some(KilledBy::MemoryLimit),
+    }
+}
+
 struct ContainerOutcome {
     wall_ms: u64,
     exit_code: i32,
+    killed_by: Option<darkmux_flow::payload::KilledBy>,
     stdout: String,
     stderr: String,
     trajectory_summary: TrajectorySummary,
@@ -6548,8 +6561,10 @@ fn collect_container_outcome(
     let stdout = rewrite_container_paths_for_host(stdout, host_out);
     let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
+    let timed_out = timeout_fired.load(Ordering::SeqCst);
+    let killed_by = killed_by(exit_code, timed_out, darkmux_sandbox::ended_for_memory(sandbox, &output.status, &stderr));
     // (#363) A structured timeout marker, so the harness can tell a watchdog kill from any non-zero exit.
-    if timeout_fired.load(Ordering::SeqCst) {
+    if timed_out {
         // (#2232) The watchdog is joined, so `kill_disposition` is final and decides whether this may claim a kill.
         stderr = inactivity_timeout_stderr(
             sandbox,
@@ -6568,6 +6583,7 @@ fn collect_container_outcome(
     ContainerOutcome {
         wall_ms,
         exit_code,
+        killed_by,
         stdout,
         stderr,
         trajectory_summary,
@@ -6588,6 +6604,7 @@ fn close_container_run(
     let ContainerOutcome {
         wall_ms,
         exit_code,
+        killed_by,
         stdout,
         stderr,
         trajectory_summary,
@@ -6618,7 +6635,7 @@ fn close_container_run(
     });
 
     // (#2111) A pure builder, so a deleted `host_window` insert turns a unit test red.
-    let dispatch_complete_payload = build_dispatch_complete_payload(
+    let mut dispatch_complete_payload = build_dispatch_complete_payload(
         wall_ms,
         &stdout,
         &stderr,
@@ -6631,6 +6648,7 @@ fn close_container_run(
         thermal_ladder_summary,
         workspace.map(|w| w.summary),
     );
+    dispatch_complete_payload.killed_by = killed_by;
     let (mut dispatch_complete_payload, level) = terminal_payload(exit_code, dispatch_complete_payload);
     merge_record_context(&mut dispatch_complete_payload, &opts.record_context);
     // (#717, #1230) `close()` writes the terminal record and disarms the guard, so the normal return emits no second.

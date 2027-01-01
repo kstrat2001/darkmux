@@ -280,7 +280,11 @@ fn tool_turns(n: usize, _: &str) -> Reply {
 }
 
 fn streamed(n: usize, body: &str) -> Reply {
-    let whole: Value = serde_json::from_str(&tool_turns(n, body).body).unwrap();
+    as_stream(tool_turns(n, body))
+}
+
+fn as_stream(reply: Reply) -> Reply {
+    let whole: Value = serde_json::from_str(&reply.body).unwrap();
     let message = &whole["choices"][0]["message"];
     let mut delta = message.clone();
     if let Some(calls) = delta.get_mut("tool_calls").and_then(Value::as_array_mut) {
@@ -899,6 +903,82 @@ fn a_seatbelt_dispatch_refuses_once_the_running_binary_is_replaced() {
     let (code, stderr) = seatbelt_dispatch_of_a_copy(&tmp.path().join("unchanged/darkmux"), tmp.path(), || {});
     assert!(!stderr.contains("was replaced"), "an unchanged binary is not refused: {stderr}");
     assert!(stderr.contains("no-such-role-xyz"), "it got as far as the role: {code:?} {stderr}");
+}
+
+/// The first command holds more than the sandbox may, the second runs after it.
+fn hog_then_answer(n: usize, _: &str) -> Reply {
+    as_stream(match n {
+        0 => calls(json!([call("c1", "bash", json!({ "command": "/usr/bin/perl -e 'my $x = q(a) x (200 * 1024 * 1024); sleep 20; print 1' | tail -1" }))])),
+        1 => calls(json!([call("c2", "bash", json!({ "command": "echo still here" }))])),
+        _ => answer("recovered"),
+    })
+}
+
+/// A whole `darkmux dispatch` under Seatbelt, against a mock model: its `dispatch.*` terminal record, the exit code
+/// and stderr, and what the model was sent.
+fn seatbelt_dispatch(memory: &str, script: fn(usize, &str) -> Reply) -> (Value, Option<i32>, String, Vec<Received>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, ws) = (tmp.path().join("home"), tmp.path().join("ws"));
+    for dir in [&home, &ws] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mock = Mock::start(script);
+    let registry = home.join("profiles.json");
+    let profiles = json!({ "profiles": { "p": { "models": [{ "id": "brain-model", "endpoint": "mock", "n_ctx": 32000 }] } },
+        "endpoints": { "mock": { "url": mock.base_url() } }, "default_profile": "p" });
+    std::fs::write(&registry, profiles.to_string()).unwrap();
+    let mut cmd = Command::new(darkmux_exe());
+    darkmux_types::test_isolation::neutralize_state_vars(&mut cmd);
+    let out = cmd
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("DARKMUX_HOME", &home)
+        .env("DARKMUX_FLOWS_DIR", home.join("flows"))
+        .env("DARKMUX_SANDBOX", "seatbelt")
+        .env("DARKMUX_SANDBOX_MEMORY", memory)
+        .env("DARKMUX_TURN_DELAY_MS", "0")
+        // No pinned Node download: this dispatch needs none.
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env(darkmux_sandbox::seatbelt::STATE_DIR_ENV, home.join("seatbelt"))
+        .args(["dispatch", "coder", "do it", "--profile", "p", "--json", "--workdir"])
+        .arg(&ws)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let flows: String = std::fs::read_dir(home.join("flows"))
+        .unwrap_or_else(|e| panic!("no flow records ({e}): {stderr}"))
+        .flatten()
+        .filter_map(|f| std::fs::read_to_string(f.path()).ok())
+        .collect();
+    let records = flows.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let ended = records.filter(|r| matches!(r["action"].as_str(), Some("dispatch.complete" | "dispatch.error"))).last();
+    (ended.unwrap_or_else(|| panic!("no terminal record: {stderr}")), out.status.code(), stderr, mock.requests())
+}
+
+/// Why: #3999. The model reads why its command ended, and goes on.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn a_command_over_the_memory_limit_fails_alone_in_a_seatbelt_dispatch() {
+    let (ended, code, stderr, requests) = seatbelt_dispatch("180m", hog_then_answer);
+    assert_eq!((code, ended["action"].as_str()), (Some(0), Some("dispatch.complete")), "{ended}\n{stderr}");
+    assert_eq!(requests.len(), 3, "the model was asked again after its command was stopped: {stderr}");
+    let sent = &requests[1].body;
+    assert!(sent.contains("--- memory limit ---") && sent.contains("perl was stopped while it held "), "{sent}");
+    let last: Value = serde_json::from_str(&requests[2].body).unwrap();
+    let results: Vec<String> = last["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["content"].to_string()).collect();
+    assert!(results.len() == 2 && results[1].contains("still here") && !results[1].contains("memory limit"), "said once: {results:?}");
+}
+
+/// Why: #3999, #3772. The runtime itself is over the limit, so nothing else can be stopped.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn a_dispatch_ended_by_its_memory_limit_is_recorded_as_that() {
+    let (ended, code, stderr, _) = seatbelt_dispatch("6m", |_, _| Reply { delay_ms: 20_000, ..answer("late") });
+    assert_eq!(ended["action"], "dispatch.error", "{ended}\n{stderr}");
+    assert_ne!(code, Some(0));
+    assert_eq!((ended["payload"]["killed_by"].as_str(), ended["payload"]["exit_code"].as_i64()), (Some("memory_limit"), Some(137)), "{ended}");
 }
 
 #[test]

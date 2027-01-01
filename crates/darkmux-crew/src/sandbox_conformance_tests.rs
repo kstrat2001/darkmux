@@ -893,6 +893,15 @@ fn a_sandbox_over_its_memory_limit_is_stopped(backend: &dyn SandboxBackend, host
     assert!(survived(&under), "128 MiB under a 512 MiB limit: {}", describe(&under));
 }
 
+/// (#3999) The command fails and what runs it goes on, whoever holds the limit.
+fn a_command_over_the_memory_limit_fails_alone(backend: &dyn SandboxBackend, host: &Host) {
+    let tree = tempfile::TempDir::new().unwrap();
+    let mut p = policy(backend, host.image, tree.path(), &format!("({}); echo \"code $?\"", host.hold_128_mib));
+    p.limits = Limits { memory: Some("64m".to_string()), pids: None };
+    let said = run_ok(backend, &p);
+    assert_eq!(said.contains("code 137") && !said.contains("survived"), host.holds_memory, "{said}");
+}
+
 macro_rules! conformance {
     ($backend:ident, $make:expr, $host:expr, $needs:literal) => {
         mod $backend {
@@ -1045,6 +1054,11 @@ macro_rules! conformance {
             #[ignore = $needs]
             fn a_sandbox_over_its_memory_limit_is_stopped() {
                 super::a_sandbox_over_its_memory_limit_is_stopped(&$make, &$host)
+            }
+            #[test]
+            #[ignore = $needs]
+            fn a_command_over_the_memory_limit_fails_alone() {
+                super::a_command_over_the_memory_limit_fails_alone(&$make, &$host)
             }
         }
     };

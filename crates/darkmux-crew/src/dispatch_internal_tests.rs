@@ -5502,6 +5502,8 @@ S(("127.0.0.1", port), H).serve_forever()
         let seatbelt = dispatch_policy_for(&cfg, &SeatbeltBackend);
         assert_eq!(env(&seatbelt, "DARKMUX_RUNTIME_WORKSPACE"), Some(at("ws")));
         assert_eq!(env(&seatbelt, "DARKMUX_RUNTIME_OUT_DIR"), Some(at("out")));
+        let notice = env(&seatbelt, "DARKMUX_RUNTIME_MEMORY_NOTICE").expect("where the sandbox says what it stopped");
+        assert!(notice.ends_with(&format!("/{}/limit", cfg.container_name)), "{notice}");
         assert_eq!(env(&seatbelt, "CARGO_HOME"), Some(at("cache/cargo")));
         assert_eq!(seatbelt.entrypoint, Some(at("darkmux-runtime")));
         assert_eq!(prompt(&seatbelt), Some(at("out/.prompt.txt")));
@@ -5509,6 +5511,7 @@ S(("127.0.0.1", port), H).serve_forever()
         let docker = dispatch_policy_for(&cfg, &DockerBackend);
         assert_eq!(env(&docker, "DARKMUX_RUNTIME_WORKSPACE"), None);
         assert_eq!(env(&docker, "DARKMUX_RUNTIME_OUT_DIR"), None);
+        assert_eq!(env(&docker, "DARKMUX_RUNTIME_MEMORY_NOTICE"), None, "the kernel says nothing");
         assert_eq!(env(&docker, "CARGO_HOME"), Some("/darkmux-cache/cargo".to_string()));
         assert_eq!(docker.entrypoint.as_deref(), Some("/darkmux-runtime"));
         assert_eq!(prompt(&docker).as_deref(), Some("/darkmux-out/.prompt.txt"));

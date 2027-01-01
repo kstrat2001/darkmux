@@ -1,6 +1,7 @@
 //! The agent's tools. Every path a tool takes goes through `workspace.rs`.
 //! Why these shapes (required read offset/limit, edit's `edits[]`): #196.
 
+pub mod memory_notice;
 pub mod workspace;
 
 use anyhow::{anyhow, Context, Result};
@@ -453,7 +454,7 @@ impl Tool {
         let ws = root.as_path();
         match self {
             Tool::Echo => execute_echo(raw_args).map(ToolRun::text),
-            Tool::Bash => execute_bash(raw_args, ws).map(ToolRun::text),
+            Tool::Bash => execute_bash(raw_args, ws).map(memory_notice::added_to).map(ToolRun::text),
             Tool::Read => execute_read(raw_args, ws).map(ToolRun::text),
             Tool::Write => execute_write(raw_args, ws).map(ToolRun::text),
             Tool::Edit => execute_edit(raw_args, ws).map(ToolRun::text),
