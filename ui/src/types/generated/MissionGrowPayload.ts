@@ -32,10 +32,10 @@ minted: Array<string>,
  */
 reason?: GrowReason, 
 /**
- * On a producer error: the step that errored.
+ * On a producer error or abort: the producing step.
  */
 producer_step?: string, 
 /**
- * On a producer error: its status, as `NodeStatus` spells it.
+ * On a producer error or abort: its status, as `NodeStatus` spells it.
  */
 producer_status?: string, };

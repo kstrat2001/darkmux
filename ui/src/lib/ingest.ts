@@ -222,6 +222,7 @@ const ACTION_WIRE = {
   StepStart: "step.start",
   StepQueueWait: "step.queue.wait",
   StepQueueResume: "step.queue.resume",
+  StepHeartbeat: "step.heartbeat",
   StepComplete: "step.complete",
   StepError: "step.error",
   StepResult: "step.result",

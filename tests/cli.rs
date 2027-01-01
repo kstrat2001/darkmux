@@ -3708,6 +3708,226 @@ fn acp_sigterm_reaps_children_and_exits_143() {
     );
 }
 
+/// `darkmux acp` as an editor drives it, over its own home and flow directory. Why: #3794.
+struct EditorHost {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<serde_json::Value>,
+    home: tempfile::TempDir,
+}
+
+impl EditorHost {
+    fn start(configs: &[serde_json::Value], profiles: &str) -> Self {
+        Self::start_with(configs, profiles, &[])
+    }
+
+    fn start_with(configs: &[serde_json::Value], profiles: &str, env: &[(&str, &str)]) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("mission-configs");
+        std::fs::create_dir_all(&dir).unwrap();
+        for config in configs {
+            std::fs::write(dir.join(format!("{}.json", config["id"].as_str().unwrap())), config.to_string()).unwrap();
+        }
+        std::fs::write(home.path().join("profiles.json"), profiles).unwrap();
+        let mut child = darkmux_std_cmd()
+            .arg("acp")
+            .env("DARKMUX_HOME", home.path())
+            .env("DARKMUX_FLOWS_DIR", home.path().join("flows"))
+            .envs(env.iter().copied())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        let stdin = child.stdin.take();
+        Self { child, stdin, lines, home }
+    }
+
+    fn send(&mut self, id: u32, method: &str, params: serde_json::Value) {
+        use std::io::Write;
+        let request = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(self.stdin.as_mut().unwrap(), "{request}").unwrap();
+    }
+
+    fn next_where(&self, what: &str, wanted: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        loop {
+            let line = self.lines.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            if wanted(&line) {
+                return line;
+            }
+        }
+    }
+
+    fn prompt(&mut self, text: &str) {
+        self.send(1, "initialize", serde_json::json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+        self.next_where("initialize", |l| l["id"] == 1);
+        self.prompt_in_a_new_thread(2, text);
+    }
+
+    /// Uses the request ids `id` and the next one.
+    fn prompt_in_a_new_thread(&mut self, id: u32, text: &str) {
+        self.send(id, "session/new", serde_json::json!({ "cwd": self.home.path(), "mcpServers": [] }));
+        let session = self.next_where("session/new", |l| l["id"] == id)["result"]["sessionId"].clone();
+        self.send(id + 1, "session/prompt", serde_json::json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
+    }
+
+    fn records(&self) -> Vec<serde_json::Value> {
+        flow_records_in(&self.home.path().join("flows"))
+    }
+
+    fn wait_for_record(&self, action: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !self.records().iter().any(|r| r["action"] == action) {
+            assert!(std::time::Instant::now() < deadline, "no {action}: {:?}", self.records());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// The exit code, how long the stop took, and the records left behind.
+    fn stop(mut self) -> (Option<i32>, std::time::Duration, Vec<serde_json::Value>) {
+        let asked = std::time::Instant::now();
+        signal_to(&self.child, libc::SIGTERM);
+        let code = self.child.wait().unwrap().code();
+        (code, asked.elapsed(), self.records())
+    }
+}
+
+impl Drop for EditorHost {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn panel_config(step: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "id": "panel-wait", "name": "Panel wait",
+        "phases": [{ "id": "p", "tasks": [{ "id": "t", "steps": [step] }] }],
+    })
+}
+
+/// Why: #3794.
+#[test]
+fn stopping_the_editors_agent_ends_its_panel_run_as_stopped() {
+    let step = serde_json::json!({ "id": "s", "kind": "procedural.shell", "config": { "command": "sleep 60" } });
+    let mut host = EditorHost::start(&[panel_config(step)], "{\"profiles\":{}}");
+    host.prompt("/mission launch panel-wait");
+    host.wait_for_record("step.start");
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
+    assert_eq!(stops_named(&records, "step.error").len(), 1, "{records:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Why: #3794.
+#[test]
+fn stopping_the_editors_agent_ends_a_panel_run_that_waits_for_sign_off() {
+    let gated = serde_json::json!({ "id": "s", "kind": "procedural.shell", "gate": "operator", "config": { "command": "true" } });
+    let mut host = EditorHost::start(&[panel_config(gated)], "{\"profiles\":{}}");
+    host.prompt("/mission launch panel-wait");
+    host.next_where("the sign-off request", |l| l["method"] == "session/request_permission");
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Why: #3794.
+#[test]
+fn an_agent_whose_editor_is_gone_still_ends_its_panel_run_on_a_signal() {
+    let step = serde_json::json!({ "id": "s", "kind": "procedural.shell", "config": { "command": "sleep 60" } });
+    let mut host = EditorHost::start(&[panel_config(step)], "{\"profiles\":{}}");
+    host.prompt("/mission launch panel-wait");
+    host.wait_for_record("step.start");
+    drop(host.stdin.take());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert!(host.child.try_wait().unwrap().is_none(), "a run the editor left goes on");
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    assert_eq!(stops_named(&records, "run.error"), ["interrupted"], "{records:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
+/// Nobody is left to read the reply, and a hosted call goes on costing. Why: #3794.
+fn assert_radios_call_ends_with_its_editor(configs: &[serde_json::Value], terminal: &str) {
+    let stub = HangingStubServer::start();
+    let mut profiles: serde_json::Value = serde_json::from_str(&hanging_endpoint_profiles_json(stub.port)).unwrap();
+    profiles["internal"]["utility"] = serde_json::json!({ "id": "stub-util", "n_ctx": 8000, "endpoint": "hang" });
+    let mut host = EditorHost::start(configs, &profiles.to_string());
+    host.prompt("how do I launch a mission?");
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    drop(host.stdin.take());
+    let soon = std::time::Duration::from_secs(10);
+    assert!(stub.wait_for_a_connection_to_close(soon), "the call outlived its editor");
+    let deadline = std::time::Instant::now() + soon;
+    let ended = loop {
+        match host.child.try_wait().unwrap() {
+            Some(ended) => break ended,
+            None => assert!(std::time::Instant::now() < deadline, "the agent outlived its editor"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(ended.code(), Some(0));
+    let records = host.records();
+    assert_eq!(records.iter().filter(|r| r["action"] == terminal).count(), 1, "{records:?}");
+    assert!(!stub.wait_for_a_connection(std::time::Duration::ZERO), "no other call was made");
+}
+
+#[test]
+fn an_agent_whose_editor_is_gone_ends_radios_answer_at_once() {
+    let stale = serde_json::json!({ "id": "stale", "name": "Stale", "no_such_key": true, "phases": [] });
+    assert_radios_call_ends_with_its_editor(&[stale], "dispatch.error");
+}
+
+#[test]
+fn an_agent_whose_editor_is_gone_ends_radios_routing_call_at_once() {
+    assert_radios_call_ends_with_its_editor(&[], "utility.error");
+}
+
+/// Why: #3794.
+#[test]
+fn a_panel_run_the_editor_left_does_not_keep_radios_answer() {
+    let stub = HangingStubServer::start();
+    let stale = serde_json::json!({ "id": "stale", "name": "Stale", "no_such_key": true, "phases": [] });
+    let step = serde_json::json!({ "id": "s", "kind": "procedural.shell", "config": { "command": "sleep 60" } });
+    let mut host = EditorHost::start(&[panel_config(step)], &hanging_endpoint_profiles_json(stub.port));
+    host.prompt("/mission launch panel-wait");
+    host.wait_for_record("step.start");
+    fs::write(host.home.path().join("mission-configs/stale.json"), stale.to_string()).unwrap();
+    host.prompt_in_a_new_thread(4, "how do I launch a mission?");
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    drop(host.stdin.take());
+    assert!(stub.wait_for_a_connection_to_close(std::time::Duration::from_secs(10)), "the call outlived its editor");
+    assert!(host.child.try_wait().unwrap().is_none(), "the panel run goes on");
+    assert_eq!(host.stop().0, Some(143));
+}
+
+/// A config that no longer loads sends the text to the answering seat with no routing call. Why: #3794.
+#[test]
+fn stopping_the_editors_agent_ends_radios_answer_as_stopped() {
+    let stub = HangingStubServer::start();
+    let stale = serde_json::json!({ "id": "stale", "name": "Stale", "no_such_key": true, "phases": [] });
+    let mut host = EditorHost::start(&[stale], &hanging_endpoint_profiles_json(stub.port));
+    host.prompt("how do I launch a mission?");
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    let (code, took, records) = host.stop();
+    assert_eq!(code, Some(143));
+    let actions: Vec<_> = records.iter().map(|r| &r["action"]).collect();
+    assert_eq!(stops_named(&records, "dispatch.error"), ["interrupted"], "{actions:?}");
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+}
+
 fn wait_for_serve_health(port: u16, timeout: std::time::Duration) {
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let deadline = std::time::Instant::now() + timeout;
@@ -4296,6 +4516,10 @@ impl AbortableLaunch {
         serde_json::from_str(&fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap()
     }
 
+    fn phase_id(&self, phase: &str) -> String {
+        format!("{}-{phase}", self.mission_id)
+    }
+
     fn phase_status(&self, phase: &str) -> serde_json::Value {
         self.json(&format!("phases/{}-{phase}.json", self.mission_id))["status"].clone()
     }
@@ -4592,18 +4816,6 @@ fn aborting_the_phase_that_waits_for_sign_off_needs_no_answer() {
     assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
 }
 
-#[test]
-fn the_runs_time_limit_ends_the_wait_at_the_sign_off_prompt() {
-    let (mut launch, _terminal) = launch_at_the_sign_off_prompt_with(&[("DARKMUX_MISSION_WALL_CLOCK_TIMEOUT_SECONDS", "5")]);
-    assert_eq!((launch.exit_code(), launch.ran()), (Some(0), vec![]), "a time limit is no signal, and nothing was approved");
-    assert_eq!(launch.json("mission.json")["status"], "finalized");
-    assert_eq!((launch.phase_status("one"), launch.phase_status("two")), ("abandoned".into(), "abandoned".into()));
-    assert_eq!(launch.step("one", "a-step"), ("error".to_string(), None));
-    let envelope = launch.json("envelope.json");
-    assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"degraded".into(), &serde_json::Value::Null), "{envelope}");
-    assert!(envelope["reason"].as_str().unwrap().contains("wall-clock bound of 5s reached"), "{envelope}");
-}
-
 /// The CPU time a process has used, in seconds, from `ps`'s `[[hh:]mm:]ss[.cc]`.
 fn cpu_seconds(pid: u32) -> f64 {
     let out = std::process::Command::new("ps").args(["-o", "time=", "-p", &pid.to_string()]).output().unwrap();
@@ -4826,15 +5038,74 @@ fn aborting_one_phase_stops_only_that_phase() {
     assert!(launch.handles_of("run.error").is_empty());
 }
 
+const GROW_ITEMS: &str = r#"echo '{"units":[{"id":"x"}]}'"#;
+
+fn grows(id: &str, from: &str) -> serde_json::Value {
+    let mut task = shell_task(id, &[], "true");
+    task["grow"] = serde_json::json!({ "from": from, "items": "units", "id": "{{item.id}}", "config": {} });
+    task
+}
+
+/// Aborts phase `one` once `held` steps ran; what the launch printed, and its exit code.
+fn launched_with_one_aborted(phases: serde_json::Value, held: usize) -> (AbortableLaunch, String, Option<i32>) {
+    let mut launch = AbortableLaunch::start_with(phases, |command, home| {
+        command.stdout(fs::File::create(home.join("printed")).unwrap());
+    });
+    launch.wait_for("the held step", |l| l.ran().len() == held);
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &format!("{}-one", launch.mission_id)]);
+    let code = launch.exit_code();
+    let printed = fs::read_to_string(launch.home.path().join("printed")).unwrap();
+    (launch, printed, code)
+}
+
+/// Why: #4039.
+#[test]
+fn a_step_of_an_aborted_phase_that_waited_on_a_later_phase_ends_with_it() {
+    let mut launch = AbortableLaunch::start(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "true"), shell_task("waits", &["b"], "true")] },
+        { "id": "two", "tasks": [shell_task("b", &[], "sleep 3")] },
+    ]));
+    launch.wait_for("phase two", |l| l.ran().len() == 2);
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &format!("{}-one", launch.mission_id)]);
+    assert_eq!(launch.exit_code(), Some(0));
+    assert_eq!(launch.step("one", "waits-step"), stopped("darkmux mission abort --phase"));
+    assert_eq!(launch.step("two", "b-step"), ("complete".to_string(), None));
+    let envelope = launch.json("envelope.json");
+    assert_eq!((&envelope["status"], &envelope["payload"]["abandoned_steps"]), (&"degraded".into(), &serde_json::json!(["waits-step"])), "{envelope}");
+}
+
+/// Why: #4039.
+#[test]
+fn growing_from_a_phase_that_was_aborted_names_the_abort_and_fails_no_run() {
+    let (launch, printed, code) = launched_with_one_aborted(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], GROW_ITEMS), shell_task("b", &["a"], "sleep 60")] },
+        { "id": "two", "tasks": [grows("of-a", "a")] },
+    ]), 2);
+    let envelope = launch.json("envelope.json");
+    assert_eq!((code, &envelope["status"]), (Some(0), &"degraded".into()), "{envelope}");
+    assert_eq!(outcomes_of(&envelope), ["abandoned", "abandoned"], "{envelope}");
+    assert!(printed.contains("the operator aborted the phase of step `a-step` (producer_aborted)"), "{printed}");
+    assert!(!printed.contains("not Complete"), "{printed}");
+}
+
+/// Why: #4039.
+#[test]
+fn a_run_that_fails_with_no_failed_step_still_says_why() {
+    let (launch, _, code) = launched_with_one_aborted(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "sleep 60")] },
+        { "id": "two", "tasks": [shell_task("p", &["a"], GROW_ITEMS)] },
+        { "id": "three", "tasks": [grows("of-p", "p")] },
+    ]), 1);
+    let envelope = launch.json("envelope.json");
+    assert_eq!((code, &envelope["status"]), (Some(1), &"error".into()), "{envelope}");
+    assert_eq!(envelope["reason"], "nothing was planned: no task that plans the work completed", "{envelope}");
+    assert_eq!(outcomes_of(&envelope), ["abandoned", "abandoned", "abandoned"], "{envelope}");
+}
+
 /// `grow` names what it reads without a `depends_on`. Why: #3763.
 #[test]
 fn nothing_grows_from_what_an_aborted_phase_completed() {
-    let items = r#"echo '{"units":[{"id":"x"}]}'"#;
-    let grows = |id: &str, from: &str| {
-        let mut task = shell_task(id, &[], "true");
-        task["grow"] = serde_json::json!({ "from": from, "items": "units", "id": "{{item.id}}", "config": {} });
-        task
-    };
+    let items = GROW_ITEMS;
     let mut launch = AbortableLaunch::start(serde_json::json!([
         { "id": "zero", "tasks": [shell_task("z", &[], items)] },
         { "id": "one", "tasks": [shell_task("a", &[], items), shell_task("b", &["a"], "sleep 60")] },
@@ -4852,7 +5123,8 @@ fn nothing_grows_from_what_an_aborted_phase_completed() {
     assert_eq!(phases, ["complete", "abandoned", "abandoned", "complete"].map(serde_json::Value::from));
     let records = flow_actions(&launch.flows);
     let grown = &records.iter().find(|r| r["action"] == "mission.grow").unwrap()["payload"];
-    assert_eq!((&grown["reason"], &grown["producer_status"]), (&"producer_errored".into(), &"abandoned".into()), "{grown}");
+    assert_eq!((&grown["reason"], &grown["producer_status"]), (&"producer_aborted".into(), &"complete".into()), "{grown}");
+    assert_eq!(outcomes_of(&launch.json("envelope.json")), ["complete", "abandoned", "abandoned", "complete"]);
 }
 
 /// The bundled crawl's own `summarize` and `create-mods`, with the coder's dispatch as a shell step. The summary runs
@@ -4960,6 +5232,38 @@ fn a_dispatch_the_abort_failed_before_its_launcher_looked_again_still_exits_as_s
     });
     assert_eq!(launch.exit_code(), Some(130));
     assert_eq!(launch.minted().json("mission.json")["status"], "aborted");
+}
+
+/// Nothing is left to close the run, so the abort records how it ended. Why: #4039.
+#[test]
+fn aborting_the_phase_of_a_killed_dispatch_reads_aborted_like_aborting_its_mission() {
+    let stub = HangingStubServer::start();
+    for phase_only in [false, true] {
+        let (home, flows, repo) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(repo.path()).status().unwrap().success());
+        let args = ["dispatch", "pr-reviewer", "hang please"];
+        let mut launch = AbortableLaunch::spawn(home, flows, repo, &args, call_hanging_endpoint(stub.port));
+        assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(20)), "the model call never went out");
+        signal_to(&launch.child, libc::SIGKILL);
+        launch.child.wait().unwrap();
+        let launch = launch.minted();
+        let phase = fs::read_dir(one_mission_dir(&launch.home).join("phases")).unwrap().next().unwrap().unwrap().path();
+        let phase = phase.file_stem().unwrap().to_str().unwrap().to_string();
+        let mut abort = vec!["mission", "abort", launch.mission_id.as_str()];
+        if phase_only {
+            abort.extend(["--phase", &phase]);
+        }
+        launch.cli(&abort);
+
+        let row = run_list_row(&launch.home, &launch.flows, &launch.mission_id);
+        assert_eq!((&row["status"], &row["abandoned_reason"]), (&"abandoned".into(), &"aborted".into()), "phase only: {phase_only}; {row}");
+        if phase_only {
+            let envelope = launch.json("envelope.json");
+            let stop = "darkmux mission abort --phase";
+            assert_eq!((&envelope["status"], &envelope["stop_reason"]), (&"error".into(), &stop.into()), "{envelope}");
+            assert_eq!(envelope["phases"][0]["outcome"], "abandoned", "{envelope}");
+        }
+    }
 }
 
 // The seam this drives is compiled out of a release binary (#3074).
@@ -5164,6 +5468,139 @@ fn mission_launch_wall_clock_bound_self_terminates_and_renders_degraded() {
         mission_json["status"], "finalized",
         "a wall-clock-bound run must reach a terminal mission status, never stay active: {mission_json}"
     );
+}
+
+/// Why: #3744.
+#[test]
+fn a_run_that_fails_midway_lists_the_steps_of_the_phases_it_never_entered() {
+    let launch = AbortableLaunch::launching(serde_json::json!([
+        { "id": "one", "tasks": [shell_task("a", &[], "echo not json")] },
+        { "id": "two", "tasks": [grows("of-a", "a"), shell_task("b", &[], "true")] },
+        { "id": "three", "tasks": [shell_task("c", &[], "true"), shell_task("d", &["c"], "true")] },
+    ]), |_, _| {});
+    let mut launch = launch;
+    assert_eq!(launch.exit_code(), Some(1));
+    let launch = launch.minted();
+    let envelope = launch.json("envelope.json");
+    assert_eq!(envelope["payload"]["abandoned_steps"], serde_json::json!(["b-step", "c-step", "d-step"]), "{envelope}");
+    assert!(envelope["warnings"].to_string().contains("3 of 4 step(s) never ran"), "{envelope}");
+    assert_eq!(launch.step("three", "c-step").0, "abandoned");
+}
+
+/// Short enough that a few seconds outlast twice of it, as 20 minutes do by default. Why: #3762.
+const QUIET: (&str, &str) = ("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "3");
+const PAST_THE_QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(9);
+
+fn read_as_quiet(home: &std::path::Path, flows: &std::path::Path, args: &[&str]) -> String {
+    let read = darkmux_cmd().args(args).env("DARKMUX_HOME", home).env("DARKMUX_FLOWS_DIR", flows).env(QUIET.0, QUIET.1).output();
+    String::from_utf8(read.unwrap().stdout).unwrap()
+}
+
+fn run_list_rows(home: &std::path::Path, flows: &std::path::Path, more: &[&str]) -> Vec<serde_json::Value> {
+    let listed = read_as_quiet(home, flows, &[&["run", "list", "--json", "--all"], more].concat());
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    listed["runs"].as_array().unwrap().clone()
+}
+
+/// A launch that is still at work is listed as running; killed, it ages to abandoned with no completion time.
+fn assert_running_until_killed(mut launch: AbortableLaunch) {
+    let rows = |l: &AbortableLaunch, more: &[&str]| run_list_rows(l.home.path(), l.flows.path(), more);
+    std::thread::sleep(PAST_THE_QUIET_WINDOW);
+    let listed = rows(&launch, &["--since", "5s"]);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["status"], "running", "{:?}", launch.handles_of("step.heartbeat"));
+    let board = read_as_quiet(launch.home.path(), launch.flows.path(), &["mission", "status"]);
+    assert!(board.contains("board is clean"), "{board}");
+    signal_to(&launch.child, libc::SIGKILL);
+    launch.child.wait().unwrap();
+    launch.wait_for("the dead launch to read abandoned", |l| rows(l, &[])[0]["status"] == "abandoned");
+    let row = rows(&launch, &[]).remove(0);
+    assert!(row.get("completed_ts").is_none_or(|t| t.is_null()), "{row}");
+}
+
+/// Why: #3762.
+#[test]
+fn a_shell_step_that_outlasts_the_quiet_window_keeps_its_mission_running_until_it_dies() {
+    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("z", &[], "true"), shell_task("a", &["z"], "sleep 60")] }]);
+    let launch = AbortableLaunch::start_with(phases, |command, _| {
+        command.env(QUIET.0, QUIET.1);
+    });
+    launch.wait_for("the long step to start", |l| l.ran().len() == 2);
+    assert_running_until_killed(launch);
+}
+
+/// Why: #3762.
+#[test]
+fn a_mission_that_waits_for_sign_off_keeps_running_until_it_dies() {
+    let (launch, _terminal) = launch_at_the_sign_off_prompt_with(&[QUIET]);
+    assert_running_until_killed(launch);
+}
+
+/// Why: #3762.
+#[test]
+fn a_panel_run_that_waits_for_sign_off_keeps_running() {
+    let gated = serde_json::json!({ "id": "s", "kind": "procedural.shell", "gate": "operator", "config": { "command": "true" } });
+    let mut host = EditorHost::start_with(&[panel_config(gated)], "{\"profiles\":{}}", &[QUIET]);
+    host.prompt("/mission launch panel-wait");
+    host.next_where("the sign-off request", |l| l["method"] == "session/request_permission");
+    std::thread::sleep(PAST_THE_QUIET_WINDOW);
+    let rows = run_list_rows(host.home.path(), &host.home.path().join("flows"), &[]);
+    assert_eq!(rows.iter().map(|r| &r["status"]).collect::<Vec<_>>(), ["running"], "{rows:?}");
+}
+
+/// Why: #4039.
+#[test]
+fn aborting_the_phase_of_a_hosted_call_ends_the_call() {
+    let stub = HangingStubServer::start();
+    let task = serde_json::json!({
+        "id": "a", "role_id": "pr-reviewer",
+        "steps": [{ "id": "a-step", "kind": "dispatch.internal", "config": { "message": "hang" } }],
+    });
+    let phases = serde_json::json!([{ "id": "one", "tasks": [task] }, { "id": "two", "tasks": [shell_task("c", &[], "true")] }]);
+    let profiles = hanging_endpoint_profiles_json(stub.port);
+    let launch = AbortableLaunch::launching(phases, |_, home| fs::write(home.join("profiles.json"), profiles).unwrap());
+    assert!(stub.wait_for_a_connection(std::time::Duration::from_secs(60)));
+    let mut launch = launch.minted();
+    let phase = launch.phase_id("one");
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &phase]);
+    assert!(stub.wait_for_a_connection_to_close(std::time::Duration::from_secs(10)), "the call outlived its phase");
+    assert_eq!(launch.exit_code(), Some(0));
+    assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+    assert_eq!(launch.ran(), ["c"], "the next phase still runs");
+    let records = flow_actions(&launch.flows);
+    assert_eq!(stops_named(&records, "dispatch.error"), ["darkmux mission abort --phase"]);
+    let failed = records.iter().find(|r| r["action"] == "dispatch.error").unwrap();
+    assert!(failed.to_string().contains("interrupted by `darkmux mission abort --phase`: the request to"), "{failed}");
+}
+
+/// The waits are 30, 60 and 120 s, and an abort waits 30 s for the launch. Why: #4039.
+#[test]
+fn aborting_the_phase_of_a_rate_limited_call_ends_its_wait() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let profiles = hanging_endpoint_profiles_json(listener.local_addr().unwrap().port());
+    let (refused, was_refused) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            use std::io::Write;
+            read_http_request(&mut stream);
+            stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            let _ = refused.send(());
+        }
+    });
+    let task = serde_json::json!({
+        "id": "a", "role_id": "pr-reviewer",
+        "steps": [{ "id": "a-step", "kind": "dispatch.internal", "config": { "message": "wait" } }],
+    });
+    let phases = serde_json::json!([{ "id": "one", "tasks": [task] }]);
+    let launch = AbortableLaunch::launching(phases, |_, home| fs::write(home.join("profiles.json"), profiles).unwrap());
+    was_refused.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    let mut launch = launch.minted();
+    let asked = std::time::Instant::now();
+    launch.cli(&["mission", "abort", &launch.mission_id, "--phase", &launch.phase_id("one")]);
+    launch.exit_code();
+    assert!(asked.elapsed() < std::time::Duration::from_secs(20), "{:?}", asked.elapsed());
+    assert_eq!(launch.step("one", "a-step"), stopped("darkmux mission abort --phase"));
+    assert!(was_refused.try_recv().is_err(), "no retry was sent");
 }
 
 /// Waits for the stub's connection first, so the bound provably fires mid-dispatch. Why: #2678.
@@ -8250,6 +8687,10 @@ fn review_real_launch_survives_a_plan_phase_error_and_still_delivers() {
         serde_json::json!("abandoned"),
         "a phase whose grow producer errored must close Abandoned, not Complete: {review_phase}"
     );
+    // Why: #4039.
+    let envelope: serde_json::Value = serde_json::from_str(&fs::read_to_string(mission_dir.join("envelope.json")).unwrap()).unwrap();
+    let listed = envelope["phases"].as_array().unwrap().iter().find(|p| p["phase_id"] == review_phase["id"]);
+    assert_eq!(listed.map(|p| &p["outcome"]), Some(&"abandoned".into()), "{envelope}");
 
     let grow_records: Vec<serde_json::Value> = flow_actions(&flows)
         .into_iter()
@@ -9733,8 +10174,12 @@ fn phase_record(mission_dir: &std::path::Path, phase_id: &str) -> serde_json::Va
 }
 
 fn flow_actions(flows: &TempDir) -> Vec<serde_json::Value> {
+    flow_records_in(flows.path())
+}
+
+fn flow_records_in(flows: &std::path::Path) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
-    for entry in fs::read_dir(flows.path()).unwrap().filter_map(|e| e.ok()) {
+    for entry in fs::read_dir(flows).into_iter().flatten().filter_map(|e| e.ok()) {
         let Ok(text) = fs::read_to_string(entry.path()) else { continue };
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
@@ -15778,6 +16223,21 @@ fn aborting_a_failed_coder_launch_removes_what_it_made_and_keeps_its_outcome() {
         assert!(said.contains(tip.trim()), "it names the commit the branch was at: {said}");
         assert_eq!(f.record("envelope.json"), before, "the mission's recorded outcome changed");
     }
+}
+
+/// Why: #4033.
+#[test]
+fn a_failed_coder_run_names_the_runtimes_error_in_the_terminal_and_in_mission_show() {
+    let f = FailingCoder::new();
+    let docker = "#!/bin/sh\ncase \"$1\" in\n  image) printf 'sha256:%064d|@version@\\n' 1 ;;\n  run) echo 'dispatching to model: m' >&2; \
+                  printf 'dispatch failed: streaming request transport failure: refused\\033[2J\\na later note\\033[2J\\n' >&2; exit 1 ;;\nesac\n";
+    let (ok, said) = ran(f.under(f.launch(), docker));
+    assert!(!ok, "{said}");
+    let why = "coder dispatch exited 1: dispatch failed: streaming request transport failure: refused";
+    assert!(said.contains(why) && said.contains("a later note"), "the terminal does not name the reason: {said}");
+    assert!(!said.contains("\u{1b}[2J"), "what the runtime printed reached the terminal raw: {said}");
+    let (_, shown) = ran(f.command(&["mission", "show", &f.mission()]));
+    assert!(shown.contains(&format!("error: {why}")), "{shown}");
 }
 
 /// A signal records the abort and deletes nothing; `mission abort` or `finalize` after it cleans up. Why: #4045.

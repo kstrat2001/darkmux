@@ -258,6 +258,11 @@ fn poll_child(child: &mut std::process::Child, pid: u32, timeout: Duration, drai
     let started = Instant::now();
     loop {
         match child.try_wait() {
+            // The launcher's own reaper can kill the child before this loop reads the stop. Why: #3744.
+            Ok(Some(status)) if status.code().is_none() && crate::step_stop::is_stopped() => {
+                sweep_group(pid);
+                return (Bounded::Interrupted, OutputCut::default());
+            }
             Ok(Some(status)) => return finish(status, pid, drains),
             Ok(None) => {}
             // Unwaitable (already reaped by something else): treat it as finished rather than spinning forever.
@@ -359,6 +364,25 @@ mod tests {
         let out = run_bounded(Command::new("/nonexistent/darkmux-3074"), Duration::from_secs(5));
         darkmux_types::interrupt::reset_for_test();
         assert!(matches!(out, Bounded::Interrupted), "got {out:?}");
+    }
+
+    /// Why: #3744.
+    #[test]
+    fn a_command_killed_while_the_run_stops_was_interrupted_and_one_that_exits_did_finish() {
+        darkmux_types::run_in_own_process!();
+        let ended = |command: &str| {
+            let mut cmd = sh(command);
+            pipe_into_own_group(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            let (out, err, eof) = spawn_drains(&mut child, OUTPUT_CAP_BYTES);
+            child.wait().unwrap();
+            let pid = child.id();
+            poll_child(&mut child, pid, Duration::from_secs(60), &Drains { out, err, eof }).0
+        };
+        assert!(matches!(ended("kill -9 $$"), Bounded::Finished { code: None, .. }), "its own doing");
+        darkmux_types::interrupt::raise_for_test();
+        assert!(matches!(ended("kill -9 $$"), Bounded::Interrupted));
+        assert!(matches!(ended("exit 3"), Bounded::Finished { code: Some(3), .. }));
     }
 
     /// Why: #3763.

@@ -73,10 +73,10 @@ fn withhold_addresses(rows: &mut [Run], report: Option<&mut UsageReport>) {
     }
 }
 
-/// Why: #2902.
+/// A running row always passes, however long ago it wrote a record. Why: #2902, #3762.
 fn filter_since(rows: Vec<Run>, since: Option<u64>) -> Vec<Run> {
     match since {
-        Some(bound) => rows.into_iter().filter(|r| run_activity(r) >= bound).collect(),
+        Some(bound) => rows.into_iter().filter(|r| r.status == RunStatus::Running || run_activity(r) >= bound).collect(),
         None => rows,
     }
 }
@@ -1370,6 +1370,14 @@ mod tests {
     }
 
     /// Why: #2902.
+    /// A run can wait for a sign-off for days and is still running. Why: #3762.
+    #[test]
+    fn filter_since_keeps_every_running_row() {
+        let rows = vec![mk_run("waits", RunKind::Mission, RunStatus::Running, 10), mk_run("ended", RunKind::Mission, RunStatus::Complete, 10)];
+        let kept: Vec<String> = filter_since(rows, Some(1_000)).into_iter().map(|r| r.id).collect();
+        assert_eq!(kept, ["waits"]);
+    }
+
     #[test]
     fn filter_since_keeps_rows_active_at_or_after_the_bound() {
         let rows = vec![

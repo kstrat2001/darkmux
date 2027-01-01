@@ -160,25 +160,35 @@ pub(crate) fn is_canceled() -> bool {
     CALL.with_borrow(|c| c.as_ref().is_some_and(|dropped| dropped.load(Ordering::SeqCst)))
 }
 
-/// `interrupt::sleep`, which a canceled call also ends.
+/// `interrupt::sleep`, which also ends once its call is unwanted.
 pub(crate) fn sleep(span: Duration) {
-    if CALL.with_borrow(Option::is_none) {
+    if is_always_wanted() {
         interrupt::sleep(span);
         return;
     }
     let until = Instant::now() + span;
-    while !is_canceled() && !interrupt::is_set() && Instant::now() < until {
+    while !is_stopped_lately() && Instant::now() < until {
         std::thread::sleep(CANCEL_POLL);
     }
 }
 
-/// Ends `child` once its call is canceled; the caller then reaps it as usual.
-pub(crate) fn kill_if_canceled(child: &mut std::process::Child) {
-    if CALL.with_borrow(Option::is_none) {
+/// No caller can cancel it, and it works for no step that can be aborted.
+fn is_always_wanted() -> bool {
+    CALL.with_borrow(Option::is_none) && SCOPE.with_borrow(Option::is_none)
+}
+
+/// The caller canceled it, or the step it works for was aborted. An interrupt is the reap watchdog's. Why: #3923, #4039.
+pub(crate) fn is_unwanted_lately() -> bool {
+    is_canceled() || SCOPE.with_borrow_mut(|s| s.as_mut().is_some_and(Scope::abort_lately))
+}
+
+/// Ends `child` once its call is unwanted; the caller then reaps it as usual.
+pub(crate) fn kill_if_unwanted(child: &mut std::process::Child) {
+    if is_always_wanted() {
         return;
     }
     while matches!(child.try_wait(), Ok(None)) {
-        if is_canceled() {
+        if is_unwanted_lately() {
             let _ = child.kill();
             return;
         }
@@ -220,7 +230,7 @@ pub fn is_stopped() -> bool {
 }
 
 pub(crate) fn is_stopped_lately() -> bool {
-    interrupt::is_set() || is_canceled() || SCOPE.with_borrow_mut(|s| s.as_mut().is_some_and(Scope::abort_lately))
+    interrupt::is_set() || is_unwanted_lately()
 }
 
 pub fn interrupted_by() -> String {

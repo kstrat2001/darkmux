@@ -328,6 +328,40 @@ pub(crate) fn tail_excerpt(content: &str, max: usize) -> String {
     format!("[… stderr truncated, showing last {max} of {n} chars]\n{tail}")
 }
 
+/// What the runtime prints for a loop that errored.
+const RUNTIME_ERROR_PREFIX: &str = "dispatch failed: ";
+
+const FAILURE_LINE_MAX: usize = 400;
+
+impl DispatchResult {
+    /// The one line of a failed dispatch's output that says why. Why: #4033.
+    pub fn failure_line(&self) -> Option<String> {
+        failure_line(&self.stdout, &self.stderr)
+    }
+}
+
+/// The watchdog's marker, the runtime's last error, the stop its envelope names, or else the last line.
+fn failure_line(stdout: &str, stderr: &str) -> Option<String> {
+    let starting = |prefix: &str| stderr.lines().rev().find(|l| l.starts_with(prefix)).map(str::to_string);
+    starting(crate::dispatch_internal::INACTIVITY_TIMEOUT_MARKER)
+        .or_else(|| starting(RUNTIME_ERROR_PREFIX))
+        .or_else(|| stopped_by_the_runtime(stdout))
+        .or_else(|| stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(str::to_string))
+        .map(|line| cut_line(&line))
+}
+
+fn stopped_by_the_runtime(stdout: &str) -> Option<String> {
+    let result = serde_json::from_str::<darkmux_trajectory::RuntimeEnvelope>(stdout.trim()).ok()?.result?;
+    (result != "error").then(|| format!("stopped by the runtime: {result}"))
+}
+
+fn cut_line(line: &str) -> String {
+    match line.char_indices().nth(FAILURE_LINE_MAX) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
 /// Local only: routing lives in `fleet::dispatch_routed` (#463), which user-facing callers go through.
 pub fn dispatch(opts: DispatchOpts) -> Result<DispatchResult> {
     crate::dispatch_internal::dispatch(opts)
@@ -590,6 +624,22 @@ mod tests {
         assert_eq!(tail_excerpt("abcde", 5), "abcde"); // n == max → no truncation
     }
 
+
+    /// Why: #4033.
+    #[test]
+    fn a_failed_dispatch_names_one_line_of_what_it_printed() {
+        let line = |stdout: &str, stderr: &str| failure_line(stdout, stderr);
+        let marker = crate::dispatch_internal::INACTIVITY_TIMEOUT_MARKER;
+        let timed_out = format!("{marker} in 600s\ndispatching to model: m\n");
+        assert_eq!(line("", &timed_out), Some(format!("{marker} in 600s")));
+        let errored = "dispatch failed: first\nnote\ndispatch failed: HTTP 500\n{\"body\":1}\n";
+        assert_eq!(line(r#"{"result":"error"}"#, errored).as_deref(), Some("dispatch failed: HTTP 500"));
+        let escalated = r#"{"result":"compaction_limit_reached"}"#;
+        assert_eq!(line(escalated, "a note\n").as_deref(), Some("stopped by the runtime: compaction_limit_reached"));
+        assert_eq!(line(r#"{"result":"error"}"#, "one\n  two \n\n").as_deref(), Some("two"));
+        assert_eq!(line("not json", "\n"), None);
+        assert_eq!(line("", &"é".repeat(5000)).unwrap().chars().count(), FAILURE_LINE_MAX + 1, "cut, with an ellipsis");
+    }
 
     #[test]
     fn apply_utility_model_sets_compactor_when_unset() {

@@ -449,6 +449,29 @@ fn a_provider_error_fails_the_run_and_the_batch_goes_on() {
     assert_eq!(lifecycle::read(&o.run_dir).unwrap().status, lifecycle::LifecycleStatus::Error);
 }
 
+/// Why: #3777.
+#[test]
+#[serial_test::serial]
+fn a_sandbox_that_cannot_be_prepared_fails_the_run_with_its_cause_and_the_batch_goes_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::scripted(&["wp"]);
+    script(Script { ok: true, ..Default::default() });
+    let src = lab.source_sandbox("wp");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("locked.txt"), "x").unwrap();
+    fs::set_permissions(src.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+    let out = lab.run("wp", 2).unwrap();
+    assert_eq!(out.len(), 2, "both runs are attempted");
+    for o in &out {
+        let rec = lifecycle::read(&o.run_dir).unwrap();
+        assert_eq!(rec.status, lifecycle::LifecycleStatus::Error);
+        let error = rec.error.unwrap();
+        assert!(error.contains("cow-cloning source sandbox"), "{error}");
+        assert_eq!(o.provider_error.as_deref(), Some(error.as_str()));
+    }
+    assert_eq!(exit_code(&out), 1);
+}
+
 /// Why: #2462.
 #[test]
 #[serial_test::serial]
@@ -962,7 +985,7 @@ fn a_batch_on_a_linked_source_copies_it_and_a_dead_link_stops_before_the_provide
 
     drop(project);
     script(Script { ok: true, ..Default::default() });
-    let err = format!("{:#}", lab.run("wlink", 1).unwrap_err());
+    let err = lab.run("wlink", 1).unwrap().remove(0).provider_error.unwrap();
     assert!(err.contains("is a symlink"), "{err}");
     assert_eq!(SCRIPT_CALLS.load(std::sync::atomic::Ordering::SeqCst), 0, "the provider ran");
 }

@@ -16,6 +16,7 @@ use crate::phase_teardown::{
 use darkmux_types::session_id::{RunId, SessionId};
 use darkmux_flow::payload::{MissionRunTerminalPayload, StepResultPayload};
 use darkmux_types::style;
+use darkmux_types::user_files::{escape_text, escape_text_keeping_lines};
 
 /// Mission-level events outside the step graph: the whole-mission teardown. Best-effort. Why: #1463.
 fn emit_run_record(
@@ -441,10 +442,12 @@ impl StepKind for MissionCoderStepKind {
 
         if result.exit_code != 0 {
             let exit_code = result.exit_code;
+            let why = coder_failure(&result);
+            eprintln!("{}", escape_text_keeping_lines(result.stderr.trim_end()));
             eprintln!(
                 "{}",
                 style::error(&format!(
-                    "✗ coder dispatch exited {exit_code}: see stderr above. The worktree is left \
+                    "✗ {why}\nThe worktree is left \
                      at {} for inspection. Re-launching `darkmux mission launch coder-phase` \
                      into it will refuse until you tear it down: \
                      `darkmux mission abort {} --phase {}`. That keeps the worktree if it holds \
@@ -469,7 +472,7 @@ impl StepKind for MissionCoderStepKind {
                 failed_verifiers: Vec::new(),
                 tokens_total: tokens.total,
             });
-            anyhow::bail!("coder dispatch exited {exit_code}");
+            anyhow::bail!("{why}");
         }
 
         println!("{}", style::success("✓ coder dispatch complete"));
@@ -805,7 +808,26 @@ fn finalize_mission_if_complete(mission_id: &str) {
     };
     let mut envelope = MissionEnvelope::new(mission_id, status, &[]);
     envelope.phases = outcomes;
+    if only_a_phase_abort_ended_it(&envelope) {
+        let stop = crew::step_stop::PHASE_ABORT;
+        envelope.status = MissionOutcomeStatus::Error;
+        envelope.reason = Some(format!("the operator aborted the phase (`{stop}`)"));
+        envelope.stop_reason = Some(stop.to_string());
+    }
     crew::envelope::finalize_mission(&envelope);
+}
+
+/// No phase went on, an abort cut a step, and no step failed by itself. Why: #4039.
+fn only_a_phase_abort_ended_it(envelope: &crew::envelope::MissionEnvelope) -> bool {
+    use crew::types::NodeStatus;
+    let steps: Vec<crew::types::Step> = envelope
+        .phases
+        .iter()
+        .flat_map(|p| crew::lifecycle::load_steps_for_phase(&envelope.mission_id, &p.phase_id).unwrap_or_default())
+        .collect();
+    envelope.phases.iter().all(|p| p.outcome == crew::envelope::PhaseOutcomeKind::Abandoned)
+        && steps.iter().any(|s| s.stop_reason.as_deref() == Some(crew::step_stop::PHASE_ABORT))
+        && steps.iter().all(|s| s.status != NodeStatus::Error)
 }
 
 /// A launch that still runs closes its own mission, and its envelope says how. Why: #3763.
@@ -2248,6 +2270,12 @@ pub(crate) fn checked_out_branch(root: &Path, admin: &Path) -> Option<String> {
     let full = format!("refs/heads/{name}");
     let real = HostGit::trusted(root).output(&["rev-parse", "--verify", "--quiet", &full]).ok()?.status.success();
     real.then(|| name.to_string())
+}
+
+/// The step's recorded cause, and what the terminal says. Why: #4033.
+fn coder_failure(result: &crew::dispatch::DispatchResult) -> String {
+    let line = result.failure_line().map(|l| format!(": {}", escape_text(&l))).unwrap_or_default();
+    format!("coder dispatch exited {}{line}", result.exit_code)
 }
 
 /// Never re-read from the out-dir, which the model can write to. Why: #3923.
