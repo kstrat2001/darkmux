@@ -325,22 +325,31 @@ fn run_local_waves<T: Send + 'static>(
         }
         // (#2772) Read residents after the load, when `parallel` is first known; a failed read caps at 1.
         let residents = host.list_resident().unwrap_or_default();
-        // (#2772) Same-identifier jobs share one resident instance and its cap; different identifiers
-        // run on their own threads.
-        let mut by_identifier: HashMap<String, Vec<(usize, DispatchJob<T>)>> = HashMap::new();
-        for placement in wave {
-            let Some(pair) = by_seat.remove(&placement.seat) else { continue };
-            by_identifier.entry(placement.identifier.clone()).or_default().push(pair);
-        }
-        std::thread::scope(|wave_scope| {
-            for (identifier, id_jobs) in by_identifier {
-                let cap = local_seat_cap(&residents, &identifier);
-                spawn_scoped_named(wave_scope, move || {
-                    run_capped_batches(id_jobs, cap, out);
-                });
-            }
-        });
+        run_loaded_wave(wave, &mut by_seat, &residents, out);
     }
+}
+
+/// (#2772) Same-identifier jobs share one resident instance and its cap; different identifiers
+/// run on their own threads.
+fn run_loaded_wave<T: Send + 'static>(
+    wave: &[Placement],
+    by_seat: &mut HashMap<String, (usize, DispatchJob<T>)>,
+    residents: &[darkmux_gestalt::ResidentFact],
+    out: &TrackOut<'_, T>,
+) {
+    let mut by_identifier: HashMap<String, Vec<(usize, DispatchJob<T>)>> = HashMap::new();
+    for placement in wave {
+        let Some(pair) = by_seat.remove(&placement.seat) else { continue };
+        by_identifier.entry(placement.identifier.clone()).or_default().push(pair);
+    }
+    std::thread::scope(|wave_scope| {
+        for (identifier, id_jobs) in by_identifier {
+            let cap = local_seat_cap(residents, &identifier);
+            spawn_scoped_named(wave_scope, move || {
+                run_capped_batches(id_jobs, cap, out);
+            });
+        }
+    });
 }
 
 /// The wave without the jobs an abort already ended, whose models no one else may want. Why: #4039.

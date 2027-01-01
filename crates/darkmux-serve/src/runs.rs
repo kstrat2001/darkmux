@@ -6670,7 +6670,7 @@ mod tests {
             build_runs(flows.path(), None, &fleet).into_iter().map(|r| (r.id, r.status)).collect()
         };
         assert_eq!(listed(vec![route.clone()]), [], "a route is a decision, not a run");
-        assert!(mission_owner_machine(flows.path(), &vec![route.clone()], "dispatch-coder-1").is_none());
+        assert!(mission_owner_machine(flows.path(), vec![route.clone()], "dispatch-coder-1").is_none());
         let done = vec![route.clone(), ran("dispatch.start"), ran("dispatch.complete")];
         assert_eq!(listed(done), [(relay.clone(), RunStatus::Complete)]);
         for own in [[route.clone(), peer_record("dispatch.start", &darkmux_flow::ts_utc_now())], [peer_record("dispatch.start", &darkmux_flow::ts_utc_now()), route.clone()]] {

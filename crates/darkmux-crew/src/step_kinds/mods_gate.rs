@@ -89,14 +89,8 @@ impl StepKind for ModsGateStepKind {
             if m.gate.is_some() || m.gate_skipped_reason.is_some() {
                 continue;
             }
-            let (outcome, skip_reason) = match test_command {
-                None => (None, no_command_reason.clone()),
-                Some(cmd) => gate_one_mod(m, cmd, workdir, &placement, kind),
-            };
-            // A recorded skip is never gated again, so a gate a stop cut records nothing. Why: #3744.
-            if outcome.is_none() {
-                crate::step_stop::bail_if_stopped(&format!("step `{}`: mod `{}` was not gated", step.id, m.key))?;
-            }
+            let gated = test_command.map(|cmd| gate_one_mod(m, cmd, workdir, &placement, kind));
+            let (outcome, skip_reason) = unless_cut_by_a_stop(step, m, gated.unwrap_or_else(|| (None, no_command_reason.clone())))?;
             let res = mods::record_gate_with_source_root(&root, &m.key, outcome, skip_reason.as_deref(), resolved_source.as_deref(), tree_seen.as_deref())
                 .with_context(|| format!("step `{}`: recording the gate for mod `{}`", step.id, m.key))?;
             if res == mods::Materialized::Created {
@@ -114,6 +108,16 @@ impl StepKind for ModsGateStepKind {
     }
 }
 
+type Gated = (Option<GateOutcome>, Option<String>);
+
+/// A recorded skip is never gated again, so a gate a stop cut records nothing. Why: #3744.
+fn unless_cut_by_a_stop(step: &Step, m: &ModRecord, gated: Gated) -> Result<Gated> {
+    if gated.0.is_none() {
+        crate::step_stop::bail_if_stopped(&format!("step `{}`: mod `{}` was not gated", step.id, m.key))?;
+    }
+    Ok(gated)
+}
+
 /// Gate one mod: apply its kit in a scratch copy of its checkout, then run `command` there. Exactly one of the pair is
 /// set: a real outcome, or an infra skip reason.
 fn gate_one_mod(
@@ -122,7 +126,7 @@ fn gate_one_mod(
     workdir: Option<&str>,
     placement: &Result<GatePlacement, String>,
     kind: Option<darkmux_sandbox::BackendKind>,
-) -> (Option<GateOutcome>, Option<String>) {
+) -> Gated {
     let placement = match placement {
         Ok(p) => p,
         Err(refused) => return (None, Some(refused.clone())),
