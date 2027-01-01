@@ -153,6 +153,7 @@ fn run_mock_dispatch(
     let session_id = session.wire();
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.
@@ -388,6 +389,7 @@ fn real_container_dispatch_ends_alone_on_a_phase_stop_and_refuses_a_live_resume(
     let session_id = session.wire();
     let opts = |session: darkmux_types::session_id::SessionId, resume: Option<PathBuf>, host_out: Option<PathBuf>| DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         allow_utility_model: false,
@@ -737,6 +739,7 @@ fn run_mock_dispatch_with_timeout_override(
     let session_id = session.wire();
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.

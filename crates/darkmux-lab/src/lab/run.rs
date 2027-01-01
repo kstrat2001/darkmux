@@ -664,7 +664,18 @@ fn materialize_sandbox(source: &Path, per_run: &Path, eval_dir: Option<&str>, qu
         return Ok(None);
     };
     clone_source(&source, per_run, eval_dir)?;
-    Ok(baseline_hash(per_run, quiet))
+    // Before the manifest loses the eval's paths: the hash is of the fixture's own files, as `lab submit` checks them.
+    let hash = baseline_hash(per_run, quiet);
+    eval_dir.map_or(Ok(()), |dir| hide_eval(per_run, dir))?;
+    Ok(hash)
+}
+
+/// The model's copy of `.fixture.json` does not say where the grader is. Why: #3312.
+fn hide_eval(per_run: &Path, eval_dir: &str) -> Result<()> {
+    let at = per_run.join(".fixture.json");
+    let shown = fs::read(&at).ok().and_then(|raw| crate::lab::fixture::without_eval(&raw, eval_dir));
+    // Removed first: a linked manifest would be written through to the fixture's own.
+    shown.map_or(Ok(()), |text| fs::remove_file(&at).and_then(|()| fs::write(&at, text))).with_context(|| format!("writing {}", at.display()))
 }
 
 fn clone_source(source: &Path, per_run: &Path, eval_dir: Option<&str>) -> Result<()> {
@@ -1803,7 +1814,12 @@ mod tests {
         register_all(tmp.path(), &[("eval-fx", &eval)]);
         let per_run = tmp.path().join("run/sandbox");
         std::fs::create_dir_all(tmp.path().join("run")).unwrap();
-        materialize_sandbox(&eval, &per_run, Prune::Unbound.eval_dir(&eval).as_deref(), true).unwrap();
+        let baseline = materialize_sandbox(&eval, &per_run, Prune::Unbound.eval_dir(&eval).as_deref(), true).unwrap();
+        // Why: #3312.
+        let own = fs::read_to_string(eval.join(".fixture.json")).unwrap();
+        let shown = fs::read_to_string(per_run.join(".fixture.json")).unwrap();
+        assert!(own.contains("eval_dir") && !shown.contains("eval"), "the model's copy names the eval's folder: {shown}");
+        assert_eq!(baseline.as_deref(), Some(crate::lab::sandbox_hash::hash_fixture_dir(&eval).unwrap().as_str()), "the hash is of the fixture's own files");
         assert!(per_run.join("src/a.js").is_file());
         assert!(!per_run.join("eval").exists(), "the grader's folder reached the model's sandbox");
 
@@ -1818,6 +1834,20 @@ mod tests {
         assert_eq!(written["fixture"]["workload_path"], "eval/workloads/pg.json");
         assert_eq!(written["fixture"]["workload_sha256"], crate::lab::submit::sha256::hex(&doc));
         assert_eq!(written["fixture"]["baseline_hash"], "h");
+    }
+
+    /// Why: #3312.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_manifest_is_never_written_through() {
+        let tmp = TempDir::new().unwrap();
+        let (own, per_run) = (tmp.path().join("own.json"), tmp.path().join("sandbox"));
+        fs::create_dir(&per_run).unwrap();
+        fs::write(&own, r#"{"name": "x", "eval_dir": "eval"}"#).unwrap();
+        std::os::unix::fs::symlink(&own, per_run.join(".fixture.json")).unwrap();
+        hide_eval(&per_run, "eval").unwrap();
+        assert!(fs::read_to_string(&own).unwrap().contains("eval_dir"), "the fixture's own manifest was rewritten");
+        assert!(!fs::read_to_string(per_run.join(".fixture.json")).unwrap().contains("eval"));
     }
 
     /// Why: #3361.

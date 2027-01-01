@@ -234,6 +234,10 @@ impl Platform for LinuxPlatform {
         crate::unix_process_group(pid)
     }
 
+    fn child_processes(&self, pid: u32) -> Option<Vec<u32>> {
+        proc_table().map(|table| crate::children_in(pid, &table))
+    }
+
     fn in_sandbox_of(&self, pid: u32, leaders: &[u32]) -> Option<bool> {
         proc_table().map(|table| crate::in_sandbox_of_table(pid, leaders, &table))
     }

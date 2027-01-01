@@ -971,6 +971,107 @@ fn a_command_over_the_memory_limit_fails_alone_in_a_seatbelt_dispatch() {
     assert!(results.len() == 2 && results[1].contains("still here") && !results[1].contains("memory limit"), "said once: {results:?}");
 }
 
+/// Reads what it is shown, then tries the endpoint by its own name, another machine, a name, and a server of its own.
+fn look_around(n: usize, _: &str) -> Reply {
+    let probe = "cat .fixture.json; \
+        /usr/bin/perl -MSocket -e 'socket(S, PF_INET, SOCK_STREAM, 0); print connect(S, sockaddr_in(443, inet_aton(\"192.0.2.1\"))) ? \"away ok\" : \"away: $!\", \"\\n\"'; \
+        /usr/bin/curl -sS -m 5 https://example.invalid/ 2>&1; \
+        (echo mine | /usr/bin/nc -l 127.0.0.1 39187 &) ; sleep 1; /usr/bin/nc -w 2 127.0.0.1 39187 </dev/null; \
+        relay=${DARKMUX_RUNTIME_ENDPOINT_RELAYS##*=}; /usr/bin/curl -sS -m 5 -H 'Host: other.example' \"http://127.0.0.1:${relay:-none}/\" 2>&1; echo \"relay $((relay > 0)): $?\"";
+    as_stream(if n == 0 { calls(json!([call("c1", "bash", json!({ "command": probe }))])) } else { answer("looked") })
+}
+
+/// An eval of its own in `at`, whose folder holds its workload and its role.
+fn write_an_eval(at: &Path) {
+    let builtin = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/builtin/roles");
+    for dir in ["eval/workloads", "eval/roles", "src"] {
+        std::fs::create_dir_all(at.join(dir)).unwrap();
+    }
+    for file in ["coder.json", "coder.md"] {
+        std::fs::copy(builtin.join(file), at.join("eval/roles").join(file)).unwrap();
+    }
+    std::fs::write(at.join("src/a.txt"), "a\n").unwrap();
+    let manifest = json!({ "name": "net-eval", "satisfies": "net-eval@1.0", "schema_version": "1.2", "eval_dir": "eval",
+        "required_files": ["src/a.txt", "eval/workloads/net-eval.json"] });
+    std::fs::write(at.join(".fixture.json"), manifest.to_string()).unwrap();
+    let workload = json!({ "workload": { "id": "net-eval", "provider": "coding-task", "role": "coder", "prompt": "Look around.",
+        "requires_fixture": "net-eval@1.0" } });
+    std::fs::write(at.join("eval/workloads/net-eval.json"), workload.to_string()).unwrap();
+}
+
+/// This machine by a name darkmux takes for another's: its own, or where that does not resolve, its loopback as IPv6
+/// writes it. Why: #3312.
+fn this_machine_as_another(port: u16) -> String {
+    let out = std::process::Command::new("/bin/hostname").output().unwrap();
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if std::net::TcpStream::connect((name.as_str(), port)).is_ok() { name } else { "[::ffff:127.0.0.1]".to_string() }
+}
+
+/// Its home, and what it printed.
+fn lab_run_of_an_eval(tmp: &Path, port: u16) -> (PathBuf, String) {
+    let (home, eval) = (tmp.join("home"), tmp.join("eval"));
+    std::fs::create_dir_all(&home).unwrap();
+    write_an_eval(&eval);
+    let registry = home.join("profiles.json");
+    let profiles = json!({ "profiles": { "p": { "models": [{ "id": "brain-model", "endpoint": "mock", "n_ctx": 32000 }] } },
+        "endpoints": { "mock": { "url": format!("http://{}:{port}/v1", this_machine_as_another(port)) } }, "default_profile": "p" });
+    std::fs::write(&registry, profiles.to_string()).unwrap();
+    let darkmux = |args: &[&str]| {
+        let mut cmd = Command::new(darkmux_exe());
+        darkmux_types::test_isolation::neutralize_state_vars(&mut cmd);
+        cmd.env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("DARKMUX_HOME", &home)
+            .env("DARKMUX_FLOWS_DIR", home.join("flows"))
+            .env("DARKMUX_SANDBOX", "seatbelt")
+            .env("DARKMUX_TURN_DELAY_MS", "0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env(darkmux_sandbox::seatbelt::STATE_DIR_ENV, home.join("seatbelt"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let registered = darkmux(&["lab", "fixture", "register", eval.to_str().unwrap()]);
+    assert!(registered.status.success(), "{}", String::from_utf8_lossy(&registered.stderr));
+    let ran = darkmux(&["lab", "run", "net-eval", "--profile", "p", "--profiles-file", registry.to_str().unwrap()]);
+    let said = format!("{}\n{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    (home, said)
+}
+
+/// Why: #3312. The whole run goes through the relay a hosted endpoint uses, which no command of the model's may.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn an_evals_run_reaches_its_model_endpoint_and_nothing_else_off_this_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock = Mock::start(look_around);
+    let (home, said) = lab_run_of_an_eval(tmp.path(), mock.port);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2, "the model was reached by its name through the relay: {said}");
+    let last: Value = serde_json::from_str(&requests[1].body).unwrap();
+    let saw = last["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap()["content"].to_string();
+    assert!(saw.contains("net-eval@1.0") && !saw.contains("eval_dir") && !saw.contains("workloads"), "{saw}");
+    assert!(saw.contains("away: Operation not permitted"), "{saw}");
+    assert!(saw.contains("Could not resolve host: example.invalid"), "{saw}");
+    assert!(saw.contains("mine"), "a server of the model's own still answers it: {saw}");
+    assert!(saw.contains("relay 1: 56") || saw.contains("relay 1: 52"), "the model's bash used the runtime's way out: {saw}");
+
+    let run = std::fs::read_dir(home.join("lab")).unwrap().flatten().map(|e| e.path()).find(|p| p.join("manifest.json").is_file()).unwrap();
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(run.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!((&manifest["isolation"]["network"], &manifest["isolation"]["sandbox"]), (&json!("model-endpoint"), &json!("seatbelt")), "{said}");
+}
+
+/// Why: #3312. The sandboxed runtime reads darkmux's reason, where it sees only a closed connection itself.
+#[test]
+#[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]
+fn an_evals_run_says_its_model_endpoint_is_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (_, said) = lab_run_of_an_eval(tmp.path(), port);
+    assert!(said.contains(&format!(":{port} cannot be reached: Connection refused")), "{said}");
+}
+
 /// Why: #3999, #3772. The runtime itself is over the limit, so nothing else can be stopped.
 #[test]
 #[ignore = "needs macOS sandbox-exec: cargo nextest run -p darkmux --test runtime_parity --run-ignored only"]

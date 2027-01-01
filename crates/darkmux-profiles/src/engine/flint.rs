@@ -353,6 +353,7 @@ impl Rec {
             served_name: SERVED_NAME.to_string(),
             argv,
             engine_version: format!("rec {version}"),
+            model_dir: Some(dir),
         })
     }
 
@@ -587,6 +588,7 @@ mod tests {
         );
         assert!(!spec.argv.iter().any(|a| a.contains("api-key")), "loopback, no key");
         assert_eq!(spec.served_name, "flint");
+        assert_eq!(spec.model_dir, Some(data.join("models/fdc852")));
         assert_eq!((spec.engine.as_str(), spec.engine_version.as_str(), spec.port), ("flint", "rec 0.1.0", 8092));
         let no_ctx: darkmux_types::ProfileModel = serde_json::from_value(serde_json::json!({"id": "flint-int4"})).unwrap();
         assert!(rec.serve_spec("fl", 8092, &no_ctx, "0.1.0").is_err(), "n_ctx is the server's --context-limit");

@@ -137,6 +137,10 @@ impl Platform for OtherPlatform {
         None
     }
 
+    fn child_processes(&self, _pid: u32) -> Option<Vec<u32>> {
+        None
+    }
+
     fn in_sandbox_of(&self, _pid: u32, _leaders: &[u32]) -> Option<bool> {
         None
     }

@@ -393,6 +393,7 @@ impl StepKind for MissionCoderStepKind {
 
         let opts = crew::dispatch::DispatchOpts {
             declared_runtimes: Default::default(),
+            model_endpoint_only: false,
             workdir_git_writable: false,
             finding_sites: None,
             // Why: #2914.

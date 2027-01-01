@@ -241,6 +241,7 @@ darkmux lab submit &lt;run&gt; --dry-run            <span class="comment"># writ
     <p>A fixture that declares its test count (<code>baseline.test_count</code>) is held to more than a green suite: the run passes only if the sandbox changed, more tests <em>pass</em> than before, and the verify command is unaltered.</p>
 
     <h3>Where the tests run</h3>
+    <p>The model of an eval's own workload reaches its model endpoint and no other machine, so put every dependency the task needs in the fixture. Only Seatbelt (macOS) can hold that today: under Docker and Landlock the network stays open. Don't start a proxy or a tunnel on this Mac while an eval runs: the model's commands can reach a service that starts listening during the run, and could get out through it. The run's <code>manifest.json</code> says which it was, in <code>isolation.network</code> (<code>model-endpoint</code> or <code>open</code>).</p>
     <p>The verify command and the grader run tests the model wrote, so they run in the sandbox <code>runtime.sandbox</code> names, with only the run's own folder and no network. Under <code>docker</code> that is a container from the workload's <code>image</code>, or the darkmux runtime image when it names none.</p>
     <div class="callout warn">
       <strong>Running tests on your machine instead.</strong>

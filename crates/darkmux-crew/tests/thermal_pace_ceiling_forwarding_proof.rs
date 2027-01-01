@@ -122,6 +122,7 @@ fn captured_docker_argv_with(
 
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.

@@ -857,6 +857,7 @@ impl WorkloadProvider for ToolBenchProvider {
         let mut refused_artifacts: Vec<crate::providers::coding_task::RefusedArtifact> = Vec::new();
         let mut envelope_model: Option<String> = None;
         let mut builds = crate::lab::manifest::Builds::new();
+        let mut networks = std::collections::BTreeSet::new();
 
         for (ti, task) in tasks.iter().enumerate() {
             for trial in 0..trials_per_task {
@@ -882,6 +883,7 @@ impl WorkloadProvider for ToolBenchProvider {
                 )?;
 
                 crate::lab::runtimes::keep(&mut builds, &dispatched.runtimes);
+                networks.extend(dispatched.network_reached());
                 let trial_rel = format!("tasks/{}-t{trial}", task.id);
                 let trial_dir = run_dir.join(&trial_rel);
                 keep_trial_reply(&trial_dir, &dispatched.stdout, &dispatched.stderr)?;
@@ -946,6 +948,8 @@ impl WorkloadProvider for ToolBenchProvider {
 
         let isolation = crate::lab::manifest::RunIsolation {
             default_runtimes: crate::lab::runtimes::undeclared(&wl.runtimes, &builds, &Default::default()),
+            // `open` sorts last, and one open trial makes the run open.
+            network: networks.pop_last(),
             ..trials_isolation(loaded, sandbox.clone().map(|s| s.kind))
         };
         crate::providers::coding_task::announce_image_not_used(&isolation, sandbox.as_ref().ok().map(|s| s.kind));
@@ -1090,6 +1094,7 @@ fn dispatch_task(
     let lab_inputs = crate::providers::lab_inputs(loaded)?;
     let opts = DispatchOpts {
         declared_runtimes: loaded.manifest.workload.runtimes.clone(),
+        model_endpoint_only: loaded.eval_document.is_some(),
         workdir_git_writable: false,
         finding_sites: None,
         // The lab benchmarks candidate utility models. Why: #2914.
@@ -1865,6 +1870,7 @@ not json — tolerated
     /// The test build's own read is Docker; the preflight's here is Seatbelt. Why: #3832.
     #[test]
     fn a_tool_bench_run_takes_the_preflights_placement() {
+        use darkmux_crew::dispatch_record::{DispatchRecord, NetworkReached};
         use darkmux_sandbox::{BackendKind, Selection};
         let mut loaded = loaded_workload(serde_json::json!({"chainDepths": [2]}));
         let read = Selection { kind: BackendKind::Seatbelt, source: darkmux_types::config_access::Source::BuiltIn };
@@ -1882,7 +1888,9 @@ not json — tolerated
             kinds.push(opts.sandbox.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.kind));
             let version = if kinds.len() == 1 { "22.23.5" } else { "24.22.3" };
             let runtimes = [("node".to_string(), version.to_string())].into();
-            mock_ok_result().map(|r| DispatchResult { runtimes, ..r })
+            let network = Some(if kinds.len() == 1 { NetworkReached::Open } else { NetworkReached::ModelEndpoint });
+            let recorded = Some(Box::new(DispatchRecord { network, ..Default::default() }));
+            mock_ok_result().map(|r| DispatchResult { runtimes, recorded, ..r })
         }));
         provider
             .run(&loaded, run_dir.path(), sandbox_dir.path(), &Profile::default(), "default", None, None,
@@ -1894,6 +1902,7 @@ not json — tolerated
         let isolation = manifest.isolation.unwrap();
         assert_eq!(isolation.sandbox.as_deref(), Some("seatbelt"));
         assert!(kinds.len() > 1, "more than one trial");
+        assert_eq!(isolation.network.as_deref(), Some("open"), "one open trial makes the run open (#3312)");
         assert_eq!(
             serde_json::json!(isolation.default_runtimes),
             serde_json::json!({"model": {"node": ["22.23.5", "24.22.3"]}}),

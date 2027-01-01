@@ -96,6 +96,8 @@ pub struct DispatchOpts {
     pub project_role_commit: Option<String>,
     /// (#3831) The workload's declared runtimes: pinned builds first on PATH in a host sandbox, or refused.
     pub declared_runtimes: crate::managed_toolchain::Declarations,
+    /// (#3312) An eval run: where the sandbox can hold it, the run reaches its model endpoints and no other machine.
+    pub model_endpoint_only: bool,
 }
 
 /// (#3363) An eval owns its roles: a fixture's role files, else darkmux's compiled-in role.

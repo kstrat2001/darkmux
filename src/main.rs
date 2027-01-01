@@ -1043,6 +1043,7 @@ fn cmd_dispatch(inv: DispatchInvocation) -> Result<i32> {
     let brief_refs = checked_brief_refs(&finding, &mod_key, machine.as_deref())?;
     let opts = crew::dispatch::DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable,
         finding_sites: None,
         // Work never runs on the utility model. Why: #2914.

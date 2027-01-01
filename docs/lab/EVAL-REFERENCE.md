@@ -10,6 +10,7 @@ registered fixture, and the model's sandbox never holds that folder.
 [pepper-grinder](https://github.com/kstrat2001/pepper-grinder) is a complete example.
 
 - [The fixture manifest: `.fixture.json`](#the-fixture-manifest-fixturejson)
+- [Network](#network)
 - [Roles](#roles)
 - [The verify command](#the-verify-command)
 - [The work gate](#the-work-gate)
@@ -49,7 +50,7 @@ Only `name` is required.
 | `verify_command` | The command that runs the tests ([The verify command](#the-verify-command)). |
 | `baseline` | `{"test_count": N}` turns on [the work gate](#the-work-gate). `N` must be a plain integer: a mistyped one fails the gate on every run, and `darkmux lab doctor` reports it. |
 | `required_files` | Files `darkmux lab doctor` checks are present. |
-| `eval_dir` | The eval's own folder: one folder name at the top of the fixture. It is never copied into the model's sandbox. A manifest that sets it must also set `satisfies`, and schema 1.2 requires it. |
+| `eval_dir` | The eval's own folder: one folder name at the top of the fixture. It is never copied into the model's sandbox, and the model's copy of `.fixture.json` does not name it. A manifest that sets it must also set `satisfies`, and schema 1.2 requires it. |
 
 An unknown key is refused. That includes `hash_include` and `hash_exclude`, which older manifests carry:
 delete them.
@@ -59,8 +60,36 @@ hash always leaves out `.git`, `node_modules`, `target`, `__pycache__`, `coverag
 `.darkmux-runtime` and `.darkmux-agent`.
 
 `darkmux lab run` reads the fixture's manifest once, before the first run, and leaves the `eval_dir` it
-read then out of every run's sandbox. When a registered fixture's manifest does not load, for any reason, `lab run`
+read then out of every run's sandbox. The run's copy of `.fixture.json` loses `eval_dir` and every value that
+names a path in that folder, such as a workload in `required_files`, so the model is not told where the grader
+is. When a registered fixture's manifest does not load, for any reason, `lab run`
 of a workload its eval defines names that fixture and the problem instead of "not found".
+
+## Network
+
+A run of an eval's own workload reaches its model endpoint and no other machine, so a model cannot look up
+the eval or its answer. Put every dependency the task needs in the fixture: a package install fails. The
+model's own servers on `localhost` work as before. A blocked command says so itself: a connection ends with
+"Operation not permitted", a name lookup with "Could not resolve host".
+
+Only Seatbelt (macOS) can hold this today. Landlock filters ports, not addresses, and a Docker container
+reaches the model only over a network that reaches the rest too, so under those the network stays open. The
+run's `manifest.json` records which it got, as the sandbox was started, in `isolation.network`: `model-endpoint` or `open`. It is absent
+when the model ran with no sandbox, as a one-call prompt run does (that model has no tools). The verify
+command and the grader have no network in any sandbox, unless `runtime.tests_on_host` puts them on the host.
+
+An endpoint on another machine, or named by anything but `localhost` or an address of this machine, is
+dialed by darkmux itself: the runtime reaches a port here, and darkmux carries the bytes unread. The model's
+own commands cannot use that port. An endpoint on this machine is different: it is a service of this machine,
+so the model's commands can reach it, as they can in any run.
+
+Services already listening on this Mac when the run starts are closed to the model's commands, apart from that
+endpoint. One that starts listening during the run is not, because the model's own servers start that way too. So
+do not start a proxy, a tunnel or anything else that forwards to other machines while an eval runs: the model's
+commands could reach the network through it.
+
+Every eval run starts with an empty package cache of its own, in every sandbox. Nothing one run downloads or
+writes there is seen by the next.
 
 ## Roles
 
@@ -320,6 +349,10 @@ config or machine:
   both check-in intervals, the stall budget, and how a cut-off reply was handed back;
 - `ran_with.compaction`, `ran_with.engine` (the engine, when darkmux manages it) and `ran_with.engine_args` (a
   server darkmux started itself);
+- `ran_with.served` (a server darkmux started itself): the engine's version, the model's quantization, and the folder
+  the server reads the model from with each file's name, size, inode and times. The folder is there only when its files
+  are the ones listed before the server started and again once it answered. It holds a path, so the folder
+  stays on this machine;
 - `ran_with.system_sha256` and `ran_with.role`: hashes of the whole system prompt and of the role's files;
 - `hardware`: chip, RAM, cores and the Mac's model, and no id of the machine;
 - `killed_by`: what darkmux ended the run for, when it did.
@@ -414,15 +447,20 @@ that carries what its runs recorded, so its `formatVersion` depends on them:
 
 A run from before that still goes out in the format it always did, and a site that reads up to 9 takes it. Those
 formats have no place for a mark, so `lab submit` tells you instead: that the machine is this one as of the submit,
-that today's profile said which machine served the model, that a value is one you typed, or that more than one model answered.
+that today's profile said which machine served the model, that the engine, its version, the quantization and the
+weights are as of now, that a value is one you typed, or that more than one model answered.
 
 Each run of a format 7 or later bundle also names the model the endpoint said answered (so an alias such as a
 model family name resolves to the exact version) and the `reasoning_effort` the dispatch actually sent, or
 null for either when there is none to name. Only a call to a role with no tools sends a
 `reasoning_effort`; the sandboxed runtime never does.
 
-The bundle never carries the endpoint's URL or host. A model name that reads as one (`host:port`, an IPv4 address, a
-URL), or as an `sk-` key, is sent as null, and `lab submit` says so.
+The bundle never carries the endpoint's URL or host. A model name that reads as one (`studio.local/model`,
+`host.example:8080`, `acme-mac:8080/model`, `user@host`, `localhost`, an IP address, a URL), or that holds a key
+(`sk-`, `hf_`, `ghp_`, `AKIA` and the like, a JWT), is sent as null, and `lab submit` says so. A name such as `qwen3:14`,
+`acme/sk-7b` or `org.name/model` is not one. An undotted `acme-mac:8080` cannot be told from a model's tag, so it is sent.
+The patterns are `names_a_machine_or_key` in `crates/darkmux-lab/src/lab/submit/mod.rs`, and `model_names.json` beside it
+lists names of both kinds.
 
 ### What each run ran with: format 10
 
@@ -430,23 +468,40 @@ Every run of a format 10 bundle carries each of these keys, null when the run di
 
 | Key | Value |
 |---|---|
-| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`, and so is a number after a flag for a password, an account or an address. A value darkmux itself never writes is null; for `reasoningEffort`, where null means none was sent, it is `(withheld)`. |
+| `ranWith` | What the manifest's `ran_with` holds: `models`, `limits` (each `{value, from}`, a null value meaning no limit, a 0 meaning 0), `compaction`, `sampling`, `engine`, `engineArgs`, `systemSha256`, `role`. Of `engineArgs` only flag names, numbers, booleans and a short list of known words are sent; the rest is `(withheld)`, and so is a number after a flag for a password, an account or an address. A value darkmux itself never writes is null; for `reasoningEffort`, where null means none was sent, it is `(withheld)`. |
 | `ending` | `{ "reason", "causedBy" }`. `reason` is `stop` when the model stopped by itself; otherwise `causedBy` is `model`, and `passed` is false, or `limit`, and `passed` is the grader's verdict. |
-| `graderSha256` | The SHA-256 of the eval document that graded. |
-| `servedModels` | Every model the replies named. With more than one, `stack.servedModel` is null. |
-| `stated` | The keys whose value the submitter typed: `darkmuxVersion`, `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
-| `network` | `model-endpoint` when the run's sandbox could reach nothing but the model's endpoint and itself, `open` when nothing held it to that. |
+| `graderSha256` | The SHA-256 of the eval document that graded. `lab submit` refuses a run that another document than its own graded, so it is always `workloadSha256`. |
+| `servedModels` | Every model the replies named, null for one whose name is withheld. With more than one, `stack.servedModel` is null. |
+| `stated` | The keys whose value the submitter typed: `machine`, `hardware`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`. |
+| `network` | `model-endpoint` when the run's sandbox could reach no machine but the one it ran on and the model's endpoint, `open` when nothing held it to that. |
 | `brokenReplies` | How many replies the server broke off before the last one: closed with no end, or gone silent. |
-| `readAtSubmit` | What the run did not record and was read from the submitting machine: `machine`, or nothing. |
+| `readAtSubmit` | What the run did not record and the submit read on this machine instead: `machine`, `engine`, `engineBackend`, `engineVersion`, `quant`, `weightsHash`, or nothing. A run on an engine darkmux manages records which one, so its `engine` is named there only for an older run. See [the engine, its version, the quantization and the weights](#the-engine-its-version-the-quantization-and-the-weights). |
 
 The bundle itself carries `unshared`, null when it could not be counted: for each setup in the bundle, how many
 more runs of the same setup and eval content this machine has that were not shared, as `passed`, `failed` and
 `refused`, with `reportedBy: "submitter"`. Two runs are of one setup when their model, who served it (the engine,
 its arguments, the provider or the endpoint), context window, reply cap, effort, machine and sandbox do not differ;
-a value one of them did not record is no difference. No run records its model's quantization. A run that ended before darkmux
+a value one of them did not record is no difference. Quantizations are not compared, since an LM Studio run records
+none. A run that ended before darkmux
 wrote a manifest is matched by its workload and profile names. `listed` holds each such run's key (the SHA-256
 of its id) and outcome, at most 200, so the site can leave out the ones it has. A run's folder gets a
 `shared.json` once a site took it; runs shared before darkmux wrote that file count as not shared.
+
+### The engine, its version, the quantization and the weights
+
+| The run | Where the facts come from |
+|---|---|
+| On LM Studio | LM Studio's listing, read at the submit: version, quantization and the folder to hash. A version installed after the run, and a folder changed after it, are null. |
+| On Tensorfold or Flint | What the run recorded (`ran_with.served`). The weights hash is taken at the submit, from the recorded folder, when its files still have the recorded names, sizes, inodes and modification times; otherwise it is null. A file written over in place after the run, with the same size and its old modification time put back to the nanosecond, is not noticed. A server an older darkmux started gives only its version, until it is started again. |
+| On Tensorfold or Flint, from a darkmux that recorded no engine | The engine and the model folder today's profile names, if no file in it is newer than the run. The version is null. With no such folder, the quantization and the weights are null. |
+| On an endpoint the run names that today's profiles don't have, or that is not a managed engine now | Nothing but what you type. |
+| On a `url` endpoint | Nothing but what you type: darkmux does not know its folder. |
+
+Tensorfold's folder is the one its `serve` opens: the `main` revision in the Hugging Face cache (`HF_HUB_CACHE`,
+`HF_HOME`), or the folder a profile names. The quantization is read from the model's `config.json` in LM Studio's
+spelling (`4bit`, `MXFP4`), so one model on two engines compares; for one it does not name, LM Studio's word is taken
+only if LM Studio lists that same folder. `--weights-dir` names a folder yourself; `--quant` needs `--engine` too. A
+value you type that contradicts a recorded one is refused.
 
 ### Hardware
 

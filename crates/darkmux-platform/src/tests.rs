@@ -2408,6 +2408,8 @@ fn a_process_is_in_a_host_sandbox_when_it_is_one_of_a_leaders_members() {
     let fake = FakePlatform { process_table: Some(table.to_vec()), ..Default::default() };
     assert_eq!(fake.in_sandbox_of(101, &[100]), Some(true));
     assert_eq!(FakePlatform::default().in_sandbox_of(101, &[100]), None, "no table, no answer");
+    assert_eq!(fake.child_processes(100), Some(vec![101]), "never a grandchild");
+    assert_eq!((FakePlatform::default().child_processes(100), OtherPlatform.child_processes(100)), (None, None));
     assert_eq!(OtherPlatform.in_sandbox_of(101, &[100]), None);
 }
 
@@ -2422,9 +2424,11 @@ fn the_host_tells_a_sandbox_leaders_session_from_this_process() {
     let leader = child.id();
     let here = std::process::id();
     let answers = (current().in_sandbox_of(leader, &[leader]), current().in_sandbox_of(here, &[leader]));
+    let mine = current().child_processes(here).unwrap();
     let _ = child.kill();
     let _ = child.wait();
     assert_eq!(answers, (Some(true), Some(false)));
+    assert!(mine.contains(&leader) && !mine.contains(&here), "{mine:?}");
 }
 
 /// Why: #3645.

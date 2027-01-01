@@ -5,16 +5,17 @@ pub use darkmux_types::sha256;
 pub(crate) mod content;
 pub mod isolation;
 pub mod ran;
+mod started;
 pub mod unshared;
 pub mod upload;
 
 use crate::lab::ending::{EndRecord, Ending};
 use crate::lab::ran_with::RunHardware;
+pub use darkmux_profiles::engine::model_folder::{is_model_file, model_files, mtime_ms, rel_path};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 pub const BUNDLE_FORMAT: &str = "darkmux-evals-bundle";
 /// Each format is written only when a run carries what it added, so an older site keeps taking the rest.
@@ -209,6 +210,18 @@ fn loop_changed(manifest: &Value) -> Option<String> {
     ))
 }
 
+fn grader_of(manifest: &Value) -> Option<&str> {
+    manifest.pointer("/verify/grade/grader_sha256").and_then(Value::as_str).filter(|s| ran::is_sha256(s))
+}
+
+/// `own` are the run's document as its checkout and as the commit hold it. Why: #3776.
+fn graded_by_another_document(manifest: &Value, own: [&str; 2]) -> Option<&'static str> {
+    grader_of(manifest).filter(|grader| !own.contains(grader)).map(|_| {
+        "was graded by another document than the one it ran. Record its own grader's verdict again \
+         (`darkmux lab grade <run> --record --fixture <the eval at the run's commit>`) and share that"
+    })
+}
+
 /// The `grader` row is written for nothing else. Why: #3774.
 fn grader_did_not_finish(manifest: &Value) -> bool {
     let checks = manifest.pointer("/verify/grade/checks").and_then(Value::as_array);
@@ -254,29 +267,6 @@ pub fn commit_at_time(reflog: &str, first_start_ms: u64, last_start_ms: u64) -> 
         return Err("the fixture checkout moved between these runs; submit them separately".into());
     }
     Ok(sha.clone())
-}
-
-/// An engine's own files beside the weights (a lock, a manifest it rewrites) are left out. Why: #3953.
-pub fn is_model_file(name: &str) -> bool {
-    const TENSORS: [&str; 6] = ["safetensors", "gguf", "bin", "npz", "pt", "pth"];
-    const NAMED: [&str; 14] = [
-        "model.safetensors.index.json",
-        "pytorch_model.bin.index.json",
-        "config.json",
-        "generation_config.json",
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "added_tokens.json",
-        "tokenizer.model",
-        "vocab.json",
-        "merges.txt",
-        "chat_template.jinja",
-        "chat_template.json",
-        "preprocessor_config.json",
-    ];
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    ext.is_some_and(|e| TENSORS.contains(&e.as_str())) || NAMED.contains(&name)
 }
 
 /// The site's `weightsHashOf`: the two must agree. Why: #3342.
@@ -555,7 +545,7 @@ pub fn bundle_run(run_id: &str, manifest: &Value, stats: &Value, ran_by: &RanBy,
         "detail": detail_from(manifest, stats, names, stack.hardware),
         "criteria": criteria_from(manifest),
         ran::NETWORK: ran::network_from(manifest),
-        ran::GRADER: manifest.pointer("/verify/grade/grader_sha256").filter(|v| v.as_str().is_some_and(ran::is_sha256)),
+        ran::GRADER: grader_of(manifest),
     })
 }
 
@@ -930,6 +920,7 @@ pub struct Stated {
     pub engine_version: Option<String>,
     pub quant: Option<String>,
     pub weights_dir: Option<PathBuf>,
+    /// Only to refuse it with the reason. Why: #1257.
     pub darkmux_version: Option<String>,
     pub commit: Option<String>,
     /// For a run whose recorded hardware is missing or wrong. Why: #3397.
@@ -1067,13 +1058,24 @@ pub fn served_by(
     let entries = snapshot.map(|s| crate::lab::manifest::snapshot_matches(s, dispatched)).unwrap_or_default();
     let known: Vec<Known> = match (entries.is_empty(), current.is_empty()) {
         (false, _) => entries.iter().map(|e| known_from_snapshot(e)).collect(),
-        // darkmux loaded every model of this name itself.
-        (true, _) if dispatched.starts_with("darkmux:") => vec![Known::Fixed(loaded_by_darkmux())],
+        (true, _) if loaded_by_this_darkmux(dispatched, current) => vec![Known::AsOfNow(loaded_by_darkmux())],
         (true, false) => current.iter().map(known_from_today).collect(),
         (true, true) => vec![Known::Unlisted],
     };
     let answers = known.into_iter().map(|k| served_by_entry(run_id, &model_id, k, flag)).collect();
     one_answer(run_id, &model_id, answers, flag.is_some())
+}
+
+/// A run that recorded which engine darkmux managed for it needs nobody else's word. Why: #3397.
+fn served_by_recorded_engine(run_id: &str, dispatched: &str, flag: Option<darkmux_types::Hardware>) -> std::result::Result<ServedBy, String> {
+    fixed_against_flag(run_id, &model_id_from(Some(dispatched)).unwrap_or_default(), loaded_by_darkmux(), flag)
+}
+
+/// darkmux's own name for a model it loaded, unless the profile has an endpoint's model of that whole name: another
+/// Mac's darkmux names its own the same way, so this is never more than today's answer. Why: #3397.
+fn loaded_by_this_darkmux(dispatched: &str, current: &[darkmux_types::ProfileModel]) -> bool {
+    let whole = |m: &darkmux_types::ProfileModel| !m.is_managed() && (m.id == dispatched || m.identifier.as_deref() == Some(dispatched));
+    dispatched.starts_with("darkmux:") && !current.iter().any(whole)
 }
 
 /// The same rule as the run's snapshot, so the two pick the same entry. Why: #3644.
@@ -1282,6 +1284,10 @@ fn name_eval_workloads(bundled: &mut [Value], workloads: &[EvalWorkload]) {
     for (run, w) in bundled.iter_mut().zip(workloads) {
         run["workloadPath"] = json!(w.path);
         run["workloadSha256"] = json!(w.sha256);
+        // The same document, whatever line ends the grader read.
+        if !run[ran::GRADER].is_null() {
+            run[ran::GRADER] = json!(w.sha256);
+        }
     }
 }
 
@@ -1369,20 +1375,19 @@ impl Input {
         self.ending.is_graded() && passed_from(&self.manifest)
     }
 
-    /// Every model its replies named; `None` when none did. Why: #3397.
-    fn answered(&self, why: &mut Vec<String>) -> Option<Vec<String>> {
+    /// Every model its replies named, a withheld one as `None`; nothing when none did. Why: #3397.
+    fn answered(&self, why: &mut Vec<String>) -> Option<Vec<Option<String>>> {
         let trajectory = std::fs::read_to_string(self.dir.join(darkmux_trajectory::TRAJECTORY_FILE)).unwrap_or_default();
         let mut names = crate::lab::manifest::served_models_in(&trajectory);
         names.extend(self.manifest.get("served_model").and_then(Value::as_str).map(str::to_string));
-        let names: BTreeSet<String> = names
-            .into_iter()
-            .filter_map(|n| model_name("servedModel", model_id_from(Some(&n)), why))
-            .collect();
+        let ids: BTreeSet<String> = names.iter().filter_map(|n| model_id_from(Some(n))).collect();
+        let mut names: Vec<Option<String>> = ids.into_iter().map(|n| model_name("servedModel", Some(n), why)).collect();
+        names.sort();
         if names.len() > 1 {
-            let list = names.iter().cloned().collect::<Vec<_>>().join(", ");
+            let list = names.iter().map(|n| n.as_deref().unwrap_or(ran::WITHHELD)).collect::<Vec<_>>().join(", ");
             why.push(format!("MORE THAN ONE MODEL answered this run: {list}"));
         }
-        (!names.is_empty()).then(|| names.into_iter().collect())
+        (!names.is_empty()).then_some(names)
     }
 
     fn completed(&self) -> bool {
@@ -1391,6 +1396,16 @@ impl Input {
 
     fn started(&self) -> Option<u64> {
         self.stats.get("started_at_unix_ms").and_then(Value::as_u64)
+    }
+
+    /// As the run recorded it: one darkmux manages. Why: #1257.
+    fn engine(&self) -> Option<darkmux_types::ManagedBackend> {
+        ran::recorded_ran_with(&self.manifest)?.engine
+    }
+
+    /// What it recorded of the server darkmux started for its model. Why: #1257.
+    fn server(&self) -> Option<darkmux_profiles::engine::model_folder::ServedModel> {
+        ran::recorded_ran_with(&self.manifest)?.served
     }
 
     fn model_id(&self) -> Option<String> {
@@ -1462,21 +1477,37 @@ fn one_fixture(inputs: &[Input]) -> Result<PathBuf> {
     Ok(source)
 }
 
-/// What a run recorded of itself is never the user's to state.
-fn refuse_stated_version(inputs: &[Input], stated: &Stated) -> Result<()> {
-    if stated.darkmux_version.is_none() {
-        return Ok(());
-    }
-    let recorded: Vec<String> =
-        inputs.iter().filter_map(|i| Some(format!("{} (darkmux {})", i.run_id, recorded_build(&i.manifest)?.version))).collect();
-    if !recorded.is_empty() {
+/// The site checks the version against its tag's commit, which nobody can state for a run. Why: #1257.
+fn refuse_stated_version(stated: &Stated) -> Result<()> {
+    if stated.darkmux_version.is_some() {
         bail!(
-            "not submitted: --darkmux-version is for a run that did not record which darkmux ran it, and these did: {}. \
-             Leave it out, or submit the runs that need it in a `lab submit` of their own",
-            recorded.join(", ")
+            "not submitted: --darkmux-version cannot make a run shareable: the evals site takes only a run that recorded \
+             the tagged release that ran it, with its commit, and a typed version has none. Run it again with \
+             darkmux 5.4 or later, which records this, and share that run"
         );
     }
     Ok(())
+}
+
+/// Why: #1257.
+fn refuse_contradictions(inputs: &[Input], stated: &Stated) -> Result<()> {
+    let refused: Vec<String> = inputs.iter().flat_map(|i| started::contradictions(i, stated)).collect();
+    if !refused.is_empty() {
+        bail!("not submitted:\n  {}", refused.join("\n  "));
+    }
+    Ok(())
+}
+
+/// Whatever its case and punctuation. Flint is the model `rec-mlx serve` runs, and goes by both names.
+fn names_engine(typed: &str, engine: darkmux_types::ManagedBackend) -> bool {
+    let plain = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    let typed = plain(typed);
+    let also: &[&str] = match engine {
+        darkmux_types::ManagedBackend::Flint => &["rec", "recmlx"],
+        other if other.starts_servers() => &[],
+        _ => &["lms"],
+    };
+    typed == plain(engine.display()) || also.contains(&typed.as_str())
 }
 
 fn recorded_build(manifest: &Value) -> Option<darkmux_types::BuildInfo> {
@@ -1532,6 +1563,8 @@ pub struct Machine {
     /// Today's profiles, for a run that recorded nothing of who served it.
     pub registry: Option<darkmux_types::ProfileRegistry>,
     pub provenance: ProvenanceOf,
+    /// Where an engine darkmux starts finds a model now, for a run that did not record it. Why: #1257.
+    pub folder_of: started::FolderOf,
     /// Read only to check the bundle against, never sent. Why: #3346.
     pub identifying: Vec<String>,
     pub ledger: unshared::Ledger,
@@ -1608,6 +1641,7 @@ impl Machine {
             here: RunHardware::of(platform),
             registry: darkmux_profiles::profiles::load_registry_quiet(None).ok().map(|l| l.registry),
             provenance: Box::new(move |model| lmstudio.provenance(model).ok().flatten()),
+            folder_of: Box::new(|engine, id| started::folder_today(&darkmux_profiles::engine::flint::Rec::installed(), engine, id)),
             identifying: identifying_here(
                 platform.identifying_strings(),
                 std::env::var("USER").ok(),
@@ -1623,17 +1657,12 @@ impl Machine {
     }
 
     fn served_all(&self, inputs: &[Input], stated: &Stated) -> Result<Vec<ServedBy>> {
-        refuse_stated_version(inputs, stated)?;
+        refuse_stated_version(stated)?;
+        refuse_contradictions(inputs, stated)?;
         let mut served = Vec::new();
         let mut refused = Vec::new();
         for input in inputs {
-            let dispatched = input.stats.get("model").and_then(Value::as_str).unwrap_or_default();
-            let snapshot = input
-                .manifest
-                .get("model_hardware")
-                .and_then(|v| serde_json::from_value::<Vec<crate::lab::manifest::ModelHardware>>(v.clone()).ok());
-            let current = self.profile_models(&input.manifest, dispatched);
-            match served_by(&input.run_id, dispatched, snapshot.as_deref(), &current, stated.hardware) {
+            match self.served_one(input, stated) {
                 Ok(by) => served.push(by),
                 Err(why) => refused.push(why),
             }
@@ -1645,20 +1674,24 @@ impl Machine {
         Ok(served)
     }
 
+    fn served_one(&self, input: &Input, stated: &Stated) -> std::result::Result<ServedBy, String> {
+        let dispatched = input.stats.get("model").and_then(Value::as_str).unwrap_or_default();
+        if input.engine().is_some() {
+            return served_by_recorded_engine(&input.run_id, dispatched, stated.hardware);
+        }
+        let snapshot = input
+            .manifest
+            .get("model_hardware")
+            .and_then(|v| serde_json::from_value::<Vec<crate::lab::manifest::ModelHardware>>(v.clone()).ok());
+        let current = self.profile_models(&input.manifest, dispatched);
+        served_by(&input.run_id, dispatched, snapshot.as_deref(), &current, stated.hardware)
+    }
+
     fn profile_models(&self, manifest: &Value, dispatched: &str) -> Vec<darkmux_types::ProfileModel> {
         let Some(profile) = self.registry.as_ref().and_then(|r| r.profiles.get(manifest.get("profile").and_then(Value::as_str)?)) else {
             return Vec::new();
         };
         profile_models_named(&profile.models, dispatched)
-    }
-
-    /// With the facts of it that the submit read itself.
-    fn hardware_of(&self, input: &Input, stated: &Stated) -> (RunHardware, &'static [&'static str]) {
-        match ran::recorded_hardware(&input.manifest) {
-            Some(recorded) => (recorded, &[]),
-            None if stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine) => (self.here.clone(), &[]),
-            None => (self.here.clone(), &["machine"]),
-        }
     }
 
     fn bundle_one(
@@ -1669,10 +1702,9 @@ impl Machine {
         caches: &mut Caches,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Value, String)> {
-        let started = input.started();
         let mut why = Vec::new();
         let model_id = input.model_id().unwrap_or_default();
-        let (hardware, read_at_submit) = self.hardware_of(input, stated);
+        let hardware = ran::recorded_hardware(&input.manifest).unwrap_or_else(|| self.here.clone());
         refuse_other_chip(&input.run_id, hardware.chip.as_deref())?;
         if let Some(was) = served.corrected {
             why.push(format!("--hardware {} corrects the recorded {}", served.hardware.as_str(), was.as_str()));
@@ -1684,16 +1716,12 @@ impl Machine {
         if let Some(p) = &served.provider {
             why.push(format!("hardware unknown: served by {p}"));
         }
-        let (provenance, weights_hash, weights_changed) = match served.provider {
-            Some(_) => (None, None, None),
+        let EngineRead { engine, weights_hash } = match &served.provider {
+            Some(p) => EngineRead { engine: EngineFields { engine: Some(p.clone()), ..Default::default() }, weights_hash: None },
             None => self.model_on_this_side(input, served, stated, caches, &model_id, &mut why, progress)?,
         };
-        let ran_by = ran_by(&input.manifest, stated, &mut why);
+        let ran_by = ran_by(&input.manifest, &mut why);
         let os = recorded_os(&input.manifest, &mut why);
-        let engine = match &served.provider {
-            Some(p) => EngineFields { engine: Some(p.clone()), ..Default::default() },
-            None => engine_of(stated, provenance.as_ref(), weights_changed, started, &mut why),
-        };
         let answered = input.answered(&mut why);
         let stack = Stack {
             chip: hardware.chip,
@@ -1711,7 +1739,7 @@ impl Machine {
             gpu_cores: hardware.gpu_cores,
             model_id: hardware.model_id,
             hardware: served.hardware,
-            served_model: answered.as_ref().filter(|names| names.len() == 1).map(|names| names[0].clone()),
+            served_model: answered.as_ref().filter(|names| names.len() == 1).and_then(|names| names[0].clone()),
             effort: stack_string(
                 "effort",
                 input.manifest.get("effort").and_then(Value::as_str).map(str::to_string),
@@ -1728,11 +1756,29 @@ impl Machine {
         run[ran::RAN_WITH] = ran_with;
         run[ran::SERVED_MODELS] = json!(answered);
         run[ran::STATED] = json!(said_by_the_user(input, served, stated));
-        run[ran::READ_AT_SUBMIT] = json!(read_at_submit);
+        run[ran::READ_AT_SUBMIT] = json!(read_at_submit(input, served, stated, &stack));
         Ok((run, note_for(input, &model_id, &stack, &why)))
     }
 
-    /// Only a managed model's provenance is read (contract 1). Why: #3342.
+    fn lmstudio_listing(
+        &self,
+        served: &ServedBy,
+        stated: &Stated,
+        caches: &mut Caches,
+        model_id: &str,
+        why: &mut Vec<String>,
+    ) -> Option<darkmux_profiles::engine::ModelProvenance> {
+        if stated.engine.is_some() {
+            return None;
+        }
+        let provenance = served.lmstudio.then(|| caches.provenance(&self.provenance, model_id)).flatten();
+        if provenance.is_none() {
+            why.push("LM Studio does not list this model (pass --engine)".to_string());
+        }
+        provenance
+    }
+
+    /// Tensorfold and Flint are managed too, and LM Studio can list a model of the same name. Why: #1257.
     #[allow(clippy::too_many_arguments)]
     fn model_on_this_side(
         &self,
@@ -1743,33 +1789,49 @@ impl Machine {
         model_id: &str,
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
-    ) -> Result<(Option<darkmux_profiles::engine::ModelProvenance>, Option<String>, Option<u64>)> {
-        let provenance = match stated.engine {
-            None if served.lmstudio => caches.provenance(&self.provenance, model_id),
-            _ => None,
-        };
-        if stated.engine.is_none() && provenance.is_none() {
-            why.push("LM Studio does not list this model (pass --engine)".to_string());
+    ) -> Result<EngineRead> {
+        match self.server_of(input, served, stated) {
+            started::Server::Started(server) => self.started_facts(server, input, stated, caches, model_id, why, progress),
+            started::Server::LmStudio => self.lmstudio_facts(input, served, stated, caches, model_id, why, progress),
+            started::Server::Unplaced => {
+                why.push("the endpoint the run names is not in today's profiles, so its engine is unknown (pass --engine)".to_string());
+                let nowhere = ServedBy { lmstudio: false, ..served.clone() };
+                self.lmstudio_facts(input, &nowhere, stated, caches, model_id, why, progress)
+            }
         }
+    }
+
+    /// Only a managed model's provenance is read (contract 1). Why: #3342.
+    #[allow(clippy::too_many_arguments)]
+    fn lmstudio_facts(
+        &self,
+        input: &Input,
+        served: &ServedBy,
+        stated: &Stated,
+        caches: &mut Caches,
+        model_id: &str,
+        why: &mut Vec<String>,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<EngineRead> {
+        let provenance = self.lmstudio_listing(served, stated, caches, model_id, why);
         let weights_path = stated.weights_dir.clone().or_else(|| provenance.as_ref().and_then(|p| p.weights_path.clone()));
         let (weights_hash, weights_changed) = match &weights_path {
-            Some(path) => caches.weights(path, &input.run_id, model_id, input.started(), why, progress)?,
+            Some(path) => {
+                let read = caches.weights(path, &input.run_id, model_id, input.started(), why, progress);
+                read_or_unknown(read, stated, why)?
+            }
             None => {
                 why.push("weights unknown (pass --weights-dir)".to_string());
                 (None, None)
             }
         };
-        Ok((provenance, weights_hash, weights_changed))
+        Ok(EngineRead { engine: engine_of(input.engine(), stated, provenance.as_ref(), weights_changed, input.started(), why), weights_hash })
     }
 }
 
-/// A stated version says nothing of what built it.
-fn ran_by(manifest: &Value, stated: &Stated, why: &mut Vec<String>) -> RanBy {
+fn ran_by(manifest: &Value, why: &mut Vec<String>) -> RanBy {
     let Some(b) = recorded_build(manifest) else {
-        if let Some(v) = &stated.darkmux_version {
-            return RanBy { version: Some(v.clone()), ..Default::default() };
-        }
-        why.push("the run did not record which darkmux ran it (pass --darkmux-version)".to_string());
+        why.push("the run did not record which darkmux ran it, and the evals site takes only a run that names its tagged release".to_string());
         return RanBy::default();
     };
     RanBy { version: Some(b.version), commit: b.commit, build: b.build.map(build_word) }
@@ -1806,10 +1868,22 @@ fn model_name(key: &str, value: Option<String>, why: &mut Vec<String>) -> Option
     stack_string(key, Some(value), MAX_MODEL_NAME, why)
 }
 
+/// The evals site holds the same patterns, so they use only what its regular expressions read the same way.
 fn names_a_machine_or_key(name: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let form = r"(?i)://|[a-z0-9-]:\d{2,5}(?:$|[^0-9a-z])|(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9.])|(?:^|[^a-z0-9])sk-";
-    RE.get_or_init(|| regex::Regex::new(form).expect("valid pattern")).is_match(name)
+    const FORMS: [&str; 10] = [
+        r"://",
+        r"(?:^|[^0-9a-z.-])(?:[0-9a-z-]+\.)+[a-z][0-9a-z-]*:(?:80|443|\d{4,5})(?:$|[^0-9a-z])",
+        r"(?:^|[^0-9a-z.-])(?:localhost|(?:[0-9a-z-]+\.)+(?:local|localdomain|lan|internal|ts\.net))(?:[/:]|$)",
+        r"(?:^|@)[a-z][0-9a-z-]*:\d{2,5}/",
+        r"^[a-z_]+@[a-z]{5,}[0-9a-z]*(?:$|[/:])|@[a-z]{3,}(?:-[0-9a-z]+)+(?:$|[/:])|@(?:[0-9a-z-]+\.)+[a-z]{2,}(?:$|[/:])",
+        r"(?:^|[^0-9.])\d{1,3}(?:\.\d{1,3}){3}(?:$|[^0-9.])",
+        r"(?:^|[^0-9a-z])(?:[0-9a-f:]*::[0-9a-f:]*|(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4})(?:$|[^0-9a-z])",
+        r"(?:^|[^a-z0-9])sk-(?:(?:ant|proj|svcacct|admin|or-v1)-[a-z0-9_-]{8}|[a-z0-9_-]*[a-z0-9]{16})",
+        r"(?:^|[^a-z0-9])(?:(?:hf|gh[opsur]|gsk|sk_live|sk_test)_[a-z0-9]{16}|github_pat_[a-z0-9_]{16}|akia[a-z0-9]{16}|aiza[a-z0-9_-]{30}|xox[abeprs]-[a-z0-9-]{10}|bearer [a-z0-9._-]{16})",
+        r"(?:^|[^a-z0-9])eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.",
+    ];
+    RE.get_or_init(|| regex::Regex::new(&format!("(?i){}", FORMS.join("|"))).expect("valid pattern")).is_match(name)
 }
 
 /// The window the model was served with, else the one a single call planned by. Why: #1257.
@@ -1838,7 +1912,6 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
     let here = served.provider.is_none();
     let machine = ran::recorded_hardware(&input.manifest).is_none() && stated.hardware == Some(darkmux_types::Hardware::SubmittingMachine);
     [
-        ("darkmuxVersion", recorded_build(&input.manifest).is_none() && stated.darkmux_version.is_some()),
         ("machine", machine),
         ("hardware", here && !served.lmstudio && stated.hardware.is_some()),
         ("engine", here && stated.engine.is_some()),
@@ -1849,6 +1922,25 @@ fn said_by_the_user(input: &Input, served: &ServedBy, stated: &Stated) -> Vec<&'
     ]
     .into_iter()
     .filter_map(|(key, by_user)| by_user.then_some(key))
+    .collect()
+}
+
+/// The keys whose value this submit read off this machine, as the run recorded none and nobody typed it. Why: #1257.
+fn read_at_submit(input: &Input, served: &ServedBy, stated: &Stated, stack: &Stack) -> Vec<&'static str> {
+    let machine = ran::recorded_hardware(&input.manifest).is_none() && stated.hardware != Some(darkmux_types::Hardware::SubmittingMachine);
+    let engine = stated.engine.is_none() && input.engine().is_none() && (served.provider.is_none() || served.as_of_now);
+    let recorded = input.server().unwrap_or_default();
+    let read = |typed: &Option<String>, recorded: &Option<String>, sent: &Option<String>| typed.is_none() && recorded.is_none() && sent.is_some();
+    [
+        ("machine", machine),
+        ("engine", engine && stack.engine.is_some()),
+        ("engineBackend", read(&stated.engine_backend, &None, &stack.engine_backend)),
+        ("engineVersion", read(&stated.engine_version, &recorded.engine_version, &stack.engine_version)),
+        ("quant", read(&stated.quant, &recorded.quant, &stack.quant)),
+        ("weightsHash", stated.weights_dir.is_none() && stack.weights_hash.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(key, read)| read.then_some(key))
     .collect()
 }
 
@@ -1870,6 +1962,11 @@ fn note_for(input: &Input, model_id: &str, stack: &Stack, why: &[String]) -> Str
     )
 }
 
+struct EngineRead {
+    engine: EngineFields,
+    weights_hash: Option<String>,
+}
+
 #[derive(Default)]
 struct EngineFields {
     engine: Option<String>,
@@ -1879,6 +1976,7 @@ struct EngineFields {
 }
 
 fn engine_of(
+    recorded: Option<darkmux_types::ManagedBackend>,
     stated: &Stated,
     provenance: Option<&darkmux_profiles::engine::ModelProvenance>,
     weights_changed: Option<u64>,
@@ -1894,7 +1992,7 @@ fn engine_of(
         };
     }
     let Some(p) = provenance else {
-        return EngineFields::default();
+        return EngineFields { engine: recorded.map(|e| e.display().to_string()), ..Default::default() };
     };
     let version = as_of_run(p.runtime.clone(), p.runtime_installed_at_ms, started);
     if let (Some(r), None) = (&p.runtime, &version) {
@@ -1920,6 +2018,15 @@ impl Caches {
         self.provenance.entry(model_id.to_string()).or_insert_with(|| of(model_id)).clone()
     }
 
+    /// The hash and the newest file's modification time.
+    fn hashed(&mut self, path: &Path, run_id: &str, model_id: &str, progress: &mut dyn FnMut(&str)) -> Result<(Option<String>, Option<u64>)> {
+        if !self.weights.contains_key(path) {
+            let hashed = hash_weights(path, run_id, model_id, progress)?;
+            self.weights.insert(path.to_path_buf(), hashed);
+        }
+        Ok(self.weights[path].clone())
+    }
+
     /// `None` for the hash when the weights changed after the run.
     fn weights(
         &mut self,
@@ -1930,11 +2037,7 @@ impl Caches {
         why: &mut Vec<String>,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(Option<String>, Option<u64>)> {
-        if !self.weights.contains_key(path) {
-            let hashed = hash_weights(path, run_id, model_id, progress)?;
-            self.weights.insert(path.to_path_buf(), hashed);
-        }
-        let (hash, changed) = self.weights[path].clone();
+        let (hash, changed) = self.hashed(path, run_id, model_id, progress)?;
         let held = as_of_run(hash, changed, started);
         if held.is_none() {
             why.push("the weights changed after the run".to_string());
@@ -1943,11 +2046,19 @@ impl Caches {
     }
 }
 
-fn hash_weights(path: &Path, run_id: &str, model_id: &str, progress: &mut dyn FnMut(&str)) -> Result<(Option<String>, Option<u64>)> {
-    let files = model_files(path);
-    if files.is_empty() {
-        bail!("{run_id}: no weights found for {model_id}. Pass --weights-dir <the model's folder>");
+/// Weights nobody typed cost a run its hash when they cannot be read, never the submit. Why: #1257.
+fn read_or_unknown<T: Default>(read: Result<T>, stated: &Stated, why: &mut Vec<String>) -> Result<T> {
+    if read.is_ok() || stated.weights_dir.is_some() {
+        return read;
     }
+    why.push("the weights could not be read, so their hash is unknown (pass --weights-dir <the model's folder>)".to_string());
+    Ok(T::default())
+}
+
+fn hash_weights(path: &Path, run_id: &str, model_id: &str, progress: &mut dyn FnMut(&str)) -> Result<(Option<String>, Option<u64>)> {
+    let files = model_files(path)
+        .filter(|f| !f.is_empty())
+        .ok_or_else(|| anyhow!("{run_id}: no weights found for {model_id}, or not all can be read. Pass --weights-dir <the model's folder>"))?;
     progress(&format!("Hashing {} file(s) of {model_id} (a minute for a large model)…", files.len()));
     let mut hashed = Vec::new();
     let mut newest = Some(0u64);
@@ -2023,7 +2134,9 @@ fn eval_workload(source: &Path, commit_sha: &str, copy: &content::CommitCopy, in
     if sha256 != ran && copy.hash_of(&path).as_deref() != Some(ran.as_str()) {
         return Err(format!("its workload {path} is not the one at {short} (it was changed)"));
     }
-    match ungraded_refusal(&doc, &input.manifest, &input.ending) {
+    let refused = ungraded_refusal(&doc, &input.manifest, &input.ending)
+        .or_else(|| graded_by_another_document(&input.manifest, [&ran, &sha256]));
+    match refused {
         Some(why) => Err(format!("its workload {path} {why}")),
         None => Ok(EvalWorkload { path, sha256, doc }),
     }
@@ -2059,47 +2172,6 @@ fn build_word(b: darkmux_types::BuildKind) -> String {
 
 fn fixture_field(manifest: &Value, key: &str) -> Option<String> {
     manifest.get("fixture")?.get(key)?.as_str().map(str::to_string)
-}
-
-fn mtime_ms(path: &Path) -> Option<u64> {
-    let t = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
-}
-
-/// Links followed, hidden files left out.
-pub fn model_files(path: &Path) -> Vec<PathBuf> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    if meta.is_file() {
-        return vec![path.to_path_buf()];
-    }
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return found;
-    };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let child = e.path();
-        match std::fs::metadata(&child) {
-            Ok(m) if m.is_dir() => found.extend(model_files(&child)),
-            Ok(m) if m.is_file() && is_model_file(&name) => found.push(child),
-            _ => {}
-        }
-    }
-    found
-}
-
-fn rel_path(root: &Path, file: &Path) -> String {
-    match file.strip_prefix(root) {
-        Ok(rel) if !rel.as_os_str().is_empty() => {
-            rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
-        }
-        _ => file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-    }
 }
 
 #[cfg(test)]

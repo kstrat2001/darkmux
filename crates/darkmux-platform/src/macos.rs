@@ -190,6 +190,10 @@ impl Platform for MacPlatform {
         crate::unix_process_group(pid)
     }
 
+    fn child_processes(&self, pid: u32) -> Option<Vec<u32>> {
+        process_table().map(|table| crate::children_in(pid, &table))
+    }
+
     fn in_sandbox_of(&self, pid: u32, leaders: &[u32]) -> Option<bool> {
         process_table().map(|table| crate::in_sandbox_of_table(pid, leaders, &table))
     }

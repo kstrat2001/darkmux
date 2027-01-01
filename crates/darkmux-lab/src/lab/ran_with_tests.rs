@@ -1,6 +1,7 @@
 use super::*;
 use darkmux_crew::dispatch::CompactionDispatchArgs;
 use darkmux_crew::dispatch_record::ModelWindow;
+use darkmux_profiles::engine::model_folder::{ModelFile, ModelFolder, ServedModel};
 use serde_json::json;
 
 fn recorded() -> DispatchRecord {
@@ -25,6 +26,14 @@ fn recorded() -> DispatchRecord {
         compaction_trigger: Some(45875),
         engine: Some(darkmux_types::ManagedBackend::Tensorfold),
         engine_args: Some(vec!["--flash-attn".into()]),
+        served: Some(ServedModel {
+            engine_version: Some("tensorfold-native 1.2.5".into()),
+            quant: Some("4bit".into()),
+            folder: Some(ModelFolder {
+                path: "/models/m".into(),
+                files: vec![ModelFile { name: "model.safetensors".into(), bytes: 7, device: 1, inode: 2, modified_ns: 9, changed_ns: 9 }],
+            }),
+        }),
         ..Default::default()
     }
 }
@@ -51,6 +60,8 @@ fn a_manifest_says_what_the_dispatch_ran_with() {
             },
             "engine": "tensorfold",
             "engine_args": ["--flash-attn"],
+            "served": { "engine_version": "tensorfold-native 1.2.5", "quant": "4bit",
+                "folder": { "path": "/models/m", "files": [{ "name": "model.safetensors", "bytes": 7, "device": 1, "inode": 2, "modified_ns": 9, "changed_ns": 9 }] } },
         })
     );
     let back: RanWith = serde_json::from_value(got).unwrap();

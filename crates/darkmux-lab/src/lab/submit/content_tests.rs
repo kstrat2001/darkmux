@@ -44,7 +44,7 @@ fn a_run_of_an_edited_checkout_is_refused_once_the_edit_is_undone() {
     let edited = run_now(&b, "edited", json!({}));
     std::fs::remove_file(b.fixture.join("hint.txt")).unwrap();
     std::fs::write(b.fixture.join(".fixture.json"), &original).unwrap();
-    assert_eq!(submit(&b, std::slice::from_ref(&honest)).unwrap().iter().filter(|n| n.starts_with("honest: ")).count(), 1, "only its own summary line");
+    assert_eq!(submit(&b, std::slice::from_ref(&honest)).unwrap().iter().filter(|n| n.contains("changed")).count(), 0, "nothing of an edit");
 
     let e = submit(&b, &[honest, edited]).unwrap_err();
     let short = &git(&b.fixture, &["rev-parse", "HEAD"])[..7];
@@ -179,9 +179,14 @@ fn a_checkout_with_windows_line_ends_is_the_same_eval() {
         let _ = git(&b.fixture, &["checkout", "--", "."]);
         let read = std::fs::read(b.fixture.join("eval/workloads/lf.json")).unwrap();
         assert!(read.windows(2).any(|w| w == b"\r\n"), "the checkout must have Windows line ends");
-        let run = run_now(&b, "windows", json!({"fixture": b.fixture_record("eval/workloads/lf.json", &read)}));
-        let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
-        assert_eq!(built.bundle["runs"][0]["workloadSha256"], sha256::hex(doc));
+        // Graded from this checkout, or later from one with the commit's own line ends.
+        for (name, grader) in [("windows", sha256::hex(&read)), ("regraded", sha256::hex(doc))] {
+            let verify = json!({"passed": true, "details": "d", "grade": {"passed": true, "checks": [], "grader_sha256": grader}});
+            let run = run_now(&b, name, json!({"fixture": b.fixture_record("eval/workloads/lf.json", &read), "verify": verify, "ran_with": {"request": {"max_tokens": 9}}}));
+            let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[run], &Stated::default()).unwrap();
+            let run = &built.bundle["runs"][0];
+            assert_eq!((&run["workloadSha256"], &run["graderSha256"]), (&json!(sha256::hex(doc)), &json!(sha256::hex(doc))), "one document, as the commit has it");
+        }
     }
 }
 

@@ -85,7 +85,15 @@ impl Dispatched {
         let mut manifest = crate::lab::manifest::RunManifest::read(run_dir)?;
         manifest.ran_with = Some(crate::lab::ran_with::RanWith::of(r));
         manifest.killed_by = r.killed_by;
+        if let Some(isolation) = manifest.isolation.as_mut() {
+            isolation.network = self.network_reached();
+        }
         manifest.write(run_dir)
+    }
+
+    /// As the dispatch reports it, never worked out from the settings. Why: #3312.
+    pub(crate) fn network_reached(&self) -> Option<String> {
+        self.recorded.as_deref()?.network.map(|n| n.word().to_string())
     }
 
     pub(crate) fn end(&self) -> DispatchEnd {

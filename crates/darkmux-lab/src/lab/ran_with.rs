@@ -25,6 +25,9 @@ pub struct RanWith {
     /// The flags of the server darkmux started. They can hold a path, so they are judged before they are shared.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub engine_args: Option<Vec<String>>,
+    /// The model in the server darkmux started. Its folder is a path, so no bundle carries it. Why: #1257.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub served: Option<darkmux_profiles::engine::model_folder::ServedModel>,
     /// Of the whole system prompt as sent.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub system_sha256: Option<String>,
@@ -96,6 +99,7 @@ impl RanWith {
             compaction: r.compaction.as_ref().map(|c| CompactionRan::of(c, r.compaction_trigger)),
             engine: r.engine,
             engine_args: r.engine_args.clone(),
+            served: r.served.clone(),
             system_sha256: r.start.system_sha256.clone(),
             role: r.start.role.clone(),
             extras: Map::new(),

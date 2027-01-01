@@ -5,6 +5,7 @@ pub mod add;
 pub mod availability;
 pub mod detect;
 mod lmstudio;
+pub mod model_folder;
 mod openai_compat;
 pub mod flint;
 pub mod server;

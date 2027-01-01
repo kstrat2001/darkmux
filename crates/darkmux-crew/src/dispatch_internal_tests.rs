@@ -2969,6 +2969,7 @@
     fn dispatch_preflight_probe_opts() -> crate::dispatch::DispatchOpts {
         crate::dispatch::DispatchOpts {
             declared_runtimes: Default::default(),
+            model_endpoint_only: false,
             finding_sites: None,
             allow_utility_model: false,
             remote_origin: None,
@@ -3216,8 +3217,15 @@ S(("127.0.0.1", port), H).serve_forever()
         };
         let target = crate::target::target_for("p".into(), Default::default(), pm).unwrap();
         let saved: Vec<(&str, Option<String>)> =
-            ["DARKMUX_HOME", "DARKMUX_FLOWS_DIR", "DARKMUX_TENSORFOLD_BIN"].iter().map(|k| (*k, std::env::var(k).ok())).collect();
+            ["DARKMUX_HOME", "DARKMUX_FLOWS_DIR", "DARKMUX_TENSORFOLD_BIN", "HF_HUB_CACHE"].iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        let repo = home.path().join("hub/models--TensorFold--m");
+        let folder = repo.join("snapshots").join("a".repeat(40));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "a".repeat(40)).unwrap();
+        std::fs::write(folder.join("config.json"), r#"{"quantization": {"bits": 8}}"#).unwrap();
         unsafe {
+            std::env::set_var("HF_HUB_CACHE", home.path().join("hub"));
             std::env::set_var("DARKMUX_HOME", home.path());
             std::env::set_var("DARKMUX_FLOWS_DIR", flows.path());
             std::env::set_var("DARKMUX_TENSORFOLD_BIN", &good);
@@ -3270,7 +3278,10 @@ S(("127.0.0.1", port), H).serve_forever()
         let names = |recs: &[serde_json::Value]| -> Vec<String> {
             recs.iter().filter_map(|r| r.get("action").and_then(|a| a.as_str()).map(str::to_string)).collect()
         };
-        first.expect("the first dispatch succeeds against the started server");
+        let first = first.expect("the first dispatch succeeds against the started server");
+        let served = first.recorded.unwrap().served.expect("darkmux started the server");
+        assert_eq!((served.engine_version.as_deref(), served.quant.as_deref()), (Some("tensorfold-native 1.2.4"), Some("8bit")));
+        assert_eq!(served.folder.unwrap().path, folder);
         let first_actions = names(&actions(&first_session));
         let at = |a: &str| first_actions.iter().position(|x| x == a).unwrap_or_else(|| panic!("{a} in {first_actions:?}"));
         assert!(at("dispatch.start") < at("dispatch.model.start"), "{first_actions:?}");
@@ -5405,6 +5416,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         };
 
         let argv = build_docker_run_argv(&config);
@@ -5556,6 +5568,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         }
     }
 
@@ -5678,6 +5691,50 @@ S(("127.0.0.1", port), H).serve_forever()
         let refused = dispatch_policy_for(&cfg, &SeatbeltBackend).refused_ports;
         assert_eq!(refused, darkmux_types::config_enum::darkmux_service_ports(), "darkmux's own services, refused before they listen");
         assert!(refused.contains(&darkmux_types::config_access::serve_port()), "{refused:?}");
+    }
+
+    /// Why: #3312.
+    #[test]
+    fn an_evals_run_reaches_its_endpoints_elsewhere_only_through_relays_it_holds() {
+        use darkmux_sandbox::{BackendKind, SeatbeltBackend};
+        let env = |cfg: &DockerRunConfig| dispatch_policy_for(cfg, &SeatbeltBackend).env.into_iter().find(|(k, _)| k == "DARKMUX_RUNTIME_ENDPOINT_RELAYS").map(|(_, v)| v);
+        let mut cfg = argv_config_with_base_url(Some("http://localhost:1234/v1".to_string()));
+        for (wanted, kind) in [(false, BackendKind::Seatbelt), (true, BackendKind::Docker), (true, BackendKind::Landlock)] {
+            assert_eq!(open_relays(&mut cfg, wanted, kind).unwrap().given(), Default::default());
+            assert_eq!(dispatch_policy_for(&cfg, &SeatbeltBackend).network, Network::Default, "{wanted} {kind:?}");
+        }
+        assert_eq!(open_relays(&mut cfg, true, BackendKind::Seatbelt).unwrap().given(), Default::default(), "a server on this machine is dialed as it is");
+        assert_eq!((dispatch_policy_for(&cfg, &SeatbeltBackend).network, env(&cfg)), (Network::ThisHost, None));
+
+        cfg.remote_chat_url = Some("https://api.example.com/v1/chat/completions".to_string());
+        let relays = open_relays(&mut cfg, true, BackendKind::Seatbelt).unwrap();
+        let given = relays.given();
+        let [(_, port)] = given.ports.as_slice() else { panic!("one endpoint, one relay") };
+        assert_eq!(env(&cfg), Some(format!("api.example.com:443={port}")));
+        let policy = dispatch_policy_for(&cfg, &SeatbeltBackend);
+        assert_eq!(policy.host_services, [*port]);
+        let notices = policy.mounts.iter().find(|m| Some(&m.host) == given.notices.as_ref()).expect("the runtime reads why an endpoint is down");
+        assert_eq!(notices.access, darkmux_sandbox::Access::ReadOnly);
+        assert!(policy.env.iter().any(|(k, v)| k == "DARKMUX_RUNTIME_ENDPOINT_NOTICES" && *v == darkmux_sandbox::SandboxBackend::place(&SeatbeltBackend, notices)));
+
+        cfg.remote_chat_url = Some("https://api%2eexample.com/v1".to_string());
+        let refused = open_relays(&mut cfg, true, BackendKind::Seatbelt).err().expect("a host darkmux cannot read").to_string();
+        assert!(refused.contains("cannot read that endpoint's host"), "{refused}");
+    }
+
+    /// Why: #3312.
+    #[test]
+    fn a_name_and_another_machine_are_elsewhere() {
+        for (url, want) in [
+            ("http://localhost:1234/v1", None),
+            ("http://127.0.0.1:1234/v1", None),
+            ("http://[::1]:1234/v1", None),
+            ("http://192.0.2.7:8080/v1", Some("192.0.2.7:8080")),
+            ("http://[2001:DB8::7]:8080/v1", Some("[2001:db8::7]:8080")),
+            ("https://Example-Studio.local./v1", Some("example-studio.local:443")),
+        ] {
+            assert_eq!(elsewhere(url).unwrap().as_deref(), want, "{url}");
+        }
     }
 
     #[test]
@@ -6380,12 +6437,13 @@ S(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn a_remote_origin_dispatch_mounts_no_shared_cache() {
-        assert!(crate::dispatch_internal::shared_cache_dir_for(Some("laptop")).is_none());
-        assert!(crate::dispatch_internal::shared_cache_dir_for(None).is_some());
+        assert!(crate::dispatch_internal::shared_cache_dir_for(Some("laptop"), false).is_none());
+        assert!(crate::dispatch_internal::shared_cache_dir_for(None, true).is_none(), "an eval's run would read an earlier run's notes (#3312)");
+        assert!(crate::dispatch_internal::shared_cache_dir_for(None, false).is_some());
         let mut cfg = argv_config_with_base_url(None);
         let local = build_docker_run_argv(&cfg).join(" ");
         assert!(local.contains(":/darkmux-cache") && local.contains("CARGO_HOME=/darkmux-cache/cargo"), "{local}");
-        cfg.cache_dir = crate::dispatch_internal::shared_cache_dir_for(Some("laptop"));
+        cfg.cache_dir = crate::dispatch_internal::shared_cache_dir_for(Some("laptop"), false);
         let remote = build_docker_run_argv(&cfg).join(" ");
         assert!(!remote.contains("darkmux-cache"), "{remote}");
     }
@@ -6649,6 +6707,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         };
 
         let argv = build_docker_run_argv(&config);
@@ -6760,6 +6819,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         };
 
         let argv = build_docker_run_argv(&config);
@@ -6930,6 +6990,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         }
     }
 
@@ -8652,6 +8713,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         };
         let argv = build_docker_run_argv(&config);
         let cmd = docker_command_from_argv(&argv);
@@ -14972,6 +15034,7 @@ S(("127.0.0.1", port), H).serve_forever()
             container_host_access: darkmux_platform::ContainerHostAccess::Builtin,
             container_user: darkmux_platform::ContainerUser::Image,
             toolchain: Default::default(),
+            endpoint_relays: None,
         };
         let argv = build_docker_run_argv(&config);
         let flag = argv

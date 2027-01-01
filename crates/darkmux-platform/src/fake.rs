@@ -247,6 +247,10 @@ impl Platform for FakePlatform {
         self.process_groups.iter().find(|(p, _)| *p == pid).map(|(_, g)| *g)
     }
 
+    fn child_processes(&self, pid: u32) -> Option<Vec<u32>> {
+        self.process_table.as_ref().map(|table| crate::children_in(pid, table))
+    }
+
     fn in_sandbox_of(&self, pid: u32, leaders: &[u32]) -> Option<bool> {
         self.process_table.as_ref().map(|table| crate::in_sandbox_of_table(pid, leaders, table))
     }

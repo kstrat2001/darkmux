@@ -280,8 +280,8 @@ impl LmStudioClient {
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_read(read_timeout)
-            .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .build();
+            .timeout_connect(Duration::from_secs(CONNECT_TIMEOUT_SECS));
+        let agent = crate::endpoint_relays::relayed(agent).build();
         Self {
             base_url: base_url.into(),
             agent,
@@ -290,6 +290,11 @@ impl LmStudioClient {
             dialect: None,
             assistant_prefill: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_for_test(&self, url: &str) -> String {
+        self.agent.get(url).call().map_or_else(|e| e.to_string(), |r| r.status_text().to_string())
     }
 
     /// Also marks a remote brain, whose requests rename `max_tokens`: #1187.
@@ -490,8 +495,8 @@ fn send_capturing_error(
             ))
         }
         // ureq names the whole URL, credentials included: #3726.
-        Err(e) => {
-            let error = redact_urls_in(&e.to_string());
+        Err(ureq::Error::Transport(e)) => {
+            let error = crate::endpoint_relays::why_unreachable(&e).unwrap_or_else(|| redact_urls_in(&e.to_string()));
             Err(anyhow!("{phase} request transport failure: {error}"))
         }
     }
@@ -1246,7 +1251,7 @@ impl Iterator for TickingStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
 
@@ -2380,7 +2385,7 @@ mod tests {
     }
 
 
-    fn one_line_req() -> ChatRequest {
+    pub(crate) fn one_line_req() -> ChatRequest {
         ChatRequest {
             model: "m".into(),
             messages: vec![Message::user("hi")],

@@ -1105,12 +1105,9 @@ pub(crate) fn runtime_injection_mount(binary: &Path) -> Mount {
 }
 
 /// (#2916) No shared cache for work another machine submitted: the cache is writable and every later local dispatch
-/// runs what it holds.
-pub(crate) fn shared_cache_dir_for(remote_origin: Option<&str>) -> Option<std::path::PathBuf> {
-    match remote_origin {
-        Some(_) => None,
-        None => Some(darkmux_types::config_access::cache_dir()),
-    }
+/// runs what it holds. (#3312) Nor for an eval's run, which could read there what an earlier run left.
+pub(crate) fn shared_cache_dir_for(remote_origin: Option<&str>, evals: bool) -> Option<std::path::PathBuf> {
+    (remote_origin.is_none() && !evals).then(darkmux_types::config_access::cache_dir)
 }
 
 /// (#703) Package-manager caches are shared; each dispatch's `target/` stays in its workspace, so builds never contend.
@@ -1617,6 +1614,9 @@ pub struct DockerRunConfig {
     pub container_user: darkmux_platform::ContainerUser,
     /// (#3561) A host sandbox's managed runtimes, read-only; empty in a container, which keeps its image's.
     pub toolchain: darkmux_sandbox::toolchain::Toolchain,
+    /// (#3312) The ways to each endpoint elsewhere, for a run that reaches no other machine; `None` is the default
+    /// network.
+    pub endpoint_relays: Option<crate::endpoint_relay::Given>,
 }
 
 /// (#3275) An override that does not parse refuses the dispatch, naming the setting, rather than falling back.
@@ -1667,6 +1667,11 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
         env.extend(cache_env);
     }
     env.extend(forwarded_env(config));
+    if let Some(dir) = config.endpoint_relays.as_ref().and_then(|g| g.notices.as_ref()) {
+        let mount = Mount { host: dir.clone(), at: "/darkmux-endpoints".to_string(), access: Access::ReadOnly };
+        env.push(("DARKMUX_RUNTIME_ENDPOINT_NOTICES".to_string(), backend.place(&mount)));
+        mounts.push(mount);
+    }
     // (#3112) A runtime that cannot assume its container paths is told them.
     if ws_at != mounts[0].at {
         env.push(("DARKMUX_RUNTIME_WORKSPACE".to_string(), ws_at));
@@ -1688,7 +1693,7 @@ pub(crate) fn dispatch_policy_for(config: &DockerRunConfig, backend: &dyn darkmu
     SandboxPolicy {
         name: config.container_name.clone(),
         image: config.image.clone(),
-        network: Network::Default,
+        network: if config.endpoint_relays.is_some() { Network::ThisHost } else { Network::Default },
         limits: Limits { memory: Some(darkmux_types::config_access::sandbox_memory()), pids: Some(DOCKER_PIDS_LIMIT) },
         labels: config.host_identity.iter().flat_map(crate::orphan_reaper::host_labels).map(|l| split_kv(&l)).collect(),
         mounts,
@@ -1713,16 +1718,58 @@ const RUNTIME_DEFAULT_MODEL_PORT: u16 = 1234;
 /// A sandbox on the host is given only these ports of this host's services.
 fn endpoint_ports(config: &DockerRunConfig) -> Vec<u16> {
     let here = |url: &&str| host_is_this_machine(url, this_hosts_name().as_deref(), is_own_address);
-    let model_server = dials_model_server(config);
-    let compactor = config.compaction.compactor_chat_url.as_deref().filter(|_| config.compaction.compactor_model.is_some());
-    let base = config.base_url_override.as_deref().filter(|_| model_server);
-    let urls = [base, config.remote_chat_url.as_deref(), compactor];
-    let named = urls.into_iter().flatten().filter(here).filter_map(darkmux_types::endpoint::url_port);
-    let default = (model_server && config.base_url_override.is_none()).then_some(RUNTIME_DEFAULT_MODEL_PORT);
-    let mut ports: Vec<u16> = named.chain(default).collect();
+    let named = dialed_urls(config).filter(here).filter_map(darkmux_types::endpoint::url_port);
+    let default = (dials_model_server(config) && config.base_url_override.is_none()).then_some(RUNTIME_DEFAULT_MODEL_PORT);
+    let relays = config.endpoint_relays.iter().flat_map(|g| &g.ports).map(|(_, port)| *port);
+    let mut ports: Vec<u16> = named.chain(default).chain(relays).collect();
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+fn dialed_urls(config: &DockerRunConfig) -> impl Iterator<Item = &str> {
+    let compactor = config.compaction.compactor_chat_url.as_deref().filter(|_| config.compaction.compactor_model.is_some());
+    let base = config.base_url_override.as_deref().filter(|_| dials_model_server(config));
+    [base, config.remote_chat_url.as_deref(), compactor].into_iter().flatten()
+}
+
+/// (#3312) Each `host:port` the runtime dials that a sandbox kept to this machine cannot: another machine's, and a
+/// name, which it cannot look up. A URL whose host darkmux cannot read refuses the run.
+fn endpoints_elsewhere(config: &DockerRunConfig) -> Result<Vec<String>> {
+    let mut all = dialed_urls(config).filter_map(|url| elsewhere(url).transpose()).collect::<Result<Vec<_>>>()?;
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
+fn elsewhere(url: &str) -> Result<Option<String>> {
+    let (host, port) = runtime_host(url).zip(darkmux_types::endpoint::url_port(url)).ok_or_else(|| {
+        anyhow!(
+            "an eval's run reaches only its model endpoint, and darkmux cannot read that endpoint's host and port. \
+             Write its URL with a plain host, such as https://api.example.com/v1"
+        )
+    })?;
+    Ok(match host {
+        RuntimeHost::Ip(ip) if dialed_directly(ip) => None,
+        RuntimeHost::Ip(std::net::IpAddr::V6(ip)) => Some(format!("[{ip}]:{port}")),
+        RuntimeHost::Ip(ip) => Some(format!("{ip}:{port}")),
+        RuntimeHost::Name(name) => (name != "localhost").then(|| format!("{name}:{port}")),
+    })
+}
+
+/// Seatbelt's `localhost` matches every IPv4 address of this machine, and of IPv6 only the loopback.
+fn dialed_directly(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback() || ip.is_unspecified() || (ip.is_ipv4() && is_own_address(ip))
+}
+
+/// (#3312) Opened for an eval's run where the sandbox holds it to this machine, and held until the run ends.
+fn open_relays(config: &mut DockerRunConfig, wanted: bool, kind: darkmux_sandbox::BackendKind) -> Result<crate::endpoint_relay::Relays> {
+    if !wanted || !darkmux_sandbox::holds_this_host_only(kind) {
+        return Ok(Default::default());
+    }
+    let relays = crate::endpoint_relay::Relays::to(&endpoints_elsewhere(config)?)?;
+    config.endpoint_relays = Some(relays.given());
+    Ok(relays)
 }
 
 /// (#3855) Mirrors the runtime's `build_clients`: a compactor with no model never compacts.
@@ -1937,6 +1984,11 @@ fn forwarded_env(config: &DockerRunConfig) -> Vec<(String, String)> {
     // (#2114, #2110) `if let`, so a caller that leaves it `None` gets the container's own default.
     if let Some(max_pause_ms) = config.max_pause_ms_env {
         env.push(format!("DARKMUX_MAX_PAUSE_MS={max_pause_ms}"));
+    }
+
+    let relays: Vec<String> = config.endpoint_relays.iter().flat_map(|g| &g.ports).map(|(to, port)| format!("{to}={port}")).collect();
+    if !relays.is_empty() {
+        env.push(format!("DARKMUX_RUNTIME_ENDPOINT_RELAYS={}", relays.join(",")));
     }
 
     env.iter().map(|kv| split_kv(kv)).collect()
@@ -3552,7 +3604,7 @@ fn dispatch_unmanaged(
     let resident = engine_resident(target, &own, &wait, |p| {
         let _ = darkmux_flow::record(build_unmanaged_record(&opts.role_id, session, execution, &pm.id, phase, p));
     });
-    let _engine = match resident {
+    let engine = match resident {
         Ok(ready) => ready,
         Err(refusal) => {
             finish_single_call(
@@ -3575,6 +3627,7 @@ fn dispatch_unmanaged(
             return Err(refusal.into_error());
         }
     };
+    let served = engine.as_ref().map(crate::engine_dispatch::EngineReady::served);
 
     // (#3211) The turn's live evidence, as a container turn has it.
     let mut evidence = crate::direct_stream::TurnEvidence::open(
@@ -3719,6 +3772,7 @@ fn dispatch_unmanaged(
                 timeout_seconds: Some(opts.timeout_seconds),
                 ..crate::dispatch_record::CallRequest::in_body(&req_body)
             },
+            served,
             ..recorded
         })),
     })
@@ -5859,7 +5913,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
     // (#3561) Settled before the model is made resident.
     let ask = ToolchainFor { kind: Ok(run.image.kind), workspace: &run.workspace, model: &run.model, endpoint: run.unmanaged_endpoint_raw_label.as_deref() };
     (run.toolchain, run.runtimes) = container_toolchain(opts, execution, ask, &mut bookend, dispatch_start_instant)?;
-    let _engine = container_model_resident(
+    let engine = container_model_resident(
         opts,
         execution,
         &model,
@@ -5868,6 +5922,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
         &mut bookend,
         dispatch_start_instant,
     )?;
+    run.recorded.served = engine.as_ref().map(crate::engine_dispatch::EngineReady::served);
 
     let remote_auth = std::mem::take(&mut run.remote_auth);
     // (#3236) After the model load, so an operator's edits then are not the run's, and before the sandbox can write.
@@ -5883,6 +5938,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
             crate::dispatch::build_dispatch_record(darkmux_flow::Level::Error, &opts.role_id, &session, execution, Some(&model), phase_id.as_deref(), payload)
         }));
     })?;
+    run.recorded.network = launched.network;
     run.recorded.models = launched.windows.clone();
     run.recorded.compaction_trigger = effective_compaction_threshold(&launched.compaction);
     run.recorded.compaction = Some(launched.compaction.clone());
@@ -6134,6 +6190,9 @@ struct LaunchedContainer {
     unmanaged_compactor: Option<crate::target::UtilityTarget>,
     inactivity_timeout_seconds: u64,
     inactivity_timeout_seconds_source: InactivityBudgetSource,
+    /// (#3312) Dropped last: the runtime dials them until it ends.
+    _endpoint_relays: crate::endpoint_relay::Relays,
+    network: Option<crate::dispatch_record::NetworkReached>,
 }
 
 /// Spawned async so the trajectory tailer runs alongside and emits records mid-dispatch (#231).
@@ -6169,7 +6228,7 @@ fn launch_container(
     let windows = lab_windows(opts, run, &compaction, local_compactor.is_some());
 
     // (#703) Best effort: if create fails, docker creates the mount source and the run is uncached.
-    let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref());
+    let cache_dir = shared_cache_dir_for(opts.remote_origin.as_deref(), opts.model_endpoint_only);
     if let Some(c) = &cache_dir {
         let _ = fs::create_dir_all(c);
     }
@@ -6179,7 +6238,7 @@ fn launch_container(
     let (inactivity_timeout_seconds, inactivity_timeout_seconds_source) =
         effective_inactivity_timeout_seconds(opts.timeout_override_seconds);
 
-    let argv_config = container_run_config(
+    let mut argv_config = container_run_config(
         opts,
         execution,
         run,
@@ -6187,9 +6246,11 @@ fn launch_container(
         (!remote_auth.is_empty(), !compactor_auth.is_empty()),
         (inactivity_timeout_seconds, inactivity_timeout_seconds_source),
     )?;
+    let endpoint_relays = open_relays(&mut argv_config, opts.model_endpoint_only, run.image.kind)?;
     // (#2640) Wrapped at once: every path below that drops it un-waited
     // (an early `?`, a panic) still reaps the docker CLI.
-    let (spawned, sandbox) = spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?;
+    let (spawned, sandbox, network) = spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?;
+    endpoint_relays.launched_by(spawned.id());
     let mut child = ReapedChild(Some(spawned));
 
     // (#2131) Registered the moment the child exists, as a guard: several `?` returns follow, and a leaked
@@ -6220,6 +6281,8 @@ fn launch_container(
         unmanaged_compactor,
         inactivity_timeout_seconds,
         inactivity_timeout_seconds_source,
+        _endpoint_relays: endpoint_relays,
+        network,
     })
 }
 
@@ -6354,6 +6417,7 @@ fn container_run_config(
         resume_checkpoint: opts.resume_from.is_some(),
         container_host_access: darkmux_platform::current().container_host_access(),
         toolchain: run.toolchain.clone(),
+        endpoint_relays: None,
         container_user: if run.image.host_runtime.is_some() {
             // (#3112 step 2) A host-process sandbox runs as the caller; there is no user to switch to.
             darkmux_platform::ContainerUser::Image
@@ -6387,6 +6451,7 @@ fn container_run_config(
 
 /// (#3112) The backend's own `Command`, never flattened to argv: its env, process group and stdin are part of
 /// the sandbox. The returned handle is how this dispatch is stopped and probed.
+#[cfg(test)]
 fn container_command(
     config: &DockerRunConfig,
     backend: &dyn darkmux_sandbox::SandboxBackend,
@@ -6398,10 +6463,12 @@ fn spawn_container(
     argv_config: &DockerRunConfig,
     backend: &dyn darkmux_sandbox::SandboxBackend,
     max_turns_override: Option<u32>,
-) -> Result<(std::process::Child, darkmux_sandbox::SandboxHandle)> {
+) -> Result<(std::process::Child, darkmux_sandbox::SandboxHandle, Option<crate::dispatch_record::NetworkReached>)> {
     // (#907) Rejects malformed image refs; the `--` fence alone already stops flag interpretation.
     preflight_docker_config(argv_config)?;
-    let (mut cmd, sandbox) = container_command(argv_config, backend);
+    let policy = dispatch_policy_for(argv_config, backend);
+    let network = crate::dispatch_record::NetworkReached::of(policy.network);
+    let (mut cmd, sandbox) = backend.run(&policy);
 
     // TODO (#839): network hardening; the runtime must still reach host LMStudio via `host.docker.internal`.
 
@@ -6413,7 +6480,7 @@ fn spawn_container(
         cmd.stdin(Stdio::piped());
     }
 
-    cmd.spawn().map(|child| (child, sandbox)).context("spawning darkmux-runtime container")
+    cmd.spawn().map(|child| (child, sandbox, network)).context("spawning darkmux-runtime container")
 }
 
 /// Where the viewer draws the compaction trigger: the earlier of `threshold_tokens` and ratio x window,

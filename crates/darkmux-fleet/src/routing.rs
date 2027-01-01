@@ -357,6 +357,7 @@ mod tests {
     fn local_opts(role_id: &str) -> DispatchOpts {
         DispatchOpts {
             declared_runtimes: Default::default(),
+            model_endpoint_only: false,
             workdir_git_writable: false,
             finding_sites: None,
             allow_utility_model: false,

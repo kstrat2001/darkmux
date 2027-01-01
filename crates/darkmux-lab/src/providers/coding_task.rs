@@ -534,6 +534,7 @@ fn dispatch_opts(
     let image = crate::providers::dispatch_image(loaded.manifest.workload.image.as_deref(), sandbox.as_ref());
     Ok(darkmux_crew::dispatch::DispatchOpts {
         declared_runtimes: loaded.manifest.workload.runtimes.clone(),
+        model_endpoint_only: loaded.eval_document.is_some(),
         workdir_git_writable: false,
         finding_sites: None,
         // The lab benchmarks candidate utility models. Why: #2914.
@@ -1101,6 +1102,7 @@ pub(crate) fn run_isolation(
         image_runtimes: Default::default(),
         default_runtimes: Default::default(),
         tests_never_started: false,
+        network: None,
     }
 }
 
@@ -1119,6 +1121,7 @@ pub(crate) fn dispatch_isolation(
         image_runtimes: Default::default(),
         default_runtimes: Default::default(),
         tests_never_started: false,
+        network: None,
     }
 }
 
@@ -1458,7 +1461,29 @@ mod tests {
         .unwrap();
         let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(written["isolation"], serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "image_not_used": "node:22"}));
-        assert_eq!(written["manifest_schema_version"], "1.6");
+        assert_eq!(written["manifest_schema_version"], "1.7");
+    }
+
+    /// Why: #3312.
+    #[test]
+    fn an_evals_run_is_kept_to_its_model_endpoint_and_the_manifest_says_what_the_dispatch_applied() {
+        use darkmux_crew::dispatch_record::{DispatchRecord, NetworkReached};
+        let tmp = TempDir::new().unwrap();
+        let mut loaded = make_loaded(basic_spec(), tmp.path().to_path_buf());
+        let session = SessionId::adhoc(RunId::lab("run1").unwrap(), "coder", "w");
+        let opts = |loaded: &LoadedWorkload| dispatch_opts("coder", "p", &session, None, Default::default(), "p", None, tmp.path().join("out"), loaded, None).unwrap();
+        assert!(!opts(&loaded).model_endpoint_only, "a workload that is no eval");
+        loaded.eval_document = Some(crate::workloads::types::EvalDocument { eval_dir: "eval".into(), workload_path: "eval/workloads/w.json".into(), workload_sha256: String::new(), inputs: Default::default() });
+        assert!(opts(&loaded).model_endpoint_only);
+        for (i, (applied, want)) in [(Some(NetworkReached::ModelEndpoint), Some("model-endpoint")), (Some(NetworkReached::Open), Some("open")), (None, None)].into_iter().enumerate() {
+            let run_dir = tmp.path().join(format!("run{i}"));
+            fs::create_dir_all(&run_dir).unwrap();
+            let recorded = Some(Box::new(DispatchRecord { network: applied, ..Default::default() }));
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded };
+            finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &Profile::default(), profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
+            let written = crate::lab::manifest::RunManifest::read(&run_dir).unwrap();
+            assert_eq!(written.isolation.unwrap().network.as_deref(), want, "{applied:?}");
+        }
     }
 
     /// Why: #3831.
@@ -3055,6 +3080,7 @@ mod tests {
                 runtimes: Default::default(),
                 image_runtimes: Default::default(),
                 default_runtimes: Default::default(),
+                network: None,
                 tests_never_started: false,
                 sandbox: Some(sandbox.into()),
                 tests: Some(tests.into()),

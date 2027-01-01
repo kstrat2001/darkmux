@@ -351,6 +351,8 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
         project_role_commit,
         // (#3831) Only a lab run declares runtimes; `darkmux dispatch` never does.
         declared_runtimes: _,
+        // (#3312) Only an eval's run sets it; `darkmux dispatch` never does.
+        model_endpoint_only: _,
         // The step resolves the backend itself, once, when it renders the
         // message (`step_kinds::builtins::dispatch_opts_for`).
         sandbox: _,
@@ -465,6 +467,7 @@ mod tests {
     fn test_opts(role: &str, message: &str) -> DispatchOpts {
         DispatchOpts {
             declared_runtimes: Default::default(),
+            model_endpoint_only: false,
             workdir_git_writable: false,
             finding_sites: None,
             // (#2914) Work never runs on the utility model.

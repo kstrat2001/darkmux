@@ -137,6 +137,9 @@ pub struct RunIsolation {
     /// (#3861) Written only when true: no test command and no suite of this run started, so its tests used no build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tests_never_started: bool,
+    /// (#3312) What the model's sandbox reached: `model-endpoint` or `open`. Absent when the model had no sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
     /// (#3831) Kept, so an older darkmux rewriting the manifest never drops a newer field.
     #[serde(flatten)]
     pub extras: Map<String, Value>,
@@ -170,21 +173,22 @@ pub struct ModelHardware {
     pub endpoint: Option<String>,
 }
 
-/// `darkmux:<id>` names a managed model, a bare name an endpoint's. Several can match, since a profile may list one
-/// id twice: decide from what they agree on, never their order. Why: #3644.
+/// `darkmux:<id>` names a managed model, and also an endpoint's model of that whole id, as another Mac's darkmux lists
+/// its own; a bare name is an endpoint's. Several can match: decide from what they agree on. Why: #3644, #3397.
 pub fn by_wire_name<'a, T>(
     items: &'a [T],
     dispatched: &str,
     names: impl Fn(&T, &str) -> bool,
     managed: impl Fn(&T) -> bool,
 ) -> Vec<&'a T> {
-    let (id, wire_managed) = match dispatched.strip_prefix("darkmux:") {
-        Some(id) => (id, true),
-        None => (dispatched, false),
-    };
-    let named: Vec<&T> = items.iter().filter(|t| names(t, id)).collect();
-    let of_kind: Vec<&T> = named.iter().copied().filter(|t| managed(t) == wire_managed).collect();
-    if of_kind.is_empty() { named } else { of_kind }
+    let id = dispatched.strip_prefix("darkmux:");
+    let whole = |t: &T| names(t, dispatched) && (id.is_some() || !managed(t));
+    let of_id = |t: &T| id.is_some_and(|id| managed(t) && names(t, id));
+    let named: Vec<&T> = items.iter().filter(|t| whole(t) || of_id(t)).collect();
+    if !named.is_empty() {
+        return named;
+    }
+    items.iter().filter(|t| names(t, id.unwrap_or(dispatched))).collect()
 }
 
 /// A managed Flint server answers to `flint` whatever its model id, so that name matches every managed entry; all
@@ -592,7 +596,7 @@ mod tests {
     #[test]
     fn the_isolation_block_round_trips() {
         let m = RunManifest {
-            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), tests_never_started: false, sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
+            isolation: Some(RunIsolation { extras: Default::default(), runtimes: Default::default(), image_runtimes: Default::default(), default_runtimes: Default::default(), tests_never_started: false, network: None, sandbox: Some("seatbelt".into()), tests: Some("seatbelt".into()), image_not_used: Some("node:22".into()) }),
             ..RunManifest::default()
         };
         let v = serde_json::to_value(&m).unwrap();

@@ -9,6 +9,7 @@ use darkmux_flow::payload::DispatchModelPayload;
 use darkmux_types::client_code::ClientCode;
 use darkmux_types::config::BusyPolicy;
 use darkmux_profiles::engine::flint::{self, Rec};
+use darkmux_profiles::engine::model_folder::ServedModel;
 use darkmux_profiles::engine::server::{self, Dirs, Progress, ServerSpec};
 use darkmux_profiles::engine::tensorfold::{self, Tensorfold};
 use darkmux_types::engine_record::{self, EngineRecord};
@@ -306,6 +307,13 @@ pub struct EngineReady {
     pub record: EngineRecord,
     pub started: bool,
     _lease: LeaseGuard,
+}
+
+impl EngineReady {
+    /// Read now, as the dispatch starts.
+    pub fn served(&self) -> ServedModel {
+        ServedModel::of(&self.record)
+    }
 }
 
 pub fn is_engine_server(target: &crate::target::Target) -> bool {
@@ -778,10 +786,14 @@ impl Start<'_> {
     /// (#3509) Decided under the residency lock then the endpoint's ([`Self::locks`]), so a start made in
     /// between is reused or refused `busy`. The residency lock is never held across a wait or past the spawn.
     fn server(&self, note: &mut dyn FnMut(Note, DispatchModelPayload)) -> Result<(EngineRecord, bool), NotResident> {
+        self.refuse_another_commands_held_server()?;
+        let files = server::files_to_load(self.spec);
         loop {
             let (machine_lock, endpoint_lock) = self.locks(note)?;
-            if let Some(done) = self.under(machine_lock, &endpoint_lock, note)? {
-                return Ok(done);
+            match self.under(machine_lock, &endpoint_lock, note)? {
+                Some((record, true)) => return Ok((server::with_loaded_files(self.dirs, record, files), true)),
+                Some(reused) => return Ok(reused),
+                None => {}
             }
         }
     }
@@ -1005,7 +1017,7 @@ fn refuse_engines_own_server(
 
 /// One of darkmux's own residents that could be evicted to make room.
 pub(crate) enum Resident {
-    Server(EngineRecord),
+    Server(Box<EngineRecord>),
     Load(String),
 }
 
@@ -1179,7 +1191,7 @@ pub(crate) fn darkmux_residents(dirs: &Dirs, endpoint: &str, leased: &[String], 
         if leased.contains(&server::served_name(&r)) {
             held.push(format!("{} ({})", r.model, r.endpoint));
         } else {
-            idle.push(Resident::Server(r));
+            idle.push(Resident::Server(Box::new(r)));
         }
     }
     (idle, held)

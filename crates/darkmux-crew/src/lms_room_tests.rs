@@ -54,6 +54,8 @@ impl FakeServer {
             log: std::path::PathBuf::from("/dev/null"),
             started_at_ms,
             engine_version: "tensorfold-native 1.2.4".into(),
+            model_dir: None,
+            model_files: None,
         };
         FakeServer { child, rec }
     }

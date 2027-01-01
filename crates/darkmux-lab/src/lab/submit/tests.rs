@@ -355,11 +355,11 @@ fn weights_are_the_model_files_under_the_folder() {
     for f in ["config.json", "sub/model.safetensors", ".hidden.safetensors", "verified.json"] {
         std::fs::write(d.join(f), f).unwrap();
     }
-    let mut rel: Vec<String> = model_files(d).iter().map(|f| rel_path(d, f)).collect();
+    let mut rel: Vec<String> = model_files(d).unwrap().iter().map(|f| rel_path(d, f)).collect();
     rel.sort();
     assert_eq!(rel, vec!["config.json", "sub/model.safetensors"]);
     let one = d.join("config.json");
-    assert_eq!(rel_path(&one, &model_files(&one)[0]), "config.json", "one file is named by itself");
+    assert_eq!(rel_path(&one, &model_files(&one).unwrap()[0]), "config.json", "one file is named by itself");
 }
 
 #[test]
@@ -418,7 +418,7 @@ pub(super) struct Bench {
     pub(super) root: tempfile::TempDir,
     pub(super) fixture: PathBuf,
     pub(super) flows: PathBuf,
-    weights: PathBuf,
+    pub(super) weights: PathBuf,
     /// A minute from now, so the fixture commit and the weights are older.
     pub(super) start: u64,
 }
@@ -435,18 +435,19 @@ pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
+pub(super) const WORKLOAD_DOC: &[u8] = br#"{"workload":{"id":"pg"}}"#;
 
 fn profile_model(json: Value) -> darkmux_types::ProfileModel {
     registry_of(json).unwrap().profiles["p"].models[0].clone()
 }
 
 /// A profile `p` of one model, with the endpoints these tests name.
-fn registry_of(model: Value) -> Option<darkmux_types::ProfileRegistry> {
+pub(super) fn registry_of(model: Value) -> Option<darkmux_types::ProfileRegistry> {
     let mut registry: darkmux_types::ProfileRegistry = serde_json::from_value(json!({
         "profiles": {"p": {"models": [model]}},
         "endpoints": {"claude": {"url": "https://api.anthropic.com/v1"}, "by-url": {"url": "https://tok@api.anthropic.com/v1"},
             "studio": {"url": "http://studio.local:8080/v1", "hardware": "unknown"},
+            "tf": {"managed": "tensorfold", "port": 8091}, "fl": {"managed": "flint", "port": 8092},
             "spoof": {"url": "https://api%2eanthropic.com/v1", "hardware": "submitting-machine"}}}))
     .unwrap();
     registry.materialize_endpoints();
@@ -556,6 +557,7 @@ impl Bench {
         Machine {
             here: RunHardware { chip: Some("Apple M4 Max".into()), ram_gb: Some(64), ..Default::default() },
             provenance: Box::new(move |m| (m == "m1").then(|| provenance.clone()).flatten()),
+            folder_of: Box::new(|_, _| None),
             identifying: Vec::new(),
             registry: None,
             ledger: unshared::Ledger { runs_dir: self.root.path().join("runs"), site: DEFAULT_SITE.into() },
@@ -632,17 +634,24 @@ fn an_old_run_is_shared_in_an_old_format_and_the_submitter_is_told_what_it_canno
         assert_eq!(r["stack"][k], Value::Null, "{k}");
     }
     assert!(r["darkmuxVersion"].is_null() && r.get(ran::READ_AT_SUBMIT).is_none() && r.get(ran::STATED).is_none(), "{r}");
-    for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it (pass --darkmux-version)"] {
+    for why in ["did not record its OS", "did not record its context window", "did not record which darkmux ran it, and the evals site takes only a run that names its tagged release"] {
         assert!(built.notes[0].contains(why), "{why}: {}", built.notes[0]);
     }
-    let unmarked = "old: the run did not record its machine, so this one is named as it is now: a format 5 bundle has no mark for that";
+    let unmarked = "old: the run did not record its machine, so this one is named as it is now; the run did not record its engine, so its engine, backend, engine version, quantization and weights are as of now: a format 5 bundle has no mark for that";
     assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
 
-    let typed = Stated { hardware: Some(SubmittingMachine), darkmux_version: Some("5.3.0".into()), ..Default::default() };
+    let typed = Stated { hardware: Some(SubmittingMachine), ..Default::default() };
     let (built, _) = b.gather(&machine, std::slice::from_ref(&run), &typed).unwrap();
-    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["darkmuxVersion"]), (&json!(5), &json!("5.3.0")));
-    let unmarked = "old: you stated darkmuxVersion, machine: a format 5 bundle has no mark for that";
+    assert_eq!(built.bundle["formatVersion"], 5);
+    let unmarked = "old: you stated machine; the run did not record its engine, so its engine, backend, engine version, quantization and weights are as of now: a format 5 bundle has no mark for that";
     assert!(built.notes.iter().any(|n| n == unmarked), "{:?}", built.notes);
+
+    // Why: #1257. No site takes a version with no commit and build, which is all a user can type.
+    let typed = Stated { darkmux_version: Some("5.3.0".into()), ..Default::default() };
+    for run in [run.clone(), b.run("new", "darkmux:m1", json!({}))] {
+        let e = b.gather(&machine, &[run], &typed).unwrap_err().to_string();
+        assert!(e.contains("--darkmux-version cannot make a run shareable") && e.contains("darkmux 5.4 or later"), "{e}");
+    }
 
     let mut linux = b.machine(Some(b.provenance()));
     linux.here.chip = Some("AMD Ryzen 9".into());
@@ -710,7 +719,7 @@ fn what_the_operator_states_stands_in_for_what_the_machine_cannot_say() {
         engine_version: Some("0.9".into()),
         quant: Some("q8".into()),
         weights_dir: Some(b.weights.clone()),
-        darkmux_version: Some("5.3.0".into()),
+        darkmux_version: None,
         commit: Some(git(&b.fixture, &["rev-parse", "--short", "HEAD"])),
         hardware: None,
     };
@@ -721,7 +730,6 @@ fn what_the_operator_states_stands_in_for_what_the_machine_cannot_say() {
     assert_eq!(r1["stack"]["engineVersion"], "0.9");
     assert_eq!(r1["stack"]["quant"], "q8");
     assert!(r1["stack"]["weightsHash"].is_string());
-    assert_eq!((r1["darkmuxVersion"].as_str(), r1["darkmuxCommit"].as_str()), (Some("5.3.0"), None), "a stated version says nothing of its build");
     assert_eq!(built.bundle["fixture"]["commitSha"], git(&b.fixture, &["rev-parse", "HEAD"]), "a stated short sha is resolved");
 }
 
@@ -840,7 +848,7 @@ fn a_fixture_checkout_that_cannot_say_what_ran_is_refused() {
 
 #[test]
 fn no_weights_where_there_is_no_folder() {
-    assert!(model_files(Path::new("/no/such/weights")).is_empty());
+    assert_eq!(model_files(Path::new("/no/such/weights")), None);
 }
 
 #[test]
@@ -1189,9 +1197,9 @@ fn hardware_precedence_is_the_snapshots_facts_then_flag_then_its_declaration() {
 
     // A run from before the snapshot says it only by the name it dispatched; today's profile answers for the rest.
     let named = served_by("r1", "darkmux:flint", None, &[], None).unwrap();
-    assert_eq!((named.lmstudio, named.as_of_now), (true, false));
-    let named = served_by("r1", "darkmux:flint", None, &[profile_model(json!({"id": "flint", "n_ctx": 1}))], Some(Unknown));
-    assert!(named.unwrap_err().contains("LM Studio"), "its name is a fact, whatever the profile lists");
+    assert_eq!((named.lmstudio, named.as_of_now), (true, true));
+    let elsewhere = served_by("r1", "darkmux:flint", None, &[profile_model(json!({"id": "flint", "n_ctx": 1}))], Some(Unknown)).unwrap();
+    assert_eq!((elsewhere.hardware, elsewhere.lmstudio), (Unknown, false), "another Mac's darkmux names its models the same way");
     let now = |ep: Value, flag| served_by("r1", "flint", None, &[profile_model(ep)], flag);
     let claude = now(json!({"id": "flint", "endpoint": "claude"}), None).unwrap();
     assert_eq!((claude.hardware, claude.provider.as_deref(), claude.as_of_now), (Unknown, Some("Anthropic API"), true));
@@ -1511,6 +1519,54 @@ fn the_wire_name_picks_the_snapshot_entry_and_an_ambiguous_one_needs_a_flag() {
     let e = at("qwen3", &two, None).unwrap_err();
     assert!(e.contains("more than one model") && e.contains("--hardware"), "{e}");
     assert_eq!(at("qwen3", &two, Some(Unknown)).unwrap().hardware, Unknown, "the flag decides what the record cannot");
+}
+
+/// Another Mac's darkmux lists its loaded models as `darkmux:<id>`. Why: #3397.
+#[test]
+fn another_machines_model_named_as_darkmux_names_its_own_is_not_this_machines() {
+    let wire = "darkmux:Acme/brain-4bit";
+    let peer = [snap(wire, HardwareFrom::Endpoint, Some(Unknown))];
+    let by = served_by("r1", wire, Some(&peer), &[], None).unwrap();
+    assert_eq!((by.hardware, by.lmstudio), (Unknown, false));
+    let both = [snap("Acme/brain-4bit", HardwareFrom::Managed, Some(SubmittingMachine)), snap(wire, HardwareFrom::Endpoint, Some(Unknown))];
+    assert!(served_by("r1", wire, Some(&both), &[], None).unwrap_err().contains("more than one model"), "either could have answered to it");
+    let renamed = [snap("Acme/brain-4bit", HardwareFrom::Endpoint, Some(Unknown))];
+    assert_eq!(served_by("r1", wire, Some(&renamed), &[], None).unwrap().hardware, Unknown, "the one entry of that model");
+
+    // A run from before the snapshot, by today's profile.
+    let today = |model: Value| profile_models_named(&[profile_model(model)], wire);
+    let listed = today(json!({"id": wire, "endpoint": "studio"}));
+    assert_eq!(listed.len(), 1);
+    assert!(served_by("r1", wire, None, &listed, None).unwrap_err().contains("--hardware"), "only the operator can say");
+    assert_eq!(served_by("r1", wire, None, &listed, Some(Unknown)).unwrap().hardware, Unknown);
+    let own = json!({"id": "Acme/brain-4bit", "n_ctx": 1});
+    let loaded_as = json!({"id": "brain", "identifier": wire, "n_ctx": 1});
+    let other = json!({"id": "Acme/brain-4bit", "endpoint": "studio"});
+    for (model, why) in [(own, "its own"), (loaded_as, "its own, by the name it loads under"), (other, "another name")] {
+        let by = served_by("r1", wire, None, &today(model), None).unwrap();
+        assert_eq!((by.hardware, by.lmstudio, by.as_of_now), (SubmittingMachine, true, true), "{why}");
+    }
+
+    let b = bench();
+    let old = b.run("old", "darkmux:m1", json!({}));
+    let on = |run: &str, machine: &Machine, flag| {
+        let (built, _) = b.gather(machine, &[run.to_string()], &Stated { hardware: flag, ..Default::default() }).map_err(|e| e.to_string())?;
+        Ok::<_, String>((built.bundle["runs"][0]["stack"].clone(), built.notes.join("\n")))
+    };
+    let (stack, notes) = on(&old, &b.machine(Some(b.provenance())), None).unwrap();
+    assert_eq!(stack["engine"], "LM Studio");
+    assert!(notes.contains("which machine served it is as of today's profile"), "{notes}");
+    let (stack, _) = on(&old, &b.machine(Some(b.provenance())), Some(Unknown)).unwrap();
+    assert_eq!((&stack["hardware"], &stack["engine"]), (&json!("unknown"), &Value::Null));
+
+    let recorded = b.run("peer", "darkmux:m1", json!({"model_hardware": [
+        {"model": "darkmux:m1", "from": "endpoint", "hardware": "unknown", "endpoint": "studio"}]}));
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[recorded], &Stated::default()).unwrap();
+    let stack = &built.bundle["runs"][0]["stack"];
+    assert_eq!(stack["hardware"], "unknown");
+    for fact in ["engine", "engineBackend", "engineVersion", "quant", "weightsHash"] {
+        assert_eq!(stack[fact], Value::Null, "{fact} is LM Studio's on this machine");
+    }
 }
 
 /// Why: #3644.

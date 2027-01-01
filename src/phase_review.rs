@@ -335,6 +335,7 @@ fn phase_review_abort_record(
 fn review_dispatch_opts(prompt: String, session_id: &SessionId) -> crate::crew::dispatch::DispatchOpts {
     crate::crew::dispatch::DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // Why: #2914.

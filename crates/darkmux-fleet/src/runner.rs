@@ -104,6 +104,7 @@ impl WorkJob {
         use darkmux_crew::dispatch::DispatchOpts;
         DispatchOpts {
             declared_runtimes: Default::default(),
+            model_endpoint_only: false,
             workdir_git_writable: false,
             finding_sites: None,
             // Work never runs on the utility model: #2914.

@@ -90,6 +90,7 @@ fn container_free_single_shot_dispatch_round_trips_through_a_real_http_mock_serv
     let session_id = session.wire();
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.
@@ -229,6 +230,7 @@ fn a_refused_local_single_shot_ends_in_an_error_terminal_with_its_context() {
     let session_id = session.wire();
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         allow_utility_model: false,
@@ -330,6 +332,7 @@ fn container_free_single_shot_dispatch_stamps_mission_id_resolved_from_phase() {
     let session_id = session.wire();
     let opts = DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.
@@ -441,6 +444,7 @@ fn a_local_single_shot_promises_its_beat_exactly_when_the_first_beat_landed() {
         );
         let opts = DispatchOpts {
             declared_runtimes: Default::default(),
+            model_endpoint_only: false,
             workdir_git_writable: false,
             finding_sites: None,
             allow_utility_model: false,

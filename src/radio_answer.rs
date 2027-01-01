@@ -1226,6 +1226,7 @@ fn answerer_opts(
 ) -> crate::crew::dispatch::DispatchOpts {
     crate::crew::dispatch::DispatchOpts {
         declared_runtimes: Default::default(),
+        model_endpoint_only: false,
         workdir_git_writable: false,
         finding_sites: None,
         // (#2914) Work never runs on the utility model.

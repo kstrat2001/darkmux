@@ -2074,11 +2074,18 @@ fn the_eval_folder_is_not_a_deletion() {
     fs::write(fixture.join("eval/workloads/x.json"), "{}").unwrap();
     let changes = super::files::compare(&fixture, &result).unwrap();
     assert!(changes.deleted.is_empty(), "{:?}", changes.deleted);
+    assert!(changes.modified.is_empty(), "a run before #3312 kept the manifest whole");
 
     fs::create_dir_all(result.join("eval")).unwrap();
     fs::write(result.join("eval/planted.txt"), "x").unwrap();
     let changes = super::files::compare(&fixture, &result).unwrap();
     assert_eq!(changes.added, vec!["eval/planted.txt".to_string()]);
+
+    // Why: #3312. Darkmux's own edit of the run's copy is no change; the model's is.
+    fs::write(result.join(".fixture.json"), "{\n  \"name\": \"x\",\n  \"satisfies\": \"x@1\"\n}\n").unwrap();
+    assert!(super::files::compare(&fixture, &result).unwrap().modified.is_empty());
+    fs::write(result.join(".fixture.json"), r#"{"name": "y"}"#).unwrap();
+    assert_eq!(super::files::compare(&fixture, &result).unwrap().modified.len(), 1);
 }
 
 
