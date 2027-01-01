@@ -7410,7 +7410,8 @@ fn integrity_check_reports_a_header_without_the_marker_as_a_break_at_line_1() {
 /// Why: #3737.
 #[test]
 fn integrity_check_names_a_torn_last_line_and_exits_0_while_a_break_beside_it_exits_2() {
-    let (audit, flows) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    // A test build writes the audit trail only under a fixed temp root, which a runner's is not. Why: #2730.
+    let (audit, flows) = (tempfile::Builder::new().tempdir_in("/tmp").unwrap(), TempDir::new().unwrap());
     let run = |args: &[&str]| {
         let mut cmd = darkmux_cmd();
         cmd.env("DARKMUX_AUDIT_DIR", audit.path()).env("DARKMUX_FLOWS_DIR", flows.path()).arg("flow").args(args).output().unwrap()

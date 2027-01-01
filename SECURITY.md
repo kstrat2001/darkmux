@@ -162,8 +162,9 @@ frame:
   nothing was written to that day file since, the incomplete line is still in
   it: `flow integrity-check` names it as a torn last line, not a break, and
   verifies the lines before it. That covers only a line with no newline after it
-  that starts as darkmux writes one and, where its `prev_hash` is still
-  readable, links to the record before it. A last record that is complete but
+  that starts as darkmux writes one and links to the record before it, as far as
+  its `prev_hash` is still readable; a payload with no `prev_hash` before it is
+  a break. A last record that is complete but
   edited, a half line with anything after it, and text darkmux never writes are
   breaks. **An edit to the last record is undetectable once its end is cut off
   too**, if only by one byte: the hash covers the whole record, so what is left

@@ -500,8 +500,8 @@ fn walk_records(mut report: IntegrityReport, seed: String, records: &[&[u8]], en
     for (n, line) in records.iter().enumerate() {
         let at_line = n as u64 + 2; // 1-indexed, after the header
         let may_be_cut = ends_mid_line && n + 1 == records.len();
-        if let Some(links) = may_be_cut.then(|| links_of_cut_record(line)).flatten() {
-            return cut_at(report, at_line, links.iter().find_map(|link| check_link(link, &expected_prev).err()));
+        if let Some(cut) = may_be_cut.then(|| cut_record(line)).flatten() {
+            return cut_at(report, at_line, cut.check(&expected_prev));
         }
         report.records_checked += 1;
         match verified_hash(line, &expected_prev) {
@@ -512,8 +512,8 @@ fn walk_records(mut report: IntegrityReport, seed: String, records: &[&[u8]], en
     report
 }
 
-fn cut_at(mut report: IntegrityReport, at_line: u64, wrong_link: Option<String>) -> IntegrityReport {
-    if let Some(reason) = wrong_link {
+fn cut_at(mut report: IntegrityReport, at_line: u64, checked: std::result::Result<(), String>) -> IntegrityReport {
+    if let Err(reason) = checked {
         report.records_checked += 1;
         return report.broken_at(at_line, reason);
     }
@@ -521,9 +521,9 @@ fn cut_at(mut report: IntegrityReport, at_line: u64, wrong_link: Option<String>)
     report
 }
 
-/// Each whole `prev_hash` in a last line that starts as a write does and stops before its end; `None` for any other
-/// line, one whole but for its newline included, which is judged as every record is. Why: #3737.
-fn links_of_cut_record(tail: &[u8]) -> Option<Vec<String>> {
+/// What is left of a last line that starts as a write does and stops before its end; `None` for any other line, one
+/// whole but for its newline included, which is judged as every record is. Why: #3737.
+fn cut_record(tail: &[u8]) -> Option<CutRecord> {
     const HASH_LEN: usize = 64;
     const RECORD_START: &[u8] = b" {\"ts\":\"";
     let (hash, rest) = tail.split_at(tail.len().min(HASH_LEN));
@@ -532,24 +532,49 @@ fn links_of_cut_record(tail: &[u8]) -> Option<Vec<String>> {
     if !hex || !as_written {
         return None;
     }
-    links_of_cut_json(rest)
+    cut_json(rest)
 }
 
-fn links_of_cut_json(json: &[u8]) -> Option<Vec<String>> {
+fn cut_json(json: &[u8]) -> Option<CutRecord> {
     let text = match std::str::from_utf8(json) {
-        Ok(_) => json,
-        Err(cut) if cut.error_len().is_none() => &json[..cut.valid_up_to()],
+        Ok(text) => text,
+        Err(cut) if cut.error_len().is_none() => std::str::from_utf8(&json[..cut.valid_up_to()]).ok()?,
         Err(_) => return None,
     };
-    let mut links = Vec::new();
-    let read = serde::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_slice(text), LinksSeen(&mut links));
-    read.is_err_and(|e| e.is_eof()).then_some(links)
+    let mut cut = CutRecord::default();
+    let read = serde::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_str(text), &mut cut);
+    if cut.in_link {
+        cut.half_link = text.rsplit_once(LINK_START).map(|(_, digits)| digits.to_string());
+    }
+    read.is_err_and(|e| e.is_eof()).then_some(cut)
 }
 
-/// Keeps what it read when the text then ends. Only the record's own `prev_hash`, never one inside its payload.
-struct LinksSeen<'a>(&'a mut Vec<String>);
+const LINK_START: &str = "\"prev_hash\":\"";
 
-impl<'de> serde::de::Visitor<'de> for LinksSeen<'_> {
+/// Keeps what it read when the text then ends. Only the record's own `prev_hash`, never one inside its payload.
+#[derive(Default)]
+struct CutRecord {
+    links: Vec<String>,
+    in_link: bool,
+    half_link: Option<String>,
+    payload_unlinked: bool,
+}
+
+impl CutRecord {
+    /// A write puts `prev_hash` before the payload, so a payload with none before it was not written so.
+    fn check(&self, expected_prev: &str) -> std::result::Result<(), String> {
+        if self.payload_unlinked {
+            return Err("the record has no prev_hash before its payload, where darkmux writes one (audit log has been edited)".to_string());
+        }
+        self.links.iter().try_for_each(|link| check_link(link, expected_prev))?;
+        match &self.half_link {
+            Some(half) if !expected_prev.starts_with(half.as_str()) => check_link(half, expected_prev),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for &mut CutRecord {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -558,10 +583,13 @@ impl<'de> serde::de::Visitor<'de> for LinksSeen<'_> {
 
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
         while let Some(key) = fields.next_key::<String>()? {
-            match key.as_str() {
-                "prev_hash" => self.0.push(fields.next_value()?),
-                _ => fields.next_value::<serde_json::Value>().map(|_| ())?,
+            self.in_link = key == "prev_hash";
+            self.payload_unlinked |= key == "payload" && self.links.is_empty();
+            match self.in_link {
+                true => self.links.push(fields.next_value()?),
+                false => fields.next_value::<serde_json::Value>().map(|_| ())?,
             }
+            self.in_link = false;
         }
         Ok(())
     }

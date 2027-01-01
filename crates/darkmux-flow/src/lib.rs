@@ -4983,10 +4983,44 @@ mod tests {
         let other = "0".repeat(64);
         let twice = format!("{real},\"prev_hash\":\"{other}\"");
         assert!(!report_of(format!("{}\n{twice}", lines[..4].join("\n"))).chain_valid, "a second link that is wrong");
-        let nested = lines[4].replace("\"prev_hash\"", &format!("\"payload\":{{\"prev_hash\":\"{other}\"}},\"prev_hash\""));
-        assert_eq!(report_of(format!("{}\n{}", lines[..4].join("\n"), &nested[..nested.len() - 1])).torn_last_line, Some(5), "only its own link counts");
-        let hidden = nested.replace(&other, &ours).replacen(&format!("}},\"prev_hash\":\"{ours}"), &format!("}},\"prev_hash\":\"{other}"), 1);
-        assert!(!report_of(format!("{}\n{}", lines[..4].join("\n"), &hidden[..hidden.len() - 1])).chain_valid, "nor does a right one inside it");
+        let inside = |link: &str, nested: &str| {
+            let line = lines[4].replace(&ours, link);
+            format!("{}\n{},\"payload\":{{\"prev_hash\":\"{nested}\"}}", lines[..4].join("\n"), &line[..line.len() - 1])
+        };
+        assert_eq!(report_of(inside(&ours, &other)).torn_last_line, Some(5), "only its own link counts");
+        assert!(!report_of(inside(&other, &ours)).chain_valid, "nor does a right one inside it");
+    }
+
+    /// Two records gone before a payload-bearing last one, its own link hidden. Why: #3737.
+    #[test]
+    fn a_cut_last_line_that_hides_its_link_is_a_break() {
+        let (_t, path) = torn_chain(3);
+        let mut rec = minimal_record();
+        rec.payload = Some(serde_json::from_value(serde_json::json!({"note": "x"})).unwrap());
+        crate::integrity::audit_record_at(&rec, &path).unwrap();
+        let whole = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = whole.lines().collect();
+        let last = lines[4];
+        let link = &last[last.find("\"prev_hash\"").unwrap()..last.find("\"payload\"").unwrap()];
+        let with = |to: &str| last.replace(link, to);
+        let report_of = |last: &str| {
+            std::fs::write(&path, format!("{}\n{}\n{last}", lines[0], lines[1])).unwrap();
+            integrity_check_file(&path).unwrap()
+        };
+        let named = link.replace("prev_hash", "prev_hsh");
+        for (what, line) in [("dropped", with("")), ("renamed", with(&named)), ("after the payload", with("").replace("}}", &format!("}},{}}}", link.trim_end_matches(','))))] {
+            let report = report_of(&line[..line.len() - 1]);
+            assert_eq!((report.chain_valid, report.break_at_line, report.torn_last_line), (false, Some(3), None), "{what}: {report:?}");
+            assert!(report.break_reason.unwrap().contains("no prev_hash before its payload"), "{what}");
+        }
+        let at = last.find(link).unwrap() + "\"prev_hash\":\"".len();
+        for digits in [8, 63, 64] {
+            let report = report_of(&last[..at + digits]);
+            assert!(!report.chain_valid && report.break_reason.unwrap().contains("prev_hash mismatch"), "{digits} digits of another record's hash");
+        }
+        for short in [at, at - 1, at - 3] {
+            assert_eq!(report_of(&last[..short]).torn_last_line, Some(3), "no digit is left to read");
+        }
     }
 
     /// Why: #3737.
