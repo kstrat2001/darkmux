@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::event::{
-    Checkpoint, DispatchComplete, DispatchStart, MalformedReason, RestReason, TrajectoryEvent,
-    Verdict,
+    Checkpoint, DispatchComplete, DispatchStart, MalformedReason, ModelCompleted, RestReason, StreamFault,
+    TrajectoryEvent, Verdict,
 };
 use crate::usage::{TokenSum, UsageCounts};
 
@@ -76,6 +76,26 @@ pub struct CheckpointRuling {
     pub contradicts_its_ratio: bool,
 }
 
+/// The newest reply, which is the one a run's end came after.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastReply {
+    pub finish_reason: String,
+    pub stream_fault: Option<StreamFault>,
+    /// The tools it called that were to run.
+    pub calls: Vec<String>,
+}
+
+impl LastReply {
+    fn of(m: &ModelCompleted) -> Self {
+        let runs = m.tool_calls.iter().flatten().filter(|c| c.runs != Some(false));
+        LastReply {
+            finish_reason: m.finish_reason.clone(),
+            stream_fault: m.stream_fault,
+            calls: runs.map(|c| c.name.clone()).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamGateFold {
     pub observations: u64,
@@ -118,6 +138,9 @@ pub struct TrajectoryFold {
     pub frames: Vec<Option<u64>>,
     /// Calls that carried no usage: when above zero, `tokens` is a floor.
     pub unreported_calls: u32,
+    pub last_reply: Option<LastReply>,
+    /// Replies the server broke off. Why: #3999.
+    pub stream_faults: u32,
     /// For the calls the runtime cut. Not in `tokens`, which holds only what an endpoint reported. Why: #3018.
     pub estimated_completion_tokens: u64,
     pub turn_detail: BTreeMap<u64, TurnDetail>,
@@ -176,6 +199,8 @@ impl TrajectoryFold {
             E::DispatchComplete(c) => self.complete = Some(c.clone()),
             E::ModelCompleted(m) => {
                 self.model_completed(m.seq, UsageCounts::of(m.usage.as_ref()));
+                self.stream_faults = self.stream_faults.saturating_add(u32::from(m.stream_fault.is_some()));
+                self.last_reply = Some(LastReply::of(m));
                 self.estimated_completion_tokens =
                     self.estimated_completion_tokens.saturating_add(m.completion_estimate.unwrap_or(0));
             }

@@ -33,6 +33,13 @@ pub struct EndRecord {
     pub status: Option<LifecycleStatus>,
     /// The error the run left, for a message to this machine's user only.
     pub error: Option<String>,
+    /// The server closed it with no end, or said nothing more.
+    pub last_reply_broke_off: bool,
+    pub broken_replies: u32,
+    /// A command of the model's was running, or had run.
+    pub ran_a_command: bool,
+    /// The last reply ended at the token cap of its request.
+    pub cut_at_cap: bool,
 }
 
 enum Verdict {
@@ -41,10 +48,13 @@ enum Verdict {
 }
 
 const MEMORY_LIMIT: &str = "memory_limit";
+const OUTPUT_CAP: &str = "output_cap";
 const ESCALATED: &str = "escalation_";
+/// The one tool that runs a command of the model's choosing.
+const COMMAND_TOOL: &str = "bash";
 
 /// Every word a run can end with but `stop`, `error` and an interrupt. A word that is not here is unknown.
-const REASONS: [(&str, Verdict); 11] = [
+const REASONS: [(&str, Verdict); 12] = [
     ("max_turns", Verdict::Broke(CausedBy::Limit, "it used all its turns")),
     ("cumulative_tokens_exceeded", Verdict::Broke(CausedBy::Limit, "it used all its tokens")),
     ("compaction_limit_reached", Verdict::Broke(CausedBy::Limit, "it reached its limit of compactions")),
@@ -56,18 +66,35 @@ const REASONS: [(&str, Verdict); 11] = [
     ("cycle_unbroken", Verdict::Broke(CausedBy::Model, "the model repeated the same steps in a loop")),
     ("compaction_reread_loop", Verdict::Broke(CausedBy::Model, "the model read the same files again after every compaction")),
     ("compaction_unproductive", Verdict::Infrastructure("darkmux's compaction could not make room in the context")),
+    ("endpoint_went_silent", Verdict::Infrastructure("the model server went silent in the middle of its replies")),
 ];
 
 impl Ending {
     pub fn of(f: &EndRecord) -> Self {
+        Self::from_outside(f).unwrap_or_else(|| Self::by_word(f))
+    }
+
+    /// What ended it, when that was not the run's own last word.
+    fn from_outside(f: &EndRecord) -> Option<Self> {
         if let Some(killed) = f.killed_by {
-            return Self::killed(killed);
+            return Some(Self::killed(killed, f.ran_a_command));
         }
-        if f.was_stopped() {
-            return Self::Infrastructure("it was stopped before it ended (a signal, or `darkmux` itself was)".into());
-        }
+        let cause = match (f.was_stopped(), f.last_reply_broke_off) {
+            (true, _) => "it was stopped before it ended (a signal, or `darkmux` itself was)",
+            (_, true) => "the model server broke off the last reply, with no finish reason and no end of the stream",
+            _ => return None,
+        };
+        Some(Self::Infrastructure(cause.into()))
+    }
+
+    fn by_word(f: &EndRecord) -> Self {
         match f.result.as_deref().unwrap_or_default() {
             // A run from before the runtime recorded its end, or a single call, says only whether it completed.
+            "stop" | "" if f.ok && f.cut_at_cap => Self::Broke {
+                reason: OUTPUT_CAP,
+                by: CausedBy::Limit,
+                says: "its one reply was cut at the token cap",
+            },
             "stop" | "" if f.ok => Self::Finished,
             "error" => Self::Infrastructure(f.error.clone().unwrap_or_else(|| "the dispatch failed and left no message".into())),
             "" => Self::no_word(f.error.as_deref()),
@@ -75,8 +102,11 @@ impl Ending {
         }
     }
 
-    fn killed(by: KilledBy) -> Self {
+    fn killed(by: KilledBy, ran_a_command: bool) -> Self {
         match by {
+            KilledBy::MemoryLimit if !ran_a_command => {
+                Self::Infrastructure("the sandbox went over its memory limit before the model ran a command".into())
+            }
             KilledBy::MemoryLimit => Self::Broke {
                 reason: MEMORY_LIMIT,
                 by: CausedBy::Model,
@@ -121,14 +151,26 @@ impl EndRecord {
     pub fn read(run_dir: &std::path::Path, manifest: &serde_json::Value, result: Option<&str>) -> Self {
         let text = |k: &str| manifest.get(k).and_then(|v| v.as_str()).map(str::to_string);
         let life = super::lifecycle::read(run_dir);
+        let replies = super::inspect::run_trajectory(run_dir);
+        let last = replies.last_reply.as_ref();
+        let recorded = manifest.get("ran_with").is_some_and(|v| v.is_object());
         EndRecord {
             ok: manifest.get("ok").and_then(|v| v.as_bool()) == Some(true),
             result: text("escalation").or_else(|| result.map(str::to_string)),
             killed_by: manifest.get("killed_by").and_then(|v| serde_json::from_value(v.clone()).ok()),
             error: life.as_ref().and_then(|l| l.error.clone()).or_else(|| last_error(run_dir)),
             status: life.map(|l| l.status),
+            last_reply_broke_off: last.is_some_and(|r| r.stream_fault.is_some()),
+            broken_replies: replies.stream_faults,
+            ran_a_command: ran_a_command(&replies),
+            cut_at_cap: recorded && last.is_some_and(|r| matches!(r.finish_reason.as_str(), "length" | "max_tokens")),
         }
     }
+}
+
+fn ran_a_command(replies: &darkmux_trajectory::TrajectoryFold) -> bool {
+    let called = replies.last_reply.iter().flat_map(|r| r.calls.iter().map(String::as_str));
+    replies.tools.iter().map(|t| t.name.as_str()).chain(called).any(|name| name == COMMAND_TOOL)
 }
 
 /// The runtime's own last word in the log the run kept. One line, as the file is a whole run's.

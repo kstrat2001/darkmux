@@ -75,7 +75,9 @@ fn a_compaction_that_makes_no_room_is_darkmuxs_own() {
 /// Why: #3999.
 #[test]
 fn the_memory_limit_is_the_models_and_a_silent_server_is_not() {
-    let killed = |by| Ending::of(&EndRecord { killed_by: Some(by), error: Some("exit 137".into()), ..Default::default() });
+    let killed = |by| {
+        Ending::of(&EndRecord { killed_by: Some(by), error: Some("exit 137".into()), ran_a_command: true, ..Default::default() })
+    };
     assert!(matches!(killed(KilledBy::MemoryLimit), Ending::Broke { reason: "memory_limit", by: CausedBy::Model, .. }));
     assert!(matches!(killed(KilledBy::InactivityTimeout), Ending::Infrastructure(c) if c.contains("inactivity timeout")));
     assert!(matches!(killed(KilledBy::Unknown), Ending::Unknown(_)));
@@ -110,7 +112,7 @@ fn every_escalation_the_runtime_writes_is_classified() {
     let runtime = include_str!("../../../../runtime/src/loop_runner.rs");
     let table = runtime.split("const ESCALATION_REASON_STRS").nth(1).unwrap().split("];").next().unwrap();
     let words: Vec<&str> = table.split('"').filter(|w| w.starts_with("escalation_")).collect();
-    assert_eq!(words.len(), 10, "{words:?}");
+    assert_eq!(words.len(), 11, "{words:?}");
     for word in words {
         assert!(!matches!(ended(word), Ending::Unknown(_)), "{word}");
     }
@@ -126,4 +128,77 @@ fn a_run_folders_facts_are_read_from_what_it_recorded() {
     assert_eq!(f.error.as_deref(), Some("dispatch failed: endpoint returned HTTP 503"));
     let escalated = EndRecord::read(tmp.path(), &serde_json::json!({ "escalation": "escalation_cycle_unbroken" }), None);
     assert_eq!(escalated.result.as_deref(), Some("escalation_cycle_unbroken"));
+}
+
+/// Why: #3999. The sandbox holds darkmux's own runtime too, which no command of the model's made grow.
+#[test]
+fn a_memory_kill_before_any_command_ran_is_not_the_models() {
+    let killed = Ending::of(&EndRecord { killed_by: Some(KilledBy::MemoryLimit), ..Default::default() });
+    assert!(matches!(&killed, Ending::Infrastructure(c) if c.contains("before the model ran a command")), "{killed:?}");
+}
+
+/// Why: #3999, #3746.
+#[test]
+fn a_server_that_broke_off_the_last_reply_is_never_the_models_whatever_the_run_ended_with() {
+    for (ok, word) in [(true, "stop"), (true, "max_turns"), (false, "escalation_cycle_unbroken")] {
+        let f = EndRecord { ok, result: Some(word.into()), last_reply_broke_off: true, ..Default::default() };
+        assert!(matches!(Ending::of(&f), Ending::Infrastructure(c) if c.contains("broke off the last reply")), "{word}");
+    }
+}
+
+#[test]
+fn a_server_gone_silent_is_not_the_models_stall() {
+    assert!(matches!(ended("escalation_endpoint_went_silent"), Ending::Infrastructure(c) if c.contains("silent")));
+}
+
+/// Why: #3999. A single call is never continued, so the cap ended it and not the model.
+#[test]
+fn a_single_reply_cut_at_its_cap_ended_by_that_limit() {
+    let cut = Ending::of(&EndRecord { ok: true, result: Some("stop".into()), cut_at_cap: true, ..Default::default() });
+    assert!(matches!(cut, Ending::Broke { reason: "output_cap", by: CausedBy::Limit, .. }), "{cut:?}");
+}
+
+fn read_with(manifest: serde_json::Value, trajectory: &[&str]) -> EndRecord {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join(darkmux_trajectory::TRAJECTORY_FILE), trajectory.join("\n")).unwrap();
+    EndRecord::read(tmp.path(), &manifest, Some("stop"))
+}
+
+const CUT: &str = r#"{"type":"model.completed","seq":9,"finish_reason":"length"}"#;
+const CLOSED: &str = r#"{"type":"model.completed","seq":2,"finish_reason":"stop","stream_fault":"closed_early"}"#;
+const WHOLE: &str = r#"{"type":"model.completed","seq":3,"finish_reason":"stop"}"#;
+const CALLS_BASH: &str = r#"{"type":"model.completed","seq":1,"finish_reason":"tool_calls","calls_planned":true,"tool_calls":[{"id":"a","name":"bash","runs":true}]}"#;
+const REFUSED_BASH: &str = r#"{"type":"model.completed","seq":1,"finish_reason":"tool_calls","calls_planned":true,"tool_calls":[{"id":"a","name":"bash","runs":false}]}"#;
+const RAN_BASH: &str = r#"{"type":"tool.completed","seq":1,"tool_name":"bash","ok":true}"#;
+const RAN_READ: &str = r#"{"type":"tool.completed","seq":1,"tool_name":"read","ok":true}"#;
+
+#[test]
+fn a_broken_off_reply_is_read_from_the_trajectory_and_only_the_last_one_ends_the_run() {
+    let broke = read_with(serde_json::json!({}), &[WHOLE, CLOSED]);
+    assert_eq!((broke.last_reply_broke_off, broke.broken_replies), (true, 1));
+    let went_on = read_with(serde_json::json!({}), &[CLOSED, WHOLE]);
+    assert_eq!((went_on.last_reply_broke_off, went_on.broken_replies), (false, 1));
+}
+
+/// A command the model started and left running can end the sandbox later, so any that ran counts.
+#[test]
+fn a_command_counts_when_it_had_run_or_was_running() {
+    for (lines, ran) in [
+        (vec![CALLS_BASH], true),
+        (vec![CALLS_BASH, RAN_BASH, WHOLE], true),
+        (vec![REFUSED_BASH], false),
+        (vec![RAN_READ, WHOLE], false),
+        (vec![], false),
+    ] {
+        assert_eq!(read_with(serde_json::json!({}), &lines).ran_a_command, ran, "{lines:?}");
+    }
+}
+
+/// An older run is shared as it always was: only its grade speaks.
+#[test]
+fn only_a_run_that_recorded_what_it_asked_for_is_said_to_have_hit_its_cap() {
+    let recorded = serde_json::json!({ "ran_with": {} });
+    assert!(read_with(recorded.clone(), &[CUT]).cut_at_cap);
+    assert!(!read_with(recorded, &[WHOLE]).cut_at_cap);
+    assert!(!read_with(serde_json::json!({}), &[CUT]).cut_at_cap);
 }
