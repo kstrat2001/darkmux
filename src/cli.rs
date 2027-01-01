@@ -806,8 +806,7 @@ pub(crate) enum MissionCmd {
         /// outright, never merely fills a gap" rule the container-agentic
         /// dispatch path already applies to this exact flag one layer
         /// down (`dispatch_internal::effective_inactivity_timeout_seconds`).
-        /// `review` has no longer default of its own: it runs the same
-        /// generic path as every other config.
+        /// `review` uses this default too, like every other config.
         /// A review whose seats need longer than the standing default
         /// should pass `--timeout` explicitly, or raise
         /// `config.runtime.inactivity_timeout_seconds`.
