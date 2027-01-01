@@ -1627,6 +1627,12 @@ pub(crate) enum LabCmd {
         /// suite elsewhere than the run's tests ran.
         #[arg(long)]
         record: bool,
+        /// For an eval's author: with `--record`, record what a changed
+        /// grader says of these runs, with this reason. The manifest says so,
+        /// and `lab submit` refuses such a run until its own grader records
+        /// a verdict again.
+        #[arg(long, value_name = "REASON", requires = "record", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        regrade: Option<String>,
     },
     /// Share lab runs on the darkmux evals site (evals.darkmux.com). Builds
     /// one bundle of the runs, with no paths and nothing it cannot vouch for
@@ -1658,6 +1664,7 @@ pub(crate) enum LabCmd {
         #[arg(long)]
         commit: Option<String>,
         /// The engine, when it is not LM Studio (LM Studio is then not read).
+        /// The bundle marks it, and each value below, as stated by you.
         #[arg(long)]
         engine: Option<String>,
         /// The engine's backend, with --engine.
@@ -1673,15 +1680,17 @@ pub(crate) enum LabCmd {
         /// LM Studio's are not found.
         #[arg(long = "weights-dir")]
         weights_dir: Option<String>,
-        /// The darkmux version that ran the runs, for runs from before 5.4
-        /// made by a darkmux since replaced.
+        /// The darkmux version that ran the runs, for runs from before 5.4,
+        /// which did not record it. Refused for a run that did.
         #[arg(long = "darkmux-version")]
         darkmux_version: Option<String>,
         /// Which machine served the runs, for a run on an endpoint darkmux's
         /// provider registry does not list that recorded none (before 5.9) or
         /// the wrong one: `submitting-machine` (this machine) or `unknown`
         /// (another machine). It corrects what the run recorded; it never
-        /// overrides an LM Studio model or a provider's host.
+        /// overrides an LM Studio model or a provider's host. A run that did
+        /// not record its machine takes this machine's chip and memory only
+        /// when you pass `submitting-machine`.
         #[arg(long, value_parser = parse_hardware)]
         hardware: Option<darkmux_types::Hardware>,
     },

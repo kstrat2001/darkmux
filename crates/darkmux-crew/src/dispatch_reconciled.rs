@@ -251,6 +251,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             &factory,
@@ -288,6 +289,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             factory.as_ref(),
@@ -356,6 +358,7 @@ mod tests {
                         execution: None,
                         out_dir: None,
                         trajectory: None,
+                        recorded: None,
                     })
                 },
                 factory.as_ref(),
@@ -399,6 +402,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             factory.as_ref(),
@@ -451,6 +455,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             factory.as_ref(),
@@ -480,6 +485,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             factory.as_ref(),
@@ -540,6 +546,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             factory.as_ref(),
@@ -600,6 +607,7 @@ mod tests {
                     execution: None,
                     out_dir: None,
                     trajectory: None,
+                    recorded: None,
                 })
             },
             factory.as_ref(),

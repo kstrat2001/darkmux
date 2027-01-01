@@ -33,6 +33,7 @@ pub mod dispatch_envelope;
 pub mod dispatch_internal;
 pub(crate) mod direct_stream;
 // (#2628) A standalone raw dispatch gets the same Exclusive-reconcile and residency-lease protection as a step.
+pub mod dispatch_record;
 pub mod dispatch_reconciled;
 // (#2158, #2456) Symlink-immune, TOCTOU-immune filesystem primitives; crate-internal only.
 mod exclusive_fs;

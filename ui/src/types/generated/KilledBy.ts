@@ -4,4 +4,4 @@
  * What ended an execution that was killed, where darkmux knows it: an exit code cannot say, since a time limit, a
  * memory limit and an outside `kill -9` all read 137. Why: #3772.
  */
-export type KilledBy = "inactivity_timeout" | "memory_limit" | "unknown";
+export type KilledBy = "inactivity_timeout" | "memory_limit" | "runtime_memory_limit" | "unknown";

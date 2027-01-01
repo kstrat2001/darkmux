@@ -91,6 +91,15 @@ pub struct RunManifest {
     /// (#3112) A measured variable, so a Seatbelt run is never read as a Docker one.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub isolation: Option<RunIsolation>,
+    /// Absent: the run predates it. Why: #3395.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub ran_with: Option<super::ran_with::RanWith>,
+    /// Absent: the run predates it. Why: #3320.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<super::ran_with::RunHardware>,
+    /// What darkmux itself ended the run for. Why: #3999.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub killed_by: Option<darkmux_flow::payload::KilledBy>,
     #[serde(flatten)]
     pub extras: Map<String, Value>,
 }
@@ -192,19 +201,21 @@ pub fn snapshot_matches<'a>(snapshot: &'a [ModelHardware], dispatched: &str) -> 
 
 /// (#3397) `None` when the replies disagree. A compactor's calls never count: it is not the model being measured.
 pub fn served_model_in(trajectory: &str) -> Option<String> {
+    let mut names = served_models_in(trajectory).into_iter();
+    names.next().filter(|_| names.next().is_none())
+}
+
+/// Every model the run's replies named. Why: #3397.
+pub fn served_models_in(trajectory: &str) -> std::collections::BTreeSet<String> {
     use darkmux_trajectory::event::{parse_line, TrajectoryEvent};
-    let names: std::collections::BTreeSet<String> = trajectory
+    trajectory
         .lines()
         .filter_map(parse_line)
         .filter_map(|e| match e {
             TrajectoryEvent::ModelCompleted(c) => c.reported_model.filter(|m| !m.trim().is_empty()),
             _ => None,
         })
-        .collect();
-    match names.len() {
-        1 => names.into_iter().next(),
-        _ => None,
-    }
+        .collect()
 }
 
 pub fn model_hardware_of(profile: &darkmux_types::Profile) -> Vec<ModelHardware> {
@@ -278,6 +289,12 @@ pub struct GradeRecord {
     /// (#3832) In `isolation.tests`'s words. `lab submit` refuses a run graded elsewhere than its tests ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ran_in: Option<String>,
+    /// (#3776) SHA-256 of the eval document that graded; absent for a workload of no eval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grader_sha256: Option<String>,
+    /// (#3776) Its author's reason, when another grader than the run's own recorded this verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regraded_because: Option<String>,
     #[serde(flatten)]
     pub extras: Map<String, Value>,
 }

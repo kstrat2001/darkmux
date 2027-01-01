@@ -1186,6 +1186,7 @@ pub(crate) fn finish_run(f: FinishInputs<'_>, d: &Dispatched) -> Result<RunResul
             }),
         },
     )?;
+    d.record_ran_with(f.run_dir)?;
     Ok(RunResult {
         escalation: end.escalation().map(str::to_string),
         ok: end.ok(),
@@ -1415,7 +1416,7 @@ mod tests {
         for (i, (exit_code, stdout, ok, escalation, errored)) in cases.into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default() };
+            let d = Dispatched { exit_code, stdout: stdout.into(), stderr: "boom".into(), runtimes: Default::default(), recorded: crate::lab::ran_with::tests::recorded_killed() };
             let r = finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: Some(ok), refused_artifacts: &[], verify: None, test_builds: Default::default(), placement: placed(darkmux_sandbox::BackendKind::Docker) }, &d).unwrap();
             assert_eq!((r.ok, r.sandbox_changed), (ok, Some(ok)), "case {i}");
             assert_eq!(r.escalation.as_deref(), escalation, "case {i}");
@@ -1425,6 +1426,8 @@ mod tests {
             assert_eq!(manifest["ok"], ok, "case {i}");
             assert_eq!(manifest["manifest_schema_version"], darkmux_types::data_version::RUN_MANIFEST_SCHEMA_VERSION, "case {i}");
             assert_eq!(manifest.get("escalation").and_then(|e| e.as_str()), escalation, "case {i}");
+            assert_eq!(manifest["ran_with"]["models"][0]["n_ctx"], 131072, "case {i}");
+            assert_eq!(manifest["killed_by"], "memory_limit", "case {i}");
         }
     }
 
@@ -1455,7 +1458,7 @@ mod tests {
         .unwrap();
         let written: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(written["isolation"], serde_json::json!({"sandbox": "seatbelt", "tests": "seatbelt", "image_not_used": "node:22"}));
-        assert_eq!(written["manifest_schema_version"], "1.5");
+        assert_eq!(written["manifest_schema_version"], "1.6");
     }
 
     /// Why: #3831.
@@ -1473,7 +1476,7 @@ mod tests {
         for (i, (placement, want)) in [(placed(BackendKind::Seatbelt), true), (on_host, true), (placed(BackendKind::Docker), false)].into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("run{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded: None };
             finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             let recorded = manifest["isolation"].get("runtimes").cloned();
@@ -1500,7 +1503,7 @@ mod tests {
             let run_dir = tmp.path().join(format!("run-{}", declared.unwrap_or("none")));
             fs::create_dir_all(&run_dir).unwrap();
             let node = [("node".to_string(), "24.22.3".to_string())].into();
-            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: node };
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: node, recorded: None };
             finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Some(builds("node", &["22.23.5"])), placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["isolation"].get("default_runtimes").cloned(), want, "declared {declared:?}: {manifest}");
@@ -1517,7 +1520,7 @@ mod tests {
         for (i, (test_builds, want)) in [(None, Some(true)), (Some(Default::default()), None)].into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("started{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded: None };
             finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds, placement: placed(darkmux_sandbox::BackendKind::Seatbelt) }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest["isolation"].get("tests_never_started").and_then(|v| v.as_bool()), want, "case {i}: {manifest}");
@@ -1611,7 +1614,7 @@ mod tests {
         for (i, (placement, want)) in [(placed(BackendKind::Docker), true), (on_host, true), (placed(BackendKind::Seatbelt), false)].into_iter().enumerate() {
             let run_dir = tmp.path().join(format!("img{i}"));
             fs::create_dir_all(&run_dir).unwrap();
-            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default() };
+            let d = Dispatched { exit_code: 0, stdout: r#"{"result":"stop"}"#.into(), stderr: String::new(), runtimes: Default::default(), recorded: None };
             finish_run(FinishInputs { loaded: &loaded, run_dir: &run_dir, profile: &profile, profile_name: "p", session_id: &session, duration_ms: 1, sandbox_dir: tmp.path(), final_hash: None, sandbox_changed: None, refused_artifacts: &[], verify: None, test_builds: Default::default(), placement }, &d).unwrap();
             let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(run_dir.join("manifest.json")).unwrap()).unwrap();
             let recorded = manifest["isolation"].get("image_runtimes").cloned();

@@ -1162,7 +1162,20 @@ fn verify_report_mut(manifest: &mut RunManifest) -> Result<&mut ManifestVerifyRe
     }
 }
 
+/// The whole grader is in the eval document. Why: #3776.
+fn grader_hash(loaded: &crate::workloads::types::LoadedWorkload) -> Option<String> {
+    loaded.eval_document.as_ref().map(|d| d.workload_sha256.clone())
+}
+
 fn graded_details(ungraded: &Ungraded, record: &GradeRecord) -> String {
+    let details = verdict_details(ungraded, record);
+    match &record.regraded_because {
+        Some(why) => format!("regraded by another grader than the run's own ({why}); {details}"),
+        None => details,
+    }
+}
+
+fn verdict_details(ungraded: &Ungraded, record: &GradeRecord) -> String {
     if ungraded.passed {
         summary(record)
     } else if ungraded.details.is_empty() {
@@ -1191,8 +1204,11 @@ pub(crate) fn record(
 }
 
 /// v9 adds `verify.grade` (#3353), v10 its `criteria` (#3386), v11 its `ran_in` (#3832), v12 a criterion's
-/// `not_graded` (#3994).
+/// `not_graded` (#3994), v13 its `grader_sha256` and `regraded_because` (#3776).
 fn grade_schema_version(record: &GradeRecord) -> u64 {
+    if record.grader_sha256.is_some() || record.regraded_because.is_some() {
+        return 13;
+    }
     if record.criteria.iter().flatten().any(|c| c.not_graded) {
         return 12;
     }
@@ -1247,6 +1263,7 @@ pub(crate) fn apply(
         (_, Err(e)) => (cannot_grade(e), None),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
+    graded.grader_sha256 = grader_hash(loaded);
     note_suite_builds(run_dir, runner.as_ref().ok());
     let record = record_or_stop(run_dir, graded, &ungraded, stopped)?;
     let passed = ungraded.passed && record.passed;
@@ -1359,17 +1376,52 @@ pub struct Regrade {
     pub recorded: bool,
 }
 
-/// Graded against what the run started from: the fixture must hash to the run's `baseline_hash`. Why: #3354.
-pub fn regrade(run: &str, fixture: Option<&Path>, write: bool) -> Result<Regrade> {
-    regrade_with(run, fixture, write, &crate::lab::runtimes::in_image)
+/// What `lab grade` does with a verdict. Why: #3776.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recording<'a> {
+    Show,
+    /// Only the run's own grader records.
+    Own,
+    /// An eval's author records what a changed grader says of the run, and why.
+    Regrade(&'a str),
 }
 
-pub(crate) fn regrade_with(run: &str, fixture: Option<&Path>, write: bool, probe: crate::lab::runtimes::Probe) -> Result<Regrade> {
+impl From<bool> for Recording<'_> {
+    fn from(record: bool) -> Self {
+        if record { Self::Own } else { Self::Show }
+    }
+}
+
+impl<'a> Recording<'a> {
+    fn writes(self) -> bool {
+        self != Self::Show
+    }
+
+    fn reason(self) -> Option<&'a str> {
+        match self {
+            Self::Regrade(why) => Some(why),
+            _ => None,
+        }
+    }
+}
+
+/// Graded against what the run started from: the fixture must hash to the run's `baseline_hash`. Why: #3354.
+pub fn regrade<'a>(run: &str, fixture: Option<&Path>, recording: impl Into<Recording<'a>>) -> Result<Regrade> {
+    regrade_with(run, fixture, recording, &crate::lab::runtimes::in_image)
+}
+
+pub(crate) fn regrade_with<'a>(
+    run: &str,
+    fixture: Option<&Path>,
+    recording: impl Into<Recording<'a>>,
+    probe: crate::lab::runtimes::Probe,
+) -> Result<Regrade> {
+    let recording = recording.into();
     let run_dir = crate::lab::inspect::resolve_run_dir(run);
     let manifest = RunManifest::read(&run_dir)?;
     let ungraded = Ungraded::from_manifest(&manifest);
-    let graded = grade_kept(&run_dir, &manifest, fixture, write, probe)?;
-    let record = if write {
+    let graded = grade_kept(&run_dir, &manifest, fixture, recording, probe)?;
+    let record = if recording.writes() {
         self::record(&run_dir, graded, &ungraded)?
     } else {
         graded
@@ -1378,20 +1430,21 @@ pub(crate) fn regrade_with(run: &str, fixture: Option<&Path>, write: bool, probe
         run_dir,
         record,
         ungraded,
-        recorded: write,
+        recorded: recording.writes(),
     })
 }
 
-/// A kept run's manifest is written only with a verdict the grader reached. With `record`, a moved placement is
-/// refused first. Why: #3774, #3832.
+/// A kept run's manifest is written only with a verdict the grader reached. When one is to be recorded, a moved
+/// placement is refused first. Why: #3774, #3832.
 fn grade_kept(
     run_dir: &Path,
     manifest: &RunManifest,
     fixture: Option<&Path>,
-    record: bool,
+    recording: Recording,
     probe: crate::lab::runtimes::Probe,
 ) -> Result<GradeRecord> {
-    let loaded = graded_workload(run_dir, manifest, fixture, record)?;
+    let record = recording.writes();
+    let loaded = graded_workload(run_dir, manifest, fixture, recording)?;
     let spec = declared_grade(&loaded)?;
     let (fixture_dir, result) = started_and_left(run_dir, manifest, fixture)?;
     let placement = placed_for_regrade(manifest, &loaded, record, probe)?;
@@ -1399,6 +1452,8 @@ fn grade_kept(
     let mut graded = try_grade_run(run_dir, spec, &prompt, &fixture_dir, &result, &kept_dispatch(manifest), &runner).or_else(fault_graded)?;
     record.then(|| record_suite_builds(run_dir, &runner)).transpose()?;
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
+    graded.grader_sha256 = grader_hash(&loaded);
+    graded.regraded_because = recording.reason().map(str::to_string);
     Ok(graded)
 }
 
@@ -1409,10 +1464,11 @@ fn started_and_left(run_dir: &Path, manifest: &RunManifest, fixture: Option<&Pat
 }
 
 /// 1 when any run fails or cannot be graded, else 0.
-pub fn grade_runs(runs: &[String], fixture: Option<&Path>, write: bool) -> i32 {
+pub fn grade_runs<'a>(runs: &[String], fixture: Option<&Path>, recording: impl Into<Recording<'a>>) -> i32 {
+    let recording = recording.into();
     let mut code = 0;
     for run in runs {
-        match regrade(run, fixture, write) {
+        match regrade(run, fixture, recording) {
             Ok(graded) => {
                 print!("{}", render(&graded));
                 if !graded.passed() {
@@ -1432,15 +1488,22 @@ fn refuse_moved_grader(
     manifest: &RunManifest,
     loaded: &crate::workloads::types::LoadedWorkload,
     fixture: Option<&Path>,
-    record: bool,
+    recording: Recording,
 ) -> Result<()> {
-    match moved_grader(manifest, loaded.eval_document.as_ref().map(|d| d.workload_sha256.as_str()), fixture) {
-        Some(why) if record => bail!("not recorded: {why}"),
-        Some(why) => eprintln!("darkmux lab grade: {why}"),
-        None => {}
+    match (moved_grader(manifest, grader_hash(loaded).as_deref(), fixture), recording) {
+        (Some(why), Recording::Own) => bail!("not recorded: {why}"),
+        (Some(why), Recording::Show) => eprintln!("darkmux lab grade: {why}"),
+        (Some(_), Recording::Regrade(_)) => eprintln!("darkmux lab grade: {REGRADED}"),
+        (None, Recording::Regrade(_)) => bail!("not recorded: {NOTHING_TO_REGRADE}"),
+        (None, _) => {}
     }
     Ok(())
 }
+
+const REGRADED: &str = "recording another grader's verdict. `lab submit` refuses this run until its own grader records one again";
+
+const NOTHING_TO_REGRADE: &str = "--regrade records the verdict of another grader than the run's own, and this is the run's own: \
+     leave out --regrade";
 
 /// Says so when `now`, the hash of the eval document to grade by, is not the run's. Why: #3776.
 fn moved_grader(manifest: &RunManifest, now: Option<&str>, fixture: Option<&Path>) -> Option<String> {
@@ -1451,7 +1514,8 @@ fn moved_grader(manifest: &RunManifest, now: Option<&str>, fixture: Option<&Path
             "the workload and grader {whose} are not the ones this run was made with, so a grade by them is not this \
              run's. A changed grader is a new version of the eval: commit it and run the eval again. To record a grade by \
              the run's own grader, check the eval out at the run's commit in a folder of its own and pass that folder with \
-             --fixture; to only see a grade, run it without --record"
+             --fixture; to only see a grade, run it without --record; to record what a changed grader says, marked as \
+             that, add --regrade \"<why>\""
         )
     })
 }
@@ -1656,7 +1720,7 @@ fn graded_workload(
     run_dir: &Path,
     manifest: &RunManifest,
     fixture: Option<&Path>,
-    record: bool,
+    recording: Recording,
 ) -> Result<crate::workloads::types::LoadedWorkload> {
     let workload_id = manifest
         .workload
@@ -1666,7 +1730,7 @@ fn graded_workload(
         Some(loaded) => loaded,
         None => installed_workload(&workload_id)?,
     };
-    refuse_moved_grader(manifest, &loaded, fixture, record)?;
+    refuse_moved_grader(manifest, &loaded, fixture, recording)?;
     Ok(loaded)
 }
 

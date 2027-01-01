@@ -63,6 +63,8 @@ pub(crate) struct Dispatched {
     pub stderr: String,
     /// What the dispatch's host sandbox got. Why: #3861.
     pub runtimes: darkmux_crew::managed_toolchain::Supplied,
+    /// Why: #3395.
+    pub recorded: Option<Box<darkmux_crew::dispatch_record::DispatchRecord>>,
 }
 
 impl Dispatched {
@@ -72,8 +74,18 @@ impl Dispatched {
             stdout: result.stdout,
             stderr: result.stderr,
             runtimes: result.runtimes,
+            recorded: result.recorded,
         };
         (dispatched, result.out_dir)
+    }
+
+    /// Into a manifest already written; a dispatch that recorded nothing leaves it as it is. Why: #3395, #3999.
+    pub(crate) fn record_ran_with(&self, run_dir: &std::path::Path) -> anyhow::Result<()> {
+        let Some(r) = self.recorded.as_deref() else { return Ok(()) };
+        let mut manifest = crate::lab::manifest::RunManifest::read(run_dir)?;
+        manifest.ran_with = Some(crate::lab::ran_with::RanWith::of(r));
+        manifest.killed_by = r.killed_by;
+        manifest.write(run_dir)
     }
 
     pub(crate) fn end(&self) -> DispatchEnd {
@@ -104,6 +116,7 @@ mod tests {
             runtimes: node.clone(),
             out_dir: Some("/o".into()),
             trajectory: None,
+            recorded: None,
         });
         assert_eq!((d.exit_code, d.stdout.as_str(), d.stderr.as_str()), (3, "out", "err"));
         assert_eq!(d.runtimes, node);

@@ -98,7 +98,7 @@ mod tests {
     fn a_sigterm_mid_run_writes_a_terminal_interrupted_record() {
         let tmp = tempfile::tempdir().unwrap();
         let mut traj = Trajectory::open(tmp.path());
-        traj.append_dispatch_start("m", 1, 1, &["read"]);
+        traj.append_dispatch_start("m", 1, 1, &["read"], None);
         let (tx, rx) = mpsc::channel();
         *DONE.lock().unwrap() = Some(tx);
         assert!(install(traj.interrupt_writer().expect("an open recorder"), report));
@@ -121,7 +121,7 @@ mod tests {
     fn a_signal_after_a_normal_finish_writes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let mut traj = Trajectory::open(tmp.path());
-        traj.append_dispatch_start("m", 1, 1, &["read"]);
+        traj.append_dispatch_start("m", 1, 1, &["read"], None);
         let mut writer = traj.interrupt_writer().unwrap();
         traj.append_dispatch_complete("stop", 5, None);
         assert!(!writer.write_interrupted(), "the terminal record already exists");

@@ -15,7 +15,7 @@ requests:
   #3 model="test-model" max_tokens=32000 stream=true roles=[system,user]
 checkpoint: turns=2 tokens=0 compactions=0 hand_back=false pending=0 seq_base=0 head_started=false roles=[system,user,system,system]
 events:
-  {"schema_version":"1.2","type":"trajectory.header"}
+  {"schema_version":"1.3","type":"trajectory.header"}
   {"prompt_chars":11,"seq":1,"system_chars":11,"type":"model.streaming.start"}
   {"chars_per_token":null,"observations":0,"partial_count":0,"seq":1,"tool_calls_count":0,"total_content_chars":0,"type":"model.streaming.end"}
   {"consecutive_malformed_turns":1,"limit":3,"message":"The model produced a malformed tool call: parameter 'offset' appears more than once","seq":1,"type":"dispatch.endpoint.tool_call_refused"}

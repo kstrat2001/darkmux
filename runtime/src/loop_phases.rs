@@ -272,7 +272,7 @@ impl<'a> AgentLoop<'a> {
             self.turn.begin(&mut self.messages);
         }
         let tally = tally_dispatch(&self.state, false, opened_a_new_turn);
-        self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
+        self.state.count_malformed(tally.consecutive_malformed_turns);
         let quoted = crate::feedback::capped_refusal_message(message);
         let (turn, consecutive) = (self.state.turns, tally.consecutive_malformed_turns);
         // Classified as LM Studio's structured call naming that tool would be: #3839.
@@ -291,7 +291,7 @@ impl<'a> AgentLoop<'a> {
                  EscalationTriggered for frontier handoff. (#3839)"
             );
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.state.malformed_from, EscalationReason::MalformedToolCallsExhausted), final_answer));
         }
         // Why through `add_notes`, ahead of a live prefill: #3833.
         let note = Message::system(crate::feedback::endpoint_refused_tool_call_note(message));
@@ -695,7 +695,7 @@ impl<'a> AgentLoop<'a> {
             messages: self.turn.as_sent(&self.messages),
             tools: self.tool_defs.clone(),
             tool_choice: Some("auto".into()),
-            temperature: 0.2,
+            temperature: CALL_TEMPERATURE,
             max_tokens: Some(bound.wire_max_tokens),
             response_format: self.response_format.clone(),
         };
@@ -882,8 +882,11 @@ impl<'a> AgentLoop<'a> {
             },
             tool_calls.as_deref(),
             Some(&call_runs),
-            response.served_model(),
+            crate::trajectory::Answered { model: response.served_model(), fault: response.stream_fault },
         );
+        if response.stream_fault.is_some() {
+            self.state.broken_reply_turn = Some(self.state.turns);
+        }
         Plan { finish_reason, tool_calls, cut, salvaged, call_plan }
     }
 
@@ -1032,8 +1035,9 @@ impl<'a> AgentLoop<'a> {
         self.refuse_invalid_calls(&not_a_tool_calls, MalformedReason::NotATool);
         // Why the malformed count resets but the stall budget decays per turn: #2169, #2229.
         let tally = tally_dispatch(&self.state, !calls.is_empty(), call.opened_a_new_turn);
-        self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
+        self.state.count_malformed(tally.consecutive_malformed_turns);
         self.state.stall_recoveries_used = tally.stall_recoveries_used;
+        self.state.silent_stalls = self.state.silent_stalls.min(tally.stall_recoveries_used);
         if tally.escalate {
             let consecutive_malformed_turns = tally.consecutive_malformed_turns;
             eprintln!(
@@ -1043,7 +1047,7 @@ impl<'a> AgentLoop<'a> {
                  for frontier handoff. (#2169)"
             );
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.state.malformed_from, EscalationReason::MalformedToolCallsExhausted), final_answer));
         }
         self.dispatch_calls(calls);
         // (#3707) A call repeated unbroken to the limit ends the dispatch:
@@ -1051,7 +1055,7 @@ impl<'a> AgentLoop<'a> {
         if let Some((tool, repeats)) = self.cycle_unbroken.take() {
             announce_cycle_unbroken(&tool, repeats);
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::CycleUnbroken, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.unbroken_repeat.began_on(), EscalationReason::CycleUnbroken), final_answer));
         }
         self.compact_if_needed()
     }
@@ -1122,7 +1126,7 @@ impl<'a> AgentLoop<'a> {
              frontier handoff. (#2190/#2229)"
         );
         let final_answer = self.turn.pending_answer();
-        self.escalate(EscalationReason::EmptyToolCallsExhausted, final_answer)
+        self.escalate(stall_reason(self.state.silent_stalls, EscalationReason::EmptyToolCallsExhausted), final_answer)
     }
 
     fn dispatch_calls(&mut self, calls: Vec<ToolCall>) {
@@ -1445,10 +1449,13 @@ impl<'a> AgentLoop<'a> {
         );
         // Why a successful compaction can still be a loop, named before the general case: #3013.
         self.compaction_repeat.compacted();
+        if self.compaction_repeat.consecutive() == 0 {
+            self.state.rereads_from = self.state.turns;
+        }
         if reread_loop_escalates(self.compaction_repeat.consecutive()) {
             announce_reread_loop(self.compaction_repeat.consecutive());
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::CompactionRereadLoop, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.state.rereads_from, EscalationReason::CompactionRereadLoop), final_answer));
         }
         // Why a compaction that stays above its trigger is unproductive: #2793.
         self.unproductive_compactions
@@ -1514,7 +1521,10 @@ impl<'a> AgentLoop<'a> {
         self.turn.absorb_reply(separate_reasoning, content_slice);
         let ended = match effect {
             LengthEffect::Overflow => return Err(context_overflow(call)),
-            LengthEffect::Escalate => Some(self.escalate_stall()),
+            LengthEffect::Escalate => {
+                self.state.count_silence(call.cut, 1);
+                Some(self.escalate_stall())
+            }
             LengthEffect::Checkpoint => self.checkpoint(call),
             LengthEffect::RecoverStall => {
                 self.recover_cut_stall(call, slice);
@@ -1569,10 +1579,11 @@ impl<'a> AgentLoop<'a> {
         // Why the line says the budget decays: #2229.
         eprintln!("{}", stall_escalation_line(stall_recoveries_used, stall_recovery_budget));
         let final_answer = self.turn.answer_at_escalation();
-        self.escalate(EscalationReason::IntraTurnStallExhausted, final_answer)
+        self.escalate(stall_reason(self.state.silent_stalls, EscalationReason::IntraTurnStallExhausted), final_answer)
     }
 
     fn recover_stall(&mut self, call: &Call, spent: u32) {
+        self.state.count_silence(call.cut, spent);
         self.state.stall_recoveries_used = self.state.stall_recoveries_used.saturating_add(spent);
         // Why an empty completion keeps the stall recovery and the accumulation: #1221.
         // Why the nudge goes ahead of the prefill: #3824, #3833.
@@ -1611,6 +1622,7 @@ impl<'a> AgentLoop<'a> {
         let writing_thought = self.turn.writing_thought();
         let carried = self.turn.carried().to_string();
         self.state.checkpoints_used = self.state.checkpoints_used.saturating_add(1);
+        self.state.count_silence(call.cut, 0);
         // Why the generation budget is drawn here but acted on after the gate: #2171, #2633.
         let (drawn, generation_budget_exhausted) = draw_generation_budget(&self.state, &call.bound, &self.limits);
         self.state.generation_continuations_this_turn = drawn;
@@ -1699,7 +1711,7 @@ impl<'a> AgentLoop<'a> {
              (#1221)"
         );
         let final_answer = self.turn.pending_answer();
-        self.escalate(EscalationReason::IntraTurnStallExhausted, final_answer)
+        self.escalate(self.state.blame_since(self.state.turns, EscalationReason::IntraTurnStallExhausted), final_answer)
     }
 
     fn stop_at_continuation_limit(&mut self, limit: ContinuationLimit) -> LoopOutcome {
@@ -1714,6 +1726,7 @@ impl<'a> AgentLoop<'a> {
             generation_continuations: self.state.generation_continuations_this_turn,
             max_generation_continuations: self.limits.max_generation_continuations,
             answer_max_tokens: self.limits.answer_max_tokens,
+            silent_cuts: self.state.silent_cuts_this_turn,
         };
         let final_answer = self.turn.pending_answer();
         continuation_limit_outcome(

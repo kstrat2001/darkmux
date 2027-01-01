@@ -98,7 +98,7 @@ fn a_sandbox_over_its_memory_limit_is_stopped() {
     assert!(!out.status.success(), "{out:?}");
     // The reason is the last line, the one a dispatch error's stderr tail shows.
     let last = stderr.lines().last().unwrap_or_default();
-    assert!(last.starts_with("seatbelt: the job was stopped: its processes used "), "{stderr}");
+    assert!(last.starts_with("seatbelt: the job was stopped: its own program used "), "{stderr}");
     assert!(last.contains("over the 64 MiB sandbox memory limit (sandbox.memory)"), "{stderr}");
     assert!(last.contains("darkmux config set sandbox.memory <size>"), "{stderr}");
     assert!(!stderr.contains("Killed"), "the shell's notice is suppressed: {stderr}");
@@ -469,7 +469,7 @@ fn a_program_that_starts_its_memory_again_ends_with_its_sandbox() {
     let (mut cmd, _) = SeatbeltBackend.run(&perl("darkmux-limits-program", Limits { memory: Some("64m".into()), pids: None }, REFORK));
     let out = cmd.output().unwrap();
     assert_eq!(out.status.code(), Some(137), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).trim_end().lines().last().unwrap_or_default().starts_with(STOPPED_FOR_MEMORY), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).trim_end().lines().last().unwrap_or_default().starts_with("seatbelt: the job was stopped: its processes used "), "{out:?}");
 }
 
 /// Why: #3999. A program over the limit alone is ended at once, and no other process is blamed for it.
@@ -485,5 +485,5 @@ fn a_program_over_the_limit_alone_is_not_blamed_on_its_children() {
     let out = cmd.output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(137), "{out:?}");
-    assert!(stderr.contains(STOPPED_FOR_MEMORY) && !stderr.contains("was stopped while it held"), "{stderr}");
+    assert!(stderr.contains("the job was stopped: its own program used ") && !stderr.contains("was stopped while it held"), "{stderr}");
 }

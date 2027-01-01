@@ -1094,7 +1094,12 @@ fn apply_with_spec(
         lab_inputs: None,
         image_runtimes: Default::default(),
         placement: None,
-        eval_document: None,
+        eval_document: Some(crate::workloads::types::EvalDocument {
+            eval_dir: "eval".into(),
+            workload_path: "eval/workloads/w.json".into(),
+            workload_sha256: "ab12".into(),
+            inputs: Default::default(),
+        }),
     };
     let raw = crate::workloads::types::VerifyOutcome {
         passed: true,
@@ -1224,6 +1229,7 @@ fn a_grading_the_result_broke_is_a_graded_fail_and_one_the_eval_broke_is_refused
     });
     assert!(!got.unwrap().unwrap().passed);
     let grade = RunManifest::read(&run_dir).unwrap().verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!(grade.grader_sha256.as_deref(), Some("ab12"), "which grader it was goes with the verdict");
     assert_eq!(failed(&grade), ["result"]);
     assert!(grade.checks[0].evidence.contains("through a symlink"), "{}", grade.checks[0].evidence);
     let (manifest, stats) = submit_reads(&run_dir);
@@ -1915,6 +1921,21 @@ fn the_evals_own_checkout_passed_with_fixture_is_the_grader_that_records() {
     assert!(!checks(&regrade_at(&run_dir, None, false).unwrap()), "the grader installed now has no scope check");
     let graded = regrade_at(&run_dir, Some(&checkout), true).unwrap();
     assert!(graded.recorded && graded.passed() && checks(&graded), "{:?}", graded.record);
+    let recorded = || RunManifest::read(&run_dir).unwrap();
+    let hash = |f: &Path| Some(crate::lab::submit::sha256::hex(&fs::read(f.join("eval/workloads/w.json")).unwrap()));
+    let of = |m: &RunManifest| m.verify_report().unwrap().grade.clone().unwrap();
+    assert_eq!((of(&recorded()).grader_sha256, of(&recorded()).regraded_because), (hash(&checkout), None));
+    assert_eq!(recorded().schema_version, Some(13));
+
+    let id = run_dir.to_str().unwrap();
+    regrade(id, None, Recording::Regrade("the scope check was wrong")).unwrap();
+    assert_eq!((of(&recorded()).grader_sha256, of(&recorded()).regraded_because.as_deref()), (hash(&changed), Some("the scope check was wrong")));
+    let details = recorded().verify_report().unwrap().details.clone();
+    assert!(details.starts_with("regraded by another grader than the run's own (the scope check was wrong); "), "{details}");
+    let err = format!("{:#}", regrade(id, Some(&checkout), Recording::Regrade("again")).err().unwrap());
+    assert!(err.contains("leave out --regrade"), "{err}");
+    regrade_at(&run_dir, Some(&checkout), true).unwrap();
+    assert_eq!(of(&recorded()).regraded_because, None, "its own grader's verdict replaces the other's");
 
     write(&checkout, "eval/workloads/w.json", r#"{"workload": {"id": "w", "provider": "coding-task", "requires_fixture": "w@1", "verfy": {}}}"#);
     let err = format!("{:#}", regrade_at(&run_dir, Some(&checkout), false).err().unwrap());

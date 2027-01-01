@@ -263,6 +263,8 @@ pub struct DispatchResult {
     /// The live tailer's fold, the one reading of the trajectory: never re-read from `out_dir`, which the model can
     /// write to.
     pub trajectory: Option<darkmux_trajectory::TrajectoryFold>,
+    /// What this execution ran with. `None` through a mission or a peer.
+    pub recorded: Option<Box<crate::dispatch_record::DispatchRecord>>,
 }
 
 /// The counter keeps rapid calls unique when the micros collide.

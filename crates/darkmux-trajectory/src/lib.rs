@@ -20,8 +20,9 @@ pub use usage::{estimate_tokens, TokenSum, Usage, UsageCounts, CHARS_PER_TOKEN};
 pub const TRAJECTORY_SUBDIR: &str = ".darkmux-runtime";
 
 /// Not the release number: a minor bump adds a field or event, a major one renames or retypes. Why: #3035.
-/// 1.1 added `model.prompt.progress` (#3210), 1.2 `dispatch.endpoint.tool_call_refused` (#3839).
-pub const TRAJECTORY_SCHEMA_VERSION: &str = "1.2";
+/// 1.1 added `model.prompt.progress` (#3210), 1.2 `dispatch.endpoint.tool_call_refused` (#3839),
+/// 1.3 `dispatch.start`'s `request` (#3395) and `model.completed`'s `stream_fault` (#3999).
+pub const TRAJECTORY_SCHEMA_VERSION: &str = "1.3";
 
 pub const TRAJECTORY_FILE: &str = "trajectory.jsonl";
 

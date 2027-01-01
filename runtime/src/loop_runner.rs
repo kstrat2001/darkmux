@@ -95,13 +95,20 @@ pub enum EscalationReason {
     MalformedToolCallsExhausted,
     /// Why: #3707.
     CycleUnbroken,
+    /// A streak or budget that broken replies had a share in is not the model's to answer for: #3999.
+    EndpointBrokeOff,
+}
+
+/// The model's reason, unless the server's broken replies had a share in it: #3999.
+pub(crate) fn stall_reason(broken: u32, models: EscalationReason) -> EscalationReason {
+    if broken > 0 { EscalationReason::EndpointBrokeOff } else { models }
 }
 
 pub fn escalation_reason_str(reason: EscalationReason) -> &'static str {
     ESCALATION_REASON_STRS.iter().find(|(r, _)| *r == reason).map_or(ESCALATION_UNLISTED, |(_, s)| s)
 }
 
-const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
+const ESCALATION_REASON_STRS: [(EscalationReason, &str); 11] = [
     (EscalationReason::CompactionLimitReached, "escalation_compaction_limit_reached"),
     (EscalationReason::CompactionUnproductive, "escalation_compaction_unproductive"),
     (EscalationReason::CompactionRereadLoop, "escalation_compaction_reread_loop"),
@@ -112,9 +119,39 @@ const ESCALATION_REASON_STRS: [(EscalationReason, &str); 10] = [
     (EscalationReason::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
     (EscalationReason::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
     (EscalationReason::CycleUnbroken, "escalation_cycle_unbroken"),
+    (EscalationReason::EndpointBrokeOff, "escalation_endpoint_broke_off"),
 ];
 
 const ESCALATION_UNLISTED: &str = "escalation_unlisted";
+
+/// Every brain call's. Recorded in the trajectory, so a change here shows there. Why: #3395.
+const CALL_TEMPERATURE: f32 = 0.2;
+
+/// What the loop will ask of every call, from the same `Limits` it runs on. Why: #3395.
+pub fn request_settings(
+    client: &LmStudioClient,
+    max_tokens_per_call: Option<u32>,
+    reasoning_checkpoint_interval: Option<u32>,
+    generation_checkpoint_interval: Option<u32>,
+    max_stall_recoveries: Option<u32>,
+) -> darkmux_trajectory::RequestSettings {
+    let knobs = loop_deciders::Knobs {
+        max_tokens_per_call,
+        reasoning_checkpoint_interval,
+        generation_checkpoint_interval,
+        max_stall_recoveries,
+        ..Default::default()
+    };
+    let limits = loop_deciders::Limits::resolve(knobs, 0, 0, true);
+    darkmux_trajectory::RequestSettings {
+        max_tokens_per_call: limits.answer_max_tokens.into(),
+        reasoning_checkpoint_interval: limits.reasoning_interval.into(),
+        generation_checkpoint_interval: limits.generation_interval.into(),
+        temperature: client.temperature_sent(CALL_TEMPERATURE),
+        max_stall_recoveries: Some(limits.stall_recovery_budget.into()),
+        assistant_prefill: client.cut_turn_handing().map(str::to_string),
+    }
+}
 
 #[derive(Debug)]
 pub struct LoopOutcome {
@@ -1216,7 +1253,7 @@ pub(crate) const STREAM_TICK: std::time::Duration = std::time::Duration::from_se
 /// #2889, #3210.
 fn between_chunks(
     event: &crate::lmstudio::StreamEvent,
-    accumulator: &ChunkAccumulator,
+    accumulator: &mut ChunkAccumulator,
     trajectory: &mut Trajectory,
     seq: u32,
     prompt_processed: &mut u64,
@@ -1243,6 +1280,7 @@ fn between_chunks(
                 *inactivity_soft_warning_fired_in_window = false;
             }
         }
+        crate::lmstudio::StreamEvent::Done => accumulator.mark_end(),
         crate::lmstudio::StreamEvent::Chunk(_) => {}
     }
 }
@@ -1322,7 +1360,7 @@ fn run_streaming_turn(
             Ok(event) => {
                 between_chunks(
                     &event,
-                    &accumulator,
+                    &mut accumulator,
                     trajectory,
                     seq,
                     &mut prompt_processed,
@@ -1422,6 +1460,7 @@ fn run_streaming_turn(
             choice.finish_reason = "length".to_string();
         }
         response.usage = None;
+        response.stream_fault = (cut == CutSource::RuntimeAbort(AbortReason::Silent)).then_some(darkmux_trajectory::StreamFault::WentSilent);
     }
     let estimated_completion_tokens = matches!(cut, CutSource::RuntimeAbort(_))
         .then(|| estimated_tokens(generated_bytes));
@@ -1718,9 +1757,10 @@ impl ContinuationLimit {
         }
     }
 
-    fn reason(self) -> EscalationReason {
+    /// Only the budget counts a silent cut; the window counts tokens the model wrote: #3999.
+    fn reason(self, silent_cuts: u32) -> EscalationReason {
         match self {
-            Self::GenerationBudget => EscalationReason::GenerationCheckpointBudgetExhausted,
+            Self::GenerationBudget => stall_reason(silent_cuts, EscalationReason::GenerationCheckpointBudgetExhausted),
             Self::ContextWindow => EscalationReason::TurnContinuationsExhausted,
         }
     }
@@ -1737,6 +1777,7 @@ struct ContinuationFacts<'a> {
     generation_continuations: u32,
     max_generation_continuations: u32,
     answer_max_tokens: u32,
+    silent_cuts: u32,
 }
 
 fn continuation_limit_outcome(
@@ -1771,13 +1812,13 @@ fn continuation_limit_outcome(
     );
     trajectory.append_escalation_triggered(
         f.turns,
-        escalation_reason_str(limit.reason()),
+        escalation_reason_str(limit.reason(f.silent_cuts)),
         f.model,
         f.latest_prompt_tokens,
     );
     LoopOutcome {
         final_answer,
-        terminal_reason: TerminalReason::EscalationTriggered(limit.reason()),
+        terminal_reason: TerminalReason::EscalationTriggered(limit.reason(f.silent_cuts)),
         messages,
         turn_delay_effective_ms: f.turn_delay_ms,
         failed_to_run,
@@ -6959,7 +7000,8 @@ mod tests {
             | R::GenerationCheckpointBudgetExhausted
             | R::TurnContinuationsExhausted
             | R::MalformedToolCallsExhausted
-            | R::CycleUnbroken => r,
+            | R::CycleUnbroken
+            | R::EndpointBrokeOff => r,
         };
         let all = [
             R::CompactionLimitReached,
@@ -6972,6 +7014,7 @@ mod tests {
             R::TurnContinuationsExhausted,
             R::MalformedToolCallsExhausted,
             R::CycleUnbroken,
+            R::EndpointBrokeOff,
         ];
         for r in all {
             let s = escalation_reason_str(named(r));
@@ -6990,6 +7033,7 @@ mod tests {
             (R::TurnContinuationsExhausted, "escalation_turn_continuations_exhausted"),
             (R::MalformedToolCallsExhausted, "escalation_malformed_tool_calls"),
             (R::CycleUnbroken, "escalation_cycle_unbroken"),
+            (R::EndpointBrokeOff, "escalation_endpoint_broke_off"),
         ] {
             assert_eq!(escalation_reason_str(r), wire, "{r:?}");
         }
@@ -9672,7 +9716,7 @@ mod tests {
         );
     }
 
-    fn productive_compaction_cfg() -> compaction::CompactionConfig {
+    pub(super) fn productive_compaction_cfg() -> compaction::CompactionConfig {
         compaction::CompactionConfig {
             compactor_context_window: None,
             threshold_tokens: 5_000,
@@ -9685,7 +9729,7 @@ mod tests {
         }
     }
 
-    const SHORT_SUMMARY: &str = "Summary of prior work: the four implementation files were read and understood. Their contents are captured in the plan above. Do not read them again; make the edits the plan calls for and run the tests to finish the task.";
+    pub(super) const SHORT_SUMMARY: &str = "Summary of prior work: the four implementation files were read and understood. Their contents are captured in the plan above. Do not read them again; make the edits the plan calls for and run the tests to finish the task.";
 
     fn read_call_json(path: &str) -> serde_json::Value {
         serde_json::json!([{
@@ -9698,7 +9742,7 @@ mod tests {
         }])
     }
 
-    fn seeded_thread() -> Vec<Message> {
+    pub(super) fn seeded_thread() -> Vec<Message> {
         let filler = "seed content ".repeat(80);
         (0..10)
             .map(|i| {
@@ -12040,6 +12084,10 @@ mod tool_writing_tests;
 #[cfg(test)]
 #[path = "prompt_progress_tests.rs"]
 mod prompt_progress_tests;
+
+#[cfg(test)]
+#[path = "stream_fault_tests.rs"]
+mod stream_fault_tests;
 
 #[cfg(test)]
 #[path = "loop_characterization_tests.rs"]

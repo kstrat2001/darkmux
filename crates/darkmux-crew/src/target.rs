@@ -24,6 +24,14 @@ impl Target {
         self.kind.is_managed()
     }
 
+    /// The engine darkmux manages here; `None` for an endpoint it only calls.
+    pub fn engine(&self) -> Option<darkmux_types::ManagedBackend> {
+        match self.kind {
+            EndpointKind::Managed(engine) => Some(engine),
+            EndpointKind::Unmanaged => None,
+        }
+    }
+
     /// The selected model's own window: the compaction trigger's and the managed load size (#2902).
     pub fn n_ctx(&self) -> Option<u32> {
         self.model.n_ctx

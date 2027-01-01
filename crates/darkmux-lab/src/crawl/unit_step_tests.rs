@@ -197,6 +197,7 @@ fn ok_result_with(stdout: String, out: PathBuf, trajectory: TrajectoryFold) -> R
         execution: Some(darkmux_types::execution_id::ExecutionId::parse(UNIT_EXECUTION).unwrap()),
         out_dir: Some(out),
         trajectory: Some(trajectory),
+        recorded: None,
     })
 }
 
@@ -211,6 +212,7 @@ fn interpret_dispatch_result_reads_the_envelope_metrics() {
         execution: None,
         out_dir: None,
         trajectory: None,
+        recorded: None,
     };
     let (result, wall_ms, prompt_tokens, completion_tokens, model, _, _, _) =
         interpret_dispatch_result("u-0001", &res);
@@ -715,6 +717,7 @@ fn two_rules_growing_unit_u_0001_do_not_collide_on_disk() {
             execution: None,
             out_dir: Some(dir),
             trajectory: Some(TrajectoryFold::default()),
+            recorded: None,
         })
     }));
 
