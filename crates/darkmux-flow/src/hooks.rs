@@ -473,7 +473,17 @@ fn write_last_status_full(
     last_receiver_rejected: Option<u64>,
     last_receiver_rejected_reasons: Vec<String>,
 ) {
-    let stall = rt.stall();
+    write_status_with_stall(rt, rt.stall(), ok, error, last_receiver_rejected, last_receiver_rejected_reasons)
+}
+
+fn write_status_with_stall(
+    rt: &RuleRuntime,
+    stall: Option<StallReason>,
+    ok: bool,
+    error: Option<&str>,
+    last_receiver_rejected: Option<u64>,
+    last_receiver_rejected_reasons: Vec<String>,
+) {
     let status = LastStatus {
         ts: schema::ts_utc_now(),
         ok,
@@ -583,6 +593,21 @@ impl RuleSecrets {
     fn unread(&self) -> bool {
         let mut all = self.headers.iter().map(|(_, _, value)| value).chain([&self.signing]);
         all.any(|secret| matches!(secret, crate::ResolvedHookSecret::Unread { .. }))
+    }
+
+    /// The first secret nothing has been tried for, and the words for a wait that ran out. Why: #4022.
+    fn unanswered(&self) -> Option<(StallReason, String)> {
+        use crate::ResolvedHookSecret::Unread;
+        let said = |what: &str, item: &str| {
+            format!("{what} keychain item `{item}` has not answered yet; a later darkmux command or the daemon sends what waits")
+        };
+        if let Unread { item } = &self.signing {
+            return Some((StallReason::SigningSecretUnreadable, said("signing secret", item)));
+        }
+        self.headers.iter().find_map(|(name, _, value)| match value {
+            Unread { item } => Some((StallReason::HeaderUnreadable, said(&format!("header `{name}`"), item))),
+            _ => None,
+        })
     }
 
     /// Reads only what was not read before: a secret that was read is kept until the process ends. Why: #2135, #3986.
@@ -1454,6 +1479,10 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_CLIENT_ERROR_ATTEMPTS: u32 = 3;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// What all of a process's records together may wait for a first Keychain read: a short command would end
+/// before its record went. Why: #4022.
+const FIRST_READ_WAIT: Duration = Duration::from_millis(500);
 const POST_TIMEOUT: Duration = Duration::from_secs(5);
 const CURSOR_WRITE_STALL_THRESHOLD: u64 = 3;
 const CURSOR_WRITE_WARNING_INTERVAL: Duration = Duration::from_secs(60);
@@ -2161,6 +2190,23 @@ impl RuleRuntime {
         }
     }
 
+    /// A record is unsent, or is being sent, and no attempt has failed.
+    fn first_send_runs(&self) -> bool {
+        if Instant::now() < *self.next_attempt.lock().unwrap() {
+            return false;
+        }
+        next_pending_line(&self.rule.outbox_path, read_cursor(&self.rule.cursor_path)).is_some()
+            || matches!(darkmux_types::flock::try_lock_exclusive(&self.rule.drain_lock_path), Ok(None))
+    }
+
+    /// Only the status: this process goes on without the stall, and the read may still end. Why: #4022.
+    fn say_unanswered(&self) {
+        let Some((stall, why)) = self.known_secrets().unanswered() else { return };
+        if next_pending_line(&self.rule.outbox_path, read_cursor(&self.rule.cursor_path)).is_some() {
+            write_status_with_stall(self, Some(stall), false, Some(&why), None, Vec::new());
+        }
+    }
+
     /// A process that can send clears, about once a minute, a secret stall that another left behind. Why: #3986.
     fn clear_leftover_secret_stall(&self) {
         if Instant::now() < *self.next_leftover_check.lock().unwrap() {
@@ -2795,6 +2841,8 @@ pub struct HookSink {
     max_outbox_mb: u64,
     /// `write()` needs its own handle: the cap decision runs on the caller's thread: #2093.
     report_sink: Arc<dyn FlowSink>,
+    /// What is left of [`FIRST_READ_WAIT`].
+    first_read_wait: Mutex<Duration>,
 }
 
 impl HookSink {
@@ -2863,7 +2911,26 @@ impl HookSink {
             drainer: Mutex::new(Some(handle)),
             max_outbox_mb,
             report_sink,
+            first_read_wait: Mutex::new(FIRST_READ_WAIT),
         })
+    }
+
+    /// Returns at once unless a rule in `appended` has a secret that was never read. Why: #4022.
+    fn wait_for_first_read(&self, appended: &[&Arc<RuleRuntime>]) {
+        let unread: Vec<_> = appended.iter().filter(|rt| rt.known_secrets().unread()).collect();
+        if unread.is_empty() {
+            return;
+        }
+        let mut left = self.first_read_wait.lock().unwrap_or_else(|e| e.into_inner());
+        if left.is_zero() {
+            return;
+        }
+        let until = Instant::now() + *left;
+        while unread.iter().any(|rt| rt.first_send_runs()) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *left = until.saturating_duration_since(Instant::now());
+        unread.iter().for_each(|rt| rt.say_unanswered());
     }
 
     pub fn outbox_dir(&self) -> &Path {
@@ -2886,7 +2953,7 @@ impl FlowSink for HookSink {
             return Ok(());
         }
         let line = serde_json::to_string(record).context("serializing record for hook outbox")?;
-        let mut any = false;
+        let mut appended = Vec::new();
         for rt in &self.rules {
             if hook_match(&rt.rule.match_, record) {
                 // Checked before appending, against the current size: #2093.
@@ -2907,14 +2974,15 @@ impl FlowSink for HookSink {
                         rt.rule.index
                     );
                 } else {
-                    any = true;
+                    appended.push(rt);
                 }
             }
         }
-        if any {
+        if !appended.is_empty() {
             let (lock, cvar) = &*self.nudge;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cvar.notify_all();
+            self.wait_for_first_read(&appended);
         }
         Ok(())
     }
@@ -7290,6 +7358,31 @@ mod tests {
         assert!(receiver.headers()[0].contains_key("x-darkmux-signature") && receiver.headers()[0].contains_key("x-api-key"));
         let after = summary_of(&rule, tmp.path());
         assert_eq!((after.stall, after.undelivered), (None, 0));
+    }
+
+    /// What a short command waits for: not a send that failed, and not before a send has written its result. Why: #4022.
+    #[test]
+    #[serial_test::serial]
+    fn a_first_send_runs_until_its_result_is_written_or_an_attempt_failed() {
+        let keychain = FakeKeychain::default();
+        *keychain.lock().unwrap() = Some("k");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let receiver = HookReceiver::start();
+        let up = HookRule { http: Some(receiver.url("/events")), ..rule_signing_with_no_such_item() };
+        for rule in [up, waiting_rule_with_no_receiver()] {
+            let rt = runtime_at_load(&rule, tmp.path(), &keychain);
+            assert!(!rt.first_send_runs(), "nothing to send");
+            enqueue(&rt);
+            assert!(rt.first_send_runs());
+            drain_through_a_read(&rt);
+            assert!(!rt.first_send_runs(), "it was sent, or it failed");
+            reset_backoff(&rt);
+            write_cursor(&rt.rule.cursor_path, fs::metadata(&rt.rule.outbox_path).unwrap().len()).unwrap();
+            let sending = darkmux_types::flock::try_lock_exclusive(&rt.rule.drain_lock_path).unwrap();
+            assert!(rt.first_send_runs(), "the cursor has moved, the status is not written yet");
+            drop(sending);
+            assert!(!rt.first_send_runs());
+        }
     }
 
     /// The receiver is down in these, so no delivery rewrites the status.
