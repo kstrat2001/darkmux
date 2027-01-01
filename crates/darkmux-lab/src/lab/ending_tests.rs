@@ -148,7 +148,7 @@ fn a_server_that_broke_off_the_last_reply_is_never_the_models_whatever_the_run_e
 
 #[test]
 fn a_server_gone_silent_is_not_the_models_stall() {
-    assert!(matches!(ended("escalation_endpoint_went_silent"), Ending::Infrastructure(c) if c.contains("silent")));
+    assert!(matches!(ended("escalation_endpoint_broke_off"), Ending::Infrastructure(c) if c.contains("silent")));
 }
 
 /// Why: #3999. A single call is never continued, so the cap ended it and not the model.

@@ -26,6 +26,12 @@ pub(super) struct LoopState {
     pub(super) silent_stalls: u32,
     // Turns in a row that ran no valid call; deliberately not seeded on resume: #2169.
     pub(super) consecutive_malformed_turns: u32,
+    // The turn that streak began on.
+    pub(super) malformed_from: u32,
+    // The turn the compactions that changed nothing began after: #3013.
+    pub(super) rereads_from: u32,
+    // The last turn with a reply the server broke off: #3999.
+    pub(super) broken_reply_turn: Option<u32>,
     pub(super) checkpoints_used: u32,
     // Reset only when a fresh turn begins; counts generation-bound continuations: #2171.
     pub(super) generation_continuations_this_turn: u32,
@@ -74,6 +80,18 @@ impl LoopState {
         self.silent_cuts_this_turn = 0;
         self.turn_completion_tokens = 0;
         true
+    }
+
+    /// The model's reason, unless the server broke off a reply since `turn`: #3999.
+    pub(super) fn blame_since(&self, turn: u32, models: EscalationReason) -> EscalationReason {
+        stall_reason(u32::from(self.broken_reply_turn.is_some_and(|t| t >= turn)), models)
+    }
+
+    pub(super) fn count_malformed(&mut self, consecutive: u32) {
+        if consecutive <= 1 {
+            self.malformed_from = self.turns;
+        }
+        self.consecutive_malformed_turns = consecutive;
     }
 
     /// A silent stream is the server's, so it is counted apart from the budget it spends: #3999.

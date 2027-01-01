@@ -89,12 +89,18 @@ pub const UNBROKEN_REPEAT_LIMIT: usize = 10;
 pub struct UnbrokenRepeat {
     last: Option<u64>,
     last_turn: u32,
+    first_turn: u32,
     streak: usize,
 }
 
 impl UnbrokenRepeat {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The turn the current streak started on.
+    pub fn began_on(&self) -> u32 {
+        self.first_turn
     }
 
     /// Returns the streak only on the turn that brings it to [`UNBROKEN_REPEAT_LIMIT`].
@@ -110,6 +116,9 @@ impl UnbrokenRepeat {
             (true, false) => self.streak,
             (false, _) => 1,
         };
+        if self.streak == 1 {
+            self.first_turn = turn;
+        }
         self.last = Some(key);
         self.last_turn = turn;
         (next_turn && self.streak == UNBROKEN_REPEAT_LIMIT).then_some(self.streak)

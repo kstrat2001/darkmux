@@ -66,7 +66,7 @@ const REASONS: [(&str, Verdict); 12] = [
     ("cycle_unbroken", Verdict::Broke(CausedBy::Model, "the model repeated the same steps in a loop")),
     ("compaction_reread_loop", Verdict::Broke(CausedBy::Model, "the model read the same files again after every compaction")),
     ("compaction_unproductive", Verdict::Infrastructure("darkmux's compaction could not make room in the context")),
-    ("endpoint_went_silent", Verdict::Infrastructure("the model server went silent in the middle of its replies")),
+    ("endpoint_broke_off", Verdict::Infrastructure("the model server broke off replies, or went silent in them")),
 ];
 
 impl Ending {

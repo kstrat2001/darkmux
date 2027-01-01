@@ -272,7 +272,7 @@ impl<'a> AgentLoop<'a> {
             self.turn.begin(&mut self.messages);
         }
         let tally = tally_dispatch(&self.state, false, opened_a_new_turn);
-        self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
+        self.state.count_malformed(tally.consecutive_malformed_turns);
         let quoted = crate::feedback::capped_refusal_message(message);
         let (turn, consecutive) = (self.state.turns, tally.consecutive_malformed_turns);
         // Classified as LM Studio's structured call naming that tool would be: #3839.
@@ -291,7 +291,7 @@ impl<'a> AgentLoop<'a> {
                  EscalationTriggered for frontier handoff. (#3839)"
             );
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.state.malformed_from, EscalationReason::MalformedToolCallsExhausted), final_answer));
         }
         // Why through `add_notes`, ahead of a live prefill: #3833.
         let note = Message::system(crate::feedback::endpoint_refused_tool_call_note(message));
@@ -884,6 +884,9 @@ impl<'a> AgentLoop<'a> {
             Some(&call_runs),
             crate::trajectory::Answered { model: response.served_model(), fault: response.stream_fault },
         );
+        if response.stream_fault.is_some() {
+            self.state.broken_reply_turn = Some(self.state.turns);
+        }
         Plan { finish_reason, tool_calls, cut, salvaged, call_plan }
     }
 
@@ -1032,7 +1035,7 @@ impl<'a> AgentLoop<'a> {
         self.refuse_invalid_calls(&not_a_tool_calls, MalformedReason::NotATool);
         // Why the malformed count resets but the stall budget decays per turn: #2169, #2229.
         let tally = tally_dispatch(&self.state, !calls.is_empty(), call.opened_a_new_turn);
-        self.state.consecutive_malformed_turns = tally.consecutive_malformed_turns;
+        self.state.count_malformed(tally.consecutive_malformed_turns);
         self.state.stall_recoveries_used = tally.stall_recoveries_used;
         self.state.silent_stalls = self.state.silent_stalls.min(tally.stall_recoveries_used);
         if tally.escalate {
@@ -1044,7 +1047,7 @@ impl<'a> AgentLoop<'a> {
                  for frontier handoff. (#2169)"
             );
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::MalformedToolCallsExhausted, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.state.malformed_from, EscalationReason::MalformedToolCallsExhausted), final_answer));
         }
         self.dispatch_calls(calls);
         // (#3707) A call repeated unbroken to the limit ends the dispatch:
@@ -1052,7 +1055,7 @@ impl<'a> AgentLoop<'a> {
         if let Some((tool, repeats)) = self.cycle_unbroken.take() {
             announce_cycle_unbroken(&tool, repeats);
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::CycleUnbroken, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.unbroken_repeat.began_on(), EscalationReason::CycleUnbroken), final_answer));
         }
         self.compact_if_needed()
     }
@@ -1446,10 +1449,13 @@ impl<'a> AgentLoop<'a> {
         );
         // Why a successful compaction can still be a loop, named before the general case: #3013.
         self.compaction_repeat.compacted();
+        if self.compaction_repeat.consecutive() == 0 {
+            self.state.rereads_from = self.state.turns;
+        }
         if reread_loop_escalates(self.compaction_repeat.consecutive()) {
             announce_reread_loop(self.compaction_repeat.consecutive());
             let final_answer = self.turn.pending_answer();
-            return Some(self.escalate(EscalationReason::CompactionRereadLoop, final_answer));
+            return Some(self.escalate(self.state.blame_since(self.state.rereads_from, EscalationReason::CompactionRereadLoop), final_answer));
         }
         // Why a compaction that stays above its trigger is unproductive: #2793.
         self.unproductive_compactions
@@ -1705,7 +1711,7 @@ impl<'a> AgentLoop<'a> {
              (#1221)"
         );
         let final_answer = self.turn.pending_answer();
-        self.escalate(EscalationReason::IntraTurnStallExhausted, final_answer)
+        self.escalate(self.state.blame_since(self.state.turns, EscalationReason::IntraTurnStallExhausted), final_answer)
     }
 
     fn stop_at_continuation_limit(&mut self, limit: ContinuationLimit) -> LoopOutcome {
