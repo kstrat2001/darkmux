@@ -45,13 +45,13 @@ pub use crate::seatbelt::STATE_DIR_ENV;
 /// `$1` the directory, `$2` the rules, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
 /// The rules first, so `remove` knows a directory whose prepare was killed: #3854.
 pub(crate) const PREPARE: &str = r#"d=$1
-mkdir -m 700 "$d" 2>/dev/null || { echo "landlock: sandbox $d exists" >&2; exit 125; }
+why=$(LC_ALL=C mkdir -m 700 "$d" 2>&1) || { if [ -e "$d" ] || [ -L "$d" ]; then echo "landlock: sandbox $d exists"; else echo "landlock: could not make the sandbox's directory, $d: $why"; fi >&2; exit 125; }
 printf '%s' "$2" > "$d/rules" && mkdir -m 700 "$d/tmp" "$d/root" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
 /// The attached launcher; one that cannot record its start removes the sandbox's directory: #3848, #3854.
 const LAUNCH: &str = r#"helper=$1; shift
-echo $$ > "$d/pid" && sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > "$d/started" || { rm -rf "$d"; exit 125; }
+echo $$ > "$d/pid" && sed 's/.*) //' /proc/$$/stat | cut -d' ' -f20 > "$d/started" && [ -s "$d/started" ] || { rm -rf "$d"; exit 125; }
 trap : TERM INT HUP
 [ -n "$1" ] || { echo "landlock: no program to run (a policy needs an entrypoint)" >&2; rm -rf "$d"; exit 125; }
 "$helper" __darkmux-landlock "$d" "$@"
@@ -329,6 +329,12 @@ exit 0"#
     )
 }
 
+pub(crate) fn undecided_sandboxes() -> Vec<crate::seatbelt::Undecided> {
+    let root = canonical(&state_root());
+    let list = LandlockBackend::script(&list_script(), &[root.to_string_lossy().into_owned()], &[("PATH".into(), DEFAULT_PATH.into())]);
+    crate::seatbelt::undecided_from(BackendKind::Landlock, &root, list)
+}
+
 /// `None` when `name` could leave [`state_root`] (a name is `[A-Za-z0-9][A-Za-z0-9_.-]*`, as Docker's).
 fn dir_of(name: &str) -> Option<PathBuf> {
     let mut chars = name.chars();
@@ -374,11 +380,10 @@ impl SandboxBackend for LandlockBackend {
 
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
-        let (dir, rules) = match Self::planned(policy) {
+        let (dir, rules) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
-        let _ = std::fs::create_dir_all(state_root());
         let mut args = vec![dir.to_string_lossy().into_owned(), rules, Self::labels(policy)];
         args.extend(Self::program(policy));
         let mut cmd = Self::script(&format!("{PREPARE}shift 3\n{LAUNCH}"), &args, &Self::environment(policy, &dir));
@@ -390,11 +395,10 @@ impl SandboxBackend for LandlockBackend {
 
     fn create(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Landlock, id: policy.name.clone() };
-        let (dir, rules) = match Self::planned(policy) {
+        let (dir, rules) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
-        let _ = std::fs::create_dir_all(state_root());
         // (#3848) The environment rides in this command's own environment into the sandbox's file, never on an argv.
         let env = env_file(&Self::environment(policy, &dir));
         let launch_args: Vec<String> = std::iter::once(dir.to_string_lossy().into_owned()).chain(Self::program(policy)).collect();
@@ -663,7 +667,9 @@ mod tests {
     /// Why: #3848, #3854.
     #[test]
     fn a_created_sandbox_that_cannot_record_its_start_leaves_no_directory() {
-        for blocked in ["pid", "started"] {
+        // "nothing": on a host with no `/proc` the start reads empty, which is no record either: #3873.
+        let no_proc = (!Path::new("/proc/self/stat").exists()).then_some("nothing");
+        for blocked in ["pid", "started"].into_iter().chain(no_proc) {
             let root = tempfile::TempDir::new().unwrap();
             let d = root.path().join("darkmux-created");
             std::fs::create_dir_all(d.join(blocked)).unwrap();
@@ -788,6 +794,40 @@ mod tests {
         assert!(deleted.is_empty(), "deleted a live sandbox's directory: {deleted:?}");
         assert!(survived, "signaled a pid with no start recorded");
         assert!(listing.contains("N\tdarkmux-early-stop\tundecided\n"), "{listing}");
+    }
+
+    /// Why: #3873. Named, with a remedy that kills nothing; one whose launcher is gone is not.
+    #[test]
+    #[serial_test::serial]
+    fn an_undecided_sandbox_is_named_with_its_pid() {
+        let state = StateDir::new();
+        let (d, _) = state.sandbox("darkmux-undecided");
+        let (gone, _) = state.sandbox("darkmux-gone");
+        std::fs::write(d.join("pid"), std::process::id().to_string()).unwrap();
+        std::fs::write(gone.join("pid"), a_dead_pid()).unwrap();
+        let found = undecided_sandboxes();
+        assert_eq!(found.iter().map(|u| (u.backend, u.name.as_str(), u.pid)).collect::<Vec<_>>(), [(BackendKind::Landlock, "darkmux-undecided", Some(std::process::id()))]);
+        let remedy = found[0].remedy();
+        assert!(remedy.starts_with("Landlock sandbox `darkmux-undecided`") && remedy.contains("rm -rf ") && !remedy.contains("older darkmux"), "{remedy}");
+    }
+
+    fn a_dead_pid() -> String {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id().to_string()
+    }
+
+    /// Why: #3873. A launcher killed between its two records: nothing is left to write the second.
+    #[test]
+    #[serial_test::serial]
+    fn a_dead_launcher_with_no_start_recorded_is_removed_at_once() {
+        let state = StateDir::new();
+        let (d, handle) = state.sandbox("darkmux-died-early");
+        std::fs::write(d.join("pid"), a_dead_pid()).unwrap();
+        let began = std::time::Instant::now();
+        assert!(LandlockBackend.remove(&handle).status().unwrap().success());
+        assert!(began.elapsed() < std::time::Duration::from_secs(1), "waited {:?} for a dead launcher", began.elapsed());
+        assert!(!d.exists());
     }
 
     fn recorded(file: &Path) {

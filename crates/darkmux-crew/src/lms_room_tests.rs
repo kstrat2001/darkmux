@@ -160,7 +160,7 @@ impl Rig {
     }
     fn room<'a>(&self, machine: &'a (dyn Machine + Sync)) -> ServerRoom<'a> {
         // A load's memory has paged in the moment it is loaded.
-        ServerRoom { dirs: self.dirs(), bounds: BOUNDS, machine, settle: |res, _| drop(res), workers: || Some(0) }
+        ServerRoom { dirs: self.dirs(), bounds: BOUNDS, machine, settle: |res, _| drop(res), workers: || Some(0), lmstudio: || LmStudioServer::Unknown }
     }
     /// Each load's reservation is kept whole until the test calls [`settle_all`].
     fn room_settling<'a>(&self, machine: &'a (dyn Machine + Sync)) -> ServerRoom<'a> {
@@ -880,6 +880,7 @@ struct FakePreflight<'a> {
     /// What other dispatches hold is read from the leases on disk.
     real_leases: bool,
     context_limits: std::collections::BTreeMap<String, u64>,
+    lmstudio: fn() -> LmStudioServer,
 }
 
 impl FakePreflight<'static> {
@@ -903,6 +904,7 @@ impl<'a> FakePreflight<'a> {
             calls: Default::default(),
             real_leases: false,
             context_limits: Default::default(),
+            lmstudio: || LmStudioServer::Unknown,
         }
     }
     fn context_limited(mut self, model_key: &str, limit: u64) -> Self {
@@ -988,6 +990,7 @@ impl Preflight for FakePreflight<'_> {
             machine: self.machine,
             settle: |res, _| SETTLING.lock().unwrap().push(res),
             workers: || Some(0),
+            lmstudio: self.lmstudio,
         }
     }
 }
@@ -1073,6 +1076,32 @@ fn a_preflight_load_stops_an_idle_engine_server_to_make_room() {
     assert!(!tf.running(), "the idle server holding the memory was stopped");
     assert_eq!(gate.calls(), ["load darkmux:m 8000"]);
     assert_eq!(gate.locks.get(), 1, "decided under the residency lock");
+}
+
+/// Why: #3731. Nothing is stopped or unloaded for a load whose answer could not be reached.
+#[test]
+#[serial_test::serial]
+fn a_load_into_lm_studio_on_another_port_is_refused_before_anything_is_evicted() {
+    let rig = Rig::new();
+    let mut tf = FakeServer::darkmux(&rig.dirs(), "tf", "TensorFold/q", 1_000);
+    let rec = tf.rec.clone();
+    let free = || Some(if server::alive(&rec) { 8 * GIB } else { 64 * GIB });
+    let machine = FakeMachine::new(&free);
+    let mut gate = FakePreflight::on(rig.dirs(), &machine).cataloged("m", 20 * GIB);
+    gate.lmstudio = || LmStudioServer::OnPort(4321);
+    let mut stale = FakePreflight::on(rig.dirs(), &machine).cataloged("m", 20 * GIB).resident("darkmux:m", "m", 2_000, GIB);
+    stale.lmstudio = gate.lmstudio;
+    for gate in [&gate, &stale] {
+        let err = preflight(gate, "m").expect_err("refused");
+        assert_eq!(refusal_code(&err), Some("engine_unavailable"), "{err:#}");
+        assert!(format!("{err:#}").contains("runs on port 4321"), "{err:#}");
+        assert!(gate.calls().is_empty(), "{:?}", gate.calls());
+    }
+    let room = ServerRoom { lmstudio: || LmStudioServer::OnPort(4321), ..rig.room(&machine) };
+    let mut host = ArchHost::new(MockHost::new().cataloged("m", 20 * GIB), Format::Gguf);
+    let err = ensure_wave_loaded(&wave("m"), &FixedEstimator::default(), &mut host, &LeaseGuard::acquire(), None, &room).expect_err("refused");
+    assert!(format!("{err:#}").contains("runs on port 4321"), "{err:#}");
+    assert!(tf.running(), "the idle server was stopped for a load that cannot happen");
 }
 
 #[test]
@@ -1231,7 +1260,7 @@ fn a_reuse_only_wave_never_waits_on_the_residency_lock() {
     std::thread::spawn(move || {
         let free = || Some(64 * GIB);
         let machine = FakeMachine::new(&free);
-        let room = ServerRoom { dirs, bounds: server::Bounds::default(), machine: &machine, settle: |_, _| {}, workers: || None };
+        let room = ServerRoom { dirs, bounds: server::Bounds::default(), machine: &machine, settle: |_, _| {}, workers: || None, lmstudio: || LmStudioServer::Unknown };
         let inner = MockHost::new().resident("darkmux:m", "m", 8_000, Some(GIB)).cataloged("m", GIB);
         let mut host = ArchHost::new(inner, Format::Gguf).on_this_machine_too();
         let lease = LeaseGuard::acquire();
@@ -1311,7 +1340,7 @@ fn a_wave_that_loads_waits_for_the_residency_lock() {
     std::thread::spawn(move || {
         let free = || Some(64 * GIB);
         let machine = FakeMachine::new(&free);
-        let room = ServerRoom { dirs, bounds: server::Bounds::default(), machine: &machine, settle: |_, _| {}, workers: || None };
+        let room = ServerRoom { dirs, bounds: server::Bounds::default(), machine: &machine, settle: |_, _| {}, workers: || None, lmstudio: || LmStudioServer::Unknown };
         let mut host = ArchHost::new(MockHost::new().cataloged("m", GIB), Format::Gguf).on_this_machine_too();
         let lease = LeaseGuard::acquire();
         let _ = tx.send(ensure_wave_loaded(&wave("m"), &FixedEstimator::default(), &mut host, &lease, None, &room).map(|()| host.inner.ops));
@@ -1550,4 +1579,30 @@ fn a_waves_load_cut_for_pressure_is_left_loaded_when_a_dispatch_took_it_up() {
     assert!(format!("{err:#}").contains("left `darkmux:m` loaded"), "{err:#}");
     assert!(!host.inner.inner.ops.iter().any(|op| matches!(op, HostOp::Unload { .. })), "never unloaded: {:?}", host.inner.inner.ops);
     assert_eq!(host.peers.len(), 1, "the dispatch that took it up");
+}
+
+/// Why: #3729. A profile that names a variant gets the same refusal as one that names the key.
+#[test]
+fn a_load_named_by_a_variant_has_a_figure_to_be_refused_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let stub = dir.path().join("lms");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+case "$*" in
+  "ls --json") echo '[{"modelKey":"q/m","path":"q/m","sizeBytes":16000000000,"variants":["q/m@4bit","q/m@8bit"],"selectedVariant":"q/m@4bit"}]' ;;
+  "ls --variants --json") echo '[{"variants":[{"modelKey":"q/m@8bit","sizeBytes":32000000000}]}]' ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let price = |key: &str| {
+        let mut host = darkmux_profiles::gestalt_host::LmsHost::with_bin(stub.to_string_lossy());
+        LoadPricing::for_load(key, 1000, &Unpriced, Some(&mut host)).potential().estimate_bytes(key, 1000, None)
+    };
+    let (key, own, selected) = (price("q/m").unwrap(), price("q/m@8bit").expect("a figure for the variant"), price("q/m@4bit").unwrap());
+    assert_eq!(selected, key);
+    assert!(own >= 32_000_000_000 && key < 20_000_000_000, "{own} {key}");
 }

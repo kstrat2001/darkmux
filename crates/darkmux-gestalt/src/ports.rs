@@ -96,7 +96,13 @@ pub struct LoadReport {
 /// `unload` takes only an [`OwnedTarget`], so a user's model cannot reach the host through it. Why: #1284.
 pub trait ModelHost {
     fn list_resident(&mut self) -> Result<Vec<ResidentFact>, HostError>;
+    /// One fact per name a load may use.
     fn list_catalog(&mut self) -> Result<Vec<CatalogFact>, HostError>;
+    /// The catalog with the sizes of `model_keys`, where naming one takes more reading. Why: #3729.
+    fn catalog_for(&mut self, model_keys: &[&str]) -> Result<Vec<CatalogFact>, HostError> {
+        let _ = model_keys;
+        self.list_catalog()
+    }
     fn load(
         &mut self,
         model_key: &str,

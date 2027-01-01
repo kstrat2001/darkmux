@@ -445,7 +445,7 @@ describe("a step's ending over its execution's", () => {
 
   it("keeps how the dispatch itself failed", () => {
     expect(howItEnded(coderPage({ exit: 1 }, "coder dispatch exited 1"))).toBe("errored (exit 1)");
-    expect(howItEnded(coderPage({ exit: 137 }, "timed out"))).toBe("killed (timeout)");
+    expect(howItEnded(coderPage({ exit: 137 }, "timed out"))).toBe("killed (exit 137)");
   });
 
   it("is the step's error when the dispatch itself went well, on the dispatch's own figures", () => {

@@ -66,7 +66,7 @@ const IPC_SHARED_MEMORY_PREFIXES: &[&str] = &["/psm_"];
 /// `$1` the directory, `$2` the profile, `$3` the labels; 125 (Docker's "could not make it") when the name is taken.
 /// The profile first, so `remove` knows a directory whose prepare was killed: #3854.
 pub(crate) const PREPARE: &str = r#"d=$1
-mkdir -m 700 "$d" 2>/dev/null || { echo "seatbelt: sandbox $d exists" >&2; exit 125; }
+why=$(LC_ALL=C mkdir -m 700 "$d" 2>&1) || { if [ -e "$d" ] || [ -L "$d" ]; then echo "seatbelt: sandbox $d exists"; else echo "seatbelt: could not make the sandbox's directory, $d: $why"; fi >&2; exit 125; }
 printf '%s' "$2" > "$d/profile.sb" && mkdir -m 700 "$d/tmp" && printf '%s' "$3" > "$d/labels" || { rm -rf "$d"; exit 125; }
 "#;
 
@@ -77,7 +77,7 @@ echo $$ > "$d/pid" && st=$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p $$) && 
 {GUARD} "$$" </dev/null >/dev/null 2>&1 &
 guard=$!
 watch=
-if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d/limit" "$memtext" </dev/null >/dev/null 2>&1 & watch=$!; fi
+if [ -n "$mem" ]; then {WATCH} "$$" "$mem" "$guard" "$d" "$memtext" </dev/null >/dev/null 2>&1 & watch=$!; fi
 [ ! -f "$d/link" ] || /usr/bin/ipcs -m -s > "$d/ipc-before" 2>/dev/null || { {RM}; exit 125; }
 trap : TERM INT HUP
 [ -z "$wd" ] || cd "$wd" || { {RM}; exit 125; }
@@ -94,20 +94,39 @@ fi
   exec /usr/bin/perl -e '{CARRY}' /usr/bin/sandbox-exec -f "$d/profile.sb" "$@" ); } 3>&2 2>"$d/notice"
 rc=$?
 [ -z "$watch" ] || { kill -s TERM "$watch"; wait "$watch"; } 2>/dev/null
-if [ -f "$d/limit" ]; then cat "$d/limit" >&2; else cat "$d/notice" >&2 2>/dev/null; fi
+[ ! -f "$d/limit" ] || /usr/bin/sed 's/^/seatbelt: /' "$d/limit" | /usr/bin/tail -n 20 >&2
+if [ -f "$d/stopped" ]; then cat "$d/stopped" >&2; else
+  [ ! -f "$d/limit" ] || echo "seatbelt: to give a sandbox more memory: darkmux config set sandbox.memory <size>, e.g. 16g" >&2
+  cat "$d/notice" >&2 2>/dev/null
+fi
 g=$$
 "#;
 
-/// The memory watch: detection with a window, not a boundary (macOS has no settable ceiling): #3643.
+/// The memory watch: detection with a window, not a boundary (macOS has no settable ceiling): #3643. It stops the
+/// largest processes, the program (the launcher's own child) only when nothing else can help: #3999.
 /// `SIGTERM` ends it before the launcher cleans up, which it would kill: #3977. No single quote: it runs inside one.
 const WATCH: &str = concat!(
-    r#"/usr/bin/perl -e '$SIG{TERM} = sub { exit 0 }; my ($l, $cap, $g, $f, $limit) = @ARGV; my %keep = ($$ => 1, $l => 1, $g => 1); "#,
+    r#"/usr/bin/perl -e '$SIG{TERM} = sub { exit 0 }; my ($l, $cap, $g, $d, $limit) = @ARGV; my %keep = ($$ => 1, $l => 1, $g => 1); "#,
     r#"sub human { my $b = shift; my $t = $b >= 2 ** 30 ? sprintf("%.1f GiB", $b / 2 ** 30) : sprintf("%.1f MiB", $b / 2 ** 20); $t =~ s/\.0 / /; $t } "#,
-    r#"sub mine { map { $_->[0] } grep { $_->[0] > 1 && $_->[2] !~ /^Z/ && syscall(310, $_->[0] + 0) == $l } map { [split] } `/bin/ps -A -o pid=,rss=,stat=` } "#,
-    r#"sub held { my $sum = 0; for (`/bin/ps -A -o pid=,rss=,stat=`) { my ($p, $r, $s) = split; $sum += $r * 1024 if $p > 1 && $s !~ /^Z/ && syscall(310, $p + 0) == $l; } $sum } "#,
-    r#"while (getppid() == $l) { my $sum = held(); if ($sum > $cap) { open(F, ">", $f); printf F "seatbelt: the job was stopped: its processes used %s of memory, over the %s sandbox memory limit (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g\n", human($sum), $limit; close(F); "#,
-    r#"for (1 .. 200) { my @p = grep { !$keep{$_} } mine(); last unless @p; kill("KILL", @p); select(undef, undef, undef, 0.01); } exit 0; } select(undef, undef, undef, 1); }'"#
+    r#"sub mine { my %h; for (`/bin/ps -A -o pid=,ppid=,rss=,stat=,ucomm=`) { my ($p, $up, $r, $s, $n) = split(" ", $_, 5); "#,
+    r#"next if $p < 2 || $keep{$p} || $up == $$ || $s =~ /^Z/ || syscall(310, $p + 0) != $l; $n =~ s/[^\w.+-]//g; $h{$p} = [$r * 1024, $up == $l, $n] } %h } "#,
+    r#"sub note { my ($f, $t) = @_; open(my $h, ">>", "$d/$f") or return; print $h "$t\n"; close $h } "#,
+    r#"sub over { my ($until, %gone) = (time + 3); while (1) { my %h = mine(); delete @h{keys %gone}; my $sum = 0; $sum += $_->[0] for values %h; return if $sum <= $cap; "#,
+    r#"my $over = human($sum) . " of memory, over the $limit sandbox memory limit"; "#,
+    r#"my @others = sort { $h{$b}[0] <=> $h{$a}[0] } grep { !$h{$_}[1] } keys %h; "#,
+    r#"if (!@others || time >= $until + 2 || grep { $_->[1] && $_->[0] > $cap } values %h) { note("stopped", "seatbelt: the job was stopped: its processes used $over (sandbox.memory). To give it more: darkmux config set sandbox.memory <size>, e.g. 16g"); "#,
+    r#"for (1 .. 200) { my %p = mine(); last unless %p; kill("KILL", keys %p); select(undef, undef, undef, 0.01) } exit 0 } "#,
+    r#"my ($left, $all) = ($sum, time >= $until); while (($all || $left > $cap) && @others) { my $p = shift @others; $left -= $h{$p}[0]; $gone{$p} = 1; "#,
+    r#"note("limit", "$h{$p}[2] was stopped while it held " . human($h{$p}[0]) . ": all processes together used $over"); kill("KILL", $p) } select(undef, undef, undef, 0.02) } } "#,
+    r#"while (getppid() == $l) { over(); select(undef, undef, undef, 1); }'"#
 );
+
+/// How [`WATCH`]'s last words begin when it ended the whole sandbox.
+pub(crate) const STOPPED_FOR_MEMORY: &str = "seatbelt: the job was stopped: its processes used ";
+
+/// Where [`WATCH`] says what it stopped, one line each: in the sandbox's directory, which the sandbox cannot write,
+/// so it can only be read there: #3999.
+const NOTICE: &str = "limit";
 
 /// Perl ending every process in session `$ARGV[0]` but itself (`getsid` is system call 310): #3565.
 /// No single quote: it runs inside one.
@@ -117,16 +136,32 @@ macro_rules! sweep {
     };
 }
 
-/// Perl ending each `postgres` working under the sandbox's `tmp`, both as the kernel says (`proc_info` is system
-/// call 336), never by a pid the sandbox wrote; with a second argument, only those running now. At most 4 s, twice
-/// within the orphan reaper's 10. No single quote: it runs inside one. Why: #3977.
+/// A file only a local server's own sandbox may write: how [`END!`] knows its processes: #3979.
+const OWN: &str = "own";
+
+/// Perl deciding whether process `$p` runs under the profile in `$d`, as the kernel says (`sandbox_check` is
+/// `__mac_syscall`, 381): it may write [`OWN`] and not the profile, exactly; any other answer is not ours: #3979.
+macro_rules! HELD {
+    () => {
+        concat!(
+            r#"sub may { my ($p, $f) = map { "$_" } @_; my ($r, $op, $n) = ("\0" x 40, "file-write-data\0", "Sandbox\0"); $f .= "\0"; "#,
+            r#"my $a = pack("PQPQPQ14", $r, $p, $op, 1, $f, 1, (0) x 13); syscall(381, $n, 2, $a) == 0 ? unpack("q", $r) : -1 } "#,
+            r#"sub held { my $p = shift; may($p, "$d/own") == 0 && may($p, "$d/profile.sb") == 1 } "#
+        )
+    };
+}
+
+/// Perl ending each `postgres` working under the sandbox's `tmp` or [`HELD!`] by its profile, as the kernel says
+/// (`proc_info` is system call 336), never by a pid the sandbox wrote; with a second argument, only those running
+/// now. At most 4 s, twice within the orphan reaper's 10. No single quote: it runs inside one. Why: #3977, #3979.
 macro_rules! END {
     () => {
         concat!(
             r#"/usr/bin/perl -e 'use Time::HiRes qw(time); my ($d, $once) = @ARGV; "#,
             r#"sub ask { my ($p, $flavor, $size, $at) = @_; my $b = "\0" x $size; syscall(336, 2, $p + 0, $flavor, 0, $b, $size) < 0 ? "" : unpack("Z*", substr($b, $at)) } "#,
+            HELD!(),
             r#"sub servers { my %s; for (`/bin/ps -A -o pid=,ppid=,uid=,stat=`) { my ($p, $parent, $u, $st) = split; next if $u != $< || $st =~ /^Z/; "#,
-            r#"$s{$p} = $parent if ask($p, 11, 4096, 0) =~ m{/postgres$} && index(ask($p, 9, 2352, 152) . "/", "$d/tmp/") == 0 } %s } "#,
+            r#"$s{$p} = $parent if ask($p, 11, 4096, 0) =~ m{/postgres$} && (index(ask($p, 9, 2352, 152) . "/", "$d/tmp/") == 0 || held($p)) } %s } "#,
             r#"my ($until, %asked) = (time + 3); my %first = servers(); while (my %s = servers()) { "#,
             r#"if ($once) { delete @s{grep { !exists $first{$_} } keys %s}; last unless %s } "#,
             r#"if (time < $until) { kill("QUIT", $_) for grep { !exists $s{$s{$_}} && !$asked{$_}++ } keys %s } else { kill("KILL", keys %s); last if time > $until + 1 } "#,
@@ -222,7 +257,8 @@ const OURS: &str = r#"[ -f "$d/profile.sb" ]"#;
 const ALIVE: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && started=$(cat "$d/started" 2>/dev/null) && [ -n "$started" ] && { [ "utc:$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p "$pid" 2>/dev/null)" = "$started" ] || { case $started in utc:*) false ;; *) [ "$(/bin/ps -o lstart= -p "$pid" 2>/dev/null)" = "$started" ] ;; esac; }; }"#;
 
 /// Waits, at most 2.5 s, between the launcher's pid and start records, so no stop decides on the pid alone: #3645.
-pub(crate) const SETTLE: &str = r#"i=0; while [ -f "$d/pid" ] && [ ! -s "$d/started" ] && [ "$i" -lt 50 ]; do sleep 0.05; i=$((i + 1)); done"#;
+/// A launcher that is gone writes no second one: #3873.
+pub(crate) const SETTLE: &str = r#"i=0; while [ -f "$d/pid" ] && [ ! -s "$d/started" ] && [ "$i" -lt 50 ] && { pid=$(cat "$d/pid" 2>/dev/null); [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; }; do sleep 0.05; i=$((i + 1)); done"#;
 
 /// May still run: its pid lives and no comparable record says it is another process. Never removed or stopped: #3645.
 const UNDECIDED: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && case $(cat "$d/started" 2>/dev/null) in utc:*) false ;; *) true ;; esac"#;
@@ -287,6 +323,7 @@ impl SeatbeltBackend {
         p.push_str("(deny file-read* file-write* (regex #\"^/dev/ttys\"))\n");
         p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (regex #\"^/dev/fd/\"))\n");
         p.push_str(&format!("(allow file-read* file-write* {})\n", subpath(&canonical(&dir.join("tmp")))));
+        p.push_str(&format!("(allow file-read* (literal {}))\n", quote(&canonical(&dir.join(NOTICE)).to_string_lossy())));
         p.push_str(&Self::mount_rules(policy));
         if let Some(program) = &policy.entrypoint {
             if Path::new(program).is_absolute() {
@@ -334,9 +371,10 @@ impl SeatbeltBackend {
         let link = shared.join(Path::new(&short).file_name().unwrap_or_default());
         let way = ["/tmp".into(), shared, link].map(|p: PathBuf| format!("(literal {})", quote(&p.to_string_lossy())));
         format!(
-            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n\
+            "(allow ipc-sysv-shm)\n(allow ipc-sysv-sem)\n(allow file-read-metadata {})\n(allow file-write-data (literal {}))\n\
              (allow network-bind (local unix-socket {tmp}))\n(allow network-outbound (remote unix-socket {tmp}))\n",
-            way.join(" ")
+            way.join(" "),
+            quote(&canonical(&dir.join(OWN)).to_string_lossy())
         )
     }
 
@@ -566,6 +604,7 @@ exit 0"#
 /// A sandbox darkmux neither stops nor removes, since its live pid may not be its own: #3645.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Undecided {
+    pub backend: BackendKind,
     pub name: String,
     pub dir: PathBuf,
     pub pid: Option<u32>,
@@ -576,8 +615,12 @@ impl Undecided {
     pub fn remedy(&self) -> String {
         let pid = self.pid.map_or_else(|| "its recorded pid".to_string(), |p| format!("pid {p}"));
         let look = self.pid.map_or_else(String::new, |p| format!(" (`ps -o pid,lstart,command -p {p}`)"));
+        let (sandbox, why) = match self.backend {
+            BackendKind::Landlock => ("Landlock", "may still run: its launcher recorded no start"),
+            _ => ("Seatbelt", "may still run a program an older darkmux started: its start record cannot be compared"),
+        };
         format!(
-            "Seatbelt sandbox `{}` may still run a program an older darkmux started: its start record cannot be compared, so darkmux cannot show {pid} is its launcher and will neither stop nor remove it. If no sandbox of it runs{look}, remove its record: rm -rf {}",
+            "{sandbox} sandbox `{}` {why}, so darkmux cannot show {pid} is its launcher and will neither stop nor remove it. If no sandbox of it runs{look}, remove its record: rm -rf {}",
             self.name,
             sh_quote(&self.dir.to_string_lossy())
         )
@@ -593,17 +636,21 @@ pub(crate) fn undecided_in(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// From one listing bounded at 10 s; none when the listing gives no answer.
-pub fn undecided_sandboxes() -> Vec<Undecided> {
+pub(crate) fn undecided_sandboxes() -> Vec<Undecided> {
     let root = canonical(&state_root());
     let list = SeatbeltBackend::script(&list_script(), &[root.to_string_lossy().into_owned()], &[("PATH".into(), DEFAULT_PATH.into())]);
+    undecided_from(BackendKind::Seatbelt, &root, list)
+}
+
+/// From one `list` of `root` bounded at 10 s; none when the listing gives no answer.
+pub(crate) fn undecided_from(backend: BackendKind, root: &Path, list: Command) -> Vec<Undecided> {
     let Some(out) = darkmux_platform::output_within(list, std::time::Duration::from_secs(10)) else { return Vec::new() };
     undecided_in(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
         .map(|name| {
             let dir = root.join(&name);
             let pid = std::fs::read_to_string(dir.join("pid")).ok().and_then(|p| p.trim().parse().ok());
-            Undecided { name, dir, pid }
+            Undecided { backend, name, dir, pid }
         })
         .collect()
 }
@@ -729,7 +776,8 @@ impl SeatbeltBackend {
             return String::new();
         }
         format!(
-            r#"l={}; ln -sn "$d/tmp" "$l" 2>/dev/null
+            r#": > "$d/{OWN}" || {{ rm -rf "$d"; exit 125; }}
+l={}; ln -sn "$d/tmp" "$l" 2>/dev/null
 if [ -L "$l" ] && [ "$(/usr/bin/stat -f %u "$l")" = "$(/usr/bin/id -u)" ] && [ "$(readlink "$l")" = "$d/tmp" ]; then printf '%s' "$l" > "$d/link" || {{ rm -f "$l"; rm -rf "$d"; exit 125; }}
 else rm -rf "$d"; echo "seatbelt: could not link $l to the sandbox's tmp, its local server's TMPDIR: something else is there" >&2; exit 125
 fi
@@ -741,7 +789,7 @@ fi
     /// (#3848) The environment rides in the command's own environment ([`CREATED_ENV`]), never on its argv.
     fn create_command(policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: policy.name.clone() };
-        let (dir, limits) = match Self::planned(policy) {
+        let (dir, limits) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
@@ -810,13 +858,16 @@ impl SandboxBackend for SeatbeltBackend {
         reads_as_given(path, |p| SYSTEM_READ.iter().any(|s| p.starts_with(s)) && !DENIED_READ.iter().any(|s| p.starts_with(s)))
     }
 
+    fn memory_notice(&self, name: &str) -> Option<PathBuf> {
+        dir_of(name).map(|d| d.join(NOTICE))
+    }
+
     fn run(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
         let handle = SandboxHandle { backend: BackendKind::Seatbelt, id: policy.name.clone() };
-        let (dir, limits) = match Self::planned(policy) {
+        let (dir, limits) = match Self::planned(policy).and_then(|plan| crate::with_state_root(&state_root(), plan)) {
             Ok(planned) => planned,
             Err(refusal) => return (*refusal, handle),
         };
-        let _ = std::fs::create_dir_all(state_root());
         let mut args = vec![
             dir.to_string_lossy().into_owned(),
             Self::profile(policy, &dir),
@@ -834,7 +885,6 @@ impl SandboxBackend for SeatbeltBackend {
     }
 
     fn create(&self, policy: &SandboxPolicy) -> (Command, SandboxHandle) {
-        let _ = std::fs::create_dir_all(state_root());
         Self::create_command(policy)
     }
 
@@ -1270,7 +1320,7 @@ mod tests {
     fn an_undecided_sandbox_is_named_with_a_remedy_that_kills_nothing() {
         let listing = "N\tdarkmux-a\trunning\nL\tk=v\nN\tdarkmux-b\tundecided\nN\tdarkmux-c\texited\nN\tdarkmux-d\tundecided\n";
         assert_eq!(undecided_in(listing), ["darkmux-b", "darkmux-d"]);
-        let u = Undecided { name: "darkmux-b".into(), dir: PathBuf::from("/s/darkmux b"), pid: Some(4242) };
+        let u = Undecided { backend: BackendKind::Seatbelt, name: "darkmux-b".into(), dir: PathBuf::from("/s/darkmux b"), pid: Some(4242) };
         let remedy = u.remedy();
         assert!(remedy.contains("`darkmux-b`") && remedy.contains("ps -o pid,lstart,command -p 4242"), "{remedy}");
         assert!(remedy.ends_with("rm -rf '/s/darkmux b'"), "{remedy}");

@@ -417,7 +417,7 @@ pub fn ensure_watched(
         return Ok(Ensured::Reused(rec));
     }
     if port_taken(spec.port) {
-        return Err(ServerError::PortInUse { endpoint: spec.endpoint.clone(), port: spec.port, holder: PortHolder::BeforeStart });
+        return Err(before_start(spec));
     }
     progress(Progress::Starting);
     let rec = spawn_and_record(spec, dirs).map_err(start_failed)?;
@@ -434,6 +434,21 @@ pub fn ensure_watched(
         }
     })?;
     Ok(Ensured::Started(rec))
+}
+
+fn before_start(spec: &ServerSpec) -> ServerError {
+    ServerError::PortInUse { endpoint: spec.endpoint.clone(), port: spec.port, holder: PortHolder::BeforeStart }
+}
+
+/// Whether a start would find `port` held by something else. `current` on the same port is replaced there, and
+/// workers darkmux's exited server left are cleared: #3497, #3731.
+pub fn start_finds_port_taken(dirs: &Dirs, endpoint: &str, port: u16, current: Option<&EngineRecord>) -> bool {
+    current.is_none_or(|rec| rec.port != port) && port_taken(port) && left_behind(dirs, endpoint).is_none()
+}
+
+/// Asked before anything is stopped for the start: #3731.
+pub fn refuse_taken_port(spec: &ServerSpec, dirs: &Dirs, current: Option<&EngineRecord>) -> Result<(), ServerError> {
+    if start_finds_port_taken(dirs, &spec.endpoint, spec.port, current) { Err(before_start(spec)) } else { Ok(()) }
 }
 
 fn stopped_for_pressure(spec: &ServerSpec, dirs: &Dirs, rec: &EngineRecord, bounds: Bounds, reading: String) -> ServerError {
@@ -475,9 +490,15 @@ fn reuse_or_stop(
         }
         return Err(ServerError::Busy { endpoint: spec.endpoint.clone(), model: rec.model.clone() });
     }
+    replace(spec, dirs, bounds, &rec, progress).map(|()| None)
+}
+
+/// Refused before the stop when the server could not start on its new port: #3731.
+fn replace(spec: &ServerSpec, dirs: &Dirs, bounds: Bounds, rec: &EngineRecord, progress: &mut dyn FnMut(Progress)) -> Result<(), ServerError> {
+    refuse_taken_port(spec, dirs, Some(rec))?;
     progress(Progress::Replacing { model: rec.model.clone() });
-    stop_locked(dirs, &rec, bounds)?;
-    Ok(None)
+    stop_locked(dirs, rec, bounds)?;
+    Ok(())
 }
 
 fn keep_or_clear_left(
@@ -1013,6 +1034,21 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(err.to_string().contains(&port.to_string()), "{err}");
         assert!(err.to_string().contains("before darkmux started its server"), "it says which check refused: {err}");
         assert_eq!(engine_record::read_in(&f.dirs.records, "tf").unwrap(), None);
+    }
+
+    /// Why: #3731. The server that works is not stopped for a start that cannot happen.
+    #[test]
+    fn an_endpoint_moved_to_a_taken_port_is_refused_with_its_server_still_up() {
+        let f = fixture();
+        let a = ensure(&spec(&f, "tf", "m/a", free_port(), &[]), &f.dirs, quick(), &not_held, &mut no_progress()).unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = other.local_addr().unwrap().port();
+        let err = ensure(&spec(&f, "tf", "m/a", taken, &[]), &f.dirs, quick(), &not_held, &mut no_progress()).unwrap_err();
+        assert_eq!(err.code(), "port_in_use", "{err}");
+        assert!(alive(a.record()), "the server on the old port still runs");
+        let moved = ensure(&spec(&f, "tf", "m/a", free_port(), &[]), &f.dirs, quick(), &not_held, &mut no_progress()).unwrap();
+        assert!(!alive(a.record()), "a free port replaces it");
+        stop(&f.dirs, moved.record(), quick()).unwrap();
     }
 
     #[test]
