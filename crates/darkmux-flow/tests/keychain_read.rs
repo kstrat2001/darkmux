@@ -159,19 +159,25 @@ fn start_receiver() -> (String, std::sync::mpsc::Receiver<String>) {
     (url, rx)
 }
 
-/// Why: #4022.
+/// A host so busy that the reads outlast the command's half second keeps the record instead. Why: #4022.
 #[test]
 fn a_short_command_delivers_its_record_when_the_keychain_answers_soon() {
     if !Path::new(SECURITY).exists() {
         return;
     }
     let (url, requests) = start_receiver();
-    let dir = tempfile::tempdir().unwrap();
     for run in 1..=5 {
+        let dir = tempfile::tempdir().unwrap();
         run_short_command(dir.path(), &url, 1, "sleep 0.03; echo 'password: \"k\"' >&2");
-        let head = requests.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("run {run} delivered nothing"));
+        let rule = || summarize_configured_rules(&[keychain_rule(&url)], &dir.path().join("hooks")).remove(0);
+        let Ok(head) = requests.recv_timeout(Duration::from_secs(5)) else {
+            let took: u64 = std::fs::read_to_string(dir.path().join("took_ms")).unwrap().parse().unwrap();
+            assert!(took >= 500, "run {run} delivered nothing and ended after {took} ms");
+            assert_eq!(rule().undelivered, 1, "run {run}");
+            continue;
+        };
         assert!(head.contains("x-key: k\r\n") && head.contains("x-darkmux-signature"), "{head}");
-        let rule = summarize_configured_rules(&[keychain_rule(&url)], &dir.path().join("hooks")).remove(0);
+        let rule = rule();
         assert_eq!((rule.undelivered, rule.last_error, rule.last_delivery_ts.is_some()), (0, None, true), "run {run}");
     }
 }

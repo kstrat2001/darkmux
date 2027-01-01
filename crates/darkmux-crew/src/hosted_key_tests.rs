@@ -94,6 +94,7 @@ const URL_BASIC: &str = "Basic a2FpbjpzM2NyZXQhcGFzcw==";
 #[serial_test::serial]
 fn a_urls_credentials_are_sent_as_basic_and_keep_their_place_behind_the_auth_key() {
     darkmux_types::run_in_own_process!();
+    let _state = darkmux_types::test_isolation::IsolatedState::new();
     unsafe { std::env::set_var("DARKMUX_TEST_3793_KEY", KEY) };
     let keyed = |kind: &str| serde_json::json!({"type": kind, "key_env": "DARKMUX_TEST_3793_KEY"});
     let (bearer, api_key) = (format!("Authorization: Bearer {KEY}"), format!("api-key: {KEY}"));

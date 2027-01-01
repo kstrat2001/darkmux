@@ -1869,6 +1869,7 @@
     #[serial_test::serial]
     fn a_key_with_a_line_break_inside_is_refused_and_never_sent_changed_or_shown() {
         darkmux_types::run_in_own_process!();
+        let _state = darkmux_types::test_isolation::IsolatedState::new();
         const VAR: &str = "DARKMUX_TEST_4026_KEY";
         let auth: darkmux_types::EndpointAuth = serde_json::from_value(serde_json::json!({"type": "bearer", "key_env": VAR})).unwrap();
         for named in ["Keychain item `my-item`", "environment variable `DARKMUX_TEST_4026_KEY`"] {
