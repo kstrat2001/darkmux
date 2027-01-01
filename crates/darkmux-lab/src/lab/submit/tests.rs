@@ -1519,6 +1519,43 @@ fn the_wire_name_picks_the_snapshot_entry_and_an_ambiguous_one_needs_a_flag() {
     assert_eq!(at("qwen3", &two, Some(Unknown)).unwrap().hardware, Unknown, "the flag decides what the record cannot");
 }
 
+/// Another Mac's darkmux lists its loaded models as `darkmux:<id>`. Why: #3397.
+#[test]
+fn another_machines_model_named_as_darkmux_names_its_own_is_not_this_machines() {
+    let wire = "darkmux:Acme/brain-4bit";
+    let peer = [snap(wire, HardwareFrom::Endpoint, Some(Unknown))];
+    let by = served_by("r1", wire, Some(&peer), &[], None).unwrap();
+    assert_eq!((by.hardware, by.lmstudio), (Unknown, false));
+    let both = [snap("Acme/brain-4bit", HardwareFrom::Managed, Some(SubmittingMachine)), snap(wire, HardwareFrom::Endpoint, Some(Unknown))];
+    assert!(served_by("r1", wire, Some(&both), &[], None).unwrap_err().contains("more than one model"), "either could have answered to it");
+    let renamed = [snap("Acme/brain-4bit", HardwareFrom::Endpoint, Some(Unknown))];
+    assert_eq!(served_by("r1", wire, Some(&renamed), &[], None).unwrap().hardware, Unknown, "the one entry of that model");
+
+    // A run from before the snapshot, by today's profile.
+    let today = |model: Value| profile_models_named(&[profile_model(model)], wire);
+    let listed = today(json!({"id": wire, "endpoint": "studio"}));
+    assert_eq!(listed.len(), 1);
+    assert!(served_by("r1", wire, None, &listed, None).unwrap_err().contains("--hardware"), "only the operator can say");
+    assert_eq!(served_by("r1", wire, None, &listed, Some(Unknown)).unwrap().hardware, Unknown);
+    let own = json!({"id": "Acme/brain-4bit", "n_ctx": 1});
+    let loaded_as = json!({"id": "brain", "identifier": wire, "n_ctx": 1});
+    let other = json!({"id": "Acme/brain-4bit", "endpoint": "studio"});
+    for (model, why) in [(own, "its own"), (loaded_as, "its own, by the name it loads under"), (other, "another name")] {
+        let by = served_by("r1", wire, None, &today(model), None).unwrap();
+        assert_eq!((by.hardware, by.lmstudio, by.as_of_now), (SubmittingMachine, true, false), "{why}");
+    }
+
+    let b = bench();
+    let recorded = b.run("peer", "darkmux:m1", json!({"model_hardware": [
+        {"model": "darkmux:m1", "from": "endpoint", "hardware": "unknown", "endpoint": "studio"}]}));
+    let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[recorded], &Stated::default()).unwrap();
+    let stack = &built.bundle["runs"][0]["stack"];
+    assert_eq!(stack["hardware"], "unknown");
+    for fact in ["engine", "engineBackend", "engineVersion", "quant", "weightsHash"] {
+        assert_eq!(stack[fact], Value::Null, "{fact} is LM Studio's on this machine");
+    }
+}
+
 /// Why: #3644.
 #[test]
 fn several_entries_agree_or_take_a_flag_under_the_same_guards() {

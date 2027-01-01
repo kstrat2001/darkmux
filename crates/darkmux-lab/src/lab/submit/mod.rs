@@ -1057,13 +1057,18 @@ pub fn served_by(
     let entries = snapshot.map(|s| crate::lab::manifest::snapshot_matches(s, dispatched)).unwrap_or_default();
     let known: Vec<Known> = match (entries.is_empty(), current.is_empty()) {
         (false, _) => entries.iter().map(|e| known_from_snapshot(e)).collect(),
-        // darkmux loaded every model of this name itself.
-        (true, _) if dispatched.starts_with("darkmux:") => vec![Known::Fixed(loaded_by_darkmux())],
+        (true, _) if loaded_by_this_darkmux(dispatched, current) => vec![Known::Fixed(loaded_by_darkmux())],
         (true, false) => current.iter().map(known_from_today).collect(),
         (true, true) => vec![Known::Unlisted],
     };
     let answers = known.into_iter().map(|k| served_by_entry(run_id, &model_id, k, flag)).collect();
     one_answer(run_id, &model_id, answers, flag.is_some())
+}
+
+/// darkmux's own name for a model it loaded, unless the profile has an endpoint's model of that whole name. Why: #3397.
+fn loaded_by_this_darkmux(dispatched: &str, current: &[darkmux_types::ProfileModel]) -> bool {
+    let whole = |m: &darkmux_types::ProfileModel| !m.is_managed() && (m.id == dispatched || m.identifier.as_deref() == Some(dispatched));
+    dispatched.starts_with("darkmux:") && !current.iter().any(whole)
 }
 
 /// The same rule as the run's snapshot, so the two pick the same entry. Why: #3644.

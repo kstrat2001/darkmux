@@ -173,21 +173,22 @@ pub struct ModelHardware {
     pub endpoint: Option<String>,
 }
 
-/// `darkmux:<id>` names a managed model, a bare name an endpoint's. Several can match, since a profile may list one
-/// id twice: decide from what they agree on, never their order. Why: #3644.
+/// `darkmux:<id>` names a managed model, and also an endpoint's model of that whole id, as another Mac's darkmux lists
+/// its own; a bare name is an endpoint's. Several can match: decide from what they agree on. Why: #3644, #3397.
 pub fn by_wire_name<'a, T>(
     items: &'a [T],
     dispatched: &str,
     names: impl Fn(&T, &str) -> bool,
     managed: impl Fn(&T) -> bool,
 ) -> Vec<&'a T> {
-    let (id, wire_managed) = match dispatched.strip_prefix("darkmux:") {
-        Some(id) => (id, true),
-        None => (dispatched, false),
-    };
-    let named: Vec<&T> = items.iter().filter(|t| names(t, id)).collect();
-    let of_kind: Vec<&T> = named.iter().copied().filter(|t| managed(t) == wire_managed).collect();
-    if of_kind.is_empty() { named } else { of_kind }
+    let id = dispatched.strip_prefix("darkmux:");
+    let whole = |t: &T| names(t, dispatched) && (id.is_some() || !managed(t));
+    let of_id = |t: &T| id.is_some_and(|id| managed(t) && names(t, id));
+    let named: Vec<&T> = items.iter().filter(|t| whole(t) || of_id(t)).collect();
+    if !named.is_empty() {
+        return named;
+    }
+    items.iter().filter(|t| names(t, id.unwrap_or(dispatched))).collect()
 }
 
 /// A managed Flint server answers to `flint` whatever its model id, so that name matches every managed entry; all
