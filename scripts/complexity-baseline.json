@@ -286,7 +286,6 @@
   "ui/src/hooks/useDaemonLoad.ts::useDaemonLoad": 12,
   "ui/src/hooks/useFlip.ts::useFlip.<useLayoutEffect callback>#1": 12,
   "ui/src/hooks/useLiveSessionIds.ts::useLiveSessionIds.<useMemo callback>#1": 13,
-  "ui/src/hooks/useLiveTail.ts::reconcile": 11,
   "ui/src/hooks/useRouteRecords.ts::useRouteRecords": 20,
   "ui/src/lenses/catalog/SessionReplay.tsx::SessionReplay": 55,
   "ui/src/lenses/catalog/SessionReplay.tsx::modelScopeHero": 21,
