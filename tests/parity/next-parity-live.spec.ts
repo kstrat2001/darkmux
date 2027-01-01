@@ -245,9 +245,12 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.describe("next-parity: live/SSE lens (Packet 5)", () => {
-  test("an SSE-delivered record raises the live window's record count by exactly one", async ({ page }) => {
+  // Without frames: a throttled tab, or a headless Chrome that draws nothing, still says "visible".
+  for (const frames of ["", " on a page that draws no animation frame"]) test(`an SSE-delivered record raises the live window's record count by exactly one${frames}`, async ({ page }) => {
     const meta = loadMeta();
     await installFrozenClock(page, meta.frozen_clock_ms);
+    // After the clock, which brings a requestAnimationFrame of its own.
+    if (frames) await page.addInitScript(() => { window.requestAnimationFrame = () => 0; });
     installCorpusRoutes(page, meta);
 
     const streamPath = `/flow/${meta.captured_date}/stream`;

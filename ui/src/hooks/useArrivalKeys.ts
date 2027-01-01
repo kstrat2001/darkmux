@@ -43,6 +43,7 @@ export function useArrivalKeys(keys: readonly string[], resetKey: string, holdMs
   const seen = useRef<Set<string> | null>(null);
   const lastResetKey = useRef<string | null>(null);
   const [arriving, setArriving] = useState<ReadonlySet<string>>(() => new Set());
+  // Each arriving key's timer: one per batch, since a first load brings a whole day at once.
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const seekGen = useSeekGeneration();
   const lastSeekGen = useRef(seekGen);
@@ -71,20 +72,13 @@ export function useArrivalKeys(keys: readonly string[], resetKey: string, holdMs
       for (const k of fresh) next.add(k);
       return next;
     });
-    for (const k of fresh) {
-      const existing = timers.current.get(k);
-      if (existing) clearTimeout(existing);
-      const t = setTimeout(() => {
-        timers.current.delete(k);
-        setArriving((old) => {
-          if (!old.has(k)) return old;
-          const next = new Set(old);
-          next.delete(k);
-          return next;
-        });
-      }, holdMs);
-      timers.current.set(k, t);
-    }
+    const t = setTimeout(() => {
+      // A key that came back since belongs to a later batch.
+      const due = new Set(fresh.filter((k) => timers.current.get(k) === t));
+      due.forEach((k) => timers.current.delete(k));
+      setArriving((old) => new Set([...old].filter((k) => !due.has(k))));
+    }, holdMs);
+    for (const k of fresh) timers.current.set(k, t);
     // `arriving` deliberately excluded from deps: it is this effect's own
     // output, and including it would re-run the diff on every highlight
     // expiring rather than only when `keys`/`resetKey` change.
