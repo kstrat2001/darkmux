@@ -100,8 +100,7 @@ if [[ -n "$DARKMUX_REDIS_PASS" ]]; then
     echo "  service:" >&2
     echo "" >&2
     echo "    PASS=\$(openssl rand -base64 36 | tr -d '/+=' | head -c 48)" >&2
-    echo "    security delete-generic-password -a \"\$USER\" -s darkmux-redis" >&2
-    echo "    security add-generic-password   -a \"\$USER\" -s darkmux-redis -w \"\$PASS\"" >&2
+    echo "    printf 'add-generic-password -U -a \"%s\" -s darkmux-redis -w \"%s\"\\\n' \"\$USER\" \"\$PASS\" | security -i" >&2
     echo "    # update redis.conf requirepass with the new value + brew services restart redis" >&2
     unset DARKMUX_REDIS_PASS
     exit 78  # EX_CONFIG (sysexits.h) — configuration error

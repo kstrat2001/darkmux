@@ -296,6 +296,13 @@ pub fn engine_url(given: &str) -> std::result::Result<String, String> {
     if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") || rest.is_empty() {
         return Err(format!("`{shown}` is not an http(s) URL; give one like {MLX_DEFAULT_URL}"));
     }
+    if darkmux_types::endpoint::url_has_userinfo(given) {
+        return Err(format!(
+            "`{shown}` cannot be recorded: {}. Give the URL without it, then name the key in that endpoint's `auth` in \
+             profiles.json",
+            darkmux_types::endpoint::CREDENTIAL_IN_URL
+        ));
+    }
     Ok(if rest.contains('/') { given.to_string() } else { format!("{given}/v1") })
 }
 

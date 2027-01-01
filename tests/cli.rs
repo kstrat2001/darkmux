@@ -1801,6 +1801,21 @@ fn the_brew_wrapper_passes_the_redis_password_as_it_was_stored() {
     }
     let broken = brew_wrapper_given(tmp.path(), &stored("610a62", "0x610A62  \"a\\012b\""));
     assert_eq!(broken.status.code(), Some(78), "a line break cannot go in a URL");
+    let says = String::from_utf8(broken.stderr).unwrap();
+    let store = r#"printf 'add-generic-password -U -a "%s" -s darkmux-redis -w "%s"\n' "$USER" "$PASS" | security -i"#;
+    assert!(says.contains(store), "the fix as it is typed: {says}");
+}
+
+/// `ps` shows a command line to every process of this user. Why: #3793.
+#[test]
+fn the_redis_password_steps_put_it_on_no_command_line() {
+    for file in ["docs/guide/always-on-hub.html", "packaging/homebrew/darkmux-serve-wrapped"] {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        for line in text.lines().map(|l| l.replace("\\\"", "\"")).filter(|l| l.contains("\"$PASS\"") || l.contains("\"\\$PASS\"")) {
+            let (before, _) = line.split_once("$PASS").unwrap();
+            assert!(before.contains("printf") || before.contains("REDISCLI_AUTH="), "{file}: {line}");
+        }
+    }
 }
 
 /// Why: #1426.

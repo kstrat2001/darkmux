@@ -3312,6 +3312,7 @@ fn endpoints_status(
     let limits = darkmux_types::config_enum::invalid_endpoint_limits(registry);
     let mut invalid = limits.clone();
     invalid.extend(darkmux_types::config_enum::invalid_endpoint_hosts(registry));
+    invalid.extend(darkmux_types::config_enum::credentials_in_endpoint_urls(registry));
     invalid.extend(darkmux_types::config_enum::misplaced_endpoint_hardware(registry));
     invalid.extend(darkmux_types::config_enum::invalid_engine_args(registry));
     // An `identifier` that is LM Studio's name for a load made without one.
@@ -10497,6 +10498,19 @@ mod tests {
         assert!(c.hint.unwrap_or_default().contains("`endpoints.spoof.url`: valid"), "the fix names the key");
     }
 
+    /// Why: #3793.
+    #[test]
+    fn a_credential_in_an_endpoint_url_fails_and_is_not_shown() {
+        let r = materialized(
+            r#"{"profiles":{"p":{"models":[{"id":"g","endpoint":"proxy"}]}},
+                "endpoints":{"proxy":{"url":"https://kain:s3cret@proxy.example/v1"}}}"#,
+        );
+        let c = endpoints_status(&r, &[], &mut no_spend, REGISTRY);
+        let shown = format!("{} {}", c.message, c.hint.unwrap_or_default());
+        assert!(c.status == Status::Fail && shown.contains("endpoints.proxy.url") && shown.contains("\"auth\""), "{shown}");
+        assert!(!shown.contains("s3cret") && !shown.contains("kain"), "{shown}");
+    }
+
     /// That layer neither caches nor reports caching, so every turn pays full input price. Why: #3173.
     #[test]
     fn an_uncached_claude_endpoint_warns_with_the_edit() {
@@ -10669,7 +10683,7 @@ mod tests {
         let r = materialized(
             r#"{"profiles":{"p":{"models":[{"id":"gpt-4o","endpoint":"azure"}]}},
                 "endpoints":{
-                    "azure":{"url":"https://tok@r.example/openai/deployments/d","api_version":"v1",
+                    "azure":{"url":"https://r.example/openai/deployments/d","api_version":"v1",
                         "auth":{"type":"api-key","keychain":"darkmux-azure"},"hardware":"unknown",
                         "limits":{"tokens_per_dispatch":500000,"window":{"period":"1d","tokens":2000000}}},
                     "lms":{"managed":"lmstudio"}}}"#,
@@ -10680,8 +10694,8 @@ mod tests {
             vec![(1, darkmux_crew::budget::Spend::full(1_200_000)), (2, darkmux_crew::budget::Spend::full(300_000))]
         }, REGISTRY);
         assert_eq!(c.status, Status::Pass, "{}", c.message);
-        assert!(c.message.contains("`azure`: unmanaged, r.example"), "host only, userinfo stripped: {}", c.message);
-        assert!(!c.message.contains("tok@") && !c.message.contains("deployments"), "{}", c.message);
+        assert!(c.message.contains("`azure`: unmanaged, r.example"), "host only: {}", c.message);
+        assert!(!c.message.contains("deployments"), "{}", c.message);
         assert!(c.message.contains("credential from Keychain `darkmux-azure`"), "{}", c.message);
         assert!(c.message.contains("limits 500000 tokens/dispatch · 2000000 tokens per 1d"), "{}", c.message);
         assert!(

@@ -319,7 +319,7 @@ fn refuse_unsettable_key(key: &str, value: &str) -> Result<()> {
     if let Some((_, item)) = SECRET_KEYS.iter().find(|(k, _)| *k == key) {
         bail!(
             "`{key}` is a secret and never lives in config.json — store it in the macOS Keychain:\n  \
-             security add-generic-password -U -a \"$USER\" -s {item} -w <value>"
+             security add-generic-password -U -a \"$USER\" -s {item} -w"
         );
     }
     // A retired or renamed key names what replaced it, never a near-miss guess.
@@ -1327,7 +1327,7 @@ mod tests {
         let err = set_at(f.path(), "redis.password", "leaked").unwrap_err().to_string();
         assert!(err.contains("secret"), "{err}");
         assert!(err.contains("security add-generic-password"), "points at the keychain form: {err}");
-        assert!(err.contains("darkmux-redis"), "names the item: {err}");
+        assert!(err.ends_with("-s darkmux-redis -w"), "`security` asks for the value, never on the command line: {err}");
         // And nothing was written.
         assert!(std::fs::read_to_string(f.path()).unwrap_or_default().trim().is_empty());
     }

@@ -197,6 +197,8 @@ fn no_line_init_prints_holds_a_credential_from_a_url() {
     let err = engine_url("kain:s3cret@127.0.0.1:8081").unwrap_err();
     assert!(!err.contains("s3cret"), "{err}");
     assert!(!engine_url("ftp://kain:s3cret@h/v1").unwrap_err().contains("s3cret"));
+    let credential = engine_url(URL).unwrap_err();
+    assert!(credential.contains("before its `@`") && credential.contains("`auth`") && !credential.contains("s3cret"), "{credential}");
     // What a line above printed, pasted back.
     let pasted = engine_url(&chosen(None, vec![]).shown_url().unwrap()).unwrap_err();
     assert!(pasted.contains("printed as redacted"), "{pasted}");

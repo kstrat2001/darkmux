@@ -483,6 +483,23 @@ pub fn invalid_endpoint_hosts(reg: &crate::ProfileRegistry) -> Vec<InvalidSettin
         .collect()
 }
 
+/// Every endpoint whose URL carries a credential, named by path, never by URL. Why: #3793.
+pub fn credentials_in_endpoint_urls(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
+    reg.endpoints
+        .iter()
+        .filter_map(|(id, ep)| {
+            ep.credential_in_url().map(|why| InvalidSetting {
+                set_in: SetIn::Profiles(format!("endpoints.{id}.url")),
+                problem: why.to_string(),
+                valid: "the URL without it, and the key named in the endpoint's `\"auth\": {\"type\": \"bearer\", \
+                        \"keychain\": \"<item>\"}` (or type `api-key`), stored with `security add-generic-password -U \
+                        -a \"$USER\" -s <item> -w`"
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Every `hardware` declared where darkmux already knows the answer. Why: #3397.
 pub fn misplaced_endpoint_hardware(reg: &crate::ProfileRegistry) -> Vec<InvalidSetting> {
     reg.endpoints
