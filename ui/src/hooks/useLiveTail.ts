@@ -124,14 +124,17 @@ async function reconcile(
   // conflating the two is exactly the watchdog misfire this function's one
   // caller has to avoid. A thrown fetch or a non-2xx is no contact.
   let contacted = false;
-  const cutMs = Date.now() - LIVE_WINDOW_MS;
+  const now = Date.now();
+  const cutMs = now - LIVE_WINDOW_MS;
   for (const d of [prevDateUTC(date), date]) {
     const tailKey = queryKeys.flowTail(d);
     const dayKey = queryKeys.flowDate(d);
     const existingTail = queryClient.getQueryData<NormRecord[]>(tailKey) ?? [];
     const dayResult = queryClient.getQueryData<{ ok: boolean; data?: unknown }>(dayKey);
     const existingDay = dayResult && dayResult.ok ? ingest(dayResult.data) : [];
-    const newest = latestByTime([...existingDay, ...existingTail])?.tMs ?? 0;
+    // A record stamped ahead of this clock (a peer's skew) says nothing of when it was written. Why: #3773.
+    const notAhead = [...existingDay, ...existingTail].filter((r) => r.tMs !== null && r.tMs <= now);
+    const newest = latestByTime(notAhead)?.tMs ?? 0;
     const sinceMs = newest ? Math.max(cutMs, newest - overlapMs) : cutMs;
     const sinceIso = new Date(sinceMs).toISOString().replace(/\.\d+Z$/, "Z");
     let res;

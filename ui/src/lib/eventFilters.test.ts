@@ -115,6 +115,12 @@ describe("computeFacets / defaultFilterState", () => {
 });
 
 describe("matchesFilters", () => {
+  it("a failed utility job shows by default, and its start does not", () => {
+    const recs = [rec({ action: "utility.error" }), rec({ action: "utility.start" }), rec({ action: "dispatch.turn" })];
+    const filters = defaultFilterState(computeFacets(recs));
+    expect(recs.map((r) => matchesFilters(r, filters))).toEqual([true, false, true]);
+  });
+
   it("excludes a record whose facet value is present but unchecked", () => {
     const facets = computeFacets([rec({ tier: "darkmux" }), rec({ tier: "frontier" })]);
     const filters = defaultFilterState(facets);
@@ -811,6 +817,7 @@ describe("activitySectionOf / groupActivitiesBySections (#2450-ish, filter panel
       "machine offline": "MACHINE",
       "host telemetry": "MACHINE",
       utility: "MACHINE",
+      "utility error": "MACHINE",
       telemetry: "DISPATCH",
       other: "OTHER",
     };
@@ -943,14 +950,15 @@ describe("PERIODIC_SAMPLE_ACTIVITIES — the fallback shows lifecycle noise, nev
 // (#2915 review, C8) Utility job markers get their own facet, filed with the
 // machine (a utility job is machine-level), not lumped into "telemetry".
 describe("(#2915) utility facet", () => {
-  it("utility.start and utility.error read as 'utility', under MACHINE", async () => {
+  // The error is its own value, so it can show by default. Why: #3773.
+  it("utility.start reads as 'utility' and utility.error as 'utility error', under MACHINE", async () => {
     const { activityOf, activitySectionOf, ACT_ORDER } = await import("./eventFilters");
     const { ACTION } = await import("./ingest");
-    for (const action of [ACTION.UtilityStart, ACTION.UtilityError]) {
-      expect(activityOf({ ts: "2026-09-27T00:00:00Z", action, category: "telemetry", source: "utility" } as never)).toBe("utility");
+    for (const [action, label] of [[ACTION.UtilityStart, "utility"], [ACTION.UtilityError, "utility error"]] as const) {
+      expect(activityOf({ ts: "2026-09-27T00:00:00Z", action, category: "telemetry", source: "utility" } as never)).toBe(label);
+      expect(activitySectionOf(label)).toBe("MACHINE");
+      expect(ACT_ORDER).toContain(label);
     }
-    expect(activitySectionOf("utility")).toBe("MACHINE");
-    expect(ACT_ORDER).toContain("utility");
   });
 });
 

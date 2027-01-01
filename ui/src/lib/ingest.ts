@@ -699,11 +699,12 @@ export function recordsSince<R extends NormRecord>(data: readonly R[], t: number
 
 /** The record as the wire carried it, without the fields `ingest` adds. For
  *  surfaces that show or search a record's own fields (the detail panel,
- *  the event log's quick search), which must not see `tMs`. A tagged field's
+ *  the event log's quick search), which must not see `tMs` or the
+ *  `hub` sort key. A tagged field's
  *  runtime value is its wire text, so an unknown `stage: "verify"` shows and
  *  searches as `verify`, not as a collapsed "unknown". */
 export function wireOf(r: NormRecord): Record<string, unknown> {
-  const { tMs: _parsed, ...wire } = r;
+  const { tMs: _parsed, hub: _sortKey, ...wire } = r;
   return wire;
 }
 

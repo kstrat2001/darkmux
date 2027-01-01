@@ -275,6 +275,26 @@ describe("useLiveTail", () => {
       unmount();
     });
 
+    // A peer whose clock runs ahead says nothing of when its record was written. Why: #3773.
+    it.each([["2026-08-09T14:00:00Z"], ["2026-08-09T12:10:00Z"]])("a record stamped %s, ahead of this clock, never moves the cut", async (ahead) => {
+      const queryClient = seeded();
+      queryClient.setQueryData(queryKeys.flowTail("2026-08-09"), (prev: unknown[] | undefined) => [
+        ...(prev ?? []),
+        { action: "dispatch.start", ts: ahead, execution_id: "exec-ahead", tMs: Date.parse(ahead) },
+      ]);
+      const { calls, impl } = makeFetchImpl(() => ({ ok: true, data: envelope([]) }));
+      const { unmount } = renderHook(() => useLiveTail(true, { eventSourceFactory: factory, fetchImpl: impl, tickMs: 5000 }), {
+        wrapper: wrapper(queryClient),
+      });
+      await act(async () => {
+        MockEventSource.instances[0].open();
+        MockEventSource.instances[0].open();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(sinceOf(calls, "2026-08-09")).toBe("2026-08-09T11:29:00Z");
+      unmount();
+    });
+
     it("the reconcile after a reconnect still reaches back thirty minutes", async () => {
       const queryClient = seeded();
       const { calls, impl } = makeFetchImpl(() => ({ ok: true, data: envelope([]) }));

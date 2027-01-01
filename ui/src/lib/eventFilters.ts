@@ -34,7 +34,9 @@ export function activityOf(r: NormRecord): string {
   if (a === ACTION.MachineTelemetry) return "host telemetry";
   // (#2915) A utility job's start/error markers: their own facet, filed with
   // the machine (utility jobs are machine-level), not generic telemetry.
-  if (a === ACTION.UtilityStart || a === ACTION.UtilityError) return "utility";
+  // The error is its own value, so it shows by default as every failure does. Why: #3773.
+  if (a === ACTION.UtilityStart) return "utility";
+  if (a === ACTION.UtilityError) return "utility error";
   if (r.category === CATEGORY.Telemetry) {
     if (r.source === SOURCE.Detector) return "detector";
     if (r.source === SOURCE.Tokens) return "tokens";
@@ -88,6 +90,7 @@ export const ACT_ORDER: string[] = [
   "lms",
   "host telemetry",
   "utility",
+  "utility error",
   "telemetry",
   "other",
 ];
@@ -425,6 +428,7 @@ const ACTIVITY_FACETS: ReadonlyMap<string, ActivityFacet> = new Map<string, Acti
     (v): [string, ActivityFacet] => [v, facet("DISPATCH")],
   ),
   ["dispatch error", facet("DISPATCH", true)],
+  ["utility error", facet("MACHINE", true)],
   ["note", facet("MISSION")],
   ...["machine online", "machine offline", "host telemetry", "utility"].map((v): [string, ActivityFacet] => [v, facet("MACHINE")]),
 ]);
