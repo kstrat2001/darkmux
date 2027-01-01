@@ -218,7 +218,12 @@ struct Ran {
 }
 
 fn run_scenario(s: Scenario) -> Ran {
+    run_scenario_with(s, || {})
+}
+
+fn run_scenario_with(s: Scenario, set_env: impl Fn()) -> Ran {
     clear_env();
+    set_env();
     if let Some(ms) = s.turn_delay_ms {
         std::env::set_var("DARKMUX_TURN_DELAY_MS", ms);
     }

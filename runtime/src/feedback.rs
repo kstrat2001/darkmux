@@ -167,6 +167,15 @@ impl FeedbackInjector {
         self.enabled
     }
 
+    /// What a detector's stderr line says it did to the run: #3766.
+    pub fn effect(&self) -> &'static str {
+        if self.enabled {
+            "A nudge is queued for the model's next turn."
+        } else {
+            "The model is not told: feedback injection is off."
+        }
+    }
+
     /// Directive and literal wording, per `templates/builtin/CLAUDE.md`.
     pub fn queue_cycle_suspected(
         &mut self,
@@ -408,6 +417,7 @@ mod tests {
         std::env::remove_var("DARKMUX_FEEDBACK_INJECTION");
         let mut f = FeedbackInjector::new();
         f.queue_tool_failure_cascade("edit", 3, "command not found");
+        assert_eq!(f.effect(), "A nudge is queued for the model's next turn.");
         let msgs = f.drain();
         let content = msgs[0].content.as_ref().expect("system message has content");
         assert!(content.contains("`edit`"), "should name the tool: {content}");
@@ -423,6 +433,7 @@ mod tests {
         f.queue_cycle_suspected("read", 3, 10);
         f.queue_tool_failure_cascade("edit", 3, "command not found");
         assert_eq!(f.pending_count(), 0, "queuing must be no-op when disabled");
+        assert_eq!(f.effect(), "The model is not told: feedback injection is off.");
         let msgs = f.drain();
         assert!(msgs.is_empty(), "drain must be empty when disabled");
         std::env::remove_var("DARKMUX_FEEDBACK_INJECTION");

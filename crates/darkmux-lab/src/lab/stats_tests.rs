@@ -244,6 +244,32 @@ fn a_verdict_the_threshold_does_not_reproduce_is_surfaced() {
     assert!(s.unreconciled().iter().any(|r| r.contains("disagree")));
 }
 
+/// Only a verdict the ratio could have decided can show another threshold: #3766.
+#[test]
+fn a_verdict_the_ratio_did_not_decide_is_not_a_mismatch() {
+    let ruling = |ratio: Option<f64>, would: Option<bool>, policy: &str| {
+        let verdict = if would == Some(true) && policy == "conclude" { "conclude" } else { "continue" };
+        line(serde_json::json!({"type": "dispatch.checkpoint", "seq": 1, "tail_ratio": ratio, "verdict": verdict,
+                                "would_conclude": would, "policy": policy}))
+    };
+    let rows = [
+        ("the character fallback judged it", vec![ruling(None, Some(true), "conclude")], true),
+        ("the policy was off", vec![ruling(Some(0.12), None, "off")], true),
+        ("a clean verdict under the threshold", vec![ruling(Some(0.12), Some(false), "conclude")], false),
+        ("one turn, the fallback and then a mismatch", vec![ruling(None, Some(true), "warn"), ruling(Some(0.12), Some(false), "warn")], false),
+        (
+            "an old record with no policy and a low ratio",
+            vec![line(serde_json::json!({"type": "dispatch.checkpoint", "seq": 1, "tail_ratio": 0.1, "verdict": "continue"}))],
+            false,
+        ),
+    ];
+    for (name, traj, matches) in rows {
+        let s = stats(&traj.concat(), 10_000);
+        assert_eq!(s.checks.verdict_matches_ratio, matches, "{name}");
+        assert_eq!(s.unreconciled().iter().any(|r| r.contains("disagree")), !matches, "{name}");
+    }
+}
+
 #[test]
 fn a_checkpoint_without_a_ratio_does_not_count_as_healthy() {
     let traj = line(serde_json::json!({

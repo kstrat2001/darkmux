@@ -472,7 +472,7 @@ checks out as sentences under "not reconciled, so do not quote these figures wit
 | `OVERLAP` | Set view only: this run's window overlaps another run's in the same set. Host telemetry is matched by time window, so two overlapping runs would each claim the whole host's power. GPU-busy time and package energy are left out of the set's ranges and of cost per success for both, rather than apportioned. A run whose host figures are withheld (`ELSEWHERE` or `NO-HW`) counts as overlapping only when its records show model work on this machine (`compactor_calls_here` above 0, or unknown): otherwise its model's work draws nothing on this machine's meter. |
 | `RUNTIME-ERROR`, `ESCALATED` | The runtime's own terminal result. A run can pass verify without doing the task (an untouched fixture can be green from the start), so this is flagged, never reclassified. |
 | `INTERRUPTED` | A signal ended the run. The figures cover what completed before it, and the trajectory's terminal record says `interrupted`. |
-| `VERDICT` | The runtime's recorded degeneracy verdicts don't match what the tail-ratio threshold would derive: a sign the current threshold no longer matches the build that produced the run. |
+| `VERDICT` | The runtime's recorded degeneracy verdicts don't match what the tail-ratio threshold would derive: a sign the current threshold no longer matches the build that produced the run. A checkpoint with no tail ratio, or one under the `off` policy, is left out. |
 | `UNBILLED` | A gate cut a stream before its usage frame arrived, so tokens per second covers only the billed subset. |
 | `STREAMS` | A stream started but never ended. |
 | `REST` | Rest exceeds wall: two counters measuring different windows. |

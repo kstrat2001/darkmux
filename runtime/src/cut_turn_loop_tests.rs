@@ -927,6 +927,25 @@ fn a_whole_restatement_is_delivered_once_though_the_cut_fell_inside_a_word() {
     assert_eq!(restarted(&[banked], full), format!("{banked}{full}"), "a partial overlap keeps the word rule");
 }
 
+/// `off` measures nothing, as the stream gate records it: #3766.
+#[test]
+#[serial_test::serial]
+fn a_checkpoint_records_a_ratio_only_where_the_policy_measures() {
+    for (policy, measures) in [("off", false), ("record", true)] {
+        let looped = "the same thing over and over ".repeat(400);
+        let replies = vec![reasoning_reply(&looped, None, "length", 500), reply(Some("Done."), None, "stop", 100, 5)];
+        let ran = run_scenario_with(thinking_with(500, "policy_measures", replies), || {
+            std::env::set_var("DARKMUX_RUNTIME_DETECTION_DEGENERACY_POLICY", policy)
+        });
+        let events = render_events(ran.out_dir.path());
+        let checkpoint = events.iter().find(|e| e.contains("\"dispatch.checkpoint\"")).unwrap();
+        let checkpoint: serde_json::Value = serde_json::from_str(checkpoint).unwrap();
+        assert_eq!(checkpoint["policy"], policy);
+        assert_eq!(checkpoint["tail_ratio"].is_null(), !measures, "{checkpoint}");
+        assert_eq!(checkpoint["would_conclude"].is_null(), !measures, "{checkpoint}");
+    }
+}
+
 /// (case, the endpoint restarts, the cut slices, the finished one, what is delivered)
 type Sequence = (&'static str, &'static [bool], &'static [(&'static str, &'static str)], (&'static str, &'static str), &'static str);
 

@@ -606,6 +606,13 @@ impl Checkpoint {
     pub fn judged_degenerate(&self) -> bool {
         self.would_conclude.unwrap_or(self.verdict == Verdict::Conclude)
     }
+
+    /// Whether the verdict is not the one [`crate::DEGENERATE_TAIL_RATIO`] gives this ratio. With no ratio
+    /// the character fallback may have decided, and `off` gives no verdict: #3766.
+    pub fn contradicts_its_ratio(&self) -> bool {
+        let judged = self.policy.as_deref() != Some("off");
+        self.tail_ratio.is_some_and(|r| judged && self.judged_degenerate() != (r < crate::DEGENERATE_TAIL_RATIO))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -513,9 +513,8 @@ impl<'a> AgentLoop<'a> {
         if warns_of_inactivity(&self.state, elapsed_secs, budget) {
             eprintln!(
                 "darkmux-runtime: ⚠ inactivity-approach — {}s elapsed without a \
-                 proof-of-work signal, approaching {}. Queueing soft warning before \
-                 the host-side hard kill.",
-                elapsed_secs, self.inactivity_bound.describe()
+                 proof-of-work signal, approaching {}, where the host ends the run. {}",
+                elapsed_secs, self.inactivity_bound.describe(), self.feedback_injector.effect()
             );
             self.feedback_injector.queue_inactivity_approach(elapsed_secs, budget);
             self.state.soft_warning_fired = true;
@@ -918,8 +917,8 @@ impl<'a> AgentLoop<'a> {
         {
             eprintln!(
                 "darkmux-runtime: ⚠ reasoning-loop suspected — same reasoning content \
-                 appeared {} times in {} turns. Queueing feedback nudge.",
-                count, window_size
+                 appeared {} times in {} turns. {}",
+                count, window_size, self.feedback_injector.effect()
             );
             self.trajectory.append_reasoning_loop_suspected(self.state.turns, count, window_size);
             self.feedback_injector.queue_reasoning_loop(count, window_size);
@@ -1179,12 +1178,7 @@ impl<'a> AgentLoop<'a> {
         else {
             return;
         };
-        eprintln!(
-            "darkmux-runtime: ⟳ cycle suspected — tool `{}` called {} times in \
-             the last {} turns with the same canonical args. Operator-visible \
-             only; no behavior change.",
-            tool_name, count, window_size
-        );
+        eprintln!("{}", cycle_line(&tool_name, count, window_size, self.feedback_injector.effect()));
         // Why the target file's hash at firing time: #1001.
         let code_hash = detector_code_hash(&canonical_args);
         self.trajectory.append_cycle_suspected(
@@ -1228,8 +1222,8 @@ impl<'a> AgentLoop<'a> {
             eprintln!(
                 "darkmux-runtime: ⚠ test-cadence drift — {} \
                  consecutive edits to `{}` without a bash \
-                 verification call. Queueing feedback nudge.",
-                TEST_CADENCE_DRIFT_THRESHOLD, fired_path
+                 verification call. {}",
+                TEST_CADENCE_DRIFT_THRESHOLD, fired_path, self.feedback_injector.effect()
             );
             self.feedback_injector.queue_test_cadence_drift(
                 TEST_CADENCE_DRIFT_THRESHOLD,
@@ -1252,12 +1246,7 @@ impl<'a> AgentLoop<'a> {
         else {
             return;
         };
-        eprintln!(
-            "darkmux-runtime: ✕ tool-failure cascade — `{}` failed {} times \
-             since it last succeeded. The tool or its environment may need operator attention. \
-             Operator-visible only; no behavior change.",
-            tool_name, failure_count
-        );
+        eprintln!("{}", failure_cascade_line(&tool_name, failure_count as usize, self.feedback_injector.effect()));
         // Why the args and the firing-time hash: #1001.
         let code_hash = detector_code_hash(&call.function.arguments);
         self.trajectory.append_tool_repeated_failure(
@@ -1671,17 +1660,11 @@ impl<'a> AgentLoop<'a> {
     /// Run the degeneracy gate over the carried region and record the
     /// checkpoint. Returns whether the verdict is to conclude.
     fn judge_slice(&mut self, call: &Call, carried: &str, governing_interval: u32) -> bool {
-        let tail_ratio = crate::reasoning_loop::tail_repetition_ratio(
-            carried,
-            crate::reasoning_loop::TAIL_WINDOW_TOKENS,
-            crate::reasoning_loop::tail_sample_tokens(governing_interval),
-        );
         // Detection applies to any output; only the remedy differs: #1221. Why measuring
         // and obeying are split: #2846.
         let policy = crate::detection::degeneracy_policy();
-        let would_conclude = policy
-            .measures()
-            .then(|| crate::reasoning_loop::slice_is_degenerate(carried, governing_interval));
+        let measured = policy.measures().then(|| crate::reasoning_loop::measure_and_judge(carried, governing_interval));
+        let (tail_ratio, would_conclude) = (measured.and_then(|(ratio, _)| ratio), measured.map(|(_, judged)| judged));
         let degenerate = would_conclude.unwrap_or(false) && policy.acts();
         // Every continuation is the same logical turn, a conclude included: #1221.
         self.state.resuming_after_checkpoint = true;
@@ -1825,9 +1808,32 @@ fn stall_recovered_line(empty: bool, turns: u32, budget: &str, hit: &str) -> Str
     )
 }
 
+fn cycle_line(tool_name: &str, count: usize, window_size: usize, effect: &str) -> String {
+    format!(
+        "darkmux-runtime: ⟳ cycle suspected — tool `{tool_name}` called {count} times in \
+         the last {window_size} turns with the same canonical args. {effect}"
+    )
+}
+
+fn failure_cascade_line(tool_name: &str, failure_count: usize, effect: &str) -> String {
+    format!(
+        "darkmux-runtime: ✕ tool-failure cascade — `{tool_name}` failed {failure_count} times \
+         since it last succeeded. The tool or its environment may need operator attention. {effect}"
+    )
+}
+
 #[cfg(test)]
 mod line_tests {
     use super::*;
+
+    /// Why: #3766.
+    #[test]
+    fn a_detector_line_ends_with_what_it_did() {
+        let effect = FeedbackInjector::new().effect();
+        for line in [cycle_line("read", 3, 10, effect), failure_cascade_line("edit", 3, effect)] {
+            assert!(line.ends_with(effect) && !line.contains("  "), "{line}");
+        }
+    }
 
     /// (#3142 item 3) The line reads as one sentence: no run of spaces where
     /// a source line break used to be.
