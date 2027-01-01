@@ -417,6 +417,7 @@ pub(crate) fn dispatch_opts_for(
         model_base_url_override: None,
         // (#1483) So the tailer's live records attribute to this seat when a producer named the session.
         step_id: Some(step.id.clone()),
+        project_role_commit: cfg.project_role_commit,
         system_prompt_override: None,
         lab_inputs: None,
         resume_from,
@@ -2058,8 +2059,9 @@ fn shell_outcome(
             step.id
         ),
         Bounded::Interrupted => bail!(
-            "step `{}`: interrupted before the command finished; the child was killed",
-            step.id
+            "step `{}`: {} before the command finished; the child was killed",
+            step.id,
+            crate::step_stop::interrupted_by()
         ),
         // (#2532) Names the directory: a vanished cwd's spawn error reads exactly like a missing `sh`.
         Bounded::SpawnFailed(e) => {
@@ -3551,7 +3553,7 @@ mod tests {
         let timed_out = shell_outcome(&s, None, Bounded::TimedOut { seconds: 7 }, OutputCut::default(), None).unwrap_err().to_string();
         assert!(timed_out.contains("exceeded 7s") && timed_out.contains("step_command_timeout_seconds"), "{timed_out}");
         let interrupted = shell_outcome(&s, None, Bounded::Interrupted, OutputCut::default(), None).unwrap_err().to_string();
-        assert!(interrupted.contains("interrupted"), "{interrupted}");
+        assert!(interrupted.contains(darkmux_types::interrupt::INTERRUPTED_BY_SIGNAL), "{interrupted}");
         let gone = || Bounded::SpawnFailed(std::io::Error::from(std::io::ErrorKind::NotFound));
         let inherited = format!("{:#}", shell_outcome(&s, None, gone(), OutputCut::default(), None).unwrap_err());
         assert!(inherited.contains("<inherited from the process>"), "{inherited}");

@@ -107,11 +107,7 @@ pub fn is_orphaned_resume_origin(parent: &Path, name: &str) -> bool {
         .any(|stem| !stem.is_empty() && !parent.join(stem).is_dir())
 }
 
-/// The files darkmux still reads from a repo's `.darkmux/`; everything else there is stranded.
-const PER_REPO_FILES: &[&str] =
-    &["lessons.db", "lessons.db-wal", "lessons.db-shm", "lessons.db-journal", "conventions.json"];
-
-/// Only [`PER_REPO_FILES`] are read from a repo's `.darkmux/`; `./.darkmux.json` is not read at all.
+/// Only [`crate::project_files::PROJECT_ENTRIES`] are read from a repo's `.darkmux/`; `./.darkmux.json` is not read at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IgnoredProjectState {
     /// Each stranded entry: a `./.darkmux/` child that is not a per-repo
@@ -138,7 +134,7 @@ fn ignored_project_state_at(cwd: &Path, root: &Path) -> Option<IgnoredProjectSta
         let entries = fs::read_dir(&project).into_iter().flatten().flatten();
         stranded.extend(
             entries
-                .filter(|e| !PER_REPO_FILES.contains(&e.file_name().to_string_lossy().as_ref()))
+                .filter(|e| !crate::project_files::is_project_entry(&e.file_name().to_string_lossy()))
                 .map(|e| e.path()),
         );
         if project.join("config.json").is_file() || project.join("profiles.json").is_file() {
@@ -343,9 +339,10 @@ mod tests {
         let root = tmp.path().join("elsewhere");
         let project = tmp.path().join(".darkmux");
         fs::create_dir_all(&project).unwrap();
-        for f in ["lessons.db", "lessons.db-wal", "conventions.json"] {
+        for f in ["lessons.db", "lessons.db-wal", "conventions.json", "preview.json"] {
             fs::write(project.join(f), "x").unwrap();
         }
+        fs::create_dir_all(project.join("roles")).unwrap();
         assert_eq!(ignored_project_state_at(tmp.path(), &root), None, "per-repo files only");
 
         fs::write(project.join("profiles.json"), "{}").unwrap();

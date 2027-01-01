@@ -2626,6 +2626,7 @@ struct MissionMark {
     ts: Box<str>,
     dispatch: Option<Box<str>>,
     machine: Option<std::sync::Arc<str>>,
+    of_a_run: bool,
 }
 
 #[derive(Default)]
@@ -2655,6 +2656,7 @@ impl MissionMark {
             ts: v.get("ts").and_then(|t| t.as_str()).unwrap_or("").into(),
             dispatch,
             machine: machine.map(|m| strings.get(m)),
+            of_a_run: runs::is_of_a_run(v),
         })
     }
 }
@@ -2703,6 +2705,7 @@ fn scan_flow_missions(
         last_ts: String,
         first_date: String,
         last_date: String,
+        ran: bool,
     }
     let mut by_mission: HashMap<String, Agg> = HashMap::new();
 
@@ -2717,8 +2720,10 @@ fn scan_flow_missions(
             last_ts: ts.to_string(),
             first_date: date.to_string(),
             last_date: date.to_string(),
+            ran: false,
         });
         e.records += 1;
+        e.ran |= mark.of_a_run;
         if !ts.is_empty() {
             if e.first_ts.is_empty() || ts < e.first_ts.as_str() {
                 e.first_ts = ts.to_string();
@@ -2764,6 +2769,7 @@ fn scan_flow_missions(
 
     let mut out: Vec<wire::FlowMissionSummary> = by_mission
         .into_iter()
+        .filter(|(_, a)| a.ran)
         .map(|(mid, a)| wire::FlowMissionSummary {
             mission_id: mid,
             records: a.records,

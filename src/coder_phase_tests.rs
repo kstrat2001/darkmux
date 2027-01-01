@@ -1684,6 +1684,32 @@ edit loop detected on src/widget.rs in an earlier dispatch
         assert_eq!(env.status, crew::envelope::MissionOutcomeStatus::Degraded);
     }
 
+    /// Why: #4039.
+    #[test]
+    #[serial_test::serial]
+    fn a_dead_launchs_mission_reads_aborted_only_when_a_phase_abort_alone_ended_it() {
+        use crate::crew::envelope::MissionOutcomeStatus::{Degraded, Error};
+        use NodeStatus::{Abandoned, Complete};
+        let _g = CrewEnvGuard::new();
+        let stop = crate::crew::step_stop::PHASE_ABORT;
+        let gone = PhaseStatus::Abandoned;
+        let ended = |mid: &str, phases: &[(&str, PhaseStatus)], steps: &[(&str, NodeStatus, Option<&str>)]| {
+            seed_finalize_mission(mid, phases);
+            for (i, (phase, status, by)) in steps.iter().enumerate() {
+                let step = serde_json::json!({ "id": format!("s{i}"), "task_id": "t", "kind": "procedural.shell", "status": status.as_str(), "stop_reason": by });
+                crew::lifecycle::save_step(mid, phase, &serde_json::from_value(step).unwrap()).unwrap();
+            }
+            finalize_mission_if_complete(mid);
+            let envelope = crew::lifecycle::load_envelope(mid).unwrap().unwrap();
+            (envelope.status, envelope.stop_reason)
+        };
+        let (cut, aborted) = (("a1", Abandoned, Some(stop)), (Error, Some(stop.to_string())));
+        assert_eq!(ended("m-cut", &[("a1", gone)], &[("a1", Complete, None), cut]), aborted);
+        assert_eq!(ended("m-went-on", &[("b1", gone), ("b2", PhaseStatus::Complete)], &[("b1", Abandoned, Some(stop))]), (Degraded, None));
+        assert_eq!(ended("m-failed", &[("c1", gone), ("c2", gone)], &[("c1", NodeStatus::Error, None), ("c2", Abandoned, Some(stop))]), (Degraded, None));
+        assert_eq!(ended("m-unnamed", &[("d1", gone)], &[("d1", Abandoned, None)]), (Degraded, None));
+    }
+
     #[test]
     #[serial_test::serial]
     fn finalize_leaves_mission_active_when_a_phase_is_still_open() {

@@ -181,6 +181,22 @@ fn a_budget_wait_in_a_run_of_its_own_ends_with_the_phase_of_the_step_that_made_i
 }
 
 /// Another call's cancel, or this one's once it returned, stops nothing here. Why: #3923.
+/// Why: #4039.
+#[test]
+#[serial_test::serial]
+fn a_sleep_ends_with_the_phase_it_works_for_and_otherwise_runs_its_length() {
+    let _state = IsolatedState::new();
+    let slept = |phase: &str, span: Duration| {
+        let started = Instant::now();
+        within(&run(), phase, || sleep(span));
+        started.elapsed()
+    };
+    abort_phase(&run(), "p1");
+    assert!(slept("p1", Duration::from_secs(20)) < Duration::from_secs(10));
+    let whole = Duration::from_millis(200);
+    assert!(slept("p2", whole) >= whole, "another phase goes on");
+}
+
 #[test]
 #[serial_test::serial]
 fn a_dropped_wait_stops_its_own_call_only() {

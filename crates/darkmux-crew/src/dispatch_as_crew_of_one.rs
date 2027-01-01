@@ -347,6 +347,7 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
         system_prompt_override: _,
         // (#3363) Only a lab run sets it; `darkmux dispatch` never does.
         lab_inputs: _,
+        project_role_commit,
         // (#3831) Only a lab run declares runtimes; `darkmux dispatch` never does.
         declared_runtimes: _,
         // The step resolves the backend itself, once, when it renders the
@@ -386,6 +387,9 @@ fn step_config(opts: &DispatchOpts) -> serde_json::Value {
     // (#3461) `--workdir-git-writable`, the same way.
     if *workdir_git_writable {
         config["workdir_git_writable"] = serde_json::Value::Bool(true);
+    }
+    if let Some(commit) = project_role_commit {
+        config["project_role_commit"] = serde_json::Value::String(commit.clone());
     }
     config
 }
@@ -492,6 +496,7 @@ mod tests {
             sandbox: None,
             model_base_url_override: None,
             step_id: None,
+            project_role_commit: None,
             system_prompt_override: None,
             lab_inputs: None,
         }

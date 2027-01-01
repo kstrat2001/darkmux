@@ -397,6 +397,9 @@ impl Attribution for MissionRunTerminalPayload {}
 pub enum GrowReason {
     /// The producing step errored: distinct from a producer that legitimately found zero items.
     ProducerErrored,
+    /// (#4039, flow 2.11.0) The operator aborted the producer's phase, so its work is not used: not
+    /// a failure. `producer_status` is how the step itself ended.
+    ProducerAborted,
     /// The producer found zero items.
     GrewNothing,
     /// A value this build does not name, read from an archive written by another version.
@@ -430,11 +433,11 @@ pub struct MissionGrowPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub reason: Option<GrowReason>,
-    /// On a producer error: the step that errored.
+    /// On a producer error or abort: the producing step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub producer_step: Option<String>,
-    /// On a producer error: its status, as `NodeStatus` spells it.
+    /// On a producer error or abort: its status, as `NodeStatus` spells it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-export", ts(optional))]
     pub producer_status: Option<String>,

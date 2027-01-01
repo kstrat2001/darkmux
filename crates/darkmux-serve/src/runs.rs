@@ -216,7 +216,8 @@ pub struct Run {
     /// reached `scores.json`), so on a real machine dozens of rows carry no
     /// time at all. This field is populated for every source with the best
     /// activity signal each one actually has — newest-artifact mtime for a
-    /// lab run, completion-else-start for a mission/dispatch/ghost — so
+    /// lab run, completion, else the newest flow record, else start for a
+    /// mission/dispatch/ghost (#3762) — so
     /// "newest first" is a total order rather than one with a large
     /// arbitrarily-ordered tail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -710,6 +711,7 @@ struct FlowMissionAgg {
     /// Its launch ended and left it Active, for a person to work or sign off. Why: #3760.
     left_active: bool,
     close: crate::run_lifecycle::CloseFold,
+    ran: bool,
     session_ids: Vec<String>,
     last_key: Option<u64>,
     /// `None` before FLOW 2.2.0. Why: #3124.
@@ -720,6 +722,7 @@ impl FlowMissionAgg {
     fn fold_record(&mut self, v: &serde_json::Value) {
         let ts = v.get("ts").and_then(|t| t.as_str()).unwrap_or("");
         self.last_key = self.last_key.max(record_receive_key(v));
+        self.ran |= is_of_a_run(v);
         if self.machine.is_none() {
             if let Some(m) = v.get("machine_id").and_then(|m| m.as_str()) {
                 if !m.is_empty() {
@@ -813,6 +816,11 @@ fn build_flow_mission_index(
     let window = ScanWindow::within_days(window_days);
     let local = LocalRecords::Walk { dir: flows_dir, cutoff: &window.cutoff_date };
     build_flow_indexes_in(&local, fleet, &window, None, &PeerClocks::default()).1
+}
+
+/// The asker's `dispatch.route` decides where a run goes: alone, it makes no mission. Why: #4049.
+pub(crate) fn is_of_a_run(v: &serde_json::Value) -> bool {
+    darkmux_flow::reader::action_of(v) != Some(FlowAction::DispatchRoute)
 }
 
 fn fold_mission_record(idx: &mut HashMap<String, FlowMissionAgg>, v: &serde_json::Value) {
@@ -1081,14 +1089,18 @@ fn mission_to_run(
     let started_ts = mission
         .started_ts
         .or_else(|| start_ts_str.as_deref().and_then(parse_flow_ts));
-    let completed_ts = mission
-        .finalized_ts
-        .or_else(|| terminal_ts_str.as_deref().and_then(parse_flow_ts));
-
     // A shared session is read through this mission's own attempts, never refused. Why: #1979.
     let status_sessions = mission_status_sessions(&mission.id, &sessions);
     let sessions_bare: Vec<&SessionAgg> = status_sessions.iter().map(|s| s.as_ref()).collect();
     let status = mission_run_status(mission, &sessions_bare, now_ms);
+    // One seat's terminal is no ending of a mission that goes on, or whose launch died. Why: #3762.
+    let ended = mission.finalized_ts.is_some() || !matches!(status, RunStatus::Running | RunStatus::Abandoned);
+    let completed_ts = mission
+        .finalized_ts
+        .or_else(|| terminal_ts_str.as_deref().and_then(parse_flow_ts))
+        .filter(|_| ended);
+    let last_activity_ts = newest_activity(unambiguous_sessions.iter().map(|(_, s)| *s));
+    let updated_ts = completed_ts.or(last_activity_ts).or(started_ts).unwrap_or(mission.created_ts);
     let (activity, activity_elapsed_ms) = activity_of(status, sessions_bare.iter().copied());
     // Only `MissionStatus::Aborted` is a deliberate teardown. Why: #1907.
     let abandoned_reason = if status == RunStatus::Abandoned {
@@ -1107,8 +1119,8 @@ fn mission_to_run(
         model,
         started_ts,
         completed_ts,
-        // Completion, else start, else mint time, so a planned mission never sorts below old runs. Why: #1584.
-        updated_ts: completed_ts.or(started_ts).or(Some(mission.created_ts)),
+        // At last the mint time, so a planned mission never sorts below old runs. Why: #1584.
+        updated_ts: Some(updated_ts),
         tracked: true,
         dispatch_id: session_id,
         abandoned_reason,
@@ -1116,11 +1128,15 @@ fn mission_to_run(
         workload: None,
         verify_passed: None,
         relay: None,
-        receive_key: local_receive_key(completed_ts.or(started_ts).unwrap_or(mission.created_ts)),
+        receive_key: local_receive_key(updated_ts),
         not_reporting: false,
         activity,
         activity_elapsed_ms,
     }
+}
+
+fn newest_activity<'a>(sessions: impl IntoIterator<Item = &'a SessionAgg>) -> Option<u64> {
+    sessions.into_iter().filter_map(|s| s.last_activity_ts.as_deref().and_then(parse_flow_ts)).max()
 }
 
 /// Cross-checked against its sessions: a crashed mission never stays Running, and the staleness
@@ -1689,6 +1705,7 @@ fn build_flow_indexes_in(
         }
         fold(v);
     });
+    missions.retain(|_, agg| agg.ran);
     settle_session_index(&mut idx);
     peers.apply(&mut idx);
     (idx, missions)
@@ -1909,12 +1926,12 @@ fn ghost_runs(
             model: agg.model.clone(),
             started_ts: agg.start_ts.as_deref().and_then(parse_flow_ts),
             completed_ts: agg.terminal_ts.as_deref().and_then(parse_flow_ts),
-            // Why: #1584.
+            // Why: #1584, #3762.
             updated_ts: agg
                 .terminal_ts
                 .as_deref()
                 .and_then(parse_flow_ts)
-                .or_else(|| agg.start_ts.as_deref().and_then(parse_flow_ts)),
+                .or_else(|| newest_activity([agg])),
             tracked: false,
             // Carried beside `id` so every kind obeys one drill rule; an ambiguous ghost is itself a finding.
             // Why: #1915, #1918.
@@ -5980,6 +5997,35 @@ mod tests {
         );
     }
 
+    /// Why: #3762.
+    #[test]
+    #[serial_test::serial]
+    fn a_running_row_was_active_at_its_newest_record_and_has_not_completed() {
+        let _g = CrewGuard::new();
+        let flows = TempDir::new().unwrap();
+        let mut mission = minimal_mission("two-seats", vec![], None);
+        mission.started_ts = Some(now_unix() - 7_300);
+        darkmux_crew::lifecycle::save_mission(&mission).unwrap();
+        let record = |ago: u64, action: &str, session: &str, mission: Option<&str>| {
+            serde_json::json!({ "ts": crate::usage_sum::iso_from_epoch(now_unix() - ago), "action": action, "session_id": session, "mission_id": mission })
+        };
+        let two = Some("two-seats");
+        let records = [
+            record(7_300, "dispatch.start", "two-seats.p.first", two),
+            record(7_200, "dispatch.complete", "two-seats.p.first", two),
+            record(7_200, "dispatch.start", "two-seats.p.second", two),
+            record(30, "dispatch.turn", "two-seats.p.second", two),
+            record(7_200, "dispatch.start", "alone", None),
+            record(30, "dispatch.turn", "alone", None),
+        ];
+        let runs = build_runs_in(flows.path(), None, &records, &ScanWindow::default_window()).runs;
+        for id in ["two-seats", "alone"] {
+            let row = runs.iter().find(|r| r.id == id).unwrap();
+            assert_eq!((row.status, row.completed_ts), (RunStatus::Running, None), "{row:?}");
+            assert!(row.updated_ts.unwrap() >= now_unix() - 60, "{row:?}");
+        }
+    }
+
     /// Why: #3087.
     #[test]
     #[serial_test::serial]
@@ -6598,6 +6644,41 @@ mod tests {
             !runs.iter().any(|r| r.id == "peer-session-1"),
             "the peer's session is represented by its mission row, not duplicated as a ghost"
         );
+    }
+
+    /// The asker writes only its routing decision; the executor's records name the relay session and no mission.
+    /// Why: #4049.
+    #[test]
+    #[serial_test::serial]
+    fn a_dispatch_routed_to_a_peer_is_listed_once_with_the_executors_outcome() {
+        use darkmux_types::session_id::{RunId, SessionId};
+        let _g = CrewGuard::new();
+        let flows = TempDir::new().unwrap();
+        let asker = SessionId::adhoc(RunId::mission("dispatch-coder-1").unwrap(), "coder", "n1");
+        let relay = SessionId::relay(asker.clone(), "laptop").wire();
+        let route = serde_json::json!({
+            "ts": darkmux_flow::ts_utc_now(), "level": "info", "category": "work", "stage": "dispatch", "action": "dispatch.route",
+            "handle": "coder", "session_id": asker.wire(), "mission_id": "dispatch-coder-1", "machine_id": "laptop",
+            "machine_uid": "LAPTOP-UID", "payload": {"target_machine": "studio", "decision": "pinned"},
+        });
+        let ran = |action: &str| {
+            let mut r = peer_record(action, &darkmux_flow::ts_utc_now());
+            r["session_id"] = serde_json::json!(relay);
+            r.as_object_mut().unwrap().remove("mission_id");
+            r
+        };
+        let listed = |fleet: Vec<serde_json::Value>| -> Vec<(String, RunStatus)> {
+            build_runs(flows.path(), None, &fleet).into_iter().map(|r| (r.id, r.status)).collect()
+        };
+        assert_eq!(listed(vec![route.clone()]), [], "a route is a decision, not a run");
+        assert!(mission_owner_machine(flows.path(), vec![route.clone()], "dispatch-coder-1").is_none());
+        let done = vec![route.clone(), ran("dispatch.start"), ran("dispatch.complete")];
+        assert_eq!(listed(done), [(relay.clone(), RunStatus::Complete)]);
+        for own in [[route.clone(), peer_record("dispatch.start", &darkmux_flow::ts_utc_now())], [peer_record("dispatch.start", &darkmux_flow::ts_utc_now()), route.clone()]] {
+            let mut own = own.to_vec();
+            own.iter_mut().for_each(|r| r["mission_id"] = serde_json::json!("dispatch-coder-1"));
+            assert_eq!(listed(own), [("dispatch-coder-1".to_string(), RunStatus::Running)], "work of its own makes it one");
+        }
     }
 
     /// Written by the real lifecycle writer under a throwaway peer state. Why: #3124.

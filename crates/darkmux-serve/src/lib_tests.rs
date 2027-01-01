@@ -1476,6 +1476,20 @@
         assert_eq!(m.first_date, "2026-05-14", "the date comes from the record's own ts");
     }
 
+    /// Why: #4049.
+    #[test]
+    fn a_route_record_alone_is_no_mission_in_the_catalog() {
+        let tmp = TempDir::new().unwrap();
+        let record = |action: &str| serde_json::json!({
+            "action": action, "session_id": "S1", "mission_id": "dispatch-coder-1", "machine_id": "laptop", "ts": "2026-05-14T09:00:00Z",
+        });
+        let listed = |fleet: &[serde_json::Value]| -> Vec<u64> {
+            super::scan_flow_missions(tmp.path(), fleet).iter().map(|m| m.records).collect()
+        };
+        assert_eq!(listed(&[record("dispatch.route")]), [0; 0]);
+        assert_eq!(listed(&[record("dispatch.route"), record("mission.start")]), [2], "with work of its own, both count");
+    }
+
     /// `records` is the one field a double fold inflates.
     #[test]
     fn scan_flow_missions_counts_a_record_in_both_sinks_exactly_once() {

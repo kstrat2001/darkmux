@@ -60,6 +60,8 @@ pub struct DispatchInternalConfig {
     /// (#3461) Mount a `workdir` checkout's own `.git` directory read-write
     /// (it is read-only by default). For a role meant to commit in place.
     pub workdir_git_writable: Option<Flag>,
+    /// (#4056) Run the `workdir` project's own role, as committed in this commit.
+    pub project_role_commit: Option<String>,
 }
 
 impl ConfigRules for DispatchInternalConfig {

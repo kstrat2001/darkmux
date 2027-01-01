@@ -2845,7 +2845,7 @@ fn follow_streamed_reply(
                 on(&tail.progress);
             }
         }
-        if exited || crate::step_stop::is_canceled() {
+        if exited || crate::step_stop::is_unwanted_lately() {
             return None;
         }
         if silence_limit.is_some_and(|limit| last_byte.is_some_and(|t| t.elapsed() >= limit)) {
@@ -3028,7 +3028,7 @@ fn remote_chat_attempt(
             progress.as_deref_mut(),
             stream_silence_limit(),
         );
-        crate::step_stop::kill_if_canceled(&mut child);
+        crate::step_stop::kill_if_unwanted(&mut child);
         let wait_result = child.wait_with_output().map_err(|e| {
             failure(HostedFailure::Unanswered, format!("running curl for hosted dispatch: {e}"))
         });
@@ -3101,6 +3101,12 @@ fn failed_curl_exit(
         return Some(HostedCallError::Other(failure(
             out.status.code().map_or(HostedFailure::Unanswered, curl_failure_kind),
             format!("{}: the request to {shown} was ended", crate::step_stop::CANCELED),
+        )));
+    }
+    if crate::step_stop::is_stopped() {
+        return Some(HostedCallError::Other(anyhow!(
+            "hosted dispatch {}: the request to {shown} was killed mid-flight",
+            crate::step_stop::interrupted_by()
         )));
     }
     // (#3296) darkmux ended a silent stream itself: say so. A curl that finished cleanly first keeps its reply.
@@ -4857,6 +4863,11 @@ pub(crate) fn workspace_read_only_for(opts: &DispatchOpts) -> bool {
 }
 
 /// (#3682) An empty palette is the runtime's whole catalog, so it is not read-only.
+/// No tool at all, not even one only an `allow` names. Why: #4056.
+pub(crate) fn palette_has_no_tools(palette: &crate::types::ToolPalette) -> bool {
+    palette.allow.is_empty() && compute_runtime_allowed_tools(palette).is_some_and(|tools| tools.is_empty())
+}
+
 pub(crate) fn palette_is_read_only(palette: &crate::types::ToolPalette) -> bool {
     compute_runtime_allowed_tools(palette).is_some_and(|tools| !tools.iter().any(|t| t == "write" || t == "edit"))
 }

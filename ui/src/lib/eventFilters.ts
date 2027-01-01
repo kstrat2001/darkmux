@@ -56,6 +56,7 @@ const ACTIVITY_NAMES: ReadonlyMap<NormAction, string> = new Map<NormAction, stri
   [ACTION.DispatchTool, "tool call"],
   [ACTION.DispatchTurn, "turn"],
   [ACTION.DispatchTurnHeartbeat, "heartbeat"],
+  [ACTION.StepHeartbeat, "heartbeat"],
   // (#1221) The harness deciding mid-turn whether the model keeps thinking.
   [ACTION.DispatchCheckpoint, "checkpoint"],
   [ACTION.DispatchStart, "dispatch start"],
@@ -386,6 +387,7 @@ const ACTION_FACET: { readonly [K in keyof typeof ACTION]: ActivityFacet } = {
   RunError: { section: "MISSION", failure: true },
   SessionEnd: { section: "OTHER", failure: false },
   StepStart: { section: "MISSION", failure: false },
+  StepHeartbeat: { section: "MISSION", failure: false },
   StepComplete: { section: "MISSION", failure: false },
   StepError: { section: "MISSION", failure: true },
   StepResult: { section: "MISSION", failure: false },
