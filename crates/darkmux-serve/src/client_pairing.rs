@@ -2645,24 +2645,23 @@ fn project_role(state: &ClientServerState, name: &str, dir: &Path, id: &str) -> 
     let git = darkmux_types::host_git::HostGit::held_git_dir(&wc.git_dir);
     let (json, md) = darkmux_crew::project_roles::read_files(&git, &head, id).map_err(bad)?;
     let base = darkmux_crew::project_roles::base_of(&json, id).map_err(bad)?;
-    let worktrees = (state.worktrees_base)().map_err(|e| Box::new(internal(anyhow!(e))))?;
-    let paths = darkmux_crew::project_roles::role_paths(id);
-    for (path, text) in paths.iter().zip([&json, &md]) {
-        if !approved_role_file(&worktrees, name, dir, path, text) {
-            return Err(refuse(
-                StatusCode::CONFLICT,
-                ClientCode::ProjectRoleNotApproved,
-                format!(
-                    "{} in workspace {name} was changed since it was approved, so it does not run. Approve the \
-                     change, or undo it",
-                    path
-                ),
-            ));
-        }
-    }
+    both_approved(state, name, dir, id, [&json, &md])?;
     check_role(state, &base)?;
     darkmux_crew::project_roles::check_base_here(name, id, &base).map_err(bad)?;
     Ok(AdmittedRole { id: id.to_string(), base, project_commit: Some(head) })
+}
+
+fn both_approved(state: &ClientServerState, name: &str, dir: &Path, id: &str, texts: [&String; 2]) -> Result<(), Refused> {
+    let worktrees = (state.worktrees_base)().map_err(|e| Box::new(internal(anyhow!(e))))?;
+    let paths = darkmux_crew::project_roles::role_paths(id);
+    match paths.iter().zip(texts).find(|(path, text)| !approved_role_file(&worktrees, name, dir, path, text)) {
+        None => Ok(()),
+        Some((path, _)) => Err(refuse(
+            StatusCode::CONFLICT,
+            ClientCode::ProjectRoleNotApproved,
+            format!("{path} in workspace {name} was changed since it was approved, so it does not run. Approve the change, or undo it"),
+        )),
+    }
 }
 
 /// Approved: saved through the file route, or as the workspace started (its template's or clone's commit, or

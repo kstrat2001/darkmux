@@ -228,6 +228,28 @@ mod tests {
     }
 
     #[test]
+    fn an_object_git_cannot_read_is_unreadable() {
+        let (dir, _) = repo_with(&[("a", "x")]);
+        let git = HostGit::trusted(dir.path());
+        let ghost = "0123456789abcdef0123456789abcdef01234567";
+        assert!(matches!(entry_in(&git, ghost, "a"), Err(CommittedRefusal::Unreadable(_))));
+        assert!(matches!(verified_object(&git, "blob", ghost), Err(CommittedRefusal::Unreadable(_))));
+    }
+
+    #[test]
+    fn an_object_whose_bytes_do_not_hash_to_its_name_is_refused() {
+        let (dir, _) = repo_with(&[("a", "x")]);
+        let real = git(dir.path(), &["hash-object", "-w", "a"]);
+        std::fs::write(dir.path().join("b"), "other").unwrap();
+        let named = git(dir.path(), &["hash-object", "b"]);
+        let objects = dir.path().join(".git/objects");
+        std::fs::create_dir_all(objects.join(&named[..2])).unwrap();
+        std::fs::copy(objects.join(&real[..2]).join(&real[2..]), objects.join(&named[..2]).join(&named[2..])).unwrap();
+        let got = verified_object(&HostGit::trusted(dir.path()), "blob", &named);
+        assert!(matches!(got, Err(CommittedRefusal::Invalid(ref why)) if why.contains("does not match")), "{got:?}");
+    }
+
+    #[test]
     fn a_missing_file_or_folder_is_not_found() {
         let (dir, head) = repo_with(&[("README", "x")]);
         let git = HostGit::trusted(dir.path());

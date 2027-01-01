@@ -11778,3 +11778,21 @@ async fn a_project_role_over_a_base_with_tools_is_refused() {
     assert!(v["error"].as_str().unwrap().contains("which has tools"), "{v}");
     assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");
 }
+
+#[tokio::test]
+async fn a_project_role_that_is_missing_or_malformed_is_refused_by_name() {
+    let h = harness();
+    let token = paired(&h).await;
+    git_remote_workspace(&h, "site");
+    let (code, v) = call(&h, post("/client/work", Some(&token), analyst_work())).await;
+    assert_eq!(code, 400, "no such file at the commit: {v}");
+    let bad = b"{\"id\": \"market-analyst\", \"description\": \"x\", \"extends\": \"advisor\", \"tool_palette\": {}}\n";
+    for (path, data) in [(".darkmux/roles/market-analyst.json", bad.as_slice()), (".darkmux/roles/market-analyst.md", b"x\n")] {
+        let (code, v) = call(&h, file_call("site", &token, path, data)).await;
+        assert_eq!(code, 200, "{v}");
+    }
+    let (code, v) = call(&h, post("/client/work", Some(&token), analyst_work())).await;
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("`tool_palette`"), "{v}");
+    assert!(h.ran.lock().unwrap().is_empty(), "nothing ran");
+}
