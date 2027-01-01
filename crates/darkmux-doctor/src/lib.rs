@@ -8692,7 +8692,7 @@ mod tests {
     #[test]
     fn a_torn_last_line_passes_and_is_named_and_a_break_beside_it_still_fails() {
         let torn = darkmux_flow::IntegrityReport { torn_last_line: Some(5), ..mk_clean_report(3) };
-        let check = summarize_audit_reports(&[torn.clone()]);
+        let check = summarize_audit_reports(std::slice::from_ref(&torn));
         assert_eq!(check.status, Status::Pass, "{}", check.message);
         assert!(check.message.contains("interrupted") && check.message.contains("2026-08-11.jsonl"), "{}", check.message);
         let broken = darkmux_flow::IntegrityReport { chain_valid: false, break_at_line: Some(4), ..mk_clean_report(3) };

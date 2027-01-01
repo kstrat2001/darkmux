@@ -5656,10 +5656,6 @@ fn signal_name(n: i32) -> Option<&'static str> {
 pub const MAX_DIFF_BYTES: usize = 32 * 1024;
 pub const DIFF_TRUNCATED_MARKER: &str = "\n[diff truncated at 32 KiB]\n";
 
-fn git(wd: &WorkCopy, index: Option<&Path>, args: &[&str]) -> Option<std::process::Output> {
-    crate::client_git::run(wd, index, args)
-}
-
 /// A throwaway index, so the work copy's own index, branch and files are never touched. Why: #3236.
 pub(crate) fn snapshot_tree(wd: &WorkCopy) -> Result<Snapshot, String> {
     let git = |index: Option<&Path>, args: &[&str]| crate::client_git::run_or_why(wd, index, args).map(|o| o.stdout);
