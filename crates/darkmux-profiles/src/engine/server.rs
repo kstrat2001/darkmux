@@ -1,7 +1,8 @@
 //! The engine servers darkmux starts: loading a model starts a server, unloading stops one: #3448.
 //! A name proves nothing; a server is darkmux's only when its own process listens: #3453.
 
-use darkmux_types::engine_record::{self, EngineRecord, ServerState, ENGINE_RECORD_SCHEMA};
+use super::model_folder;
+use darkmux_types::engine_record::{self, EngineRecord, ModelFile, ServerState, ENGINE_RECORD_SCHEMA};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -422,6 +423,7 @@ pub fn ensure_watched(
         return Err(before_start(spec));
     }
     progress(Progress::Starting);
+    let files = spec.model_dir.as_deref().and_then(model_folder::list);
     let rec = spawn_and_record(spec, dirs).map_err(start_failed)?;
     progress(Progress::Spawned);
     wait_ready(spec, dirs, &rec, bounds, progress, watch).map_err(|fail| match fail {
@@ -435,7 +437,19 @@ pub fn ensure_watched(
             start_failed(detail)
         }
     })?;
-    Ok(Ensured::Started(rec))
+    Ok(Ensured::Started(with_loaded_files(dirs, rec, files)))
+}
+
+/// Recorded only when the folder is, now that the server answers, what it was before the start: what changed in
+/// between may or may not have been read. Why: #1257.
+fn with_loaded_files(dirs: &Dirs, rec: EngineRecord, before: Option<Vec<ModelFile>>) -> EngineRecord {
+    let now = || rec.model_dir.as_deref().and_then(model_folder::list);
+    let Some(files) = before.filter(|b| now().as_ref() == Some(b)) else { return rec };
+    let listed = EngineRecord { model_files: Some(files), ..rec.clone() };
+    match engine_record::write_in(&dirs.records, &listed) {
+        Ok(()) => listed,
+        Err(_) => rec,
+    }
 }
 
 fn before_start(spec: &ServerSpec) -> ServerError {
@@ -564,6 +578,7 @@ fn spawn_and_record(spec: &ServerSpec, dirs: &Dirs) -> Result<EngineRecord, Stri
         started_at_ms,
         engine_version: spec.engine_version.clone(),
         model_dir: spec.model_dir.clone(),
+        model_files: None,
     };
     if let Err(e) = engine_record::write_in(&dirs.records, &rec) {
         kill_spawned(&mut child);
@@ -902,6 +917,8 @@ if "--daemonize" in a:
     import os
     if os.fork() > 0:
         os._exit(0)
+if "--touch" in a:
+    open(a[a.index("--touch") + 1], "w").write("changed")
 if "--silent-name" in a:
     name = "someone-else"
 if "--no-bind" in a:
@@ -1002,6 +1019,33 @@ S(("127.0.0.1", port), H).serve_forever()
         assert!(!port_taken(s.port), "the port is free after a stop");
         assert_eq!(running(&f.dirs, "tf"), None);
         assert_eq!(engine_record::read_in(&f.dirs.records, "tf").unwrap(), None, "the record is gone");
+    }
+
+    /// Why: #1257.
+    #[test]
+    fn a_servers_record_lists_the_files_it_loaded_unless_they_changed_while_it_did() {
+        let f = fixture();
+        let model = f._dir.path().join("model");
+        std::fs::create_dir(&model).unwrap();
+        std::fs::write(model.join("config.json"), "{}").unwrap();
+        let start = |extra: &[&str]| {
+            let s = ServerSpec { model_dir: Some(model.clone()), ..spec(&f, "tf", "m/a", free_port(), extra) };
+            let got = ensure(&s, &f.dirs, quick(), &not_held, &mut no_progress()).unwrap();
+            let rec = got.record().clone();
+            assert_eq!(running(&f.dirs, "tf"), Some(rec.clone()), "what a later dispatch reads");
+            stop(&f.dirs, &rec, quick()).unwrap();
+            rec.model_files
+        };
+        assert_eq!(start(&[]), model_folder::list(&model));
+        assert!(start(&[]).is_some());
+        assert_eq!(start(&["--touch", model.join("config.json").to_str().unwrap()]), None);
+
+        let dirs = Dirs { records: f._dir.path().join("config.txt").join("no"), logs: f.dirs.logs.clone() };
+        std::fs::write(f._dir.path().join("config.txt"), "").unwrap();
+        let s = ServerSpec { model_dir: Some(model.clone()), ..spec(&f, "tf", "m/a", free_port(), &[]) };
+        let rec = ensure(&s, &f.dirs, quick(), &not_held, &mut no_progress()).unwrap().record().clone();
+        let bare = EngineRecord { model_files: None, ..rec };
+        assert_eq!(with_loaded_files(&dirs, bare.clone(), model_folder::list(&model)), bare, "a list nobody can read later");
     }
 
     #[test]
@@ -1107,6 +1151,7 @@ S(("127.0.0.1", port), H).serve_forever()
             started_at_ms: 0,
             engine_version: String::new(),
             model_dir: None,
+            model_files: None,
         };
         engine_record::write_in(&f.dirs.records, &stale).unwrap();
         assert_eq!(stale.state_now(), ServerState::PidReused);
@@ -1199,6 +1244,7 @@ S(("127.0.0.1", port), H).serve_forever()
             started_at_ms: 0,
             engine_version: String::new(),
             model_dir: None,
+            model_files: None,
         };
         engine_record::write_in(&f.dirs.records, &rec).unwrap();
         assert_eq!(running(&f.dirs, "tf"), None, "a zombie is not a running server");
@@ -1330,6 +1376,7 @@ S(("127.0.0.1", port), H).serve_forever()
             started_at_ms: 0,
             engine_version: String::new(),
             model_dir: None,
+            model_files: None,
         };
         let host = |listeners: Vec<u32>| FakePlatform {
             tcp_listeners: vec![(9100, listeners)],
@@ -1418,6 +1465,7 @@ S(("127.0.0.1", port), H).serve_forever()
             started_at_ms: 0,
             engine_version: String::new(),
             model_dir: None,
+            model_files: None,
         };
         let host = |unreadable: u32| FakePlatform {
             tcp_listeners: vec![(9100, vec![40])],
@@ -1504,6 +1552,7 @@ S(("127.0.0.1", port), H).serve_forever()
             started_at_ms: 0,
             engine_version: String::new(),
             model_dir: None,
+            model_files: None,
         };
         assert_eq!(rec.state_now(), ServerState::PidReused);
         engine_record::write_in(&f.dirs.records, &rec).unwrap();
@@ -1574,6 +1623,7 @@ S(("127.0.0.1", port), H).serve_forever()
             started_at_ms: 1_000,
             engine_version: "fake 1.2.4".into(),
             model_dir: None,
+            model_files: None,
         }
     }
 

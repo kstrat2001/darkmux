@@ -1013,7 +1013,7 @@ fn refuse_engines_own_server(
 
 /// One of darkmux's own residents that could be evicted to make room.
 pub(crate) enum Resident {
-    Server(EngineRecord),
+    Server(Box<EngineRecord>),
     Load(String),
 }
 
@@ -1187,7 +1187,7 @@ pub(crate) fn darkmux_residents(dirs: &Dirs, endpoint: &str, leased: &[String], 
         if leased.contains(&server::served_name(&r)) {
             held.push(format!("{} ({})", r.model, r.endpoint));
         } else {
-            idle.push(Resident::Server(r));
+            idle.push(Resident::Server(Box::new(r)));
         }
     }
     (idle, held)

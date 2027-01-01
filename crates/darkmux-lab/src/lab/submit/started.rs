@@ -1,9 +1,10 @@
 //! The engine facts of a managed model LM Studio did not serve: what its run recorded of the server darkmux started,
 //! else what the folder that server reads says now. Why: #1257.
 
-use super::{model_files, names_engine, ran, stack_string, Caches, EngineFields, EngineRead, Input, Machine, ServedBy, Stated};
+use super::{model_files, names_engine, ran, read_or_unknown, stack_string, Caches, EngineFields, EngineRead, Input, Machine, ServedBy, Stated};
 use crate::lab::manifest::{snapshot_matches, ModelHardware};
 use anyhow::Result;
+use darkmux_profiles::engine::flint::Rec;
 use darkmux_profiles::engine::model_folder::{quant_in, ModelFolder, ServedModel};
 use darkmux_types::{EndpointKind, ManagedBackend, ProfileModel};
 use serde_json::Value;
@@ -27,10 +28,10 @@ pub(super) struct Started {
 }
 
 /// As an engine resolves it on this machine now.
-pub(super) fn folder_today(engine: ManagedBackend, model_id: &str) -> Option<PathBuf> {
+pub(super) fn folder_today(rec: &Rec, engine: ManagedBackend, model_id: &str) -> Option<PathBuf> {
     match engine {
         ManagedBackend::Tensorfold => darkmux_profiles::engine::tensorfold::model_folder(model_id),
-        ManagedBackend::Flint => darkmux_profiles::engine::flint::Rec::installed().model_dir(model_id).ok(),
+        ManagedBackend::Flint => rec.model_dir(model_id).ok(),
         _ => None,
     }
 }
@@ -143,18 +144,20 @@ impl Machine {
     ) -> Result<(Option<PathBuf>, Option<String>)> {
         let recorded = server.recorded.as_ref().and_then(|s| s.folder.as_ref());
         if let (None, Some(folder)) = (&stated.weights_dir, recorded) {
-            return recorded_weights(folder, input, caches, name, why, progress);
+            return Ok(recorded_weights(folder, input, caches, name, why, progress));
         }
-        let today = || (self.folder_of)(server.engine, &server.model_id).filter(|f| server.recorded.is_none() && !model_files(f).is_empty());
+        let today = || (self.folder_of)(server.engine, &server.model_id).filter(|f| server.recorded.is_none() && model_files(f).is_some_and(|m| !m.is_empty()));
         let Some(folder) = stated.weights_dir.clone().or_else(today) else {
             why.push("weights unknown (pass --weights-dir)".to_string());
             return Ok((None, None));
         };
-        let (hash, _) = caches.weights(&folder, &input.run_id, name, input.started(), why, progress)?;
+        let read = caches.weights(&folder, &input.run_id, name, input.started(), why, progress);
+        let (hash, _) = read_or_unknown(read, stated, why)?;
         Ok((Some(folder), hash))
     }
 }
 
+/// Looked at before and after: a hash takes a minute, and the files can change under it.
 fn recorded_weights(
     folder: &ModelFolder,
     input: &Input,
@@ -162,13 +165,13 @@ fn recorded_weights(
     name: &str,
     why: &mut Vec<String>,
     progress: &mut dyn FnMut(&str),
-) -> Result<(Option<PathBuf>, Option<String>)> {
-    if !folder.is_unchanged() {
+) -> (Option<PathBuf>, Option<String>) {
+    let read = folder.is_unchanged().then(|| caches.hashed(&folder.path, &input.run_id, name, progress).ok()).flatten();
+    let hash = read.and_then(|(hash, _)| hash).filter(|_| folder.is_unchanged());
+    if hash.is_none() {
         why.push("the files in the model's folder are not the ones the run was served from (pass --weights-dir <a folder that has them>)".to_string());
-        return Ok((None, None));
     }
-    let (hash, _) = caches.hashed(&folder.path, &input.run_id, name, progress)?;
-    Ok((Some(folder.path.clone()), hash))
+    (Some(folder.path.clone()), hash)
 }
 
 /// In the site's form: a version, after its program's name or alone.

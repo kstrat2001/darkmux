@@ -502,6 +502,7 @@ mod tests {
             started_at_ms: 0,
             engine_version: "fake 1.2.4".into(),
             model_dir: None,
+            model_files: None,
         };
         engine_record::write_in(&dirs.records, &rec).unwrap();
         rec

@@ -332,7 +332,7 @@ fn what_the_user_typed_is_marked_and_what_the_run_recorded_cannot_be_typed() {
 #[test]
 fn a_hardware_flag_that_decides_is_marked() {
     let b = bench();
-    let run = b.run("r", "local-model", json!({ "ran_with": with_tools() }));
+    let run = b.run("r", "local-model", json!({ "ran_with": { "models": with_tools()["models"] } }));
     let typed = Stated { hardware: Some(darkmux_types::Hardware::Unknown), ..Default::default() };
     let (built, _) = b.gather(&b.machine(None), &[run], &typed).unwrap();
     assert_eq!(built.bundle["runs"][0]["stated"], json!(["hardware"]));
@@ -458,21 +458,21 @@ fn a_number_that_names_a_person_or_a_machine_is_withheld() {
 /// Why: #3395. An endpoint can name its model by where it is, or by the key it was asked with.
 #[test]
 fn a_model_name_that_is_an_address_or_a_key_is_withheld() {
-    let key = "0123456789abcdef";
-    for name in [
-        "localhost:8080", "api.acme.com:8080", "studio.local:8080", "m@studio.lan:65535/v1", "http://studio/m", "10.0.0.2", "m@10.0.0.2", "10.0.0.2/m", "10.0.0.2:80",
-        "studio.local/model", "Studio.Local", "host-0a1b2c3d.tailnet-0123456789.ts.net/m", "localhost/m", &format!("sk-{key}"), &format!("org/SK-proj_{key}"), "sk-ant-api03-abcd_efgh",
-    ] {
+    let names: Value = serde_json::from_str(include_str!("model_names.json")).unwrap();
+    let listed = |key: &str| names[key].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect::<Vec<_>>();
+    let sent = |name: &str| {
         let mut ran = with_tools();
         ran["models"][0]["model"] = json!(name);
         let mut why = Vec::new();
-        assert_eq!(ran_with_from(&json!({ "ran_with": ran }), &[], &mut why)["models"][0]["model"], Value::Null, "{name}");
+        (ran_with_from(&json!({ "ran_with": ran }), &[], &mut why)["models"][0]["model"].clone(), why)
+    };
+    for name in listed("withheld") {
+        let (model, why) = sent(name);
+        assert_eq!(model, Value::Null, "{name}");
         assert!(why.iter().any(|w| w.contains("ranWith.models.model withheld")) && !why.iter().any(|w| w.contains(name)), "{why:?}");
     }
-    for name in ["qwen3:14", "foo:1234-q4", "acme/sk-7b", "qwen2.5:14", "llama3.2:1234/q4", "m.localized/x", "task-0123456789abcdef", "qwen3:4b", "qwen3.6-35b-a3b", "claude-3-5-sonnet-20241022-v2:0", "task-1", "gemma-3.1.0", "org/model@4bit"] {
-        let mut ran = with_tools();
-        ran["models"][0]["model"] = json!(name);
-        assert_eq!(ran_with_from(&json!({ "ran_with": ran }), &[], &mut Vec::new())["models"][0]["model"], name);
+    for name in listed("sent") {
+        assert_eq!(sent(name).0, name);
     }
 
     let b = bench();

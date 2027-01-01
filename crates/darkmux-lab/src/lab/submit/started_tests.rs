@@ -1,7 +1,9 @@
 use super::super::ran::{READ_AT_SUBMIT, STATED};
 use super::super::tests::{bench, registry_of, Bench};
 use super::super::*;
-use darkmux_types::ManagedBackend::{Flint, Tensorfold};
+use darkmux_profiles::engine::flint::Rec;
+use darkmux_profiles::engine::model_folder::ModelFolder;
+use darkmux_types::ManagedBackend::{Flint, Lmstudio, Tensorfold};
 
 const VERSION: &str = "tensorfold-native 1.2.5";
 
@@ -24,7 +26,7 @@ const FOUR_BIT: &str = r#"{"quantization": {"bits": 4, "group_size": 64}}"#;
 const UNNAMED: &str = r#"{"quantization_config": {"quant_method": "modelopt"}}"#;
 
 fn recorded(dir: &Path, quant: Option<&str>) -> Value {
-    let folder = darkmux_profiles::engine::model_folder::ModelFolder::read(dir).unwrap();
+    let folder = ModelFolder { path: dir.to_path_buf(), files: darkmux_profiles::engine::model_folder::list(dir).unwrap() };
     json!({ "ran_with": { "engine": "tensorfold", "served": { "engine_version": VERSION, "quant": quant, "folder": folder } } })
 }
 
@@ -34,7 +36,7 @@ fn submit(b: &Bench, machine: &Machine, run: String, stated: &Stated) -> (Value,
 }
 
 fn hash_of(dir: &Path) -> Value {
-    let files: Vec<(String, String)> = model_files(dir).iter().map(|f| (rel_path(dir, f), sha256::file_hex(f).unwrap())).collect();
+    let files: Vec<(String, String)> = model_files(dir).unwrap().iter().map(|f| (rel_path(dir, f), sha256::file_hex(f).unwrap())).collect();
     json!(weights_hash_of(&files).unwrap())
 }
 
@@ -50,7 +52,7 @@ fn a_run_on_a_server_darkmux_started_has_the_facts_of_the_folder_it_served() {
     assert_eq!((&run["stack"]["weightsHash"], &run["stack"]["engineBackend"]), (&hash_of(&dir), &Value::Null));
     assert_eq!(run[READ_AT_SUBMIT], json!(["weightsHash"]), "the run recorded the rest");
     assert!(!run.to_string().contains(b.root.path().to_str().unwrap()), "{run}");
-    assert!(!run.to_string().contains("modified_ms") && !run.to_string().contains("\"files\""), "{run}");
+    assert!(!run.to_string().contains("modified_ns") && !run.to_string().contains("inode") && !run.to_string().contains("\"files\""), "{run}");
     assert!(!notes.contains(dir.to_str().unwrap()), "{notes}");
 }
 
@@ -62,6 +64,8 @@ fn files_changed_since_the_run_started_are_not_its_weights() {
     std::fs::write(dir.join("model.safetensors"), "other weights").unwrap();
     let (got, notes) = submit(&b, &b.machine(Some(b.provenance())), run.clone(), &Stated::default());
     assert_eq!(facts(&got), json!(["Tensorfold", VERSION, "4bit", false]));
+    let (_, said) = b.gather(&b.machine(None), std::slice::from_ref(&run), &Stated::default()).unwrap();
+    assert_eq!(said, Vec::<String>::new(), "and no minute is spent to hash them");
     assert_eq!(got[READ_AT_SUBMIT], json!([]));
     assert!(notes.contains("not the ones the run was served from") && notes.contains("--weights-dir"), "{notes}");
 
@@ -72,6 +76,24 @@ fn files_changed_since_the_run_started_are_not_its_weights() {
     std::fs::write(copy.join("model.safetensors"), "tf").unwrap();
     let (got, _) = submit(&b, &b.machine(None), run, &Stated { weights_dir: Some(copy), ..Default::default() });
     assert_eq!((got["stack"]["weightsHash"].is_string(), &got[STATED]), (true, &json!(["weightsHash"])));
+}
+
+/// Today's profile lists both names, and the run itself says which engine served it. Why: #3397.
+#[test]
+fn a_run_that_recorded_its_engine_is_not_refused_for_what_todays_profile_lists() {
+    let b = bench();
+    let mut both = b.machine(Some(b.provenance()));
+    both.registry = registry_of(json!({ "id": "m1", "n_ctx": 1 }));
+    let peers = serde_json::from_value(json!({ "id": "darkmux:m1", "endpoint": "studio" })).unwrap();
+    both.registry.as_mut().unwrap().profiles.get_mut("p").unwrap().models.push(peers);
+    let on = |run: &str, flag| b.gather(&both, &[run.to_string()], &Stated { hardware: flag, ..Default::default() }).map_err(|e| e.to_string());
+    let old = b.run("old", "darkmux:m1", json!({}));
+    assert!(on(&old, None).err().unwrap().contains("more than one model"));
+    let recorded = b.run("lms", "darkmux:m1", json!({ "ran_with": { "engine": "lmstudio" } }));
+    let (built, _) = on(&recorded, None).unwrap();
+    assert_eq!(built.bundle["runs"][0]["stack"]["engine"], "LM Studio");
+    assert!(!built.notes.join("\n").contains("as of today's profile"), "{:?}", built.notes);
+    assert!(on(&recorded, Some(darkmux_types::Hardware::Unknown)).err().unwrap().contains("contradicts"));
 }
 
 /// Why: #1257.
@@ -91,6 +113,54 @@ fn todays_folder_is_read_only_for_a_run_that_recorded_no_server() {
     let engine_only = json!({ "engine": "tensorfold" });
     assert_eq!(facts(&on("engine-only", "tf", engine_only.clone())), json!(["Tensorfold", null, "4bit", true]));
     assert_eq!(facts(&on("moved", "fl", engine_only)), json!(["Tensorfold", null, null, false]), "another engine serves it today");
+}
+
+/// A hash takes a minute, and the files can change under it. Why: #1257.
+#[test]
+fn files_changed_while_they_are_hashed_have_no_hash() {
+    let b = bench();
+    let dir = folder(&b, "tf", FOUR_BIT);
+    let run = b.run("r", "darkmux:m1", recorded(&dir, Some("4bit")));
+    let mut touched = false;
+    let mut on_hashing = |said: &str| {
+        touched |= said.starts_with("Hashing");
+        std::fs::write(dir.join("model.safetensors"), "tf").unwrap();
+    };
+    let built = gather_on(&b.machine(None), &[run], &Stated::default(), &b.flows, &mut on_hashing).unwrap();
+    assert!(touched);
+    assert_eq!(facts(&built.bundle["runs"][0]), json!(["Tensorfold", VERSION, "4bit", false]));
+}
+
+/// One run's weights never cost the others their submit. Why: #1257.
+#[test]
+fn weights_that_are_listed_but_cannot_be_read_are_null_with_a_note() {
+    let b = bench();
+    let gone = b.root.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    std::os::unix::fs::symlink("no-such-blob", gone.join("model.safetensors")).unwrap();
+    let listed = darkmux_profiles::engine::ModelProvenance { weights_path: Some(gone.clone()), ..b.provenance() };
+    let on_lmstudio = b.run("lms", "darkmux:m1", json!({}));
+    let (run, notes) = submit(&b, &b.machine(Some(listed)), on_lmstudio.clone(), &Stated::default());
+    assert_eq!((&run["stack"]["engine"], &run["stack"]["weightsHash"]), (&json!("LM Studio"), &Value::Null));
+    assert!(notes.contains("the weights could not be read") && notes.contains("--weights-dir"), "{notes}");
+    let typed = Stated { weights_dir: Some(gone), ..Default::default() };
+    let e = b.gather(&b.machine(None), &[on_lmstudio], &typed).unwrap_err().to_string();
+    assert!(e.contains("no weights found"), "a folder the submitter typed is theirs to correct: {e}");
+}
+
+#[test]
+fn todays_folder_is_where_each_engine_keeps_the_model() {
+    let b = bench();
+    let data = b.root.path().join("rec");
+    let pulled = data.join("models/flint");
+    std::fs::create_dir_all(&pulled).unwrap();
+    std::fs::write(pulled.join("flint-int4.json"), "{}").unwrap();
+    let rec = Rec::at("rec", Some(data));
+    let model = b.weights.to_str().unwrap();
+    assert_eq!(started::folder_today(&rec, Tensorfold, model), Some(b.weights.clone()));
+    assert_eq!(started::folder_today(&rec, Flint, "flint-int4"), Some(pulled));
+    assert_eq!(started::folder_today(&rec, Flint, "flint-int8"), None);
+    assert_eq!(started::folder_today(&rec, Lmstudio, model), None);
 }
 
 /// LM Studio's word for the quantization holds only for the same folder. Why: #1257.

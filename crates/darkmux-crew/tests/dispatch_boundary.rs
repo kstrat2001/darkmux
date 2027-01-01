@@ -2143,6 +2143,7 @@ fn engine_server_stand_in(endpoint: &str) -> ServerStandIn {
         started_at_ms: 0,
         engine_version: "tensorfold-native 1.2.4".into(),
         model_dir: None,
+        model_files: None,
     };
     darkmux_types::engine_record::write_in(&darkmux_types::engine_record::dir(), &rec).unwrap();
     ServerStandIn(child)

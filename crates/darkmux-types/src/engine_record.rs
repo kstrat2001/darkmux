@@ -36,6 +36,24 @@ pub struct EngineRecord {
     /// The folder it reads its model from, when darkmux knows it. Why: #1257.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_dir: Option<PathBuf>,
+    /// That folder's model files as the server loaded them: listed before the start and the same once it answered.
+    /// Absent when they were not, or from an older darkmux. Why: #1257.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_files: Option<Vec<ModelFile>>,
+}
+
+/// Which file it is, not only what it is called: a link moved to another file of the same size and age, or a file
+/// written over with its old time put back, is another one. A field an older record lacks matches nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelFile {
+    pub name: String,
+    pub bytes: u64,
+    pub device: u64,
+    pub inode: u64,
+    pub modified_ns: u64,
+    /// The inode's own change time, which no program can set.
+    pub changed_ns: u64,
 }
 
 /// What a record says about its server now.
@@ -278,6 +296,7 @@ mod tests {
             started_at_ms: 1,
             engine_version: "tensorfold-native 1.2.4".into(),
             model_dir: None,
+            model_files: None,
         }
     }
 

@@ -15782,6 +15782,7 @@ impl StandInServer {
             started_at_ms: 1_000,
             engine_version: "tensorfold-native 1.2.4".into(),
             model_dir: None,
+            model_files: None,
         };
         darkmux_types::engine_record::write_in(&home.join("run").join("engines"), &rec).unwrap();
     }

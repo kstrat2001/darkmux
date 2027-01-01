@@ -355,11 +355,11 @@ fn weights_are_the_model_files_under_the_folder() {
     for f in ["config.json", "sub/model.safetensors", ".hidden.safetensors", "verified.json"] {
         std::fs::write(d.join(f), f).unwrap();
     }
-    let mut rel: Vec<String> = model_files(d).iter().map(|f| rel_path(d, f)).collect();
+    let mut rel: Vec<String> = model_files(d).unwrap().iter().map(|f| rel_path(d, f)).collect();
     rel.sort();
     assert_eq!(rel, vec!["config.json", "sub/model.safetensors"]);
     let one = d.join("config.json");
-    assert_eq!(rel_path(&one, &model_files(&one)[0]), "config.json", "one file is named by itself");
+    assert_eq!(rel_path(&one, &model_files(&one).unwrap()[0]), "config.json", "one file is named by itself");
 }
 
 #[test]
@@ -848,7 +848,7 @@ fn a_fixture_checkout_that_cannot_say_what_ran_is_refused() {
 
 #[test]
 fn no_weights_where_there_is_no_folder() {
-    assert!(model_files(Path::new("/no/such/weights")).is_empty());
+    assert_eq!(model_files(Path::new("/no/such/weights")), None);
 }
 
 #[test]
@@ -1197,9 +1197,9 @@ fn hardware_precedence_is_the_snapshots_facts_then_flag_then_its_declaration() {
 
     // A run from before the snapshot says it only by the name it dispatched; today's profile answers for the rest.
     let named = served_by("r1", "darkmux:flint", None, &[], None).unwrap();
-    assert_eq!((named.lmstudio, named.as_of_now), (true, false));
-    let named = served_by("r1", "darkmux:flint", None, &[profile_model(json!({"id": "flint", "n_ctx": 1}))], Some(Unknown));
-    assert!(named.unwrap_err().contains("LM Studio"), "its name is a fact, whatever the profile lists");
+    assert_eq!((named.lmstudio, named.as_of_now), (true, true));
+    let elsewhere = served_by("r1", "darkmux:flint", None, &[profile_model(json!({"id": "flint", "n_ctx": 1}))], Some(Unknown)).unwrap();
+    assert_eq!((elsewhere.hardware, elsewhere.lmstudio), (Unknown, false), "another Mac's darkmux names its models the same way");
     let now = |ep: Value, flag| served_by("r1", "flint", None, &[profile_model(ep)], flag);
     let claude = now(json!({"id": "flint", "endpoint": "claude"}), None).unwrap();
     assert_eq!((claude.hardware, claude.provider.as_deref(), claude.as_of_now), (Unknown, Some("Anthropic API"), true));
@@ -1544,10 +1544,21 @@ fn another_machines_model_named_as_darkmux_names_its_own_is_not_this_machines() 
     let other = json!({"id": "Acme/brain-4bit", "endpoint": "studio"});
     for (model, why) in [(own, "its own"), (loaded_as, "its own, by the name it loads under"), (other, "another name")] {
         let by = served_by("r1", wire, None, &today(model), None).unwrap();
-        assert_eq!((by.hardware, by.lmstudio, by.as_of_now), (SubmittingMachine, true, false), "{why}");
+        assert_eq!((by.hardware, by.lmstudio, by.as_of_now), (SubmittingMachine, true, true), "{why}");
     }
 
     let b = bench();
+    let old = b.run("old", "darkmux:m1", json!({}));
+    let on = |run: &str, machine: &Machine, flag| {
+        let (built, _) = b.gather(machine, &[run.to_string()], &Stated { hardware: flag, ..Default::default() }).map_err(|e| e.to_string())?;
+        Ok::<_, String>((built.bundle["runs"][0]["stack"].clone(), built.notes.join("\n")))
+    };
+    let (stack, notes) = on(&old, &b.machine(Some(b.provenance())), None).unwrap();
+    assert_eq!(stack["engine"], "LM Studio");
+    assert!(notes.contains("which machine served it is as of today's profile"), "{notes}");
+    let (stack, _) = on(&old, &b.machine(Some(b.provenance())), Some(Unknown)).unwrap();
+    assert_eq!((&stack["hardware"], &stack["engine"]), (&json!("unknown"), &Value::Null));
+
     let recorded = b.run("peer", "darkmux:m1", json!({"model_hardware": [
         {"model": "darkmux:m1", "from": "endpoint", "hardware": "unknown", "endpoint": "studio"}]}));
     let (built, _) = b.gather(&b.machine(Some(b.provenance())), &[recorded], &Stated::default()).unwrap();

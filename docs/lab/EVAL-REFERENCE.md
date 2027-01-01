@@ -350,7 +350,8 @@ config or machine:
 - `ran_with.compaction`, `ran_with.engine` (the engine, when darkmux manages it) and `ran_with.engine_args` (a
   server darkmux started itself);
 - `ran_with.served` (a server darkmux started itself): the engine's version, the model's quantization, and the folder
-  the server reads the model from with each file's name, size and modification time. It holds a path, so the folder
+  the server reads the model from with each file's name, size, inode and times. The folder is there only when its files
+  are the ones listed before the server started and again once it answered. It holds a path, so the folder
   stays on this machine;
 - `ran_with.system_sha256` and `ran_with.role`: hashes of the whole system prompt and of the role's files;
 - `hardware`: chip, RAM, cores and the Mac's model, and no id of the machine;
@@ -455,8 +456,11 @@ null for either when there is none to name. Only a call to a role with no tools 
 `reasoning_effort`; the sandboxed runtime never does.
 
 The bundle never carries the endpoint's URL or host. A model name that reads as one (`studio.local/model`,
-`host.example:8080`, `localhost`, an IPv4 address, a URL), or as an `sk-` key, is sent as null, and `lab submit`
-says so. A name such as `qwen3:14` or `acme/sk-7b` is not one.
+`host.example:8080`, `acme-mac:8080/model`, `user@host`, `localhost`, an IP address, a URL), or that holds a key
+(`sk-`, `hf_`, `ghp_`, `AKIA` and the like, a JWT), is sent as null, and `lab submit` says so. A name such as `qwen3:14`,
+`acme/sk-7b` or `org.name/model` is not one. An undotted `acme-mac:8080` cannot be told from a model's tag, so it is sent.
+The patterns are `names_a_machine_or_key` in `crates/darkmux-lab/src/lab/submit/mod.rs`, and `model_names.json` beside it
+lists names of both kinds.
 
 ### What each run ran with: format 10
 
@@ -488,7 +492,7 @@ of its id) and outcome, at most 200, so the site can leave out the ones it has. 
 | The run | Where the facts come from |
 |---|---|
 | On LM Studio | LM Studio's listing, read at the submit: version, quantization and the folder to hash. A version installed after the run, and a folder changed after it, are null. |
-| On Tensorfold or Flint | What the run recorded (`ran_with.served`). The weights hash is taken at the submit, from the recorded folder, when its files still have the recorded names, sizes and modification times; otherwise it is null. |
+| On Tensorfold or Flint | What the run recorded (`ran_with.served`). The weights hash is taken at the submit, from the recorded folder, when its files are still the recorded ones, down to the inode and the time it last changed; otherwise it is null. A server an older darkmux started gives only its version, until it is started again. |
 | On Tensorfold or Flint, from a darkmux that recorded no engine | The engine and the model folder today's profile names, if no file in it is newer than the run. The version is null. With no such folder, the quantization and the weights are null. |
 | On an endpoint the run names that today's profiles don't have, or that is not a managed engine now | Nothing but what you type. |
 | On a `url` endpoint | Nothing but what you type: darkmux does not know its folder. |

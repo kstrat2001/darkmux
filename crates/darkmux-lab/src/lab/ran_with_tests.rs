@@ -31,7 +31,7 @@ fn recorded() -> DispatchRecord {
             quant: Some("4bit".into()),
             folder: Some(ModelFolder {
                 path: "/models/m".into(),
-                files: vec![ModelFile { name: "model.safetensors".into(), bytes: 7, modified_ms: 9 }],
+                files: vec![ModelFile { name: "model.safetensors".into(), bytes: 7, device: 1, inode: 2, modified_ns: 9, changed_ns: 9 }],
             }),
         }),
         ..Default::default()
@@ -61,7 +61,7 @@ fn a_manifest_says_what_the_dispatch_ran_with() {
             "engine": "tensorfold",
             "engine_args": ["--flash-attn"],
             "served": { "engine_version": "tensorfold-native 1.2.5", "quant": "4bit",
-                "folder": { "path": "/models/m", "files": [{ "name": "model.safetensors", "bytes": 7, "modified_ms": 9 }] } },
+                "folder": { "path": "/models/m", "files": [{ "name": "model.safetensors", "bytes": 7, "device": 1, "inode": 2, "modified_ns": 9, "changed_ns": 9 }] } },
         })
     );
     let back: RanWith = serde_json::from_value(got).unwrap();

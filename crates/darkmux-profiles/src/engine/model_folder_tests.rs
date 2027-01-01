@@ -78,13 +78,18 @@ fn a_quantization_is_spelled_as_lm_studio_spells_it() {
     assert_eq!(quant_in(Path::new("/no/such/folder")), None);
 }
 
-fn served(dir: Option<&Path>, started_at_ms: u64) -> ServedModel {
+/// A server that loaded `dir` as it is now.
+fn server(dir: Option<&Path>) -> EngineRecord {
     let record: EngineRecord = serde_json::from_value(serde_json::json!({
         "schema": 1, "endpoint": "tf", "engine": "tensorfold", "model": "m", "n_ctx": 1, "port": 1, "pid": 1, "start_stamp": 1,
-        "owner_pid": 1, "argv": [], "log": "l", "started_at_ms": started_at_ms, "engine_version": "tensorfold-native 1.2.5",
+        "owner_pid": 1, "argv": [], "log": "l", "started_at_ms": 1, "engine_version": "tensorfold-native 1.2.5",
     }))
     .expect("a record from before `model_dir` still reads");
-    ServedModel::of(&EngineRecord { model_dir: dir.map(Path::to_path_buf), ..record })
+    EngineRecord { model_dir: dir.map(Path::to_path_buf), model_files: dir.and_then(list), ..record }
+}
+
+fn only_the_version() -> ServedModel {
+    ServedModel { engine_version: Some("tensorfold-native 1.2.5".into()), ..Default::default() }
 }
 
 /// Why: #1257.
@@ -95,11 +100,16 @@ fn a_server_says_its_version_its_models_quantization_and_which_files_it_read() {
     write(&model.join("config.json"), r#"{"quantization": {"bits": 4}}"#);
     write(&model.join("model.safetensors"), "tensors");
     write(&model.join("verified.json"), "the engine's own");
-    let got = served(Some(&model), u64::MAX);
+    let got = ServedModel::of(&server(Some(&model)));
     assert_eq!((got.engine_version.as_deref(), got.quant.as_deref()), (Some("tensorfold-native 1.2.5"), Some("4bit")));
     let folder = got.folder.unwrap();
     assert_eq!(folder.files.iter().map(|f| (f.name.as_str(), f.bytes)).collect::<Vec<_>>(), [("config.json", 29), ("model.safetensors", 7)]);
-    assert!(folder.is_unchanged());
+
+    let meta = std::fs::metadata(model.join("config.json")).unwrap();
+    let config = folder.files[0].clone();
+    assert_eq!((config.device, config.inode), (meta.dev(), meta.ino()), "which file it is");
+    assert_eq!(told_apart(ModelFile { inode: 0, ..config.clone() }), None);
+    assert_eq!(told_apart(config.clone()), Some(config));
 
     let copy = dir.path().join("copy");
     write(&copy.join("config.json"), r#"{"quantization": {"bits": 4}}"#);
@@ -107,23 +117,131 @@ fn a_server_says_its_version_its_models_quantization_and_which_files_it_read() {
     assert!(folder.could_be(&copy) && !folder.could_be(dir.path()));
     write(&copy.join("model.safetensors"), "other tensors");
     assert!(!folder.could_be(&copy));
-
-    let file = std::fs::File::options().append(true).open(model.join("model.safetensors")).unwrap();
-    file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(5)).unwrap();
-    assert!(!folder.is_unchanged(), "a file written again with the same size");
     std::fs::remove_dir_all(&model).unwrap();
     assert!(!folder.is_unchanged());
 }
 
+/// Same names, sizes and times each time, as `rsync -a` leaves them. Why: #1257.
 #[test]
-fn nothing_is_said_of_a_folder_that_is_unknown_empty_or_changed_since_the_server_started() {
+fn files_that_only_look_like_the_loaded_ones_are_not_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = UNIX_EPOCH + std::time::Duration::from_secs(5);
+    let put = |path: &Path, text: &str| {
+        write(path, text);
+        std::fs::File::options().append(true).open(path).unwrap().set_modified(old).unwrap();
+    };
+    let link = |to: &Path, at: &Path| {
+        let _ = std::fs::remove_file(at);
+        std::os::unix::fs::symlink(to, at).unwrap();
+    };
+    let build = |name: &str, tensors: &str| {
+        let model = dir.path().join(name);
+        put(&model.join("config.json"), "{}");
+        put(&model.join("model.safetensors"), tensors);
+        model
+    };
+    let (a, b) = (build("a", "tensors"), build("b", "TENSORS"));
+    let at = dir.path().join("current");
+    let held = |record: &EngineRecord| ServedModel::of(record) != only_the_version();
+
+    link(&a, &at);
+    let loaded = server(Some(&at));
+    assert!(held(&loaded));
+    link(&b, &at);
+    assert!(!held(&loaded), "the folder's link moved to another build");
+    link(&a, &at);
+    assert!(held(&loaded), "and back to the same files");
+
+    let replaced = build("replaced", "tensors");
+    let loaded = server(Some(&replaced));
+    std::fs::rename(b.join("model.safetensors"), replaced.join("model.safetensors")).unwrap();
+    assert!(!held(&loaded), "another file under the same name");
+
+    let written = build("written", "tensors");
+    let loaded = server(Some(&written));
+    put(&written.join("model.safetensors"), "TENSORS");
+    assert!(!held(&loaded), "the same file, written over and its time put back");
+
+    let (one, two) = (dir.path().join("blobs/one"), dir.path().join("blobs/two"));
+    put(&one, "tensors");
+    put(&two, "TENSORS");
+    let snapshot = build("snapshot", "tensors");
+    link(&one, &snapshot.join("model.safetensors"));
+    let loaded = server(Some(&snapshot));
+    link(&two, &snapshot.join("model.safetensors"));
+    assert!(!held(&loaded), "a snapshot's link to another blob");
+}
+
+#[test]
+fn nothing_is_said_of_a_folder_that_is_unknown_empty_or_was_not_listed() {
     let dir = tempfile::tempdir().unwrap();
     write(&dir.path().join("README.md"), "no model");
-    let unknown = ServedModel { engine_version: Some("tensorfold-native 1.2.5".into()), ..Default::default() };
-    assert_eq!(served(None, u64::MAX), unknown);
-    assert_eq!(served(Some(dir.path()), u64::MAX), unknown);
+    assert_eq!(ServedModel::of(&server(None)), only_the_version());
+    assert_eq!(ServedModel::of(&server(Some(dir.path()))), only_the_version());
     write(&dir.path().join("config.json"), r#"{"quantization": {"bits": 4}}"#);
-    let written = mtime_ms(&dir.path().join("config.json")).unwrap();
-    assert!(served(Some(dir.path()), written).folder.is_some());
-    assert_eq!(served(Some(dir.path()), written - 1), unknown);
+    let listed = server(Some(dir.path()));
+    assert!(ServedModel::of(&listed).folder.is_some());
+    let older = EngineRecord { model_files: None, ..listed.clone() };
+    assert_eq!(ServedModel::of(&older), only_the_version(), "a server an older darkmux started");
+    let partial: Vec<ModelFile> = serde_json::from_str(r#"[{"name": "config.json", "bytes": 29}]"#).unwrap();
+    assert_eq!(ServedModel::of(&EngineRecord { model_files: Some(partial), ..listed }), only_the_version());
+}
+
+fn names(dir: &Path) -> Option<Vec<String>> {
+    Some(model_files(dir)?.iter().map(|f| rel_path(dir, f)).collect())
+}
+
+/// Two links back into the folder doubled the walk at each level. Why: #1257.
+#[test]
+fn a_walk_ends_whatever_the_folder_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model");
+    write(&model.join("sub/model.safetensors"), "t");
+    write(&model.join("config.json"), "{}");
+    for (to, at) in [(&model, "sub/back"), (&model, "again"), (&model.join("sub"), "a-sub"), (&dir.path().join("nowhere"), "gone")] {
+        std::os::unix::fs::symlink(to, model.join(at)).unwrap();
+    }
+    assert_eq!(names(&model).unwrap(), ["a-sub/model.safetensors", "config.json"], "each real folder once, always by the same name");
+
+    let pipe = |at: &Path| assert!(std::process::Command::new("mkfifo").arg(at).status().unwrap().success());
+    std::os::unix::fs::symlink("nowhere", model.join("more.safetensors")).unwrap();
+    assert_eq!(names(&model), None, "a model file that cannot be read");
+    std::fs::remove_file(model.join("more.safetensors")).unwrap();
+    std::fs::remove_file(model.join("config.json")).unwrap();
+    pipe(&model.join("config.json"));
+    assert_eq!((names(&model), quant_in(&model)), (None, None), "a pipe never ends");
+    let hub = hub(dir.path());
+    let main = hub.join("models--mlx-community--Qwen-4bit/refs/main");
+    std::fs::remove_file(&main).unwrap();
+    pipe(&main);
+    assert_eq!(huggingface_folder("mlx-community/Qwen-4bit", Some(&hub)), None);
+
+    let deep = |levels: usize| {
+        let root = dir.path().join(format!("deep{levels}"));
+        write(&root.join("d/".repeat(levels)).join("model.safetensors"), "t");
+        names(&root).is_some()
+    };
+    assert_eq!((deep(MAX_DEPTH), deep(MAX_DEPTH + 1)), (true, false));
+}
+
+#[test]
+fn a_folder_of_very_many_files_or_a_huge_config_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..MAX_ENTRIES / 2 {
+        std::fs::write(dir.path().join(format!("{i}.txt")), "").unwrap();
+    }
+    let sub = dir.path().join("sub");
+    write(&sub.join("config.json"), "{}");
+    for i in 0..MAX_ENTRIES / 2 - 2 {
+        std::fs::write(sub.join(format!("{i}.txt")), "").unwrap();
+    }
+    assert_eq!(names(dir.path()).unwrap(), ["sub/config.json"]);
+    std::fs::write(sub.join("one-more.txt"), "").unwrap();
+    assert_eq!(names(dir.path()), None);
+
+    let config = std::fs::File::create(sub.join("config.json")).unwrap();
+    config.set_len((16 << 20) + 1).unwrap();
+    assert_eq!(read_text(&sub.join("config.json")), None);
+    config.set_len(1).unwrap();
+    assert!(read_text(&sub.join("config.json")).is_some());
 }
