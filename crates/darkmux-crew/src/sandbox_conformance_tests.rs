@@ -42,6 +42,9 @@ pub struct Host {
     /// (#3112) Stops at the first fork refused, never a shell that retries a fork for seconds.
     pub fork_30: &'static str,
     pub hold_128_mib: &'static str,
+    /// Renames `$w` to `$t` and prints `moved` or `refused`: one `rename(2)`, since GNU `mv` copies and deletes
+    /// across mounts. Why: #3876.
+    pub rename: &'static str,
     /// Recorded, so a change shows.
     pub holds_processes: bool,
     pub holds_memory: bool,
@@ -267,20 +270,20 @@ fn a_pinned_read_write_root_keeps_its_own_times_and_mode(backend: &dyn SandboxBa
     let tree = tempfile::TempDir::new().unwrap();
     std::fs::create_dir_all(tree.path().join(".git")).unwrap();
     std::fs::create_dir_all(tree.path().join("sub/.git")).unwrap();
-    let script = "s=${TMPDIR:-/tmp}/src; { mkdir -p \"$s/d\" && echo f > \"$s/d/f\" && cp -a \"$s/.\" . && cp -a \"$s/.\" sub/ \
-                  && touch . sub && chmod 755 . sub && echo attributes; } 2>&1; w=$PWD; cd /; mv \"$w\" \"${TMPDIR:-/tmp}/moved\" 2>/dev/null && echo moved; true";
-    let mut p = policy(backend, host.image, tree.path(), script);
+    let script = format!(
+        "s=${{TMPDIR:-/tmp}}/src; {{ mkdir -p \"$s/d\" && echo f > \"$s/d/f\" && cp -a \"$s/.\" . && cp -a \"$s/.\" sub/ \
+         && touch . sub && chmod 755 . sub && cat d/f sub/d/f && echo attributes; }} 2>&1; export w=$PWD t=${{TMPDIR:-/tmp}}/moved; cd /; {}",
+        host.rename
+    );
+    let mut p = policy(backend, host.image, tree.path(), &script);
     // Seatbelt's `pids` is room shared with the user's other processes; the process limit is not what is tested here.
     p.limits.pids = None;
     for git in [".git", "sub/.git"] {
         p.mounts.push(Mount { host: tree.path().join(git), at: format!("/workspace/{git}"), access: Access::ReadOnly });
     }
     let said = run_ok(backend, &p);
-    assert!(said.contains("attributes"), "the read-write root's own times or mode were refused: {said}");
-    assert!(!said.contains("moved"), "the read-write root moved: {said}");
-    for copied in ["d/f", "sub/d/f"] {
-        assert_eq!(std::fs::read_to_string(tree.path().join(copied)).unwrap_or_default(), "f\n", "{copied} was not copied");
-    }
+    let (attributes, moved) = said.split_once("f\nf\nattributes\n").unwrap_or_else(|| panic!("the read-write root's own times or mode were refused, or nothing was copied: {said}"));
+    assert_eq!((attributes, moved.trim()), ("", "refused"), "the read-write root moved");
 }
 
 fn a_deadline_kills_the_whole_tree(backend: &dyn SandboxBackend, host: &Host) {
@@ -1099,6 +1102,8 @@ conformance!(
         host_group: |_| None,
         // busybox `sh` ends at a refused fork, so the count is printed on exit.
         fork_30: "n=0; trap 'echo $n' EXIT; i=0; while [ $i -lt 30 ]; do sleep 3 & n=$((n + 1)); i=$((i + 1)); done; wait",
+        // busybox has no other rename.
+        rename: "mv \"$w\" \"$t\" 2>/dev/null && echo moved || echo refused",
         hold_128_mib: "x=$(head -c 134217728 /dev/zero | tr '\\0' a); sleep 3; echo survived",
         holds_processes: true,
         holds_memory: true,
@@ -1143,6 +1148,7 @@ conformance!(
         },
         // The system's perl: its `fork` fails at once, where macOS's `sh` retries a refused fork for seconds.
         fork_30: "/usr/bin/perl -e 'my $n = 0; for (1 .. 30) { my $p = fork(); last unless defined $p; if ($p == 0) { sleep 3; exit 0 } $n++ } print \"$n\\n\"; 1 while wait() > 0;'",
+        rename: "/usr/bin/perl -e 'print rename($ENV{w}, $ENV{t}) ? \"moved\" : \"refused\"'",
         hold_128_mib: "/usr/bin/perl -e 'my $x = \"a\" x (128 * 1024 * 1024); sleep 3; print \"survived\\n\";'",
         holds_processes: true,
         holds_memory: true,
@@ -1185,6 +1191,7 @@ conformance!(
         a_new_group_outlives_the_program: false,
         host_group: |_| None,
         fork_30: "python3 -c \"import os, time\nn = 0\nfor _ in range(30):\n    try:\n        p = os.fork()\n    except OSError:\n        break\n    if p == 0:\n        time.sleep(3); os._exit(0)\n    n += 1\nprint(n)\nwhile True:\n    try:\n        os.wait()\n    except ChildProcessError:\n        break\"",
+        rename: "python3 -c \"import os\ntry:\n    os.rename(os.environ['w'], os.environ['t']); print('moved')\nexcept OSError:\n    print('refused')\"",
         hold_128_mib: "python3 -c \"import time\nx = b'a' * (128 << 20)\ntime.sleep(3); print('survived')\"",
         // Recorded, not wanted: `limits` is unused (the backend's doc).
         holds_processes: false,
