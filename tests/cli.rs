@@ -3718,6 +3718,10 @@ struct EditorHost {
 
 impl EditorHost {
     fn start(configs: &[serde_json::Value], profiles: &str) -> Self {
+        Self::start_with(configs, profiles, &[])
+    }
+
+    fn start_with(configs: &[serde_json::Value], profiles: &str, env: &[(&str, &str)]) -> Self {
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("mission-configs");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3729,6 +3733,7 @@ impl EditorHost {
             .arg("acp")
             .env("DARKMUX_HOME", home.path())
             .env("DARKMUX_FLOWS_DIR", home.path().join("flows"))
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -5419,30 +5424,65 @@ fn a_run_that_fails_midway_lists_the_steps_of_the_phases_it_never_entered() {
     assert_eq!(launch.step("three", "c-step").0, "abandoned");
 }
 
+/// Short enough that a few seconds outlast twice of it, as 20 minutes do by default. Why: #3762.
+const QUIET: (&str, &str) = ("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "3");
+const PAST_THE_QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(9);
+
+fn read_as_quiet(home: &std::path::Path, flows: &std::path::Path, args: &[&str]) -> String {
+    let read = darkmux_cmd().args(args).env("DARKMUX_HOME", home).env("DARKMUX_FLOWS_DIR", flows).env(QUIET.0, QUIET.1).output();
+    String::from_utf8(read.unwrap().stdout).unwrap()
+}
+
+fn run_list_rows(home: &std::path::Path, flows: &std::path::Path, more: &[&str]) -> Vec<serde_json::Value> {
+    let listed = read_as_quiet(home, flows, &[&["run", "list", "--json", "--all"], more].concat());
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    listed["runs"].as_array().unwrap().clone()
+}
+
+/// A launch that is still at work is listed as running; killed, it ages to abandoned with no completion time.
+fn assert_running_until_killed(mut launch: AbortableLaunch) {
+    let rows = |l: &AbortableLaunch, more: &[&str]| run_list_rows(l.home.path(), l.flows.path(), more);
+    std::thread::sleep(PAST_THE_QUIET_WINDOW);
+    let listed = rows(&launch, &["--since", "5s"]);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["status"], "running", "{:?}", launch.handles_of("step.heartbeat"));
+    let board = read_as_quiet(launch.home.path(), launch.flows.path(), &["mission", "status"]);
+    assert!(board.contains("board is clean"), "{board}");
+    signal_to(&launch.child, libc::SIGKILL);
+    launch.child.wait().unwrap();
+    launch.wait_for("the dead launch to read abandoned", |l| rows(l, &[])[0]["status"] == "abandoned");
+    let row = rows(&launch, &[]).remove(0);
+    assert!(row.get("completed_ts").is_none_or(|t| t.is_null()), "{row}");
+}
+
 /// Why: #3762.
 #[test]
 fn a_shell_step_that_outlasts_the_quiet_window_keeps_its_mission_running_until_it_dies() {
-    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("a", &[], "sleep 30")] }]);
-    let quiet = ("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "3");
-    let mut launch = AbortableLaunch::start_with(phases, |command, _| {
-        command.env(quiet.0, quiet.1);
+    let phases = serde_json::json!([{ "id": "one", "tasks": [shell_task("z", &[], "true"), shell_task("a", &["z"], "sleep 60")] }]);
+    let launch = AbortableLaunch::start_with(phases, |command, _| {
+        command.env(QUIET.0, QUIET.1);
     });
-    let status = |launch: &AbortableLaunch| {
-        let out = darkmux_cmd()
-            .args(["run", "list", "--json", "--all"])
-            .env("DARKMUX_HOME", launch.home.path())
-            .env("DARKMUX_FLOWS_DIR", launch.flows.path())
-            .env(quiet.0, quiet.1)
-            .output()
-            .unwrap();
-        let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        listed["runs"].as_array().unwrap().iter().find(|r| r["id"] == launch.mission_id.as_str()).unwrap()["status"].clone()
-    };
-    std::thread::sleep(std::time::Duration::from_secs(9));
-    assert_eq!(status(&launch), "running", "{:?}", launch.handles_of("step.heartbeat"));
-    signal_to(&launch.child, libc::SIGKILL);
-    launch.child.wait().unwrap();
-    launch.wait_for("the dead launch to read abandoned", |l| status(l) == "abandoned");
+    launch.wait_for("the long step to start", |l| l.ran().len() == 2);
+    assert_running_until_killed(launch);
+}
+
+/// Why: #3762.
+#[test]
+fn a_mission_that_waits_for_sign_off_keeps_running_until_it_dies() {
+    let (launch, _terminal) = launch_at_the_sign_off_prompt_with(&[QUIET]);
+    assert_running_until_killed(launch);
+}
+
+/// Why: #3762.
+#[test]
+fn a_panel_run_that_waits_for_sign_off_keeps_running() {
+    let gated = serde_json::json!({ "id": "s", "kind": "procedural.shell", "gate": "operator", "config": { "command": "true" } });
+    let mut host = EditorHost::start_with(&[panel_config(gated)], "{\"profiles\":{}}", &[QUIET]);
+    host.prompt("/mission launch panel-wait");
+    host.next_where("the sign-off request", |l| l["method"] == "session/request_permission");
+    std::thread::sleep(PAST_THE_QUIET_WINDOW);
+    let rows = run_list_rows(host.home.path(), &host.home.path().join("flows"), &[]);
+    assert_eq!(rows.iter().map(|r| &r["status"]).collect::<Vec<_>>(), ["running"], "{rows:?}");
 }
 
 /// Why: #4039.

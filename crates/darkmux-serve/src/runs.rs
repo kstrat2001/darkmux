@@ -1093,11 +1093,12 @@ fn mission_to_run(
     let status_sessions = mission_status_sessions(&mission.id, &sessions);
     let sessions_bare: Vec<&SessionAgg> = status_sessions.iter().map(|s| s.as_ref()).collect();
     let status = mission_run_status(mission, &sessions_bare, now_ms);
-    // One seat's terminal is no ending of a mission that goes on. Why: #3762.
+    // One seat's terminal is no ending of a mission that goes on, or whose launch died. Why: #3762.
+    let ended = mission.finalized_ts.is_some() || !matches!(status, RunStatus::Running | RunStatus::Abandoned);
     let completed_ts = mission
         .finalized_ts
         .or_else(|| terminal_ts_str.as_deref().and_then(parse_flow_ts))
-        .filter(|_| status != RunStatus::Running);
+        .filter(|_| ended);
     let last_activity_ts = newest_activity(unambiguous_sessions.iter().map(|(_, s)| *s));
     let updated_ts = completed_ts.or(last_activity_ts).or(started_ts).unwrap_or(mission.created_ts);
     let (activity, activity_elapsed_ms) = activity_of(status, sessions_bare.iter().copied());

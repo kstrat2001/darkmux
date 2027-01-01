@@ -300,7 +300,8 @@ flow_actions! {
     StepQueueWait => Step, "step.queue.wait";
     /// The waiting step's work starts now; a step stopped before it starts writes none: #3195.
     StepQueueResume => Step, "step.queue.resume";
-    /// The step's command still runs: written while it is quiet, as a command writes no record of its own (#3762).
+    /// The step's command still runs, or its sign-off still waits for the operator: neither writes a record of its
+    /// own (#3762). Once a minute, so a hook rule gets it only by naming it in full.
     StepHeartbeat => Step, "step.heartbeat";
     StepComplete => Step, "step.complete";
     StepError => Step, "step.error";

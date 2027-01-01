@@ -384,7 +384,8 @@ pub fn run_step_graph(
     facts: &Facts,
     est: &(dyn FootprintEstimator + Sync),
     host_factory: &(dyn Fn() -> Box<dyn ModelHost> + Sync),
-    emit: &mut dyn FnMut(FlowRecord),
+    // `Send`: a sign-off holds this thread, so its heartbeats are written from another. Why: #3762.
+    emit: &mut (dyn FnMut(FlowRecord) + Send),
     persist: &mut dyn FnMut(&Step),
     // (#1684) The operator sign-off handler, resolved serially on this thread before a wave's jobs are
     // built, so a gated step holds its wave's siblings; `None` fails closed.
@@ -499,7 +500,7 @@ pub fn run_step_graph(
                 // (#1684) Stamped after `resolve_gate` returns, which can block for minutes.
                 let needs = needed_phases(&task_snapshot, tasks);
                 let decision = crate::step_stop::within_needing(run, &task_snapshot.phase_id, &needs, || {
-                    crate::gate::resolve_gate(&step_snapshot, &facts, gate.as_deref_mut())
+                    sign_off(run, &step_snapshot, &facts, gate.as_deref_mut(), &mut *emit)
                 });
                 match decision {
                     None | Some(crate::gate::GateDecision::Approved) => approved.push(id),
@@ -1251,6 +1252,29 @@ impl<'a> StepBeats<'a> {
             emit(step_lifecycle_record(self.run, step, darkmux_flow::FlowAction::StepHeartbeat));
         }
     }
+}
+
+/// The gate's answer, with heartbeats while a person is asked. They keep the run's own session live: the task's may
+/// not have opened yet, or have ended with an earlier step. Why: #3762.
+fn sign_off(
+    run: &RunId,
+    step: &Step,
+    facts: &BTreeMap<String, String>,
+    handler: Option<&mut crate::gate::GateHandler<'_>>,
+    emit: &mut (dyn FnMut(FlowRecord) + Send),
+) -> Option<crate::gate::GateDecision> {
+    step.gate.as_ref()?;
+    let every = beat_interval(darkmux_types::config_access::inactivity_timeout_seconds());
+    std::thread::scope(|asking| {
+        let (_answered, unanswered) = std::sync::mpsc::channel::<()>();
+        asking.spawn(move || {
+            while unanswered.recv_timeout(every) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let beat = step_lifecycle_record(run, step, darkmux_flow::FlowAction::StepHeartbeat);
+                emit(FlowRecord { session_id: Some(SessionId::run(run.clone()).wire()), ..beat });
+            }
+        });
+        crate::gate::resolve_gate(step, facts, handler)
+    })
 }
 
 /// A run reads quiet after twice the inactivity budget, so a beat comes well inside it; `0` never does.
@@ -2407,6 +2431,40 @@ mod tests {
         let pos = |needle: &str| log.iter().position(|e| e == needle).unwrap_or_else(|| panic!("{needle} in {log:?}"));
         assert!(pos("done:b-step") < pos("gate:a-step"), "ungated b must finish before the gate is asked: {log:?}");
         assert_eq!(steps["a-step"].status, NodeStatus::Complete, "the gated step still runs once approved");
+    }
+
+    /// Why: #3762.
+    #[test]
+    #[serial_test::serial]
+    fn a_step_that_waits_for_sign_off_beats_until_it_is_answered() {
+        darkmux_types::run_in_own_process!();
+        // SAFETY: this process runs this one test.
+        unsafe { std::env::set_var("DARKMUX_INACTIVITY_TIMEOUT_SECONDS", "1") };
+        let (task, mut step) = task_and_step("a", &[]);
+        step.gate = Some(crate::gate::GATE_KIND_OPERATOR.to_string());
+        let (tasks, mut steps) = graph(vec![(task, step)]);
+        let mut handler = |_: &Step, _: &BTreeMap<String, String>| {
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            crate::gate::GateDecision::Approved
+        };
+        let mut seen = Vec::new();
+        run_step_graph(
+            &crate::test_run(),
+            &mut steps,
+            &tasks,
+            &StepKindRegistry::with_builtins(),
+            &Facts::default(),
+            &FixedEstimator::default(),
+            &mock_host_factory,
+            &mut |r| seen.push((format!("{} {}", r.action, r.handle), r.session_id)),
+            &mut |_| {},
+            Some(&mut handler),
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!((seen[0].0.as_str(), seen[1].0.as_str()), ("step.heartbeat a-step", "step.start a-step"), "{seen:?}");
+        assert_eq!(seen[0].1, Some(SessionId::run(crate::test_run()).wire()));
     }
 
     #[test]
