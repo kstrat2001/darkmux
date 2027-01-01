@@ -34,7 +34,7 @@ def path_spellings(p):
     return out
 sys.path.insert(0, str(HERE))
 from lib_identity_scrub import scrub as _identity_scrub, FORBIDDEN  # noqa: E402
-from lib_demo_env import without_retired_env  # noqa: E402
+from lib_demo_env import add_binary_flag, demo_binary, without_retired_env  # noqa: E402
 
 MACHINE_ROUTES = {"/machine/specs": "specs", "/machine/resources": "resources",
                   "/machine/status": "status"}
@@ -334,7 +334,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8799)
     ap.add_argument("--dir", default=str(ROOT / "screenshots"))
+    add_binary_flag(ap)
     a = ap.parse_args()
+    darkmux, _ = demo_binary(a.darkmux, ROOT)
 
     out = pathlib.Path(a.dir)
     home, fx = out / "demo-home", out / "fixtures"
@@ -370,7 +372,7 @@ def main():
     })
     import atexit
     daemon = subprocess.Popen(
-        ["darkmux", "serve", "--port", str(inner_port)],
+        [darkmux, "serve", "--port", str(inner_port)],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     atexit.register(lambda: daemon.poll() is None and daemon.terminate())
