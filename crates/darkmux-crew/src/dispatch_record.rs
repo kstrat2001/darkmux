@@ -18,6 +18,34 @@ pub struct DispatchRecord {
     /// The flags of the server darkmux started for the model; `None` when it started none.
     pub engine_args: Option<Vec<String>>,
     pub killed_by: Option<KilledBy>,
+    /// Of the policy the sandbox was started with; `None` for a call with no sandbox. Why: #3312.
+    pub network: Option<NetworkReached>,
+}
+
+/// What the model's sandbox could reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkReached {
+    /// This machine, and through it the model's endpoint.
+    ModelEndpoint,
+    Open,
+}
+
+impl NetworkReached {
+    pub(crate) fn of(network: darkmux_sandbox::Network) -> Option<Self> {
+        match network {
+            darkmux_sandbox::Network::ThisHost => Some(Self::ModelEndpoint),
+            darkmux_sandbox::Network::Default => Some(Self::Open),
+            darkmux_sandbox::Network::None => None,
+        }
+    }
+
+    /// As a run's manifest and a bundle write it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::ModelEndpoint => "model-endpoint",
+            Self::Open => "open",
+        }
+    }
 }
 
 /// What a call's body asked for. A field is `None` when the body carried none.

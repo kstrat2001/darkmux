@@ -5935,6 +5935,7 @@ fn run_container(opts: &DispatchOpts, execution: &ExecutionId, mut run: Containe
             crate::dispatch::build_dispatch_record(darkmux_flow::Level::Error, &opts.role_id, &session, execution, Some(&model), phase_id.as_deref(), payload)
         }));
     })?;
+    run.recorded.network = launched.network;
     run.recorded.models = launched.windows.clone();
     run.recorded.compaction_trigger = effective_compaction_threshold(&launched.compaction);
     run.recorded.compaction = Some(launched.compaction.clone());
@@ -6187,6 +6188,7 @@ struct LaunchedContainer {
     inactivity_timeout_seconds_source: InactivityBudgetSource,
     /// (#3312) Dropped last: the runtime dials them until it ends.
     _endpoint_relays: crate::endpoint_relay::Relays,
+    network: Option<crate::dispatch_record::NetworkReached>,
 }
 
 /// Spawned async so the trajectory tailer runs alongside and emits records mid-dispatch (#231).
@@ -6243,7 +6245,7 @@ fn launch_container(
     let endpoint_relays = open_relays(&mut argv_config, opts.model_endpoint_only, run.image.kind)?;
     // (#2640) Wrapped at once: every path below that drops it un-waited
     // (an early `?`, a panic) still reaps the docker CLI.
-    let (spawned, sandbox) = spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?;
+    let (spawned, sandbox, network) = spawn_container(&argv_config, run_backend(&run.image), opts.max_turns_override)?;
     endpoint_relays.launched_by(spawned.id());
     let mut child = ReapedChild(Some(spawned));
 
@@ -6276,6 +6278,7 @@ fn launch_container(
         inactivity_timeout_seconds,
         inactivity_timeout_seconds_source,
         _endpoint_relays: endpoint_relays,
+        network,
     })
 }
 
@@ -6444,6 +6447,7 @@ fn container_run_config(
 
 /// (#3112) The backend's own `Command`, never flattened to argv: its env, process group and stdin are part of
 /// the sandbox. The returned handle is how this dispatch is stopped and probed.
+#[cfg(test)]
 fn container_command(
     config: &DockerRunConfig,
     backend: &dyn darkmux_sandbox::SandboxBackend,
@@ -6455,10 +6459,12 @@ fn spawn_container(
     argv_config: &DockerRunConfig,
     backend: &dyn darkmux_sandbox::SandboxBackend,
     max_turns_override: Option<u32>,
-) -> Result<(std::process::Child, darkmux_sandbox::SandboxHandle)> {
+) -> Result<(std::process::Child, darkmux_sandbox::SandboxHandle, Option<crate::dispatch_record::NetworkReached>)> {
     // (#907) Rejects malformed image refs; the `--` fence alone already stops flag interpretation.
     preflight_docker_config(argv_config)?;
-    let (mut cmd, sandbox) = container_command(argv_config, backend);
+    let policy = dispatch_policy_for(argv_config, backend);
+    let network = crate::dispatch_record::NetworkReached::of(policy.network);
+    let (mut cmd, sandbox) = backend.run(&policy);
 
     // TODO (#839): network hardening; the runtime must still reach host LMStudio via `host.docker.internal`.
 
@@ -6470,7 +6476,7 @@ fn spawn_container(
         cmd.stdin(Stdio::piped());
     }
 
-    cmd.spawn().map(|child| (child, sandbox)).context("spawning darkmux-runtime container")
+    cmd.spawn().map(|child| (child, sandbox, network)).context("spawning darkmux-runtime container")
 }
 
 /// Where the viewer draws the compaction trigger: the earlier of `threshold_tokens` and ratio x window,

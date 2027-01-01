@@ -311,7 +311,6 @@ fn recorded(
         runtimes: crate::lab::runtimes::supplied(&loaded.manifest.workload.runtimes, on_host),
         image_runtimes: crate::lab::runtimes::measured(loaded, ran_in_an_image(one_call, &kind)),
         default_runtimes: crate::lab::runtimes::undeclared_by_model(&loaded.manifest.workload.runtimes, &d.runtimes),
-        network: crate::providers::coding_task::network_reached(loaded, sandbox.filter(|_| !one_call)),
         ..prompt_isolation(loaded.manifest.workload.image.as_deref(), one_call, kind)
     };
     Recorded {
