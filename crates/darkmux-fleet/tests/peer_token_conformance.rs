@@ -9,7 +9,8 @@ const TOKEN_READ_ALLOWED: &[&str] = &[
     "crates/darkmux-serve/src/fleet_listener.rs",
     "crates/darkmux-fleet/src/peer.rs",
 ];
-const HEADER_SET_ALLOWED: &[&str] = &["crates/darkmux-fleet/src/peer.rs"];
+/// The model listing sends only the password of the URL it was given. Why: #3793.
+const HEADER_SET_ALLOWED: &[&str] = &["crates/darkmux-fleet/src/peer.rs", "crates/darkmux-profiles/src/engine/openai_compat.rs"];
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
