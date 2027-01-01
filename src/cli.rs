@@ -1663,6 +1663,7 @@ pub(crate) enum LabCmd {
         #[arg(long)]
         commit: Option<String>,
         /// The engine, when it is not LM Studio (LM Studio is then not read).
+        /// The bundle marks it, and each value below, as stated by you.
         #[arg(long)]
         engine: Option<String>,
         /// The engine's backend, with --engine.
@@ -1679,7 +1680,7 @@ pub(crate) enum LabCmd {
         #[arg(long = "weights-dir")]
         weights_dir: Option<String>,
         /// The darkmux version that ran the runs, for runs from before 5.4,
-        /// which did not record it.
+        /// which did not record it. Refused for a run that did.
         #[arg(long = "darkmux-version")]
         darkmux_version: Option<String>,
         /// Which machine served the runs, for a run on an endpoint darkmux's

@@ -12,9 +12,13 @@ pub(super) const RAN_WITH: &str = "ranWith";
 pub(super) const ENDING: &str = "ending";
 /// (#3776) The eval document that graded, which the site can hash itself.
 pub(super) const GRADER: &str = "graderSha256";
+/// (#3397) Every model the replies named: `stack.servedModel` can say one only.
+pub(super) const SERVED_MODELS: &str = "servedModels";
+/// The keys whose value the user typed.
+pub(super) const STATED: &str = "stated";
 pub(super) const MACHINE_ID: &str = "machineId";
 /// Every run carries each of them from format 10 on.
-const RUN_KEYS: [&str; 3] = [RAN_WITH, ENDING, GRADER];
+const RUN_KEYS: [&str; 5] = [RAN_WITH, ENDING, GRADER, SERVED_MODELS, STATED];
 const MAX_MODEL: usize = 200;
 const MAX_ARGS: usize = 64;
 const MAX_ARG: usize = 200;
@@ -176,7 +180,8 @@ fn engine_args_json(args: &[String], names: &[String], why: &mut Vec<String>) ->
 /// What only format 10 can say of a run: a machine nobody recorded is one of them.
 fn needs_ten(run: &Value) -> bool {
     let has = |v: &Value| !v.is_null();
-    has(&run[RAN_WITH]) || has(&run[ENDING]) || has(&run["stack"][MACHINE_ID]) || run["stack"]["chip"].is_null()
+    let several = run[SERVED_MODELS].as_array().is_some_and(|names| names.len() > 1);
+    several || has(&run[RAN_WITH]) || has(&run[ENDING]) || has(&run["stack"][MACHINE_ID]) || run["stack"]["chip"].is_null()
 }
 
 /// `Err` hands the runs back as they are: format 10.

@@ -201,19 +201,21 @@ pub fn snapshot_matches<'a>(snapshot: &'a [ModelHardware], dispatched: &str) -> 
 
 /// (#3397) `None` when the replies disagree. A compactor's calls never count: it is not the model being measured.
 pub fn served_model_in(trajectory: &str) -> Option<String> {
+    let mut names = served_models_in(trajectory).into_iter();
+    names.next().filter(|_| names.next().is_none())
+}
+
+/// Every model the run's replies named. Why: #3397.
+pub fn served_models_in(trajectory: &str) -> std::collections::BTreeSet<String> {
     use darkmux_trajectory::event::{parse_line, TrajectoryEvent};
-    let names: std::collections::BTreeSet<String> = trajectory
+    trajectory
         .lines()
         .filter_map(parse_line)
         .filter_map(|e| match e {
             TrajectoryEvent::ModelCompleted(c) => c.reported_model.filter(|m| !m.trim().is_empty()),
             _ => None,
         })
-        .collect();
-    match names.len() {
-        1 => names.into_iter().next(),
-        _ => None,
-    }
+        .collect()
 }
 
 pub fn model_hardware_of(profile: &darkmux_types::Profile) -> Vec<ModelHardware> {

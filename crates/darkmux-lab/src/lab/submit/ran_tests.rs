@@ -145,3 +145,70 @@ fn the_site_takes_the_new_keys_only_in_format_10_and_then_every_run_has_them() {
     assert!(refused(&|v| v["runs"][0]["stack"]["chip"] = Value::Null).is_empty(), "format 10 may say the machine is not known");
     assert!(refused(&|v| v["formatVersion"] = json!(11)).iter().any(|e| e.contains("reads versions 1 to 10")));
 }
+
+/// Why: #1257.
+#[test]
+fn what_the_user_typed_is_marked_and_what_the_run_recorded_cannot_be_typed() {
+    let b = bench();
+    let machine = b.machine(Some(b.provenance()));
+    let flint = |extra: Value| {
+        let mut m = json!({ "ran_with": with_tools() });
+        m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        m
+    };
+    let old = b.run("old", "darkmux:flint", flint(json!({ "darkmux": null, "hardware": null })));
+    let typed = Stated {
+        engine: Some("rec".into()),
+        engine_version: Some("0.9".into()),
+        quant: Some("q8".into()),
+        darkmux_version: Some("5.3.0".into()),
+        hardware: Some(darkmux_types::Hardware::SubmittingMachine),
+        ..Default::default()
+    };
+    let (built, _) = b.gather(&machine, &[old], &typed).unwrap();
+    assert_eq!(built.bundle["runs"][0]["stated"], json!(["darkmuxVersion", "machine", "engine", "engineVersion", "quant"]));
+    let marked = "marked as stated by you: darkmuxVersion, machine, engine, engineVersion, quant";
+    assert!(built.notes[0].contains(marked), "{}", built.notes[0]);
+
+    let new = b.run("new", "darkmux:flint", flint(json!({})));
+    let e = b.gather(&machine, std::slice::from_ref(&new), &typed).unwrap_err().to_string();
+    assert!(e.contains("these did: new (darkmux 5.4.0)"), "{e}");
+    let (built, _) = b.gather(&machine, &[new], &Stated::default()).unwrap();
+    assert_eq!(built.bundle["runs"][0]["stated"], json!([]));
+}
+
+/// Why: #3397.
+#[test]
+fn a_hardware_flag_that_decides_is_marked() {
+    let b = bench();
+    let run = b.run("r", "local-model", json!({ "ran_with": with_tools() }));
+    let typed = Stated { hardware: Some(darkmux_types::Hardware::Unknown), ..Default::default() };
+    let (built, _) = b.gather(&b.machine(None), &[run], &typed).unwrap();
+    assert_eq!(built.bundle["runs"][0]["stated"], json!(["hardware"]));
+}
+
+/// Why: #3397. A local run named it in its replies too, and no format below 7 could say so.
+#[test]
+fn the_model_that_answered_is_always_sent_and_two_are_flagged() {
+    let b = bench();
+    let machine = b.machine(Some(b.provenance()));
+    let answered_by = |name: &str, models: &[&str]| {
+        let run = b.run(name, "darkmux:m1", json!({}));
+        let mut lines = std::fs::read_to_string(std::path::Path::new(&run).join("trajectory.jsonl")).unwrap();
+        for m in models {
+            lines += &format!("{}\n", json!({"type": "model.completed", "seq": 1, "ts": b.start + 1, "finish_reason": "stop", "reported_model": m}));
+        }
+        std::fs::write(std::path::Path::new(&run).join("trajectory.jsonl"), lines).unwrap();
+        run
+    };
+    let one = answered_by("one", &["darkmux:m1", "darkmux:m1"]);
+    let (built, _) = b.gather(&machine, &[one], &Stated::default()).unwrap();
+    assert_eq!((&built.bundle["formatVersion"], &built.bundle["runs"][0]["stack"]["servedModel"]), (&json!(7), &json!("m1")));
+
+    let two = answered_by("two", &["darkmux:m1", "other"]);
+    let (built, _) = b.gather(&machine, &[two], &Stated::default()).unwrap();
+    let run = &built.bundle["runs"][0];
+    assert_eq!((&built.bundle["formatVersion"], &run["servedModels"]), (&json!(10), &json!(["m1", "other"])));
+    assert_eq!(run["stack"]["servedModel"], Value::Null, "one name for it would be a guess");
+    assert!(built.notes[0].contains("MORE THAN ONE MODEL answered this run: m1, other"), "{}", built.notes[0]);
+}

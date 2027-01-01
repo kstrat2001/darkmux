@@ -663,7 +663,7 @@ fn a_model_lm_studio_does_not_list_says_what_to_pass() {
 #[test]
 fn what_the_operator_states_stands_in_for_what_the_machine_cannot_say() {
     let b = bench();
-    let runs = vec![b.run("r1", "darkmux:flint", json!({}))];
+    let runs = vec![b.run("r1", "darkmux:flint", json!({"darkmux": null}))];
     let stated = Stated {
         engine: Some("rec".into()),
         engine_backend: Some("rec-metal".into()),
