@@ -257,7 +257,8 @@ const OURS: &str = r#"[ -f "$d/profile.sb" ]"#;
 const ALIVE: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && started=$(cat "$d/started" 2>/dev/null) && [ -n "$started" ] && { [ "utc:$(/usr/bin/env -i TZ=UTC0 /bin/ps -o lstart= -p "$pid" 2>/dev/null)" = "$started" ] || { case $started in utc:*) false ;; *) [ "$(/bin/ps -o lstart= -p "$pid" 2>/dev/null)" = "$started" ] ;; esac; }; }"#;
 
 /// Waits, at most 2.5 s, between the launcher's pid and start records, so no stop decides on the pid alone: #3645.
-pub(crate) const SETTLE: &str = r#"i=0; while [ -f "$d/pid" ] && [ ! -s "$d/started" ] && [ "$i" -lt 50 ]; do sleep 0.05; i=$((i + 1)); done"#;
+/// A launcher that is gone writes no second one: #3873.
+pub(crate) const SETTLE: &str = r#"i=0; while [ -f "$d/pid" ] && [ ! -s "$d/started" ] && [ "$i" -lt 50 ] && { pid=$(cat "$d/pid" 2>/dev/null); [ -z "$pid" ] || kill -0 "$pid" 2>/dev/null; }; do sleep 0.05; i=$((i + 1)); done"#;
 
 /// May still run: its pid lives and no comparable record says it is another process. Never removed or stopped: #3645.
 const UNDECIDED: &str = r#"pid=$(cat "$d/pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null && case $(cat "$d/started" 2>/dev/null) in utc:*) false ;; *) true ;; esac"#;
@@ -603,6 +604,7 @@ exit 0"#
 /// A sandbox darkmux neither stops nor removes, since its live pid may not be its own: #3645.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Undecided {
+    pub backend: BackendKind,
     pub name: String,
     pub dir: PathBuf,
     pub pid: Option<u32>,
@@ -613,8 +615,12 @@ impl Undecided {
     pub fn remedy(&self) -> String {
         let pid = self.pid.map_or_else(|| "its recorded pid".to_string(), |p| format!("pid {p}"));
         let look = self.pid.map_or_else(String::new, |p| format!(" (`ps -o pid,lstart,command -p {p}`)"));
+        let (sandbox, why) = match self.backend {
+            BackendKind::Landlock => ("Landlock", "may still run: its launcher recorded no start"),
+            _ => ("Seatbelt", "may still run a program an older darkmux started: its start record cannot be compared"),
+        };
         format!(
-            "Seatbelt sandbox `{}` may still run a program an older darkmux started: its start record cannot be compared, so darkmux cannot show {pid} is its launcher and will neither stop nor remove it. If no sandbox of it runs{look}, remove its record: rm -rf {}",
+            "{sandbox} sandbox `{}` {why}, so darkmux cannot show {pid} is its launcher and will neither stop nor remove it. If no sandbox of it runs{look}, remove its record: rm -rf {}",
             self.name,
             sh_quote(&self.dir.to_string_lossy())
         )
@@ -630,17 +636,21 @@ pub(crate) fn undecided_in(listing: &str) -> Vec<String> {
         .collect()
 }
 
-/// From one listing bounded at 10 s; none when the listing gives no answer.
-pub fn undecided_sandboxes() -> Vec<Undecided> {
+pub(crate) fn undecided_sandboxes() -> Vec<Undecided> {
     let root = canonical(&state_root());
     let list = SeatbeltBackend::script(&list_script(), &[root.to_string_lossy().into_owned()], &[("PATH".into(), DEFAULT_PATH.into())]);
+    undecided_from(BackendKind::Seatbelt, &root, list)
+}
+
+/// From one `list` of `root` bounded at 10 s; none when the listing gives no answer.
+pub(crate) fn undecided_from(backend: BackendKind, root: &Path, list: Command) -> Vec<Undecided> {
     let Some(out) = darkmux_platform::output_within(list, std::time::Duration::from_secs(10)) else { return Vec::new() };
     undecided_in(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
         .map(|name| {
             let dir = root.join(&name);
             let pid = std::fs::read_to_string(dir.join("pid")).ok().and_then(|p| p.trim().parse().ok());
-            Undecided { name, dir, pid }
+            Undecided { backend, name, dir, pid }
         })
         .collect()
 }
@@ -1310,7 +1320,7 @@ mod tests {
     fn an_undecided_sandbox_is_named_with_a_remedy_that_kills_nothing() {
         let listing = "N\tdarkmux-a\trunning\nL\tk=v\nN\tdarkmux-b\tundecided\nN\tdarkmux-c\texited\nN\tdarkmux-d\tundecided\n";
         assert_eq!(undecided_in(listing), ["darkmux-b", "darkmux-d"]);
-        let u = Undecided { name: "darkmux-b".into(), dir: PathBuf::from("/s/darkmux b"), pid: Some(4242) };
+        let u = Undecided { backend: BackendKind::Seatbelt, name: "darkmux-b".into(), dir: PathBuf::from("/s/darkmux b"), pid: Some(4242) };
         let remedy = u.remedy();
         assert!(remedy.contains("`darkmux-b`") && remedy.contains("ps -o pid,lstart,command -p 4242"), "{remedy}");
         assert!(remedy.ends_with("rm -rf '/s/darkmux b'"), "{remedy}");

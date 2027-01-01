@@ -133,6 +133,13 @@ pub(crate) fn layered(policy: &SandboxPolicy) -> Vec<(PathBuf, Access)> {
 }
 
 /// 125, Docker's "could not make it".
+/// This host's sandboxes that may still run but whose launcher darkmux cannot show is its own: #3645, #3873.
+pub fn undecided_sandboxes() -> Vec<seatbelt::Undecided> {
+    let seatbelt = SeatbeltBackend::available().then(seatbelt::undecided_sandboxes);
+    let landlock = LandlockBackend::available().is_ok().then(landlock::undecided_sandboxes);
+    seatbelt.into_iter().chain(landlock).flatten().collect()
+}
+
 /// `plan`, once the folder that holds a host backend's sandboxes is there: #3786.
 pub(crate) fn with_state_root<T>(root: &std::path::Path, plan: T) -> Result<T, Box<Command>> {
     let why = |e| Box::new(failing(&format!("darkmux could not make {}, the folder its sandboxes' directories go in: {e}. Nothing was started", root.display())));

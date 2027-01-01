@@ -11,10 +11,7 @@ pub(crate) const UNDECIDED_CHECK_NAME: &str = "undecided sandboxes";
 
 /// Sandboxes that may still run but whose launcher darkmux cannot show is its own; `None` without any.
 pub(crate) fn check_undecided_sandboxes() -> Option<Check> {
-    if !darkmux_sandbox::SeatbeltBackend::available() {
-        return None;
-    }
-    undecided_row(&darkmux_sandbox::seatbelt::undecided_sandboxes())
+    undecided_row(&darkmux_sandbox::undecided_sandboxes())
 }
 
 pub(crate) fn undecided_row(found: &[darkmux_sandbox::seatbelt::Undecided]) -> Option<Check> {
@@ -499,7 +496,7 @@ mod tests {
     fn undecided_sandboxes_warn_with_their_remedies() {
         use darkmux_sandbox::seatbelt::Undecided;
         assert!(undecided_row(&[]).is_none());
-        let u = |name: &str| Undecided { name: name.into(), dir: std::path::PathBuf::from(format!("/s/{name}")), pid: Some(9) };
+        let u = |name: &str| Undecided { backend: BackendKind::Seatbelt, name: name.into(), dir: std::path::PathBuf::from(format!("/s/{name}")), pid: Some(9) };
         let row = undecided_row(&[u("a"), u("b")]).unwrap();
         assert_eq!((row.name.as_str(), row.status), (UNDECIDED_CHECK_NAME, Status::Warn));
         assert!(row.message.contains("`a`, `b`"), "{}", row.message);
