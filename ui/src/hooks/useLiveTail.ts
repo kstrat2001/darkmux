@@ -108,6 +108,14 @@ function reloadWindowForNewDay(queryClient: QueryClient, newToday: string): void
   queryClient.invalidateQueries({ queryKey: queryKeys.flowDate(prevDateUTC(newToday)) });
 }
 
+/** Where a day's catch-up starts. A record stamped ahead (a peer's clock) says nothing of when it was written, even
+ * once its stamp has passed, so never later than `heardMs`. Why: #3773. */
+function catchUpFrom(held: NormRecord[], cutMs: number, heardMs: number, overlapMs: number): number {
+  const notAhead = held.filter((r) => r.tMs !== null && r.tMs <= Date.now());
+  const newest = latestByTime(notAhead)?.tMs ?? 0;
+  return newest ? Math.max(cutMs, Math.min(newest, heardMs) - overlapMs) : cutMs;
+}
+
 /** `reconcileLiveWindow()`. Fetches
  * `/flow/<d>?since=<newest held - overlap>` for `[prevDate(date), date]`
  * and merges anything new into that day's `flowTail` cache slot, deduped +
@@ -117,25 +125,22 @@ async function reconcile(
   date: string,
   fetchImpl: typeof fetchJson,
   overlapMs: number,
-): Promise<boolean> {
+  heardMs: number,
+): Promise<{ contacted: boolean; complete: boolean }> {
   // (#2683) Returns whether the daemon ANSWERED — at least one of the two
   // days' reads came back `ok`. Deliberately not "did records arrive": an
   // idle fleet reconciles successfully with an empty body all day long, and
   // conflating the two is exactly the watchdog misfire this function's one
   // caller has to avoid. A thrown fetch or a non-2xx is no contact.
-  let contacted = false;
-  const now = Date.now();
-  const cutMs = now - LIVE_WINDOW_MS;
+  let answered = 0;
+  const cutMs = Date.now() - LIVE_WINDOW_MS;
   for (const d of [prevDateUTC(date), date]) {
     const tailKey = queryKeys.flowTail(d);
     const dayKey = queryKeys.flowDate(d);
     const existingTail = queryClient.getQueryData<NormRecord[]>(tailKey) ?? [];
     const dayResult = queryClient.getQueryData<{ ok: boolean; data?: unknown }>(dayKey);
     const existingDay = dayResult && dayResult.ok ? ingest(dayResult.data) : [];
-    // A record stamped ahead of this clock (a peer's skew) says nothing of when it was written. Why: #3773.
-    const notAhead = [...existingDay, ...existingTail].filter((r) => r.tMs !== null && r.tMs <= now);
-    const newest = latestByTime(notAhead)?.tMs ?? 0;
-    const sinceMs = newest ? Math.max(cutMs, newest - overlapMs) : cutMs;
+    const sinceMs = catchUpFrom([...existingDay, ...existingTail], cutMs, heardMs, overlapMs);
     const sinceIso = new Date(sinceMs).toISOString().replace(/\.\d+Z$/, "Z");
     let res;
     try {
@@ -144,12 +149,12 @@ async function reconcile(
       continue; // transient — the next tick retries, same as legacy's try/catch-per-day
     }
     if (!res.ok) continue;
-    contacted = true;
+    answered += 1;
     const recs = ingest(res.data);
     if (!recs.length) continue;
     queryClient.setQueryData<NormRecord[]>(tailKey, (prev) => mergeTailRecords(prev ?? [], recs, cutMs));
   }
-  return contacted;
+  return { contacted: answered > 0, complete: answered === 2 };
 }
 
 export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveTailStatus {
@@ -198,9 +203,19 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
       lastContactMs = Date.now();
       onContact?.(lastContactMs);
     };
+    // Nothing before `heardMs` is missing here; the stream moves it only while no gap is open. Why: #3773.
+    let heardMs = Date.now();
+    let gapOpen = false;
+    const markHeard = () => {
+      markContact();
+      if (!gapOpen) heardMs = lastContactMs;
+    };
     const runReconcile = (date: string, overlapMs: number) => {
-      void reconcile(queryClient, date, doFetch, overlapMs).then((contacted) => {
-        if (!cancelled && contacted) markContact();
+      const askedMs = Date.now();
+      void reconcile(queryClient, date, doFetch, overlapMs, heardMs).then(({ contacted, complete }) => {
+        if (cancelled) return;
+        if (contacted) markContact();
+        if (complete) [heardMs, gapOpen] = [askedMs, !liveNow];
       });
     };
 
@@ -222,19 +237,19 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
           // (#1480 part 2) A drop is visible — never silently keep showing
           // stale "live" state over a dead stream.
           setStatus("reconnecting");
-          liveNow = false;
+          [liveNow, gapOpen] = [false, true];
         },
         // A message — even one that fails to parse — proves the stream is
         // carrying bytes right now.
         onMessage: () => {
           if (cancelled) return;
-          markContact();
+          markHeard();
         },
         // (#2928) A live sample proves contact too, and feeds the live
         // overlay (`lib/liveChannel.ts`) — never the flow-tail cache.
         onLive: (data) => {
           if (cancelled) return;
-          markContact();
+          markHeard();
           (liveSink ?? liveStore).ingest(data);
         },
       });
@@ -267,7 +282,7 @@ export function useLiveTail(enabled: boolean, deps: UseLiveTailDeps = {}): LiveT
       // reconnect and forcing a second one on top of it would fight it.
       if (liveNow && Date.now() - lastContactMs >= LIVE_CONTACT_TIMEOUT_MS) {
         setStatus("reconnecting");
-        liveNow = false;
+        [liveNow, gapOpen] = [false, true];
         // Say it and MEAN it: `reconnecting` is a false label of its own if
         // nothing is actually reconnecting, and a half-open EventSource
         // never retries on its own. Tear it down and open a fresh one — a
