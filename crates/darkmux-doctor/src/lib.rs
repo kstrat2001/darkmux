@@ -3533,14 +3533,14 @@ pub fn probe_unmanaged_endpoints() -> Vec<Check> {
                     name,
                     status: Status::Fail,
                     message: format!("probe failed: {e:#}"),
-                    hint: Some(
+                    hint: Some(format!(
                         "The endpoint's own error above is the diagnosis: an auth message means \
-                         the Keychain credential is wrong or rotated (re-add with \
-                         `security add-generic-password -s <item> -w`); a not-found means the \
+                         the Keychain credential is wrong or rotated (copy the new key, then \
+                         `{}`); a not-found means the \
                          URL / deployment / api-version is off; a timeout means network. Fix \
-                         and re-run `darkmux doctor --probe`."
-                            .into(),
-                    ),
+                         and re-run `darkmux doctor --probe`.",
+                        darkmux_types::endpoint::store_key_command("<item>")
+                    )),
                 }),
             }
         }

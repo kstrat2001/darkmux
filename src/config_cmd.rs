@@ -319,7 +319,8 @@ fn refuse_unsettable_key(key: &str, value: &str) -> Result<()> {
     if let Some((_, item)) = SECRET_KEYS.iter().find(|(k, _)| *k == key) {
         bail!(
             "`{key}` is a secret and never lives in config.json — store it in the macOS Keychain:\n  \
-             security add-generic-password -U -a \"$USER\" -s {item} -w"
+             security add-generic-password -U -a \"$USER\" -s {item} -w\n\
+             It asks for the value, and keeps up to 128 characters of it."
         );
     }
     // A retired or renamed key names what replaced it, never a near-miss guess.

@@ -2585,13 +2585,14 @@ fn named_auth_header(ep: &darkmux_types::ModelEndpoint) -> Result<Option<AuthHea
 /// The secret a Keychain read found, else the refusal that names the item and the fix, never the value.
 fn secret_or_why(outcome: darkmux_flow::KeychainRead, keychain: &str, env_hint: &str) -> Result<String> {
     match outcome {
-        darkmux_flow::KeychainRead::Found(v) => Ok(v.trim_end_matches('\n').to_string()),
+        darkmux_flow::KeychainRead::Found(v) => one_line_key(&v, &format!("Keychain item `{keychain}`")),
         darkmux_flow::KeychainRead::NotText => bail!("{}", darkmux_flow::keychain_not_text(keychain)),
         darkmux_flow::KeychainRead::Absent => bail!(
             "Keychain item `{keychain}` not found on this machine (this machine is the keymaster \
-             for the endpoint). Add it with:\n  \
-             security add-generic-password -s {keychain} -a <account> -w\n\
-             Or{env_hint} provide the key that way (#1312)."
+             for the endpoint). Copy the key, then add it with:\n  {}\n\
+             (the prompt of `security add-generic-password -w` keeps only 128 characters). \
+             Or{env_hint} provide the key that way (#1312).",
+            darkmux_types::endpoint::store_key_command(keychain)
         ),
         darkmux_flow::KeychainRead::TimedOut => bail!(
             "Keychain read for `{keychain}` timed out after {}s — is the login keychain locked on \
@@ -2608,7 +2609,17 @@ fn secret_or_why(outcome: darkmux_flow::KeychainRead, keychain: &str, env_hint: 
     }
 }
 
-/// (#1312, #1311) `auth.key_env` verbatim > process cache > bounded Keychain read. With the env var present `security`
+/// The key without the line break an editor leaves at its end; one inside is refused, since no header can carry it.
+/// Why: #4026.
+fn one_line_key(stored: &str, source: &str) -> Result<String> {
+    let key = stored.trim_end_matches(['\r', '\n']);
+    if key.contains(['\r', '\n']) {
+        bail!("{source} holds a key with a line break in it, which no header can carry: store the key again, on one line");
+    }
+    Ok(key.to_string())
+}
+
+/// (#1312, #1311) `auth.key_env` > process cache > bounded Keychain read. With the env var present `security`
 /// is never spawned; the value is never logged.
 fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String> {
     // (#2902) The order is `EndpointAuth::credential_source`, shared with doctor.
@@ -2621,7 +2632,7 @@ fn resolve_endpoint_secret(auth: &darkmux_types::EndpointAuth) -> Result<String>
                         "endpoint-auth",
                         &format!("resolved tier=env:{var}"),
                     );
-                    return Ok(v);
+                    return one_line_key(&v, &format!("the environment variable `{var}`"));
                 }
             }
             // The var vanished between the check and the read: fall to the Keychain item, as an absent var does.

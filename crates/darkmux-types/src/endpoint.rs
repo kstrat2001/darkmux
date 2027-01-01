@@ -1002,6 +1002,12 @@ fn scheme_port(scheme: &str) -> Option<u16> {
     }
 }
 
+/// Stores the copied key whole and on no command line: the prompt of `security … -w` keeps 128 characters, and
+/// some API keys are longer. Why: #3793.
+pub fn store_key_command(item: &str) -> String {
+    format!(r#"printf 'add-generic-password -U -a "%s" -s {item} -w "%s"\n' "$USER" "$(pbpaste)" | security -i"#)
+}
+
 /// `scheme://`, the user name and password, and what follows their `@`; `None` for a URL without them.
 fn split_userinfo(url: &str) -> Option<(&str, &str, &str)> {
     let start = url.find("://")? + 3;

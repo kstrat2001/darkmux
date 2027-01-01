@@ -1852,7 +1852,7 @@
         assert_eq!(read(KeychainRead::Found("s3cret\n".into())).unwrap(), "s3cret");
         for (outcome, tag, says) in [
             (KeychainRead::NotText, "not-text", "not UTF-8 text"),
-            (KeychainRead::Absent, "absent", "security add-generic-password -s my-item -a <account> -w\n"),
+            (KeychainRead::Absent, "absent", r#"-s my-item -w "%s"\n' "$USER" "$(pbpaste)" | security -i"#),
             (KeychainRead::TimedOut, "timeout", "security unlock-keychain"),
             (KeychainRead::Unavailable, "unavailable", "Could not run"),
         ] {
@@ -1861,6 +1861,31 @@
             assert!(why.contains("`my-item`") && why.contains(says), "{tag}: {why}");
         }
         assert!(!format!("{:?}", KeychainRead::Found("s3cret".into())).contains("s3cret"));
+        assert!(read(KeychainRead::Absent).unwrap_err().contains("128 characters"), "why not the prompt");
+    }
+
+    /// Why: #4026.
+    #[test]
+    #[serial_test::serial]
+    fn a_key_with_a_line_break_inside_is_refused_and_never_sent_changed_or_shown() {
+        darkmux_types::run_in_own_process!();
+        let of_keychain = |v: &str| secret_or_why(darkmux_flow::KeychainRead::Found(v.into()), "my-item", "");
+        let auth: darkmux_types::EndpointAuth = serde_json::from_value(serde_json::json!({"type": "bearer", "key_env": "DARKMUX_TEST_4026_KEY"})).unwrap();
+        let of_env = |v: &str| {
+            unsafe { std::env::set_var("DARKMUX_TEST_4026_KEY", v) };
+            resolve_endpoint_secret(&auth)
+        };
+        let sources: [(&str, &dyn Fn(&str) -> Result<String>); 2] = [("Keychain item `my-item`", &of_keychain), ("`DARKMUX_TEST_4026_KEY`", &of_env)];
+        for (named, read) in sources {
+            for ends in ["", "\n", "\r\n"] {
+                assert_eq!(read(&format!("two{ends}")).unwrap(), "two", "the break an editor leaves at the end is no part of a key");
+            }
+            for broken in ["two\nlines", "two\r\nlines\n", "two\rlines"] {
+                let why = read(broken).unwrap_err().to_string();
+                assert!(why.contains(named) && why.contains("line break"), "{why}");
+                assert!(!why.contains("two") && !why.contains("lines"), "{why}");
+            }
+        }
     }
 
     /// Why: #3726.
