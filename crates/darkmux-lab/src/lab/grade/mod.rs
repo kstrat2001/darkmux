@@ -1,6 +1,7 @@
 //! (#3353) The coding grader: each check is tied to the prompt sentence it grades, on copies only. SECURITY: the
 //! suite runs the model's code, in a sandbox unless `runtime.tests_on_host`. Why: #906.
 
+mod delete_copy;
 pub(crate) mod files;
 mod junit;
 #[cfg(test)]
@@ -46,6 +47,12 @@ struct Copies<'a> {
     work: &'a Path,
     seed: std::collections::hash_map::RandomState,
     next: std::cell::Cell<u64>,
+    /// How the untouched fixture's suite ended at the start.
+    fixture_first: std::cell::Cell<Option<Ending>>,
+    /// What its second run showed; at most one in a grading.
+    asked_again: std::cell::RefCell<Option<AskedAgain>>,
+    /// From here on the result's code can have changed what is outside its copy (a full disk).
+    result_ran: std::cell::Cell<bool>,
 }
 
 impl<'a> Copies<'a> {
@@ -54,10 +61,19 @@ impl<'a> Copies<'a> {
             work,
             seed: std::collections::hash_map::RandomState::new(),
             next: std::cell::Cell::new(0),
+            fixture_first: Default::default(),
+            asked_again: Default::default(),
+            result_ran: Default::default(),
         }
     }
 
+    /// The copies before it are deleted first: one at a time is on the disk, and none waits for a later run to read.
     fn fresh(&self) -> Result<PathBuf> {
+        let _ = self.delete_all();
+        self.another()
+    }
+
+    fn another(&self) -> Result<PathBuf> {
         use std::hash::BuildHasher;
         let n = self.next.get();
         self.next.set(n + 1);
@@ -65,6 +81,34 @@ impl<'a> Copies<'a> {
         fs::create_dir_all(&at).with_context(|| format!("creating {}", at.display()))?;
         Ok(at)
     }
+
+    /// Tries each one; the error is the first.
+    fn delete_all(&self) -> Result<()> {
+        let copies = fs::read_dir(self.work).with_context(|| format!("reading {}", self.work.display()))?;
+        let deleted: Vec<Result<()>> = copies.map(|copy| delete_copy::delete_copy(&copy?.path())).collect();
+        deleted.into_iter().collect()
+    }
+
+    /// An error of darkmux's own copying and starting is the machine's only until the result's code ran: after that,
+    /// its tests can cause it. Why: #3774.
+    fn blamed<T>(&self, done: Result<T>) -> Result<T> {
+        done.map_err(or_stop).map_err(|e| {
+            if !self.result_ran.get() || e.is::<Interrupted>() || e.is::<ResultFault>() {
+                return e;
+            }
+            ResultFault(format!("after the result's tests ran, the grader could not run the suite again: {}", reason(&e))).into()
+        })
+    }
+}
+
+/// A stop also kills the child that runs then (`cp`, `docker`), so its error is no finding. Why: #3774.
+fn or_stop(e: anyhow::Error) -> anyhow::Error {
+    if darkmux_types::interrupt::is_set() { Interrupted.into() } else { e }
+}
+
+fn reason(e: &anyhow::Error) -> String {
+    let why = format!("{e:#}");
+    if why.contains("No space left on device") { "no space left on the disk".to_string() } else { why }
 }
 
 /// `Err` means the grader could not grade at all, and the caller fails the run closed. Why: #3354.
@@ -291,7 +335,8 @@ fn suite_row<'s>(
     if before.counts.is_none() {
         bail!("the fixture's own suite run left no readable report: cannot tell which tests must still pass");
     }
-    let run = run_result_suite(input, spec, &copies.fresh()?, "")?;
+    copies.fixture_first.set(Some(before.ending()));
+    let run = judged(input, spec, copies, run_result_suite(input, spec, copies, "", None)?)?;
     let check = suite_check(spec, &run, &before, input.baseline_test_count)?;
     Ok((check, run, spec))
 }
@@ -305,7 +350,7 @@ fn portable_row(
     let Some(portable) = &input.spec.portable else {
         return Ok(None);
     };
-    let elsewhere = run_result_suite(input, spec, &copies.fresh()?, "elsewhere")?;
+    let elsewhere = judged(input, spec, copies, run_result_suite(input, spec, copies, "elsewhere", None)?)?;
     let same =
         elsewhere.counts.as_ref().map(|c| c.passed()) == suite.counts.as_ref().map(|c| c.passed());
     let problems = match (elsewhere.green(), same) {
@@ -465,6 +510,25 @@ fn row(id: &str, asks: &[String], problems: Vec<String>, ok: &str) -> GradeCheck
 struct SuiteRun {
     outcome: SuiteOutcome,
     counts: Option<junit::Counts>,
+    /// Set on a run of the result that gave no verdict.
+    asked_again: Option<AskedAgain>,
+}
+
+/// What a second run of the untouched fixture's suite showed. Why: #3774.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AskedAgain {
+    GraderWorks,
+    /// Why it shows nothing: it could not be started, or failed beside a copy of the result that is left.
+    Unknown(String),
+}
+
+/// An exit code alone is no answer: the result's tests can end the grader with any. Why: #3774.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Verdict,
+    TimedOut,
+    NoReport,
+    NoFailingTest,
 }
 
 enum SuiteOutcome {
@@ -484,6 +548,20 @@ impl SuiteRun {
             && self.counts.as_ref().is_some_and(|c| c.failed == 0)
     }
 
+    fn ending(&self) -> Ending {
+        match (&self.outcome, &self.counts) {
+            (SuiteOutcome::TimedOut { .. }, _) => Ending::TimedOut,
+            (_, None) => Ending::NoReport,
+            _ if self.unexplained_red() => Ending::NoFailingTest,
+            _ => Ending::Verdict,
+        }
+    }
+
+    /// A timeout counts as the result's own, so a hang costs its time limit once.
+    fn says_nothing(&self) -> bool {
+        matches!(self.ending(), Ending::NoReport | Ending::NoFailingTest)
+    }
+
     /// `None` when the report cannot say which tests passed.
     fn passing_names(&self) -> Option<&[String]> {
         let counts = self.counts.as_ref().filter(|_| !self.unexplained_red())?;
@@ -498,21 +576,66 @@ impl SuiteRun {
             })
     }
 
+    fn no_verdict_because(&self) -> String {
+        match (&self.asked_again, self.ending()) {
+            (Some(AskedAgain::Unknown(why)), _) => format!(": could not check the grader again: {why}"),
+            (_, Ending::NoFailingTest) => ": the suite ends red and names no failing test".to_string(),
+            (Some(AskedAgain::GraderWorks), _) => STOPS_GRADER.to_string(),
+            _ => String::new(),
+        }
+    }
+
     fn describe(&self) -> String {
         let ended = match &self.outcome {
             SuiteOutcome::Exited { code: Some(c) } => format!("exit {c}"),
             SuiteOutcome::Exited { code: None } => "killed by a signal".to_string(),
             SuiteOutcome::TimedOut { seconds } => format!("timed out after {seconds}s"),
         };
+        let why = self.no_verdict_because();
         match &self.counts {
             Some(c) => format!(
-                "{ended}, {} passing, {} failing, {} skipped",
+                "{ended}, {} passing, {} failing, {} skipped{why}",
                 c.passed(),
                 c.failed,
                 c.skipped
             ),
-            None => format!("{ended}, no readable test report"),
+            None => format!("{ended}, no readable test report{why}"),
         }
+    }
+}
+
+const STOPS_GRADER: &str = ": the result's tests stop the grader, which does grade the untouched fixture here";
+
+/// Only a run with no code of the result's in it can show that the grader fails. So after a run that says nothing
+/// the untouched fixture's suite runs once more; the result is never run again. Why: #3774.
+fn judged(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, mut ran: SuiteRun) -> Result<SuiteRun> {
+    if ran.says_nothing() {
+        if copies.asked_again.borrow().is_none() {
+            let asked = ask_again(input, suite, copies)?;
+            copies.asked_again.replace(Some(asked));
+        }
+        ran.asked_again = copies.asked_again.borrow().clone();
+    }
+    Ok(ran)
+}
+
+/// `Err` when the untouched fixture's suite ran with no copy of the result left, and no longer ends as it did at the
+/// start. A copy that is left can hold the disk, and a suite that cannot start can be the result's doing too.
+fn ask_again(input: &GradeInput, suite: &SuiteGrade, copies: &Copies) -> Result<AskedAgain> {
+    let left = copies.delete_all().err();
+    let ran = copies.another().and_then(|at| run_suite(input.runner, suite, input.fixture, &at, ""));
+    let now = match ran.map_err(or_stop) {
+        Ok(now) => now,
+        Err(e) if e.is::<Interrupted>() => return Err(e),
+        Err(e) => return Ok(AskedAgain::Unknown(reason(&e))),
+    };
+    if now.ending() == Ending::Verdict || Some(now.ending()) == copies.fixture_first.get() {
+        return Ok(AskedAgain::GraderWorks);
+    }
+    let ends = format!("the untouched fixture's own suite, which ran at the start, now ends with {}", now.describe());
+    match left {
+        Some(left) => Ok(AskedAgain::Unknown(format!("{ends}, but {left:#}"))),
+        None => bail!("the grader stopped working: {ends}"),
     }
 }
 
@@ -522,10 +645,27 @@ fn run_suite(runner: &Runner, spec: &SuiteGrade, source: &Path, root: &Path, rel
     run_suite_in(runner, spec, root, &Path::new(rel).join("result"))
 }
 
-/// A fault in the result's own tree is attributed by [`on_result`]. Why: #3774.
-fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, root: &Path, rel: &str) -> Result<SuiteRun> {
-    copy_result_into(input.result, &root.join(rel))?;
-    run_suite_in(input.runner, spec, root, &Path::new(rel).join("result"))
+/// The result's suite from a copy of its own, with `edit` (a file and its text) written into it. Never writes through
+/// a symlink: a link in the copy could lead out of it. Why: #3354, #3774.
+fn run_result_suite(input: &GradeInput, spec: &SuiteGrade, copies: &Copies, rel: &str, edit: Option<(&str, &str)>) -> Result<SuiteRun> {
+    let run = || {
+        let root = copies.fresh()?;
+        let dir = copy_result_into(input.result, &root.join(rel))?;
+        if let Some((file, content)) = edit {
+            write_into_result(&dir, file, content)?;
+        }
+        run_suite_in(input.runner, spec, &root, &Path::new(rel).join("result"))
+    };
+    let ran = copies.blamed(run())?;
+    copies.result_ran.set(true);
+    Ok(ran)
+}
+
+fn write_into_result(dir: &Path, file: &str, content: &str) -> Result<()> {
+    if let Some(block) = planted_path_block(dir, file)? {
+        return Err(ResultFault(format!("the result {block}; the grader writes no planted bug there")).into());
+    }
+    write_planted(&dir.join(file), content).map_err(|e| on_result(e, &format!("the result's {file} cannot take a planted bug")))
 }
 
 /// The work dir's faults are the machine's; the result's are attributed by [`on_result`]. Why: #3774.
@@ -584,7 +724,7 @@ fn run_suite_in(runner: &Runner, spec: &SuiteGrade, root: &Path, dir: &Path) -> 
             .ok()
             .and_then(|xml| junit::parse(&xml)),
     };
-    Ok(SuiteRun { outcome, counts })
+    Ok(SuiteRun { outcome, counts, asked_again: None })
 }
 
 fn suite_place(runner: &Runner) -> String {
@@ -607,8 +747,7 @@ fn suite_check(
     }
     if run.unexplained_red() {
         problems.push(
-            "the suite's report names no failing test, so it cannot say which test failed, and no \
-             criterion is graded by a test's name"
+            "its report cannot say which test failed, so no criterion is graded by a test's name"
                 .to_string(),
         );
     }
@@ -672,8 +811,38 @@ fn behavior_names(spec: &BehaviorsGrade) -> Vec<String> {
     names
 }
 
-/// A no-op control edit runs first: tests that react to it check the source text and would "catch" every bug.
-/// `None` when the control failed. Why: #3354.
+/// The source with one edit, for a run of its own.
+struct EditedCopy<'a> {
+    edit: Edit,
+    file: &'a str,
+    content: String,
+}
+
+/// By index in the workload's own list. Only a bug changes behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    BlankLine,
+    Spaced(usize),
+    Harmless(usize),
+    Bug(usize),
+}
+
+/// In the order the report names them.
+fn edited_copies<'a>(spec: &'a BehaviorsGrade, originals: &'a std::collections::BTreeMap<String, String>) -> Vec<EditedCopy<'a>> {
+    let with = |file: &'a str, find: &str, replace: &str| originals[file].replacen(find, replace, 1);
+    let blank = originals.iter().map(|(file, text)| EditedCopy { edit: Edit::BlankLine, file, content: format!("{text}\n") });
+    let spaced = spec.mutants.iter().enumerate().filter_map(|(i, m)| {
+        Some(EditedCopy { edit: Edit::Spaced(i), file: &m.file, content: with(&m.file, &m.find, &respace(&m.find)?) })
+    });
+    let harmless = spec.harmless_edits.iter().enumerate();
+    let harmless = harmless.map(|(i, e)| EditedCopy { edit: Edit::Harmless(i), file: &e.file, content: with(&e.file, &e.find, &e.replace) });
+    let bugs = spec.mutants.iter().enumerate();
+    let bugs = bugs.map(|(i, m)| EditedCopy { edit: Edit::Bug(i), file: &m.file, content: with(&m.file, &m.find, &m.replace) });
+    blank.chain(spaced).chain(harmless).chain(bugs).collect()
+}
+
+/// Tests that react to an edit that changes no behavior check the source text and would "catch" every bug, so then
+/// there is a problem and `None`. Why: #3354.
 fn missed_behaviors(
     input: &GradeInput,
     spec: &BehaviorsGrade,
@@ -685,108 +854,120 @@ fn missed_behaviors(
         .as_ref()
         .ok_or_else(|| anyhow!("verify.grade.behaviors needs a suite"))?;
     let originals = edited_files(input.fixture, spec)?;
-    if let Some(problem) = control_problem(input, spec, suite, copies, &originals)? {
-        return Ok((vec![problem], None));
+    let edited = edited_copies(spec, &originals);
+    let runs = run_mixed(input, suite, copies, &edited)?;
+    let red_control = edited.iter().zip(&runs).find_map(|(e, run)| Some((e, run.as_ref().filter(|r| is_red_control(e, r))?)));
+    if let Some((e, run)) = red_control {
+        if let Edit::Harmless(i) = e.edit {
+            refuse_harmful_edit(input, suite, copies, i, &spec.harmless_edits[i], &e.content)?;
+        }
+        return Ok((vec![control_problem(spec, e, run)], None));
     }
-    let survived = surviving_bugs(input, spec, suite, copies, &originals)?;
-    let indices = survived.iter().flat_map(|(_, ids)| ids.iter().map(|i| i - 1)).collect();
-    let problems = survived
-        .into_iter()
-        .map(|(b, ids)| {
-            let ids: Vec<String> = ids.iter().map(|i| format!("#{i}")).collect();
-            format!(
-                "tests stay green with a planted bug in {b} (bug {})",
-                ids.join(", ")
-            )
-        })
-        .collect();
-    Ok((problems, Some(indices)))
+    let survived = surviving_bugs(&edited, &runs);
+    Ok((survivor_problems(spec, &survived), Some(survived)))
 }
 
-fn surviving_bugs(
-    input: &GradeInput,
-    spec: &BehaviorsGrade,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    originals: &std::collections::BTreeMap<String, String>,
-) -> Result<Vec<(String, Vec<usize>)>> {
-    let mut survived: Vec<(String, Vec<usize>)> = Vec::new();
-    for (i, mutant) in spec.mutants.iter().enumerate() {
-        let original = &originals[&mutant.file];
-        let planted = original.replacen(&mutant.find, &mutant.replace, 1);
-        // A timeout or a red exit code alone counts as caught: Node exits 0 when only a `todo` fails. Why: #3994.
-        if run_planted(input, suite, copies, &mutant.file, &planted)?.green() {
-            match survived.iter_mut().find(|(b, _)| *b == mutant.behavior) {
-                Some((_, ids)) => ids.push(i + 1),
-                None => survived.push((mutant.behavior.clone(), vec![i + 1])),
+fn is_red_control(copy: &EditedCopy, run: &SuiteRun) -> bool {
+    !matches!(copy.edit, Edit::Bug(_)) && !run.green()
+}
+
+/// Aligned with `edited`. The first red control or error in the report's order decides, so once there is one, only the
+/// copies before it still run. Why: #4066.
+fn run_mixed(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, edited: &[EditedCopy]) -> Result<Vec<Option<SuiteRun>>> {
+    let mut runs: Vec<Option<SuiteRun>> = edited.iter().map(|_| None).collect();
+    let mut decides = Ok(edited.len());
+    let mut needed = edited.len();
+    for i in mixed(edited) {
+        if i >= needed {
+            continue;
+        }
+        match run_result_suite(input, suite, copies, "", Some((edited[i].file, &edited[i].content))) {
+            Err(e) if e.is::<Interrupted>() => return Err(e),
+            Err(e) => (needed, decides) = (i, Err(e)),
+            Ok(run) => {
+                if is_red_control(&edited[i], &run) {
+                    (needed, decides) = (i, Ok(i + 1));
+                }
+                runs[i] = Some(run);
             }
         }
     }
-    Ok(survived)
+    let named = decides?;
+    runs[named..].fill_with(|| None);
+    judged_last(input, suite, copies, runs)
 }
 
-/// A suite that fails on an added blank line tests the source text. Why: #3354.
-fn control_problem(
-    input: &GradeInput,
-    spec: &BehaviorsGrade,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    originals: &std::collections::BTreeMap<String, String>,
-) -> Result<Option<String>> {
-    for (file, original) in originals {
-        let run = run_planted(input, suite, copies, file, &format!("{original}\n"))?;
-        if !run.green() {
-            return Ok(Some(format!(
-                "the tests fail on an edit that changes no behavior (a blank line added to the end of {file}): \
-                 they check the source text, not its behavior ({})",
-                run.describe()
-            )));
+/// Asks the fixture only after the last copy, since the grader can stop working between two of them. Red counts as
+/// caught, so a run whose lack of a verdict nobody could explain must not read as red. Why: #3774.
+fn judged_last(input: &GradeInput, suite: &SuiteGrade, copies: &Copies, runs: Vec<Option<SuiteRun>>) -> Result<Vec<Option<SuiteRun>>> {
+    let judge = |run: SuiteRun| {
+        let run = judged(input, suite, copies, run)?;
+        if matches!(run.asked_again, Some(AskedAgain::Unknown(_))) {
+            return Err(ResultFault(format!("the suite gives no verdict on an edited copy of the source: {}", run.describe())).into());
         }
-    }
-    for (i, mutant) in spec.mutants.iter().enumerate() {
-        let Some(respaced) = respace(&mutant.find) else {
-            continue;
-        };
-        let edited = originals[&mutant.file].replacen(&mutant.find, &respaced, 1);
-        let run = run_planted(input, suite, copies, &mutant.file, &edited)?;
-        if !run.green() {
-            return Ok(Some(format!(
-                "the tests fail when bug {}'s code in {} gains a space, which changes no behavior: \
-                 they check the source text, not its behavior ({})",
-                i + 1,
-                mutant.file,
-                run.describe()
-            )));
-        }
-    }
-    harmless_edit_problem(input, spec, suite, copies, originals)
+        Ok(run)
+    };
+    runs.into_iter().map(|run| run.map(judge).transpose()).collect()
 }
 
-/// Whitespace edits miss a test that drops whitespace first, so the workload declares edits only running the
-/// code sees through. Why: #3994.
-fn harmless_edit_problem(
-    input: &GradeInput,
-    spec: &BehaviorsGrade,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    originals: &std::collections::BTreeMap<String, String>,
-) -> Result<Option<String>> {
-    for (i, edit) in spec.harmless_edits.iter().enumerate() {
-        let edited = originals[&edit.file].replacen(&edit.find, &edit.replace, 1);
-        let run = run_planted(input, suite, copies, &edit.file, &edited)?;
-        if !run.green() {
-            refuse_harmful_edit(input, suite, copies, i, edit, &edited)?;
-            return Ok(Some(format!(
-                "the tests react to a harmless edit to the source (harmless edit {} in {}: {}), which changes no \
-                 behavior ({})",
-                i + 1,
-                edit.file,
-                edit.description,
-                run.describe()
-            )));
+/// The order to run them in, picked anew for each grading, so a test that counts its runs learns nothing. A spaced
+/// copy comes after its bug: a test that remembers what it saw would learn from it which code that bug is in.
+/// Why: #4066.
+fn mixed(edited: &[EditedCopy]) -> Vec<usize> {
+    use std::hash::BuildHasher;
+    let seed = std::collections::hash_map::RandomState::new();
+    let place = |i: usize| match edited[i].edit {
+        Edit::Spaced(bug) => {
+            let from = edited.iter().position(|e| e.edit == Edit::Bug(bug)).map_or(0, |at| seed.hash_one(at));
+            from + seed.hash_one(i) % (u64::MAX - from).max(1)
+        }
+        _ => seed.hash_one(i),
+    };
+    let mut order: Vec<usize> = (0..edited.len()).collect();
+    order.sort_by_key(|i| place(*i));
+    order
+}
+
+/// A timeout or a red exit code alone counts as caught: Node exits 0 when only a `todo` fails. Why: #3994.
+fn surviving_bugs(edited: &[EditedCopy], runs: &[Option<SuiteRun>]) -> Vec<usize> {
+    let green = |run: &Option<SuiteRun>| run.as_ref().is_some_and(SuiteRun::green);
+    let bug = |e: &EditedCopy| if let Edit::Bug(i) = e.edit { Some(i) } else { None };
+    edited.iter().zip(runs).filter(|(_, run)| green(run)).filter_map(|(e, _)| bug(e)).collect()
+}
+
+fn survivor_problems(spec: &BehaviorsGrade, survived: &[usize]) -> Vec<String> {
+    let mut by_behavior: Vec<(&str, Vec<String>)> = Vec::new();
+    for i in survived {
+        let (behavior, id) = (spec.mutants[*i].behavior.as_str(), format!("#{}", i + 1));
+        match by_behavior.iter_mut().find(|(b, _)| *b == behavior) {
+            Some((_, ids)) => ids.push(id),
+            None => by_behavior.push((behavior, vec![id])),
         }
     }
-    Ok(None)
+    by_behavior.iter().map(|(b, ids)| format!("tests stay green with a planted bug in {b} (bug {})", ids.join(", "))).collect()
+}
+
+/// Whitespace edits miss a test that drops whitespace first, so the workload declares edits only running the code
+/// sees through. Why: #3354, #3994.
+fn control_problem(spec: &BehaviorsGrade, copy: &EditedCopy, run: &SuiteRun) -> String {
+    let (file, ended) = (copy.file, run.describe());
+    match copy.edit {
+        Edit::Spaced(i) => format!(
+            "the tests fail when bug {}'s code in {file} gains a space, which changes no behavior: they check the source \
+             text, not its behavior ({ended})",
+            i + 1
+        ),
+        Edit::Harmless(i) => format!(
+            "the tests react to a harmless edit to the source (harmless edit {} in {file}: {}), which changes no \
+             behavior ({ended})",
+            i + 1,
+            spec.harmless_edits[i].description
+        ),
+        _ => format!(
+            "the tests fail on an edit that changes no behavior (a blank line added to the end of {file}): they check \
+             the source text, not its behavior ({ended})"
+        ),
+    }
 }
 
 /// An edit the fixture's own passing tests fail on is the eval author's mistake, never the model's. Compared
@@ -799,7 +980,7 @@ fn refuse_harmful_edit(
     edit: &HarmlessEdit,
     edited: &str,
 ) -> Result<()> {
-    let (before, after) = fixture_with_and_without(input, suite, copies, &edit.file, edited)?;
+    let (before, after) = copies.blamed(fixture_with_and_without(input, suite, copies, &edit.file, edited))?;
     if !edit_breaks_suite(&before, &after) {
         return Ok(());
     }
@@ -889,26 +1070,6 @@ fn edited_files(fixture: &Path, spec: &BehaviorsGrade) -> Result<std::collection
         originals.insert(file.to_string(), original);
     }
     Ok(originals)
-}
-
-/// Never writes through a symlink: a link in the copy could lead out of it. Why: #3354.
-fn run_planted(
-    input: &GradeInput,
-    suite: &SuiteGrade,
-    copies: &Copies,
-    file: &str,
-    content: &str,
-) -> Result<SuiteRun> {
-    let at = copies.fresh()?;
-    let dir = copy_result_into(input.result, &at)?;
-    if let Some(block) = planted_path_block(&dir, file)? {
-        let fault = format!("the result {block}; the grader writes no planted bug there");
-        return Err(ResultFault(fault).into());
-    }
-    write_planted(&dir.join(file), content).map_err(|e| on_result(e, &format!("the result's {file} cannot take a planted bug")))?;
-    let run = run_suite_in(input.runner, suite, &at, Path::new("result"))?;
-    let _ = fs::remove_dir_all(&at);
-    Ok(run)
 }
 
 fn write_planted(target: &Path, content: &str) -> Result<()> {
@@ -1032,7 +1193,7 @@ pub(crate) fn try_grade_run(
     runner: &Runner,
 ) -> Result<GradeRecord> {
     let work = run_dir.join(WORK_DIR);
-    let _ = fs::remove_dir_all(&work);
+    let _ = delete_copy::delete_copy(&work);
     let reply = final_reply(run_dir);
     let result_kind = result_kind(run_dir);
     let workload = RunManifest::read(run_dir).ok().and_then(|m| m.workload);
@@ -1053,7 +1214,7 @@ pub(crate) fn try_grade_run(
                 runner,
             })
         });
-    let _ = fs::remove_dir_all(&work);
+    let _ = delete_copy::delete_copy(&work);
     graded
 }
 
@@ -1070,16 +1231,30 @@ pub(crate) fn grade_run(
 ) -> (GradeRecord, Option<anyhow::Error>) {
     match try_grade_run(run_dir, spec, prompt, fixture, result, dispatch, runner).or_else(fault_graded) {
         Ok(record) => (record, None),
-        Err(e) if e.downcast_ref::<Interrupted>().is_some() => (not_graded(format!("not graded: {e:#}")), Some(e)),
-        Err(e) => (cannot_grade(&e), None),
+        Err(e) => no_grading(run_dir, e),
     }
+}
+
+/// The record, and the stop to pass on when that is why there is no grading.
+fn no_grading(run_dir: &Path, e: anyhow::Error) -> (GradeRecord, Option<anyhow::Error>) {
+    let e = or_stop(e);
+    (cannot_grade(run_dir, &e), e.is::<Interrupted>().then_some(e))
+}
+
+/// What a stopped grading recorded, or would have: the terminal and the record say the same. Why: #3774.
+pub(crate) fn stopped_details(run_dir: &Path, stop: &anyhow::Error) -> String {
+    RunManifest::read(run_dir)
+        .ok()
+        .and_then(|m| m.verify_report().filter(|r| r.grade.is_some()).map(|r| r.details.clone()))
+        .unwrap_or_else(|| summary(&cannot_grade(run_dir, stop)))
 }
 
 /// No verdict about the result, so `lab submit` refuses the run. Why: #3774.
 pub(crate) const GRADER_CHECK: &str = "grader";
 
-fn cannot_grade(e: &anyhow::Error) -> GradeRecord {
-    not_graded(format!("could not grade: {e:#}"))
+fn cannot_grade(run_dir: &Path, e: &anyhow::Error) -> GradeRecord {
+    let run = run_dir.file_name().unwrap_or_default().to_string_lossy();
+    not_graded(format!("could not be graded: {e:#}. To grade this run again: `darkmux lab grade {run} --record`"))
 }
 
 fn not_graded(evidence: String) -> GradeRecord {
@@ -1102,6 +1277,9 @@ fn failed_row(id: &str, evidence: String) -> GradeRecord {
 pub(crate) fn summary(record: &GradeRecord) -> String {
     if record.passed {
         return format!("graded: pass ({} checks)", record.checks.len());
+    }
+    if let Some(c) = record.checks.iter().find(|c| c.id == GRADER_CHECK) {
+        return c.evidence.clone();
     }
     let failed: Vec<String> = record
         .checks
@@ -1259,8 +1437,8 @@ pub(crate) fn apply(
     let (mut graded, stopped) = match (crate::providers::coding_task::graded_prompt(loaded), &runner) {
         _ if fixture_moved(fixture, fixture_print) => (not_graded(FIXTURE_MOVED.into()), None),
         (Ok(prompt), Ok(runner)) => grade_run(run_dir, spec, &prompt, fixture, result, dispatch, runner),
-        (Err(e), _) => (cannot_grade(&anyhow!("resolving the prompt: {e:#}")), None),
-        (_, Err(e)) => (cannot_grade(e), None),
+        (Err(e), _) => no_grading(run_dir, anyhow!("resolving the prompt: {e:#}")),
+        (_, Err(e)) => no_grading(run_dir, anyhow!("{e:#}")),
     };
     graded.ran_in = suite_placed(&placement, loaded.manifest.workload.image.as_deref());
     graded.grader_sha256 = grader_hash(loaded);
@@ -1278,7 +1456,7 @@ pub(crate) fn apply(
     }))
 }
 
-const FIXTURE_MOVED: &str = "not graded: the eval's folder changed while the run went on, so the grader would judge the run \
+const FIXTURE_MOVED: &str = "could not be graded: the eval's folder changed while the run went on, so the grader would judge the run \
      by other files than it started from. Check the eval out at the run's commit in a folder of its own, then grade the \
      kept run with `darkmux lab grade <run> --record --fixture <that folder>`";
 

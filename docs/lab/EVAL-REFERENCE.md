@@ -205,6 +205,40 @@ failure, as a failing `todo` does in Node: it is neither a failure nor a pass, a
 catch a planted bug. One exception: a `todo` that throws after it has returned, from a timer for example,
 makes Node report its whole file as failed, and that counts as a failure.
 
+**When a run of the result's suite gives no verdict.** The result's own tests run under the grader, so they can
+stop it, delete its report or make it end with any exit code. A run that leaves no readable report, or ends red
+with a report that names no failing test, therefore never shows by itself that the grader failed. darkmux then
+runs the untouched fixture's suite once more, where none of the model's code runs. That happens at most once in a
+grading (for the edited copies of the next section, after the last of them), and no copy of the result runs twice:
+
+- The fixture's suite gives a verdict, as it did at the start: the result fails. The record says the result's
+  tests stop the grader, or, when there is a whole report, that the suite ends red and names no failing test.
+  For a planted bug, a run with no verdict counts as caught.
+- The fixture's suite gives no verdict either: the run **could not be graded**. Its record says so and names the
+  command that grades it again, and `lab submit` refuses it.
+- The fixture's suite cannot be started, or it gives no verdict while a copy of the result is left that darkmux
+  cannot delete: the result still fails, and the record says why the grader could not be checked. A model's tests
+  can cause both.
+
+For the same reason, a copy that darkmux cannot make or start once the result's tests have run is a failed
+`result` check, never a grader fault. So a full disk, or a sandbox or Docker that stops working in the middle of a
+grading, is a fail too. When the record names one of these, repair it and grade the run again.
+
+darkmux deletes the copies with `rm` and changes no permissions, so a folder that a test locked can stay in the
+run's `grade-work` folder.
+
+One case is left where a model's tests can get "could not be graded" for a wrong answer: a process they leave
+behind that keeps the disk full, or slows the computer, until the fixture's suite itself ends without a
+verdict. Grading the run again can then give the same answer, so read a run that repeatedly cannot be graded
+before you run the eval again in its place.
+
+A run also could not be graded, whatever its tests did, when the grading was interrupted, the eval's folder changed
+during the run, the fixture's suite leaves no report at the start, a copy or the suite fails before the result's
+tests have run, or a declared harmless edit turns out to change behavior.
+
+A suite that hits its time limit is a fail with no extra run. No exit code has a meaning of its own, 75
+included. A grader that fails must leave no report, or end red with no failing test named.
+
 ### Planted bugs and harmless edits
 
 `verify.grade.behaviors.mutants` lists planted bugs. Each is applied to the fixture's own source in a copy,
@@ -216,6 +250,12 @@ running it do not count. The grader makes some itself: a blank line at the end o
 added inside each planted bug's span.
 
 Planted bugs are not graded at all when the suite is already red, or not portable, before one is planted.
+
+The edited copies run in an order picked at random for each grading, planted bugs and harmless edits mixed
+(#4066): a test that counts its runs cannot tell from a run's number what was edited. Only a copy with an added
+space always runs after its bug, because it would show which code the bug is in. The report names them in the
+workload's order. When an edit that changes no behavior turns the suite red, no planted bug can be graded, and
+the copies that are not needed for the report are skipped.
 
 A test can still read the source with its whitespace removed, so a workload may list its own edits that
 keep behavior (`verify.grade.behaviors.harmless_edits`, workload schema 1.4, #3994), beside `mutants` and

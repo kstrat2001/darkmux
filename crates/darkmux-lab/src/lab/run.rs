@@ -476,7 +476,7 @@ impl OneRun<'_> {
         if result.verify.is_none() && self.workload.manifest.workload.verify.as_ref().is_some_and(|v| v.grade.is_some()) {
             result.verify = Some(crate::workloads::types::VerifyOutcome { passed: true, details: String::new() });
         }
-        let (gate, stopped) = grading_stop(gate);
+        let (gate, stopped) = grading_stop(gate, run_dir);
         if let Some(w) = settle_verify(result.verify.as_mut(), gate) {
             warn(self.opts.quiet, &w);
         }
@@ -555,10 +555,11 @@ fn record_failure(lifecycle: lifecycle::RunLifecycle, e: anyhow::Error, run_dir:
 /// A stopped grading is not graded: the verdict fails closed and the stop is handed back. Why: #3774.
 fn grading_stop(
     gate: Result<Option<crate::lab::verify_gate::WorkGateResult>>,
+    run_dir: &Path,
 ) -> (Result<Option<crate::lab::verify_gate::WorkGateResult>>, Option<anyhow::Error>) {
     match gate {
         Err(e) if e.downcast_ref::<crate::lab::grade::Interrupted>().is_some() => {
-            let verdict = crate::lab::verify_gate::WorkGateResult { passed: false, details: format!("not graded: {e:#}"), tests_added: None };
+            let verdict = crate::lab::verify_gate::WorkGateResult { passed: false, details: crate::lab::grade::stopped_details(run_dir, &e), tests_added: None };
             (Ok(Some(verdict)), Some(e))
         }
         gate => (gate, None),

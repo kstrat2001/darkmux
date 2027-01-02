@@ -9,6 +9,9 @@ use crate::workloads::grade_spec::*;
 use std::fs;
 use tempfile::TempDir;
 
+mod mixed_order;
+mod no_verdict;
+
 const PROMPT: &str = "Write tests. Do not modify src/. Tests must pass. Say what you did.";
 
 /// `off` tests do not run. The two-word ones write what Node 24 writes while `src/a.txt` lacks that line.
@@ -950,7 +953,7 @@ fn a_run_whose_fixture_changed_meanwhile_is_not_graded_against_it() {
     assert!(grade().passed);
     write(&f, "test/a.t", "value=2");
     let got = grade();
-    assert!(!got.passed && got.details.contains("not graded: the eval's folder changed while the run went on"), "{}", got.details);
+    assert!(!got.passed && got.details.starts_with("could not be graded: the eval's folder changed while the run went on"), "{}", got.details);
     assert!(got.details.contains("--record --fixture"), "{}", got.details);
     let m: serde_json::Value = serde_json::from_slice(&fs::read(run_dir.join("manifest.json")).unwrap()).unwrap();
     let mut shared = m.clone();
@@ -1181,11 +1184,11 @@ fn a_grader_stopped_by_an_operator_signal_is_recorded_not_graded_and_passed_on()
     let m = RunManifest::read(&run_dir).unwrap();
     assert_eq!(m.verify_passed(), Some(false), "an ungraded run never keeps the raw pass");
     let report = m.verify_report().unwrap();
-    assert!(report.details.contains("not graded"), "{}", report.details);
+    assert!(report.details.starts_with("could not be graded: interrupted"), "{}", report.details);
     let grade = report.grade.clone().unwrap();
     assert!(!grade.passed);
     assert_eq!(failed(&grade), ["grader"]);
-    assert!(grade.checks[0].evidence.contains("not graded"), "{}", grade.checks[0].evidence);
+    assert!(grade.checks[0].evidence.contains("could not be graded"), "{}", grade.checks[0].evidence);
     assert_eq!(grade.ungraded_passed, Some(true), "a regrade ANDs with the raw verdict");
     let (manifest, stats) = submit_reads(&run_dir);
     let refusal = crate::lab::submit::refusal_for(&manifest, &stats);
@@ -2219,7 +2222,7 @@ fn a_criterion_is_not_graded_by_the_names_in_a_red_report_with_no_failing_test()
         assert!(results(&red).iter().all(|(_, word)| *word == "not graded"), "{unnamed}: {red:?}");
         let why = evidence(&red, "suite");
         assert!(why.contains("not green: exit 1, 3 passing, 0 failing"), "{why}");
-        assert!(why.contains("names no failing test, so it cannot say which test failed"), "{why}");
+        assert!(why.contains("names no failing test; its report cannot say which test failed"), "{why}");
     }
     let tmp = TempDir::new().unwrap();
     let named = graded(&criteria_spec(), tmp.path(), &[("test/b.t", "value=1"), ("test/c.t", "nowhere=0")]);
@@ -2780,6 +2783,7 @@ fn the_summary_says_the_reaction_to_a_harmless_edit_not_that_nothing_was_graded(
 #[test]
 fn an_edit_breaks_a_suite_that_turns_red_or_loses_a_passing_test() {
     let run = |code: i32, failed: u64, passing: &[&str]| SuiteRun {
+        asked_again: None,
         outcome: SuiteOutcome::Exited { code: Some(code) },
         counts: Some(junit::Counts {
             tests: failed + passing.len() as u64,

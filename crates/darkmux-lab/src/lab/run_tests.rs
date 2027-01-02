@@ -911,18 +911,29 @@ fn a_run_snapshots_each_models_hardware_when_it_starts() {
 /// Why: #3774.
 #[test]
 fn a_stopped_grading_fails_the_verdict_closed_and_hands_the_stop_back() {
-    let (gate, stop) = grading_stop(Err(crate::lab::grade::Interrupted.into()));
+    let tmp = TempDir::new().unwrap();
+    let run_dir = tmp.path().join("run-7");
+    fs::create_dir(&run_dir).unwrap();
+    let (gate, stop) = grading_stop(Err(crate::lab::grade::Interrupted.into()), &run_dir);
     let stop = stop.expect("the stop is handed back");
     assert!(stop.downcast_ref::<crate::lab::grade::Interrupted>().is_some(), "{stop:#}");
     let mut verify = VerifyOutcome { passed: true, details: "raw ok".into() };
     assert_eq!(settle_verify(Some(&mut verify), gate), None, "a stop is no gate failure to warn about");
     assert!(!verify.passed, "the raw pass is never kept");
-    assert_eq!(verify.details, "not graded: interrupted while running the suite");
+    let told = "could not be graded: interrupted while running the suite. To grade this run again: `darkmux lab grade run-7 --record`";
+    assert_eq!(verify.details, told, "with no record, what the record would say");
 
-    let (gate, stop) = grading_stop(Err(anyhow!("boom")));
+    let recorded = serde_json::json!({"passed": false, "details": format!("exit 1; {told}"), "grade": {"passed": false, "checks": []}});
+    for (verify, want) in [(recorded, format!("exit 1; {told}")), (serde_json::json!({"passed": true, "details": "raw ok"}), told.to_string())] {
+        fs::write(run_dir.join("manifest.json"), serde_json::json!({"schema_version": 13, "run_id": "run-7", "verify": verify}).to_string()).unwrap();
+        let (gate, _) = grading_stop(Err(crate::lab::grade::Interrupted.into()), &run_dir);
+        assert_eq!(gate.unwrap().unwrap().details, want, "the terminal and the record say the same");
+    }
+
+    let (gate, stop) = grading_stop(Err(anyhow!("boom")), &run_dir);
     assert!(stop.is_none());
     assert_eq!(gate.unwrap_err().to_string(), "boom");
-    let (gate, stop) = grading_stop(Ok(None));
+    let (gate, stop) = grading_stop(Ok(None), &run_dir);
     assert!(stop.is_none() && matches!(gate, Ok(None)));
 }
 
