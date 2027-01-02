@@ -1,9 +1,40 @@
 {
- "swept_to": "7df849296df349a03805ed19c57f11b6d8a2883e",
- "pending": [],
+ "swept_to": "c60e8d13231b3a97b82d1aa975ad1b39cdc13daf",
+ "pending": [
+  {
+   "file": "crates/darkmux-lab/src/lab/submit/started.rs",
+   "base": "7df849296df349a03805ed19c57f11b6d8a2883e",
+   "tries": 1
+  },
+  {
+   "file": "crates/darkmux-lab/src/lab/submit/unshared.rs",
+   "base": "7df849296df349a03805ed19c57f11b6d8a2883e",
+   "tries": 1
+  },
+  {
+   "file": "crates/darkmux-platform/src/fake.rs",
+   "base": "7df849296df349a03805ed19c57f11b6d8a2883e",
+   "tries": 1
+  },
+  {
+   "file": "crates/darkmux-platform/src/lib.rs",
+   "base": "7df849296df349a03805ed19c57f11b6d8a2883e",
+   "tries": 1
+  },
+  {
+   "file": "crates/darkmux-platform/src/linux.rs",
+   "base": "7df849296df349a03805ed19c57f11b6d8a2883e",
+   "tries": 1
+  },
+  {
+   "file": "crates/darkmux-platform/src/macos.rs",
+   "base": "7df849296df349a03805ed19c57f11b6d8a2883e",
+   "tries": 1
+  }
+ ],
  "rotation": {
-  "file": "crates/darkmux-fleet/src/identity.rs",
-  "line": 55
+  "file": "crates/darkmux-flow/src/integrity.rs",
+  "line": 802
  },
- "run": "53161654744"
+ "run": "53311659778"
 }
